@@ -369,3 +369,28 @@ else:
 
 open(dst_path, "w").write(s)
 print(f"Wrote Hardware RT Metal shader: {dst_path} (threaded {len(threaded_fns)} functions: {threaded_fns})")
+
+# Expose the generated shading helpers to the wavefront scheduler. Resolve names
+# here so Metal source does not depend on CleverLang's function numbering.
+if mode == "rt" and len(sys.argv) == 5:
+    wavefront_helpers = {
+        "rt": ("cameraDirection", "world", "clampSum", "behindOneSided", "emission",
+               "lightWeight", "lightPdf", "power2", "normalAt", "glassAttenuation",
+               "sampleFrostedGlass", "glassFresnel", "shadingNormal", "lightSample",
+               "bsdfEval", "intersect", "intersectShadow", "bsdfSampleDir"),
+        "math": ("norm", "cosSin2Pi"),
+        "sampler": ("hash32", "hash2", "owenIdx", "u01"),
+    }
+    aliases = []
+    for module, helpers in wavefront_helpers.items():
+        for helper in helpers:
+            fn = find_fn(f"cleverfx_rt___{module}__{helper}")
+            assert fn, f"Wavefront helper missing: {module}.{helper}"
+            if helper in ("emission", "normalAt"):
+                fn += "_instance"
+            aliases.append(f"#define clv_{helper} {fn}")
+    # Elide the exported megakernel. The Metal compiler discards any unused
+    # static functions and their dependencies when building the wavefront library.
+    entry = s.index(f"kernel void {kernel_name}(")
+    with open(sys.argv[4], "w") as header:
+        header.write(s[:entry] + "\n".join(aliases) + "\n")

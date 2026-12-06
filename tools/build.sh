@@ -5,6 +5,7 @@
 #   out/build/cleverfx_gbuf.metallib          CleverLang renderPrimaryGbuf_k2 (software BVH)
 #   out/build/cleverfx_rt_hwrt.metallib       renderPass_k0 on Apple Silicon hardware RT
 #   out/build/cleverfx_gbuf_hwrt.metallib     renderPrimaryGbuf_k2 on hardware RT
+#   out/build/cleverfx_wavefront.metallib     compact HW-RT wavefront backend
 #   out/build/cleverfx_fx_bridge.metallib     MetalFX/OIDN packing, adaptive sampler, tonemap & film grade
 #   out/cleverfx-rt                           Metal 4 + OIDN/MetalFX + VideoToolbox renderer
 set -euo pipefail
@@ -71,10 +72,12 @@ metallib "$B/cleverfx_gbuf.metal" cleverfx_gbuf $MFLAGS
 metallib runtime/fx_bridge.metal  cleverfx_fx_bridge -O3
 
 echo "[4/5] Hardware-RT transform + Metal libraries..."
-python3 runtime/hwrt_xform.py "$B/cleverfx_rt.metal"   "$B/cleverfx_rt_hwrt.metal"   rt
+python3 runtime/hwrt_xform.py "$B/cleverfx_rt.metal"   "$B/cleverfx_rt_hwrt.metal"   rt "$B/wavefront_helpers.h"
 python3 runtime/hwrt_xform.py "$B/cleverfx_gbuf.metal" "$B/cleverfx_gbuf_hwrt.metal" gbuf
 metallib "$B/cleverfx_rt_hwrt.metal"   cleverfx_rt_hwrt   $MFLAGS
 metallib "$B/cleverfx_gbuf_hwrt.metal" cleverfx_gbuf_hwrt $MFLAGS
+
+metallib runtime/wavefront.metal cleverfx_wavefront $MFLAGS -I "$B"
 
 echo "[5/5] Linking out/cleverfx-rt (Metal 4 + MetalFX + VideoToolbox)..."
 clang -O2 -fobjc-arc -Wall -Wno-deprecated-declarations -Iruntime runtime/cleverfx_rt.m \
