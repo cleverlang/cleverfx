@@ -219,6 +219,8 @@ fun main(io: Io): U8 {
 
   if (dumpGpu) {
     // Binary format for cleverfx-rt: 65568 U32 words + cam0 (11 F32) + cam1 (11 F32)
+    scene[62u64] = cam0.roll.toBits()
+    scene[63u64] = cam1.roll.toBits()
     var b = Buf<U8>()
     for (k in 0u64 until 65568u64) { putU32(b, scene[k]) }
     putCam(b, cam0)
@@ -254,6 +256,7 @@ fun main(io: Io): U8 {
   var prevCam = cam0
 
   for (f in 0u64 until frames) {
+    scene[61u64] = (f.toF32() / 24.0f32).toBits()
     if (frames > 1u64) {
       val tf = f.toF32() / (frames - 1u64).toF32()
       val curCam = lerpCam(cam0, cam1, tf)

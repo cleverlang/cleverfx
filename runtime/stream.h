@@ -3,7 +3,7 @@
 
 typedef struct {
   PenCam base;
-  float shift[2], bokeh;
+  float shift[2], bokeh, roll;
 } PenStreamCam;
 
 typedef struct {
@@ -21,6 +21,8 @@ typedef struct {
   NSData *order;
   PenStreamObject *objects;
   BOOL resetHistory;
+  BOOL hasTime;
+  float time;
   float exposure; // per-frame exposure multiplier ("exposure" key); 0 = the --exposure flag
 } PenStream;
 
@@ -170,12 +172,17 @@ static BOOL stream_next(PenStream *stream, PenStreamCam *camera) {
       if (cam[@"fstop"]) c->fstop = stream_number(stream, cam[@"fstop"], @"cam.fstop");
       if (cam[@"shift"]) stream_vector(stream, cam[@"shift"], @"cam.shift", camera->shift, 2);
       if (cam[@"bokeh"]) camera->bokeh = stream_number(stream, cam[@"bokeh"], @"cam.bokeh");
+      if (cam[@"roll"]) camera->roll = stream_number(stream, cam[@"roll"], @"cam.roll");
       if (!(c->lensMm > 0.0f) || c->fstop < 0.0f)
         stream_error(stream, @"cam requires lens > 0 and fstop >= 0");
       simd_float3 view = simd_make_float3(c->tx - c->px, c->ty - c->py, c->tz - c->pz);
       if (!isfinite(simd_length_squared(view)) || simd_length_squared(view) == 0.0f)
         stream_error(stream, @"cam.pos and cam.target must define a finite view direction");
     }
+
+    id time = record[@"time"];
+    stream->hasTime = time != nil;
+    if (time) stream->time = stream_number(stream, time, @"time");
 
     id exposure = record[@"exposure"];
     if (exposure) {

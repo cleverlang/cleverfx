@@ -375,7 +375,7 @@ print(f"Wrote Hardware RT Metal shader: {dst_path} (threaded {len(threaded_fns)}
 if mode == "rt" and len(sys.argv) == 5:
     wavefront_helpers = {
         "rt": ("cameraDirection", "world", "clampSum", "behindOneSided", "emission",
-               "lightWeight", "lightPdf", "power2", "normalAt", "glassAttenuation",
+               "lightWeight", "lightPdf", "power2", "normalAt", "waterNormal", "glassAttenuation",
                "sampleFrostedGlass", "glassFresnel", "shadingNormal", "lightSample",
                "bsdfEval", "intersect", "intersectShadow", "bsdfSampleDir"),
         "math": ("norm", "cosSin2Pi"),

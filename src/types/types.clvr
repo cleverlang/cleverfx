@@ -21,7 +21,8 @@ data Cam(
   val focus: Vec3? = null,
   val shiftX: F32 = 0.0f32,
   val shiftY: F32 = 0.0f32,
-  val bokeh: F32 = 1.0f32
+  val bokeh: F32 = 1.0f32,
+  val roll: F32 = 0.0f32 // radians about the viewing direction
 )
 
 data Sky(
@@ -58,6 +59,16 @@ data Glass(
   val rough: F32 = 0.0f32,
   val ior: F32 = 1.5f32,
   val absorb: Vec3? = null
+)
+
+data Water(
+  val col: Vec3? = null,
+  val ior: F32 = 1.333f32,
+  val absorb: Vec3? = null,
+  val rough: F32 = 0.015f32,
+  val waveAmp: F32 = 0.08f32, // slope amplitude
+  val waveScale: F32 = 3.5f32, // base angular frequency per metre
+  val flowSpeed: F32 = 0.0f32 // advection along world Y, in metres per second
 )
 
 data Emit(

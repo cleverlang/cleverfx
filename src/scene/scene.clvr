@@ -152,6 +152,7 @@ impl Scene {
       putBytes(this.stream, b",\"focus\":"); putVec3Json(this.stream, foc)
       putBytes(this.stream, b",\"shift\":["); putF32(this.stream, c.shiftX); this.stream.push(44u8); putF32(this.stream, c.shiftY); this.stream.push(93u8)
       putBytes(this.stream, b",\"bokeh\":"); putF32(this.stream, c.bokeh)
+      putBytes(this.stream, b",\"roll\":"); putF32(this.stream, c.roll)
       putBytes(this.stream, b"},")
     } else {
       putBytes(this.ir, b"camera pos "); putVec3Ir(this.ir, pos)
@@ -164,6 +165,9 @@ impl Scene {
       }
       if (c.bokeh != 1.0f32) {
         putBytes(this.ir, b" bokeh "); putF32(this.ir, c.bokeh)
+      }
+      if (c.roll != 0.0f32) {
+        putBytes(this.ir, b" roll "); putF32(this.ir, c.roll)
       }
       this.ir.push(10u8)
     }
@@ -212,6 +216,22 @@ impl Scene {
     val m = this.nextMat()
     putBytes(this.ir, b"material "); putMatName(this.ir, m.id)
     putBytes(this.ir, b" emit emit "); putVec3Ir(this.ir, rad)
+    this.ir.push(10u8)
+    m
+  }
+
+  fun water(&mut this, w: Water): Mat {
+    val col = w.col ?: Vec3(1.0f32, 1.0f32, 1.0f32)
+    val abs = w.absorb ?: Vec3(0.28f32, 0.055f32, 0.025f32)
+    val m = this.nextMat()
+    putBytes(this.ir, b"material "); putMatName(this.ir, m.id)
+    putBytes(this.ir, b" water col "); putVec3Ir(this.ir, col)
+    putBytes(this.ir, b" rough "); putF32(this.ir, w.rough)
+    putBytes(this.ir, b" ior "); putF32(this.ir, w.ior)
+    putBytes(this.ir, b" absorb "); putVec3Ir(this.ir, abs)
+    putBytes(this.ir, b" waveamp "); putF32(this.ir, w.waveAmp)
+    putBytes(this.ir, b" wavescale "); putF32(this.ir, w.waveScale)
+    putBytes(this.ir, b" flowspeed "); putF32(this.ir, w.flowSpeed)
     this.ir.push(10u8)
     m
   }
@@ -374,6 +394,7 @@ impl Scene {
       this.meta[2u64] = 0u32
       putBytes(this.stream, b"{\"frame\":"); putU32(this.stream, f); this.stream.push(44u8)
       val t = f.toF32() * invFps
+      putBytes(this.stream, b"\"time\":"); putF32(this.stream, t); this.stream.push(44u8)
       body(this, f, t)
       if (this.meta[2u64] == 0u32) {
         putBytes(this.stream, b"\"objs\":[]")

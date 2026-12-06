@@ -167,29 +167,31 @@ fun traceGlassRefl2(sc: &Array<U32, 65568>, o0: V3, d0: V3, thr0: V3, climit: Fa
     }
     if (m.ty == M_GLASS) {
       val ng0 = normalAt(sc, hit.prim, p)
-      val ci = -dot(d, ng0)
-      val entering = ci > 0.0
+      val entering = dot(d, ng0) < 0.0
       if (!entering) { thr = mul(thr, glassAttenuation(m.aux, hit.t)) }
       val eta = if (entering) 1.0 / m.ior else m.ior
-      val nn = if (entering) ng0 else neg(ng0)
+      val geom = if (entering) ng0 else neg(ng0)
+      val nn = waterNormal(sc, matBase(sc, ldu(sc, pb, 1u64)), p, ng0, d)
+      val n = if (entering) nn else neg(nn)
+      val ci = -dot(d, nn)
       if (m.rough > GLASS_SMOOTH_MAX) {
         val dim = 112u32 +% b *% 4u32
         val (u1, u2) = sample2(sc, x, y, fseed, si, dim)
-        val (dir, reflected, weight) = sampleFrostedGlass(d, nn, eta, m.a, u1, u2, rand1(sc, x, y, fseed, si, dim +% 1u32))
+        val (dir, reflected, weight) = sampleFrostedGlass(d, n, eta, m.a, u1, u2, rand1(sc, x, y, fseed, si, dim +% 1u32))
         if (weight <= 0.0) { return vzero() }
         d = dir
-        o = madd(p, nn, if (reflected != 0u32) 0.0001 else -0.0001)
+        o = madd(p, geom, if (reflected != 0u32) 0.0001 else -0.0001)
         thr = mul(thr, scale(if (reflected != 0u32) vs(1.0) else m.col, weight))
       } else {
         val c = clamp01(ci.abs())
         val (fr, ct) = glassFresnel(eta, c)
         if (fr < 1.0) {
-          d = norm(add(scale(d, eta), scale(nn, eta * c - ct)))
-          o = madd(p, nn, -0.0001)
+          d = norm(add(scale(d, eta), scale(n, eta * c - ct)))
+          o = madd(p, geom, -0.0001)
           thr = mul(thr, scale(m.col, 1.0 - fr))
         } else {
-          d = madd(d, nn, 2.0 * c)
-          o = madd(p, nn, 0.0001)
+          d = madd(d, n, 2.0 * c)
+          o = madd(p, geom, 0.0001)
         }
       }
     } else {
@@ -222,18 +224,20 @@ fun traceGlassRefl(sc: &Array<U32, 65568>, o0: V3, d0: V3, thr0: V3, climit: Fas
     }
     val ng0 = normalAt(sc, hit.prim, p)
     if (m.ty == M_GLASS) {
-      val ci = -dot(d, ng0)
-      val entering = ci > 0.0
+      val entering = dot(d, ng0) < 0.0
       if (!entering) { thr = mul(thr, glassAttenuation(m.aux, hit.t)) }
       val eta = if (entering) 1.0 / m.ior else m.ior
-      val nn = if (entering) ng0 else neg(ng0)
+      val geom = if (entering) ng0 else neg(ng0)
+      val nn = waterNormal(sc, matBase(sc, ldu(sc, pb, 1u64)), p, ng0, d)
+      val n = if (entering) nn else neg(nn)
+      val ci = -dot(d, nn)
       if (m.rough > GLASS_SMOOTH_MAX) {
         val dim = 96u32 +% b *% 4u32
         val (u1, u2) = sample2(sc, x, y, fseed, si, dim)
-        val (dir, reflected, weight) = sampleFrostedGlass(d, nn, eta, m.a, u1, u2, rand1(sc, x, y, fseed, si, dim +% 1u32))
+        val (dir, reflected, weight) = sampleFrostedGlass(d, n, eta, m.a, u1, u2, rand1(sc, x, y, fseed, si, dim +% 1u32))
         if (weight <= 0.0) { break }
         d = dir
-        o = madd(p, nn, if (reflected != 0u32) 0.0001 else -0.0001)
+        o = madd(p, geom, if (reflected != 0u32) 0.0001 else -0.0001)
         thr = mul(thr, scale(if (reflected != 0u32) vs(1.0) else m.col, weight))
       } else {
         val c = clamp01(ci.abs())
@@ -241,14 +245,14 @@ fun traceGlassRefl(sc: &Array<U32, 65568>, o0: V3, d0: V3, thr0: V3, climit: Fas
         if (fr < 1.0) {
           // Deterministically evaluate 2nd-order Fresnel reflection (captures double-bounce corner reflections!)
           if (b <= 1u32 && fr > 0.002) {
-            acc = add(acc, traceGlassRefl2(sc, madd(p, nn, 0.0001), madd(d, nn, 2.0 * c), scale(thr, fr), climit, x, y, fseed, si))
+            acc = add(acc, traceGlassRefl2(sc, madd(p, geom, 0.0001), madd(d, n, 2.0 * c), scale(thr, fr), climit, x, y, fseed, si))
           }
-          d = norm(add(scale(d, eta), scale(nn, eta * c - ct)))
-          o = madd(p, nn, -0.0001)
+          d = norm(add(scale(d, eta), scale(n, eta * c - ct)))
+          o = madd(p, geom, -0.0001)
           thr = mul(thr, scale(m.col, 1.0 - fr))
         } else {
-          d = madd(d, nn, 2.0 * c)
-          o = madd(p, nn, 0.0001)
+          d = madd(d, n, 2.0 * c)
+          o = madd(p, geom, 0.0001)
         }
       }
     } else {
@@ -337,6 +341,31 @@ fun ribNormal(sc: &Array<U32, 65568>, b: U64, ty: U32, pos: V3, n: V3): V3 {
 }
 
 // ---------------------------------------------------------------- materials
+
+// The derivative of a sine height field gives the tangent-space wave slope.
+fun waveSlope(x: FastF32, y: FastF32, t: FastF32, kx: FastF32, ky: FastF32,
+    frequency: FastF32, speed: FastF32, weight: FastF32): V3 {
+  val (c, _) = cosSin2Pi(fract((x * kx + y * ky) * frequency - t * speed))
+  V3(kx * c * weight, ky * c * weight, 0.0)
+}
+
+fun waterNormal(sc: &Array<U32, 65568>, mb: U64, p: V3, n: V3, d: V3): V3 {
+  val amp = ld(sc, mb, 9u64)
+  if (amp <= 0.0) { return n }
+  val t = ld(sc, 61u64, 0u64)
+  val k = ld(sc, mb, 10u64) * 0.15915494 // radians to cycles per metre
+  val y = p.y - t * ld(sc, mb, 11u64)
+  val swell = waveSlope(p.x, y, t, 0.28, 0.96, k, 0.72, 0.68)
+  val chop = waveSlope(p.x, y, t, -0.87, 0.49, k * 1.71, 1.17, 0.55)
+  val ripples = waveSlope(p.x, y, t, 0.96, -0.28, k * 3.07, 1.63, 0.40)
+  val capillary = waveSlope(p.x, y, t, 0.67, 0.74, k * 5.43, 2.24, 0.24)
+  val detail = waveSlope(p.x, y, t, -0.42, -0.91, k * 8.21, 2.89, 0.13)
+  val slope = scale(add(add(swell, chop), add(ripples, add(capillary, detail))), amp)
+  val tangent = madd(slope, n, -dot(slope, n))
+  // Fade the perturbation at grazing angles so a reflected ray clears the true surface.
+  val strength = fmin(1.0, dot(d, n).abs() * 0.4 / fmax(len(tangent), 0.000001))
+  norm(madd(n, tangent, -strength * sgn(n.z)))
+}
 
 fun schlick(f0: V3, c: FastF32): V3 {
   val m = clamp01(1.0 - c)
@@ -734,19 +763,21 @@ fun tracePath(sc: &Array<U32, 65568>, x: U32, y: U32, w: U32, h: U32, fseed: U32
     val ng0 = normalAt(sc, hit.prim, p)
     if (m.ty == M_GLASS) {
       if (hadRough) { hadGlassAfterRough = true }
-      val ci = -dot(d, ng0)
-      val entering = ci > 0.0
+      val entering = dot(d, ng0) < 0.0
       if (!entering) { thr = mul(thr, glassAttenuation(m.aux, hit.t)) }
       val eta = if (entering) 1.0 / m.ior else m.ior
-      val nn = if (entering) ng0 else neg(ng0)
+      val geom = if (entering) ng0 else neg(ng0)
+      val nn = waterNormal(sc, matBase(sc, ldu(sc, pb, 1u64)), p, ng0, d)
+      val n = if (entering) nn else neg(nn)
+      val ci = -dot(d, nn)
       val dim = 2u32 +% depth *% 4u32
       if (m.rough > GLASS_SMOOTH_MAX) {
         straight = false
         val (u1, u2) = sample2(sc, x, y, fseed, si, dim +% 2u32)
-        val (dir, reflected, weight) = sampleFrostedGlass(d, nn, eta, m.a, u1, u2, rand1(sc, x, y, fseed, si, dim +% 3u32))
+        val (dir, reflected, weight) = sampleFrostedGlass(d, n, eta, m.a, u1, u2, rand1(sc, x, y, fseed, si, dim +% 3u32))
         if (weight <= 0.0) { break }
         d = dir
-        o = madd(p, nn, if (reflected != 0u32) 0.0001 else -0.0001)
+        o = madd(p, geom, if (reflected != 0u32) 0.0001 else -0.0001)
         thr = scale(thr, weight)
         if (reflected != 0u32) {
           ng = ng +% 1u32
@@ -760,24 +791,24 @@ fun tracePath(sc: &Array<U32, 65568>, x: U32, y: U32, w: U32, h: U32, fseed: U32
         val fr = if ((ldu(sc, pb, 2u64) & F_NOREFL) != 0u32 && fr0 < 1.0) 0.0 else fr0
         // Split smooth Fresnel branches at low spp. Later samples use a single Fresnel draw.
         if (glassSplit && si < 32u32 && !hadRough && depth <= 3u32 && fr > 0.002 && fr < 0.998) {
-          val rO = madd(p, nn, 0.0001)
-          val rD = madd(d, nn, 2.0 * c)
+          val rO = madd(p, geom, 0.0001)
+          val rD = madd(d, n, 2.0 * c)
           val rThr = scale(thr, fr)
           acc = add(acc, traceGlassRefl(sc, rO, rD, rThr, climit, x, y, fseed, si))
-          d = norm(add(scale(d, eta), scale(nn, eta * c - ct)))
-          o = madd(p, nn, -0.0001)
+          d = norm(add(scale(d, eta), scale(n, eta * c - ct)))
+          o = madd(p, geom, -0.0001)
           thr = mul(thr, scale(m.col, 1.0 - fr))
           nt = nt +% 1u32
         } else {
           val ug = rand1(sc, x, y, fseed, si, dim +% 3u32)
           if (ug < fr) {
             straight = false
-            d = madd(d, nn, 2.0 * c)
-            o = madd(p, nn, 0.0001)
+            d = madd(d, n, 2.0 * c)
+            o = madd(p, geom, 0.0001)
             ng = ng +% 1u32
           } else {
-            d = norm(add(scale(d, eta), scale(nn, eta * c - ct)))
-            o = madd(p, nn, -0.0001)
+            d = norm(add(scale(d, eta), scale(n, eta * c - ct)))
+            o = madd(p, geom, -0.0001)
             thr = mul(thr, m.col)
             nt = nt +% 1u32
           }
@@ -1044,15 +1075,17 @@ export fun renderPrimaryGbuf(gbuf: &mut Slice<F32>, sc: &Array<U32, 65568>, w: U
         val ng0 = normalAt(sc, hit.prim, p)
         if (m.ty == M_GLASS) {
           if (si == 0u32) { reactive = 0.2 }
-          val ci = -dot(d, ng0)
-          val entering = ci > 0.0
+          val entering = dot(d, ng0) < 0.0
           if (!entering) { tint = mul(tint, glassAttenuation(m.aux, hit.t)) }
           val eta = if (entering) 1.0 / m.ior else m.ior
-          val nn = if (entering) ng0 else neg(ng0)
+          val geom = if (entering) ng0 else neg(ng0)
+          val nn = waterNormal(sc, matBase(sc, ldu(sc, pb, 1u64)), p, ng0, d)
+          val n = if (entering) nn else neg(nn)
+          val ci = -dot(d, nn)
           if (m.rough > GLASS_SMOOTH_MAX) {
             // Anchor the denoising guide to the first frosted interface.
             diffAlb = mul(tint, clamp3(m.col))
-            wNrm = nn
+            wNrm = n
             rough = m.rough
             break
           }
@@ -1061,12 +1094,12 @@ export fun renderPrimaryGbuf(gbuf: &mut Slice<F32>, sc: &Array<U32, 65568>, w: U
           val s2t = eta * eta * (1.0 - c * c)
           if (s2t < 1.0) {
             val ct = (1.0 - s2t).sqrt()
-            d = norm(add(scale(d, eta), scale(nn, eta * c - ct)))
-            o = madd(p, nn, -0.0001)
+            d = norm(add(scale(d, eta), scale(n, eta * c - ct)))
+            o = madd(p, geom, -0.0001)
           } else {
             straight = false
-            d = madd(d, nn, 2.0 * c)
-            o = madd(p, nn, 0.0001)
+            d = madd(d, n, 2.0 * c)
+            o = madd(p, geom, 0.0001)
           }
         } else {
           val n = if (dot(d, ng0) > 0.0) neg(ng0) else ng0

@@ -407,8 +407,17 @@ static bool shade_glass(device Paths& paths, constant uint* sc, uint path, Sampl
     float3 d = paths.dir[path], thr = paths.throughput[path];
     float3 point = fma(d, t, float3(paths.origin[path]));
     float3 normal = hit_normal(sc, prim, point, hw);
+    bool entering = dot3(d, normal) < 0.0f;
+    float3 geom = entering ? normal : -normal;
+    if (sf(sc, mb + 9) > 0.0f) {
+        uint pointBits[3], normalBits[3], dirBits[3], result[3], trap = 0;
+        hwrt_write3(pointBits, point);
+        hwrt_write3(normalBits, normal);
+        hwrt_write3(dirBits, d);
+        clv_waterNormal(result, sc, mb, pointBits, normalBits, dirBits, &trap);
+        normal = hwrt_read3(result);
+    }
     float ci = -dot3(d, normal);
-    bool entering = ci > 0.0f;
     if (!entering) {
         uint absorb[3] = {sc[mb + 5], sc[mb + 6], sc[mb + 7]}, tr[3], trap = 0;
         clv_glassAttenuation(tr, absorb, bits(t), &trap);
@@ -433,7 +442,7 @@ static bool shade_glass(device Paths& paths, constant uint* sc, uint path, Sampl
         if (w <= 0.0f) return false;
         reflected = sample[3] != 0;
         d = hwrt_read3(sample);
-        o = fma(n, reflected ? RAY_OFFSET : -RAY_OFFSET, point);
+        o = fma(geom, reflected ? RAY_OFFSET : -RAY_OFFSET, point);
         if (probe) thr *= (reflected ? float3(1) : sv(sc, mb + 1)) * w;
         else {
             flags &= ~STRAIGHT;
@@ -450,7 +459,7 @@ static bool shade_glass(device Paths& paths, constant uint* sc, uint path, Sampl
         bool probeSplit = probe == 1 && depth <= 1 && fr > 0.002f && fr < 1.0f;
         if (rootSplit || probeSplit) {
             child = probe_slot(path, depth, probe, p.stride);
-            store_ray(paths, child, fma(n, RAY_OFFSET, point), fma(n, 2.0f * c, d), thr * fr,
+            store_ray(paths, child, fma(geom, RAY_OFFSET, point), fma(n, 2.0f * c, d), thr * fr,
                       (probe + 1) << PROBE_SHIFT);
             paths.radiance[child] = packed_float3(0);
             flags |= 1u << (CHILD_SHIFT + depth);
@@ -459,10 +468,10 @@ static bool shade_glass(device Paths& paths, constant uint* sc, uint path, Sampl
         reflected = probe ? fr >= 1.0f : !rootSplit && rng.one(dim + 3) < fr;
         if (reflected) {
             flags &= ~STRAIGHT;
-            o = fma(n, RAY_OFFSET, point);
+            o = fma(geom, RAY_OFFSET, point);
             d = fma(n, 2.0f * c, d);
         } else {
-            o = fma(n, -RAY_OFFSET, point);
+            o = fma(geom, -RAY_OFFSET, point);
             d = unit(d * eta + n * (eta * c - ct));
             float3 col = sv(sc, mb + 1);
             thr *= (probe || rootSplit) ? col * (1.0f - fr) : col;
