@@ -186,6 +186,14 @@ static simd_float3 camera_right(simd_float3 fwd) {
   return simd_normalize(right);
 }
 
+static void bank_camera(simd_float3 *right, simd_float3 *up, float roll) {
+  if (roll == 0.0f) return;
+  float c = cosf(roll), s = sinf(roll);
+  simd_float3 unbankedRight = *right;
+  *right = unbankedRight * c - *up * s;
+  *up = *up * c + unbankedRight * s;
+}
+
 static void write_cam_to_scene(uint32_t *sc, PenStreamCam current, PenStreamCam previous,
                                uint32_t w, uint32_t h, float jx, float jy,
                                int useFixedJ, float nearPlane,
@@ -197,6 +205,7 @@ static void write_cam_to_scene(uint32_t *sc, PenStreamCam current, PenStreamCam 
   simd_float3 fwd = simd_normalize(tgt - pos);
   simd_float3 right = camera_right(fwd);
   simd_float3 up = simd_cross(right, fwd);
+  bank_camera(&right, &up, current.roll);
   float lensR = (cam.fstop > 0.0f) ? (cam.lensMm * 0.001f / (2.0f * cam.fstop)) : 0.0f;
   float focusDist = simd_dot(foc - pos, fwd);
   float tx = 18.0f / cam.lensMm;
@@ -216,6 +225,7 @@ static void write_cam_to_scene(uint32_t *sc, PenStreamCam current, PenStreamCam 
   simd_float3 pfwd = simd_normalize(ptgt - ppos);
   simd_float3 pright = camera_right(pfwd);
   simd_float3 pup = simd_cross(pright, pfwd);
+  bank_camera(&pright, &pup, previous.roll);
   float ptx = 18.0f / prevCam.lensMm;
   float pty = ptx * (float)h / (float)w;
   // Shift in screen coordinates, with the same sign as the primary ray offset.
@@ -500,7 +510,8 @@ int main(int argc, char **argv) {
 
     PenStream stream = {0};
     PenStreamCam baseCam = {.base = cam0, .shift = {bits_f32(sceneWords[57]), bits_f32(sceneWords[58])},
-                            .bokeh = bits_f32(sceneWords[59])};
+                            .bokeh = bits_f32(sceneWords[59]), .roll = bits_f32(sceneWords[62])};
+    const float endRoll = bits_f32(sceneWords[63]);
     PenStreamCam streamCam = baseCam;
     size_t sceneBytes = sizeof(sceneWords);
     if (streamPath) {
@@ -760,6 +771,7 @@ int main(int argc, char **argv) {
         curCam = streamCam;
       } else {
         curCam.base = lerp_cam(cam0, cam1, tf);
+        curCam.roll += (endRoll - baseCam.roll) * tf;
       }
       const float fexp = (streamPath && stream.exposure > 0.0f) ? stream.exposure : exposure;
 
@@ -781,6 +793,7 @@ int main(int argc, char **argv) {
           [tlasCB commit];
         }
       }
+      frameScene[61] = f32_bits(streamPath && stream.hasTime ? stream.time : (float)f / (float)fps);
       write_cam_to_scene(frameScene, curCam, prevCam,
                          inW, inH, jx, jy, modeMfx ? 1 : 0, nearPlane, &w2v, &v2c);
 

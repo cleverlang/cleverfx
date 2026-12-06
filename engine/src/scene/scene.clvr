@@ -20,6 +20,7 @@ import std.*
 //     56 RIS candidate count (M, default 4; 1 = classic 1-light NEE)
 //     57..58 lens shift in normalized screen coordinates  59 horizontal aperture scale
 //     60 render flags (bit 0: hide F_NOCAM lights through smooth transmission)
+//     61 scene time in seconds  62..63 exported camera endpoint rolls in radians
 //   primitives, PSTRIDE=20 words each (reordered into BVH leaf order; T_GROUP stripped)
 //   lights, LSTRIDE=20 words each:
 //     0 ty  1 prim  2..4 rad  5..7 centre  8..10 u (or r at 8)  11..13 v  14 power
@@ -27,12 +28,13 @@ import std.*
 //   materials, MSTRIDE=12 words each:
 //     0 type  1..3 colour  4 roughness  5..7 emission, glass absorption, or clay SSS tint
 //     8 IOR  9 coat or clay SSS strength  10 coat roughness or clay bump amplitude  11 clay bump scale
+//     for glass: 9 wave slope amplitude (zero for plain glass)  10 wave scale  11 wave flow speed
 //   bvh nodes, BVH_STRIDE=8 words each (pre-order binary SAH BVH):
 //     0..2 lo  3 rightIdx (if count==0) or firstPrim (if count>0)
 //     4..6 hi  7 primCount (0 = internal, left child is always nodeIdx + 1)
 
 data Cam(val pos: V3e, val target: V3e, val lensMm: F32, val fstop: F32, val focus: V3e,
-    val shiftX: F32, val shiftY: F32, val bokehAspect: F32)
+    val shiftX: F32, val shiftY: F32, val bokehAspect: F32, val roll: F32 = 0.0f32)
 data V3e(val x: F32, val y: F32, val z: F32)
 
 fun e3(x: F32, y: F32, z: F32): V3e = V3e(x, y, z)
@@ -506,11 +508,19 @@ fun door7(w: U32, h: U32, bounces: U32, rr: U32): Buf<F32> {
   assemble(p, l, m, door7Cam(), w, h, e3(0.05f32, 0.04f32, 0.036f32), e3(0.05f32, 0.04f32, 0.036f32), bounces, rr)
 }
 
-// Camera pose (8..23) and fixed shot optics (57..59). The legacy camera stream only updates pose.
-fun setCam(s: &mut Buf<F32>, cam: Cam, w: U32, h: U32) {
+fun cameraBasis(cam: Cam): (V3e, V3e, V3e) {
   val fwd = enorm(esub(cam.target, cam.pos))
   val right = enorm(ecross(fwd, e3(0.0f32, 0.0f32, 1.0f32)))
   val up = ecross(right, fwd)
+  if (cam.roll == 0.0f32) { return (right, up, fwd) }
+  val c = cam.roll.cos()
+  val s = cam.roll.sin()
+  (esub(escale(right, c), escale(up, s)), eadd(escale(up, c), escale(right, s)), fwd)
+}
+
+// Camera pose (8..23) and fixed shot optics (57..59). The legacy camera stream only updates pose.
+fun setCam(s: &mut Buf<F32>, cam: Cam, w: U32, h: U32) {
+  val (right, up, fwd) = cameraBasis(cam)
   set3(s, 8u64, cam.pos)
   set3(s, 11u64, right)
   set3(s, 14u64, up)
@@ -526,9 +536,7 @@ fun setCam(s: &mut Buf<F32>, cam: Cam, w: U32, h: U32) {
 }
 
 fun setPrevCam(s: &mut Buf<F32>, cam: Cam, w: U32, h: U32) {
-  val fwd = enorm(esub(cam.target, cam.pos))
-  val right = enorm(ecross(fwd, e3(0.0f32, 0.0f32, 1.0f32)))
-  val up = ecross(right, fwd)
+  val (right, up, fwd) = cameraBasis(cam)
   set3(s, 36u64, cam.pos)
   set3(s, 39u64, right)
   set3(s, 42u64, up)
@@ -540,7 +548,7 @@ fun setPrevCam(s: &mut Buf<F32>, cam: Cam, w: U32, h: U32) {
 
 fun lerpCam(a: Cam, b: Cam, t: F32): Cam {
   Cam(elerp(a.pos, b.pos, t), elerp(a.target, b.target, t), a.lensMm + (b.lensMm - a.lensMm) * t,
-    a.fstop, elerp(a.focus, b.focus, t), a.shiftX, a.shiftY, a.bokehAspect)
+    a.fstop, elerp(a.focus, b.focus, t), a.shiftX, a.shiftY, a.bokehAspect, a.roll + (b.roll - a.roll) * t)
 }
 
 fun assemble(pIn: &Buf<F32>, l: &Buf<F32>, m: &Buf<F32>, cam: Cam, w: U32, h: U32, zenith: V3e, nadir: V3e, bounces: U32, rr: U32): Buf<F32> {

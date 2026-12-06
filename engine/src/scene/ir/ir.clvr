@@ -12,13 +12,14 @@ import std.*
 // by its values (numbers, a name, or nothing for a flag), in any order. Lengths in metres,
 // colours linear. Unknown words and keys are errors, with the line number.
 //
-//   camera pos X Y Z target X Y Z lens MM fstop F focus X Y Z [shift SX SY] [bokeh B]
-//   animate pos X Y Z target X Y Z [lens MM] [focus X Y Z]  (the camera at the last frame)
+//   camera pos X Y Z target X Y Z lens MM fstop F focus X Y Z [shift SX SY] [bokeh B] [roll RAD]
+//   animate pos X Y Z target X Y Z [lens MM] [focus X Y Z] [roll RAD]  (camera at the last frame)
 //   sky zenith R G B nadir R G B
 //   bounces diffuse N glossy N transmission N total N clamp C rr R  (as Cycles'; any subset)
 //   material NAME lambert|metal|plastic|emit|brand  col R G B  rough X  emit R G B
 //            ior X  coat X  coatrough X
 //   material NAME glass col R G B [rough R] [ior I] [absorb AR AG AB]
+//   material NAME water [col R G B] [rough R] [ior I] [absorb AR AG AB] [waveamp A] [wavescale F] [flowspeed V]
 //   material NAME clay col R G B [rough R] [sss S] [sss_col R G B] [bump A] [bumpscale F]
 //            absorb R G B can also specify the clay SSS tint.
 //   sphere c X Y Z r R mat M [light rad R G B | light power W col R G B]
@@ -181,7 +182,8 @@ fun statement(t: &Bytes, toks: &Buf<U64>, p: &mut Buf<F32>, l: &mut Buf<F32>, m:
     val bokeh = pnum(t, toks, b"bokeh", 1.0f32, false, err, ln)
     return PenState(Cam(pvec(t, toks, b"pos", z3, true, err, ln), target,
       pnum(t, toks, b"lens", 50.0f32, false, err, ln), pnum(t, toks, b"fstop", 0.0f32, false, err, ln),
-      pvec(t, toks, b"focus", target, false, err, ln), shiftX, shiftY, if (bokeh > 0.0f32) bokeh else 1.0f32),
+      pvec(t, toks, b"focus", target, false, err, ln), shiftX, shiftY, if (bokeh > 0.0f32) bokeh else 1.0f32,
+      pnum(t, toks, b"roll", 0.0f32, false, err, ln)),
       st.zenith, st.nadir, ln, st.cam1, st.anim)
   }
   if (tokIs(t, toks, 0u64, b"animate")) {
@@ -189,7 +191,8 @@ fun statement(t: &Bytes, toks: &Buf<U64>, p: &mut Buf<F32>, l: &mut Buf<F32>, m:
     val target = pvec(t, toks, b"target", st.cam.target, false, err, ln)
     return PenState(st.cam, st.zenith, st.nadir, ln, Cam(pvec(t, toks, b"pos", st.cam.pos, false, err, ln), target,
       pnum(t, toks, b"lens", st.cam.lensMm, false, err, ln), st.cam.fstop,
-      pvec(t, toks, b"focus", st.cam.focus, false, err, ln), st.cam.shiftX, st.cam.shiftY, st.cam.bokehAspect), true)
+      pvec(t, toks, b"focus", st.cam.focus, false, err, ln), st.cam.shiftX, st.cam.shiftY, st.cam.bokehAspect,
+      pnum(t, toks, b"roll", st.cam.roll, false, err, ln)), true)
   }
   if (tokIs(t, toks, 0u64, b"sky")) {
     return PenState(st.cam, pvec(t, toks, b"zenith", z3, false, err, ln), pvec(t, toks, b"nadir", z3, false, err, ln), ln, st.cam1, st.anim)
@@ -208,7 +211,9 @@ fun statement(t: &Bytes, toks: &Buf<U64>, p: &mut Buf<F32>, l: &mut Buf<F32>, m:
       fail(err, ln, b"`material NAME TYPE` expected")
       return st
     }
-    val ty = if (tokIs(t, toks, 2u64, b"lambert")) M_LAMBERT
+    val water = tokIs(t, toks, 2u64, b"water")
+    val ty = if (water) M_GLASS
+      else if (tokIs(t, toks, 2u64, b"lambert")) M_LAMBERT
       else if (tokIs(t, toks, 2u64, b"metal")) M_METAL
       else if (tokIs(t, toks, 2u64, b"glass")) M_GLASS
       else if (tokIs(t, toks, 2u64, b"plastic")) M_PLASTIC
@@ -220,20 +225,26 @@ fun statement(t: &Bytes, toks: &Buf<U64>, p: &mut Buf<F32>, l: &mut Buf<F32>, m:
       fail(err, ln, b"unknown material type")
       return st
     }
-    val col = pvec(t, toks, b"col", z3, false, err, ln)
-    val rough = pnum(t, toks, b"rough", if (ty == M_CLAY) 0.72f32 else 0.0f32, false, err, ln)
-    val ior = pnum(t, toks, b"ior", if (ty == M_CLAY) 1.45f32 else 1.5f32, false, err, ln)
-    if (ty == M_CLAY) {
+    val col = pvec(t, toks, b"col", if (water) e3(1.0f32, 1.0f32, 1.0f32) else z3, false, err, ln)
+    val rough = pnum(t, toks, b"rough", if (water) 0.015f32 else if (ty == M_CLAY) 0.72f32 else 0.0f32, false, err, ln)
+    val ior = pnum(t, toks, b"ior", if (water) 1.333f32 else if (ty == M_CLAY) 1.45f32 else 1.5f32, false, err, ln)
+    if (water) {
+      val absorb = pvec(t, toks, b"absorb", e3(0.28f32, 0.055f32, 0.025f32), false, err, ln)
+      val amp = pnum(t, toks, b"waveamp", 0.08f32, false, err, ln)
+      val scale = pnum(t, toks, b"wavescale", 3.5f32, false, err, ln)
+      val mi = mat(m, ty, col, rough, absorb, ior, amp, scale)
+      m[mi.toU64() * MSTRIDE + 11u64] = pnum(t, toks, b"flowspeed", 0.0f32, false, err, ln)
+    } else if (ty == M_CLAY) {
       val tintKey = if (hasKey(t, toks, b"sss_col")) b"sss_col" else b"absorb"
       val tint = pvec(t, toks, tintKey, escale(col, 1.15f32), false, err, ln)
       val sss = emin(emax(pnum(t, toks, b"sss", 0.35f32, false, err, ln), 0.0f32), 1.0f32)
       val bump = emin(emax(pnum(t, toks, b"bump", 0.06f32, false, err, ln), 0.0f32), 0.3f32)
       val mi = mat(m, ty, col, rough, tint, ior, sss, bump)
       m[mi.toU64() * MSTRIDE + 11u64] = pnum(t, toks, b"bumpscale", 18.0f32, false, err, ln)
+    } else if (ty == M_GLASS) {
+      mat(m, ty, col, rough, pvec(t, toks, b"absorb", z3, false, err, ln), ior, 0.0f32, 0.0f32)
     } else {
-      val aux = if (ty == M_GLASS) pvec(t, toks, b"absorb", z3, false, err, ln)
-        else pvec(t, toks, b"emit", z3, false, err, ln)
-      mat(m, ty, col, rough, aux, ior, pnum(t, toks, b"coat", 0.0f32, false, err, ln),
+      mat(m, ty, col, rough, pvec(t, toks, b"emit", z3, false, err, ln), ior, pnum(t, toks, b"coat", 0.0f32, false, err, ln),
         pnum(t, toks, b"coatrough", 0.0f32, false, err, ln))
     }
     names.push(toks[2u64])
