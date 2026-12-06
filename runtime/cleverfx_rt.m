@@ -38,6 +38,9 @@ static void  (*pOidnSetFilterBool)(OIDNH, const char *, int);
 static void  (*pOidnSetFilterInt)(OIDNH, const char *, int);
 static void  (*pOidnCommitFilter)(OIDNH);
 static void  (*pOidnExecuteFilterAsync)(OIDNH);
+static void  (*pOidnReleaseBuffer)(OIDNH);
+static void  (*pOidnReleaseFilter)(OIDNH);
+static void  (*pOidnReleaseDevice)(OIDNH);
 
 typedef struct {
   float px, py, pz;
@@ -128,6 +131,9 @@ static void oidn_load(void) {
   SYM(pOidnSetFilterInt, "oidnSetFilterInt");
   SYM(pOidnCommitFilter, "oidnCommitFilter");
   SYM(pOidnExecuteFilterAsync, "oidnExecuteFilterAsync");
+  SYM(pOidnReleaseBuffer, "oidnReleaseBuffer");
+  SYM(pOidnReleaseFilter, "oidnReleaseFilter");
+  SYM(pOidnReleaseDevice, "oidnReleaseDevice");
 #undef SYM
 }
 
@@ -334,10 +340,18 @@ static void save_cvpb_ppm(CVPixelBufferRef pb, const char *path) {
   free(rgb);
 }
 
-static void finish_frame(id<MTLCommandBuffer> render, id<MTLCommandBuffer> tlas, int frame,
+static void finish_frame(id<MTLCommandBuffer> render, id<MTLCommandBuffer> rt,
+                           id<MTLCommandBuffer> tlas, dispatch_group_t postSubmitted, int frame,
                            CVPixelBufferRef pb, CVMetalTextureRef cvTex, AVAssetWriter *writer,
                            AVAssetWriterInput *input, AVAssetWriterInputPixelBufferAdaptor *adaptor,
                            uint32_t fps, int dumpFrame, const char *dumpPath, double *encWaitS) {
+  if (postSubmitted) {
+    dispatch_group_wait(postSubmitted, DISPATCH_TIME_FOREVER);
+  } else if (rt) {
+    [rt waitUntilCompleted];
+    if (rt.status != MTLCommandBufferStatusCompleted)
+      die(rt.error.localizedDescription.UTF8String ?: "GPU ray tracing failed");
+  }
   [render waitUntilCompleted];
   if (render.status != MTLCommandBufferStatusCompleted)
     die(render.error.localizedDescription.UTF8String ?: "GPU frame failed");
@@ -502,6 +516,12 @@ int main(int argc, char **argv) {
     id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
     if (!dev) die("no Metal device");
     id<MTLCommandQueue> queue = [dev newCommandQueue];
+    int pipelineOidn = modeOidn && (streamPath || frames > 1u);
+    id<MTLCommandQueue> postQueue = pipelineOidn ? [dev newCommandQueue] : queue;
+    if (!postQueue) die("could not create Metal command queue");
+    dispatch_queue_t postSubmitQueue = pipelineOidn ? dispatch_queue_create("cleverfx.oidn", DISPATCH_QUEUE_SERIAL) : nil;
+    queue.label = @"CleverFX RT";
+    if (pipelineOidn) postQueue.label = @"CleverFX OIDN and grade";
 
     id<MTLComputePipelineState> psoRT         = useWavefront ? nil : load_pso(dev, useHwRt ? @"out/build/cleverfx_rt_hwrt.metallib" : @"out/build/cleverfx_rt.metallib", @"clever_metal_cleverfx_rt___rt__renderPass_k0");
     id<MTLComputePipelineState> psoGbuf       = load_pso(dev, useHwRt ? @"out/build/cleverfx_gbuf_hwrt.metallib" : @"out/build/cleverfx_gbuf.metallib", @"clever_metal_cleverfx_rt___rt__renderPrimaryGbuf_k2");
@@ -555,7 +575,12 @@ int main(int argc, char **argv) {
       bufSumSpp[k] = [dev newBufferWithLength:16 options:MTLResourceStorageModeShared];
       memset(bufSumSpp[k].contents, 0, 16);
     }
-    id<MTLBuffer> bufGbuf = [dev newBufferWithLength:npix * 16 * sizeof(float) options:MTLResourceStorageModePrivate];
+    int postSlots = pipelineOidn ? 2 : 1;
+    id<MTLBuffer> bufGbuf[2] = { nil, nil };
+    for (int k = 0; k < postSlots; k++) {
+      bufGbuf[k] = [dev newBufferWithLength:npix * 16u * sizeof(float) options:MTLResourceStorageModePrivate];
+      if (!bufGbuf[k]) die("could not allocate G-buffer");
+    }
     id<MTLBuffer> bufTrap = [dev newBufferWithLength:16 options:MTLResourceStorageModeShared];
     memset(bufTrap.contents, 0, 16);
 
@@ -566,41 +591,54 @@ int main(int argc, char **argv) {
       memcpy(bufScene[k].contents, sceneWords, sizeof(sceneWords));
     }
 
-    // 3a. Zero-copy Metal OIDN 2.5 setup (shares MTLBuffers directly on the same MTLCommandQueue!)
-    OIDNH oidnDev = NULL, oidnFlt = NULL;
-    id<MTLBuffer> bufOidnCol = nil, bufOidnAlb = nil, bufOidnNrm = nil, bufOidnOut = nil;
+    // 3a. Zero-copy OIDN. Each in-flight frame owns its guides, color and filter.
+    OIDNH oidnDev = NULL, oidnFlt[2] = { NULL, NULL };
+    id<MTLBuffer> bufOidnCol[2] = { nil, nil }, bufOidnAlb[2] = { nil, nil };
+    id<MTLBuffer> bufOidnNrm[2] = { nil, nil }, bufOidnOut[2] = { nil, nil };
     id<MTLBuffer> bufHist[2] = { nil, nil };
-    if (modeOidn || (!modeMfx)) {
-      bufOidnCol = [dev newBufferWithLength:rgbBytes options:MTLResourceStorageModeShared];
-      bufOidnAlb = [dev newBufferWithLength:rgbBytes options:MTLResourceStorageModeShared];
-      bufOidnNrm = [dev newBufferWithLength:rgbBytes options:MTLResourceStorageModeShared];
-      bufOidnOut = [dev newBufferWithLength:rgbBytes options:MTLResourceStorageModeShared];
-      bufHist[0] = [dev newBufferWithLength:rgbBytes options:MTLResourceStorageModePrivate];
-      bufHist[1] = [dev newBufferWithLength:rgbBytes options:MTLResourceStorageModePrivate];
+    if (!modeMfx) {
+      for (int k = 0; k < postSlots; k++) {
+        bufOidnCol[k] = [dev newBufferWithLength:rgbBytes options:MTLResourceStorageModeShared];
+        bufOidnAlb[k] = [dev newBufferWithLength:rgbBytes options:MTLResourceStorageModeShared];
+        bufOidnNrm[k] = [dev newBufferWithLength:rgbBytes options:MTLResourceStorageModeShared];
+        if (!bufOidnCol[k] || !bufOidnAlb[k] || !bufOidnNrm[k]) die("could not allocate unpack buffers");
+      }
     }
     if (modeOidn) {
       oidn_load();
-      const void *qPtr = (__bridge const void *)queue;
+      const void *qPtr = (__bridge const void *)postQueue;
       oidnDev = pOidnNewMetalDevice(&qPtr, 1);
       oidn_check(oidnDev);
       pOidnCommitDevice(oidnDev);
       oidn_check(oidnDev);
-      OIDNH bCol = pOidnNewSharedBufferFromMetal(oidnDev, (__bridge void *)bufOidnCol);
-      OIDNH bAlb = pOidnNewSharedBufferFromMetal(oidnDev, (__bridge void *)bufOidnAlb);
-      OIDNH bNrm = pOidnNewSharedBufferFromMetal(oidnDev, (__bridge void *)bufOidnNrm);
-      OIDNH bOut = pOidnNewSharedBufferFromMetal(oidnDev, (__bridge void *)bufOidnOut);
-      oidn_check(oidnDev);
-      oidnFlt = pOidnNewFilter(oidnDev, "RT");
-      pOidnSetFilterImage(oidnFlt, "color",  bCol, 3, inW, inH, 0, 0, 0);
-      pOidnSetFilterImage(oidnFlt, "albedo", bAlb, 3, inW, inH, 0, 0, 0);
-      pOidnSetFilterImage(oidnFlt, "normal", bNrm, 3, inW, inH, 0, 0, 0);
-      pOidnSetFilterImage(oidnFlt, "output", bOut, 3, inW, inH, 0, 0, 0);
-      pOidnSetFilterBool(oidnFlt, "hdr", 1);
-      pOidnSetFilterBool(oidnFlt, "cleanAux", 1);
       int q = !strcmp(oidnQName, "fast") ? 4 : !strcmp(oidnQName, "balanced") ? 5 : 6;
-      pOidnSetFilterInt(oidnFlt, "quality", q);
-      pOidnCommitFilter(oidnFlt);
-      oidn_check(oidnDev);
+      for (int k = 0; k < 2; k++) {
+        bufHist[k] = [dev newBufferWithLength:rgbBytes options:MTLResourceStorageModePrivate];
+        if (!bufHist[k]) die("could not allocate temporal history");
+      }
+      for (int k = 0; k < postSlots; k++) {
+        bufOidnOut[k] = [dev newBufferWithLength:rgbBytes options:MTLResourceStorageModeShared];
+        if (!bufOidnOut[k]) die("could not allocate OIDN output");
+        OIDNH bCol = pOidnNewSharedBufferFromMetal(oidnDev, (__bridge void *)bufOidnCol[k]);
+        OIDNH bAlb = pOidnNewSharedBufferFromMetal(oidnDev, (__bridge void *)bufOidnAlb[k]);
+        OIDNH bNrm = pOidnNewSharedBufferFromMetal(oidnDev, (__bridge void *)bufOidnNrm[k]);
+        OIDNH bOut = pOidnNewSharedBufferFromMetal(oidnDev, (__bridge void *)bufOidnOut[k]);
+        oidn_check(oidnDev);
+        OIDNH filter = oidnFlt[k] = pOidnNewFilter(oidnDev, "RT");
+        pOidnSetFilterImage(filter, "color",  bCol, 3, inW, inH, 0, 0, 0);
+        pOidnSetFilterImage(filter, "albedo", bAlb, 3, inW, inH, 0, 0, 0);
+        pOidnSetFilterImage(filter, "normal", bNrm, 3, inW, inH, 0, 0, 0);
+        pOidnSetFilterImage(filter, "output", bOut, 3, inW, inH, 0, 0, 0);
+        pOidnSetFilterBool(filter, "hdr", 1);
+        pOidnSetFilterBool(filter, "cleanAux", 1);
+        pOidnSetFilterInt(filter, "quality", q);
+        pOidnCommitFilter(filter);
+        oidn_check(oidnDev);
+        pOidnReleaseBuffer(bCol);
+        pOidnReleaseBuffer(bAlb);
+        pOidnReleaseBuffer(bNrm);
+        pOidnReleaseBuffer(bOut);
+      }
     }
 
     // 3b. MetalFX Temporal Denoised Scaler setup (only when --denoiser metalfx)
@@ -698,7 +736,8 @@ int main(int argc, char **argv) {
     PenStreamCam prevCam = streamPath ? streamCam : baseCam;
     float nearPlane = 0.05f;
 
-    id<MTLCommandBuffer> pendingCB = nil, pendingTlasCB = nil;
+    id<MTLCommandBuffer> pendingCB = nil, pendingRTCB = nil, pendingTlasCB = nil;
+    dispatch_group_t pendingPost = nil;
     double tlasUpdateMs = 0.0;
     uint32_t renderedFrames = 0;
     CVPixelBufferRef pendingPB = NULL;
@@ -726,6 +765,7 @@ int main(int argc, char **argv) {
       float jy = modeMfx ? (halton(jIdx, 3u) - 0.5f) : 0.0f;
 
       int slot = (int)(step & 1u);
+      int postSlot = pipelineOidn ? slot : 0;
       simd_float4x4 w2v, v2c;
       uint32_t *frameScene = bufScene[slot].contents;
       id<MTLCommandBuffer> tlasCB = nil;
@@ -755,6 +795,7 @@ int main(int argc, char **argv) {
 
       // (1) CleverLang RT + G-buffer + Unpack command buffer
       id<MTLCommandBuffer> cb1 = [queue commandBuffer];
+      cb1.label = @"CleverFX trace and guides";
       if (streamPath && !tlasCB) hwrt_encode_tlas(&hwrt, slot, cb1, YES);
       NSUInteger tg = tpg;
       if (psoRT && tg > psoRT.maxTotalThreadsPerThreadgroup) tg = psoRT.maxTotalThreadsPerThreadgroup;
@@ -870,7 +911,7 @@ int main(int argc, char **argv) {
       if (modeOidn || modeMfx) {
         id<MTLComputeCommandEncoder> enc = [cb1 computeCommandEncoder];
         [enc setComputePipelineState:psoGbuf];
-        [enc setBuffer:bufGbuf offset:0 atIndex:0];
+        [enc setBuffer:bufGbuf[postSlot] offset:0 atIndex:0];
         [enc setBuffer:bufScene[slot] offset:0 atIndex:1];
         uint64_t caps[3] = { 0ull, (uint64_t)inW, (uint64_t)inH };
         [enc setBytes:caps length:sizeof(caps) atIndex:2];
@@ -883,13 +924,14 @@ int main(int argc, char **argv) {
       }
 
       id<MTLCommandBuffer> finalCB = cb1;
+      dispatch_group_t postSubmitted = nil;
 
       if (modeMfx) {
         PackParams pp = { inW, inH, normInvSpp, nearPlane, fexp };
         id<MTLComputeCommandEncoder> enc = [cb1 computeCommandEncoder];
         [enc setComputePipelineState:psoPackMfx];
         [enc setBuffer:bufAcc offset:0 atIndex:0];
-        [enc setBuffer:bufGbuf offset:0 atIndex:1];
+        [enc setBuffer:bufGbuf[postSlot] offset:0 atIndex:1];
         [enc setBytes:&pp length:sizeof(pp) atIndex:2];
         [enc setTexture:texColor   atIndex:0];
         [enc setTexture:texDepth   atIndex:1];
@@ -921,33 +963,31 @@ int main(int argc, char **argv) {
         }
         [cb1 commit];
       } else {
-        // Unpack into zero-copy Metal OIDN buffers (on the SAME command queue!)
+        // Unpack the linear color and guides into zero-copy Metal buffers.
         PackParams pp = { inW, inH, normInvSpp, nearPlane, fexp };
         id<MTLComputeCommandEncoder> enc = [cb1 computeCommandEncoder];
         [enc setComputePipelineState:psoUnpackOidn];
         [enc setBuffer:bufAcc offset:0 atIndex:0];
-        [enc setBuffer:bufGbuf offset:0 atIndex:1];
-        [enc setBuffer:bufOidnCol offset:0 atIndex:2];
-        [enc setBuffer:bufOidnAlb offset:0 atIndex:3];
-        [enc setBuffer:bufOidnNrm offset:0 atIndex:4];
+        [enc setBuffer:bufGbuf[postSlot] offset:0 atIndex:1];
+        [enc setBuffer:bufOidnCol[postSlot] offset:0 atIndex:2];
+        [enc setBuffer:bufOidnAlb[postSlot] offset:0 atIndex:3];
+        [enc setBuffer:bufOidnNrm[postSlot] offset:0 atIndex:4];
         [enc setBytes:&pp length:sizeof(pp) atIndex:5];
         [enc dispatchThreads:MTLSizeMake(inW, inH, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
         [enc endEncoding];
 
         if (modeOidn) {
           [cb1 commit];
-          // Enqueue Metal OIDN filter asynchronously right after cb1 on the SAME MTLCommandQueue!
-          pOidnExecuteFilterAsync(oidnFlt);
-          // Enqueue GPU YCoCg Motion-Compensated Temporal Stabilizer + ACES tonemap right after OIDN!
-          id<MTLCommandBuffer> cb2 = [queue commandBuffer];
+          id<MTLCommandBuffer> cb2 = [postQueue commandBuffer];
+          cb2.label = @"CleverFX temporal tone and grade";
           int hCur = (int)(f & 1u);
           int hPrev = 1 - hCur;
           StabParams sp = { outW, outH, (f == 0u || stream.resetHistory) ? 0.0f : temporalAlpha, fexp };
           id<MTLComputeCommandEncoder> enc2 = [cb2 computeCommandEncoder];
           [enc2 setComputePipelineState:psoTempTone];
-          [enc2 setBuffer:bufOidnOut    offset:0 atIndex:0];
+          [enc2 setBuffer:bufOidnOut[postSlot] offset:0 atIndex:0];
           [enc2 setBuffer:bufHist[hPrev] offset:0 atIndex:1];
-          [enc2 setBuffer:bufGbuf       offset:0 atIndex:2];
+          [enc2 setBuffer:bufGbuf[postSlot] offset:0 atIndex:2];
           [enc2 setBuffer:bufHist[hCur] offset:0 atIndex:3];
           [enc2 setBytes:&sp length:sizeof(sp) atIndex:4];
           [enc2 setTexture:texBgra atIndex:0];
@@ -980,14 +1020,35 @@ int main(int argc, char **argv) {
             [enc3 dispatchThreads:MTLSizeMake(outW, outH, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
             [enc3 endEncoding];
           }
-          [cb2 commit];
+          OIDNH filter = oidnFlt[postSlot];
+          void (^submitPost)(void) = ^{
+            pOidnExecuteFilterAsync(filter);
+            if (pipelineOidn) pOidnSyncDevice(oidnDev);
+            oidn_check(oidnDev);
+            [cb2 commit];
+          };
+          if (pipelineOidn) {
+            // Wait for the guides and OIDN off the render thread. The serial
+            // worker keeps post-processing in order while the next RT frame runs.
+            postSubmitted = dispatch_group_create();
+            dispatch_group_async(postSubmitted, postSubmitQueue, ^{
+              @autoreleasepool {
+                [cb1 waitUntilCompleted];
+                if (cb1.status != MTLCommandBufferStatusCompleted)
+                  die(cb1.error.localizedDescription.UTF8String ?: "GPU ray tracing failed");
+                submitPost();
+              }
+            });
+          } else {
+            submitPost();
+          }
           finalCB = cb2;
         } else {
           // Raw (no denoiser)
           PackParams tp = { outW, outH, 1.0f, nearPlane, fexp };
           id<MTLComputeCommandEncoder> enc2 = [cb1 computeCommandEncoder];
           [enc2 setComputePipelineState:psoToneBuf];
-          [enc2 setBuffer:bufOidnCol offset:0 atIndex:0];
+          [enc2 setBuffer:bufOidnCol[postSlot] offset:0 atIndex:0];
           [enc2 setTexture:texBgra atIndex:0];
           [enc2 setBytes:&tp length:sizeof(tp) atIndex:1];
           [enc2 dispatchThreads:MTLSizeMake(outW, outH, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
@@ -996,9 +1057,9 @@ int main(int argc, char **argv) {
         }
       }
 
-      // The previous frame owns the other buffer slot until its GPU work finishes.
+      // Retire the previous frame in encode order before its slot can be reused.
       if (pendingCB) {
-        finish_frame(pendingCB, pendingTlasCB, pendingFrame, pendingPB, pendingCvTex,
+        finish_frame(pendingCB, pendingRTCB, pendingTlasCB, pendingPost, pendingFrame, pendingPB, pendingCvTex,
                      writer, vInput, adaptor, fps, dumpFrameIdx, dumpPpmPath, &encWaitS);
         if (streamPath && pendingFrame >= 0) tlasUpdateMs += hwrt_update_ms(&hwrt, pendingSlot, pendingTlasCB);
         if (useAdaptive && pendingFrame >= 0) {
@@ -1007,6 +1068,8 @@ int main(int argc, char **argv) {
         }
       }
       pendingCB = finalCB;
+      pendingRTCB = modeOidn ? cb1 : nil;
+      pendingPost = postSubmitted;
       pendingPB = pb;
       pendingCvTex = cvTex;
       pendingFrame = isWarmup ? -1 : (int)f;
@@ -1022,7 +1085,7 @@ int main(int argc, char **argv) {
     free(stream.objects);
     frames = renderedFrames;
     if (pendingCB) {
-      finish_frame(pendingCB, pendingTlasCB, pendingFrame, pendingPB, pendingCvTex,
+      finish_frame(pendingCB, pendingRTCB, pendingTlasCB, pendingPost, pendingFrame, pendingPB, pendingCvTex,
                    writer, vInput, adaptor, fps, dumpFrameIdx, dumpPpmPath, &encWaitS);
       if (streamPath && pendingFrame >= 0) tlasUpdateMs += hwrt_update_ms(&hwrt, pendingSlot, pendingTlasCB);
       if (useAdaptive && pendingFrame >= 0) {
@@ -1030,7 +1093,12 @@ int main(int argc, char **argv) {
         countedFrames++;
       }
     }
-    if (modeOidn) oidn_check(oidnDev);
+    if (modeOidn) {
+      pOidnSyncDevice(oidnDev);
+      oidn_check(oidnDev);
+      for (int k = 0; k < postSlots; k++) pOidnReleaseFilter(oidnFlt[k]);
+      pOidnReleaseDevice(oidnDev);
+    }
 
     double tRenderEnd = now_s();
     [vInput markAsFinished];
