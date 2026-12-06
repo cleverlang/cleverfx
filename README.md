@@ -20,6 +20,12 @@ with `sips`), `--wavefront`, `--swrt`, and the rest. Run `out/cleverfx-rt --help
 `--wavefront` enables the compact hardware RT backend. It uses the same scene, glass splitting,
 adaptive sampler, and finishing passes. See [BENCH_WAVEFRONT.md](BENCH_WAVEFRONT.md) for measurements.
 
+Run `./cleverfx spec` for the compact DSL reference, or load [SKILL.md](SKILL.md) in an agent.
+`./cleverfx inspect <scene> --json` reports the scene budget, assembly contacts, and camera clearance
+across the entire animation. `./cleverfx lint <scene> --strict` exits nonzero on warnings. For
+finished pixels, add `--strict` to `preview` or `render` to check the encoded frames with FFmpeg
+and emit a JSON verdict. Register `./cleverfx mcp` as a local stdio server for all four agent tools.
+
 The compiler defaults to `/Users/betterclever/projects/clever/worktrees/gpu-reg-lean/.lake/build/bin/clever`.
 Set `CLEVER_BIN` to override it.
 
@@ -39,7 +45,8 @@ Set `CLEVER_BIN` to override it.
 1. The scene package (`examples/<name>`, which depends on `cleverfx = { path = "../.." }`) is compiled
    with `clever c --exe` and run. It writes the static scene IR to stdout. If it animates, it then writes
    `===CLEVERFX_STREAM===` and one NDJSON record per frame with camera and object poses.
-2. `./cleverfx` splits that output into `out/scenes/<name>/scene.cfx` and `stream.jsonl`.
+2. `./cleverfx` splits that output into `scene.cfx` and `stream.jsonl` in a per-render working
+   directory under `out/scenes/`.
 3. `out/cleverfx-rt` calls `out/cleverfx_core --dump-gpu-scene` to parse the `.cfx`, build the SAH BVH,
    and pack the blue-noise tables. It then builds per-primitive Metal acceleration structures, renders
    with the selected hardware RT backend, runs the adaptive sampler, denoises, grades, and encodes.

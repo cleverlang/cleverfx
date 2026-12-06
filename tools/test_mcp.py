@@ -1,0 +1,123 @@
+#!/usr/bin/env python3
+"""End-to-end CleverFX MCP smoke test. Run after ./cleverfx build."""
+
+import json
+from pathlib import Path
+import select
+import subprocess
+import tempfile
+import time
+
+
+ROOT = Path(__file__).resolve().parents[1]
+VAULT = {"path": "examples/kinetic_vault"}
+SOURCE = """package mcp_smoke
+import std.*
+import cleverfx.*
+fun main(io: Io): U8 {
+  val (sout, _, _, _, _, _, _, _) = io
+  var out = sout
+  runScene(out) {
+    val m = it.metal(Metal())
+    it.sphere(Sphere(mat = m))
+    it.threePointRig(v3(0.0f32, 0.0f32, 0.0f32))
+  }
+}
+"""
+
+
+class Client:
+    def __init__(self, process):
+        self.process = process
+        self.request_id = 0
+
+    def send(self, method, params=None, request_id=None):
+        msg = {"jsonrpc": "2.0", "method": method}
+        if params is not None:
+            msg["params"] = params
+        if request_id is not None:
+            msg["id"] = request_id
+        self.process.stdin.write(json.dumps(msg).encode() + b"\n")
+        self.process.stdin.flush()
+
+    def request(self, method, params=None):
+        self.request_id += 1
+        self.send(method, params, self.request_id)
+        assert select.select([self.process.stdout], [], [], 180)[0], f"{method} timed out"
+        reply = json.loads(self.process.stdout.readline())
+        assert reply["jsonrpc"] == "2.0" and reply["id"] == self.request_id, reply
+        assert "error" not in reply, reply
+        return reply["result"]
+
+    def call(self, name, args=None):
+        return self.request("tools/call", {"name": name, "arguments": args or {}})
+
+
+def check_tools(client):
+    hello = client.request("initialize", {
+        "protocolVersion": "2025-11-25", "capabilities": {},
+        "clientInfo": {"name": "cleverfx-smoke", "version": "1"},
+    })
+    assert hello["protocolVersion"] == "2025-11-25" and "tools" in hello["capabilities"], hello
+    client.send("notifications/initialized")
+
+    listing = client.request("tools/list")
+    assert [tool["name"] for tool in listing["tools"]] == ["spec", "inspect", "preview", "render"]
+    # Each byte-level BPE token consumes at least one byte. This upper bound
+    # requires no tokenizer package and guarantees fewer than 900 tokens.
+    size = len(json.dumps(listing, separators=(",", ":")).encode("utf-8"))
+    assert size < 900, f"tool schema exceeds the byte-level token bound: {size}"
+    print(f"tools/list PASS ({size} bytes, <900 tokens)")
+
+    spec = client.call("spec")
+    assert not spec["isError"] and spec["content"][0]["text"] == (ROOT / "SPEC.md").read_text(), spec
+    print("spec PASS")
+
+    start = time.perf_counter()
+    inspection = client.call("inspect", VAULT)
+    assert not inspection["isError"], inspection
+    stats = inspection["structuredContent"]
+    assert (stats["primitives"], stats["materials"], stats["lights"], stats["frames"]) == (25, 14, 4, 72), stats
+    assert stats["headroom"] > 0 and not stats["camera_unsafe"] and not stats["issues"], stats
+    print(f"inspect PASS ({(time.perf_counter() - start) * 1000:.0f} ms)")
+
+    inline = client.call("inspect", {"source": SOURCE})
+    assert not inline["isError"] and inline["structuredContent"]["primitives"] == 4, inline
+    bad = client.call("inspect", {**VAULT, "source": SOURCE})
+    assert bad["isError"] and "exactly one" in bad["content"][0]["text"], bad
+    print("inspect source and invalid arguments PASS")
+
+    preview = client.call("preview", VAULT)
+    assert not preview["isError"], preview
+    shot = preview["structuredContent"]
+    path = Path(shot["path"])
+    try:
+        assert path.stat().st_size > 0 and shot["ms"] > 0, shot
+        assert shot["oracle"]["ok"] and shot["oracle"]["issues"] == [], shot
+        assert shot["oracle"]["edge"] > 0 and shot["oracle"]["p05"] < shot["oracle"]["p95"], shot
+    finally:
+        path.unlink(missing_ok=True)
+        path.parent.rmdir()
+    print(f"preview PASS ({shot['ms']} ms, oracle {json.dumps(shot['oracle'], separators=(',', ':'))})")
+
+
+def main():
+    with tempfile.TemporaryFile() as errors:
+        with subprocess.Popen(
+            [ROOT / "cleverfx", "mcp"], cwd=ROOT, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errors,
+        ) as process:
+            try:
+                check_tools(Client(process))
+                process.stdin.close()
+                assert process.wait(timeout=10) == 0, "MCP did not exit cleanly on EOF"
+                assert not process.stdout.read(), "unexpected output after last response"
+            except BaseException:
+                process.kill()
+                errors.seek(0)
+                print(errors.read().decode(errors="replace"))
+                raise
+    print("MCP end-to-end PASS")
+
+
+if __name__ == "__main__":
+    main()
