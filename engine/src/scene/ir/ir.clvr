@@ -27,6 +27,9 @@ import std.*
 //   rbox c X Y Z size X Y Z r R mat M [flip]     or  rbox c X Y Z half X Y Z r R mat M [flip]
 //   cyl a X Y Z b X Y Z r R mat M
 //   torus c X Y Z axis x|y|z major R minor r mat M
+//   mesh path FILE [pos X Y Z] [rot X Y Z] [scale X Y Z] [mat M]
+//                  [tex PNG] [norm PNG] [rough PNG] [nosmooth]
+//   Mesh paths can be double-quoted, with \" and \\ escapes.
 //   rect c X Y Z u X Y Z v X Y Z mat M [light rad R G B [oneside]] [nocam]     (u, v: half sides;
 //            oneside: emits only along u x v)
 //   any primitive: [noshadow] (casts no shadow) [norefl] (smooth glass: transmits only)
@@ -39,7 +42,7 @@ import std.*
 // Blender point light of power W and the sphere's radius. `flip` turns a rounded box's normal
 // inward (the hollow of a cut); `nocam` hides a rect from camera rays.
 
-data PenOut(val scene: Buf<F32>, val err: Buf<U8>, val cam: Cam, val cam1: Cam)
+data PenOut(val scene: Buf<F32>, val err: Buf<U8>, val cam: Cam, val cam1: Cam, val meshPaths: Buf<U8>)
 // what a statement changes besides the buffers
 data PenState(val cam: Cam, val zenith: V3e, val nadir: V3e, val line: U64, val cam1: Cam, val anim: Bool)
 
@@ -58,7 +61,18 @@ fun lineTokens(t: &Bytes, from: U64, toks: &mut Buf<U64>): U64 {
     else {
       val a = i
       var j = i
-      while (j < t.len && !isSpace(t[j]) && t[j] != 10u8 && t[j] != 35u8) decreases (t.len - j) { j = j + 1u64 }
+      if (c == 34u8) {
+        j = j + 1u64
+        var escaped = false
+        while (j < t.len && t[j] != 10u8) decreases (t.len - j) {
+          val ch = t[j]
+          j = j + 1u64
+          if (!escaped && ch == 34u8) { break }
+          escaped = !escaped && ch == 92u8
+        }
+      } else {
+        while (j < t.len && !isSpace(t[j]) && t[j] != 10u8 && t[j] != 35u8) decreases (t.len - j) { j = j + 1u64 }
+      }
       toks.push(a)
       toks.push(j)
       i = j
@@ -149,13 +163,16 @@ fun pvec(t: &Bytes, toks: &Buf<U64>, w: &Bytes, d: V3e, need: Bool, err: &mut Bu
 
 // the material named after `mat`
 fun matRef(t: &Bytes, toks: &Buf<U64>, names: &Buf<U64>, err: &mut Buf<U8>, line: U64): U32 {
-  val k = keyAt(t, toks, b"mat")
-  if (k + 1u64 >= tokCount(toks)) {
+  matRefAt(t, toks, keyAt(t, toks, b"mat") + 1u64, names, err, line)
+}
+
+fun matRefAt(t: &Bytes, toks: &Buf<U64>, k: U64, names: &Buf<U64>, err: &mut Buf<U8>, line: U64): U32 {
+  if (k >= tokCount(toks)) {
     fail(err, line, b"`mat NAME` is missing")
     return 0u32
   }
-  val a = toks[2u64 * (k + 1u64)]
-  val b = toks[2u64 * (k + 1u64) + 1u64]
+  val a = toks[2u64 * k]
+  val b = toks[2u64 * k + 1u64]
   val nm = names.len / 2u64
   for (i in 0u64 until nm) {
     val na = names[2u64 * i]
@@ -168,6 +185,103 @@ fun matRef(t: &Bytes, toks: &Buf<U64>, names: &Buf<U64>, err: &mut Buf<U8>, line
   }
   fail(err, line, b"no such material")
   0u32
+}
+
+fun meshStatement(t: &Bytes, toks: &Buf<U64>, p: &mut Buf<F32>, m: &mut Buf<F32>,
+    names: &mut Buf<U64>, paths: &mut Buf<U64>, err: &mut Buf<U8>, line: U64) {
+  val zero = e3(0.0f32, 0.0f32, 0.0f32)
+  val one = e3(1.0f32, 1.0f32, 1.0f32)
+  var pos = zero
+  var rot = zero
+  var scale = one
+  var mi = 0u32
+  var seen = 0u32
+  val asset = paths.len
+  for (i in 0u64 until 8u64) { paths.push(0u64) }
+  val n = tokCount(toks)
+  var k = 1u64
+  while (k < n) decreases (n - k) {
+    val field = if (tokIs(t, toks, k, b"path")) 0u32
+      else if (tokIs(t, toks, k, b"tex")) 1u32
+      else if (tokIs(t, toks, k, b"norm")) 2u32
+      else if (tokIs(t, toks, k, b"rough")) 3u32
+      else if (tokIs(t, toks, k, b"pos")) 4u32
+      else if (tokIs(t, toks, k, b"rot")) 5u32
+      else if (tokIs(t, toks, k, b"scale")) 6u32
+      else if (tokIs(t, toks, k, b"mat")) 7u32
+      else if (tokIs(t, toks, k, b"nosmooth")) 8u32
+      else 9u32
+    val bit = 1u32 << field
+    if (field == 9u32 || (seen & bit) != 0u32) {
+      fail(err, line, b"unknown or repeated mesh option")
+      return
+    }
+    seen = seen | bit
+    if (field < 4u32) {
+      if (k + 1u64 >= n) {
+        fail(err, line, b"mesh option requires a file path")
+        return
+      }
+      val index = (k + 1u64) * 2u64
+      val a = toks[index]
+      val b = toks[index + 1u64]
+      if (t[a] == 34u8 && (b - a < 3u64 || t[b - 1u64] != 34u8)) {
+        fail(err, line, b"empty or unterminated mesh path")
+        return
+      }
+      paths[asset + 2u64 * field.toU64()] = a
+      paths[asset + 2u64 * field.toU64() + 1u64] = b
+      k = k + 2u64
+    } else if (field < 7u32) {
+      val v = e3(numAt(t, toks, k + 1u64, err, line), numAt(t, toks, k + 2u64, err, line),
+        numAt(t, toks, k + 3u64, err, line))
+      if (field == 4u32) { pos = v }
+      else if (field == 5u32) { rot = v }
+      else { scale = v }
+      k = k + 4u64
+    } else if (field == 7u32) {
+      mi = matRefAt(t, toks, k + 1u64, names, err, line)
+      k = k + 2u64
+    } else { k = k + 1u64 }
+  }
+  if ((seen & 1u32) == 0u32) { fail(err, line, b"`mesh path FILE` is missing") }
+  if ((seen & 128u32) == 0u32) {
+    mi = mat(m, M_PLASTIC, one, 1.0f32, zero, 1.5f32, 0.0f32, 0.0f32)
+    names.push(0u64)
+    names.push(0u64)
+  }
+  meshPrim(p, pos, rot, scale, mi, asset / 8u64, (seen & 256u32) == 0u32)
+}
+
+// The hardware scene export appends four NUL-terminated paths per mesh.
+fun packMeshPaths(t: &Bytes, paths: &Buf<U64>, err: &mut Buf<U8>): Buf<U8> {
+  var out = Buf<U8>()
+  for (i in 0u64 until paths.len / 2u64) {
+    val a = paths[2u64 * i]
+    val b = paths[2u64 * i + 1u64]
+    val quoted = a < b && t[a] == 34u8
+    var k = if (quoted) a + 1u64 else a
+    val end = if (quoted) b - 1u64 else b
+    while (k < end) decreases (end - k) {
+      var ch = t[k]
+      k = k + 1u64
+      if (quoted && ch == 92u8) {
+        if (k >= end || (t[k] != 34u8 && t[k] != 92u8)) {
+          err.append(b"invalid escape in mesh path")
+          return out
+        }
+        ch = t[k]
+        k = k + 1u64
+      }
+      if (ch == 0u8) {
+        err.append(b"NUL in mesh path")
+        return out
+      }
+      out.push(ch)
+    }
+    out.push(0u8)
+  }
+  out
 }
 
 fun statement(t: &Bytes, toks: &Buf<U64>, p: &mut Buf<F32>, l: &mut Buf<F32>, m: &mut Buf<F32>,
@@ -338,6 +452,7 @@ fun parsePen(t: &Bytes, w: U32, h: U32): PenOut {
   var m = Buf<F32>()
   var names = Buf<U64>()
   var groups = Buf<U64>()
+  var paths = Buf<U64>()
   var err = Buf<U8>()
   var bnc = Buf<F32>()
   bnc.push(3.0f32)
@@ -354,11 +469,13 @@ fun parsePen(t: &Bytes, w: U32, h: U32): PenOut {
   while (i < t.len) decreases (t.len - i) {
     val next = lineTokens(t, i, toks)
     st = PenState(st.cam, st.zenith, st.nadir, st.line + 1u64, st.cam1, st.anim)
-    if (toks.len > 0u64) { st = statement(t, toks, p, l, m, names, groups, bnc, err, st) }
+    if (tokIs(t, toks, 0u64, b"mesh")) { meshStatement(t, toks, p, m, names, paths, err, st.line) }
+    else if (toks.len > 0u64) { st = statement(t, toks, p, l, m, names, groups, bnc, err, st) }
     i = if (next > i) next else i + 1u64
   }
   if (groups.len > 0u64) { fail(err, st.line, b"a `group` is not closed") }
-  var s = assemble(p, l, m, st.cam, w, h, st.zenith, st.nadir, 8u32, 1u32)
+  val meshPaths = if (err.len == 0u64) packMeshPaths(t, paths, err) else Buf<U8>()
+  var s = assemble(p, l, m, st.cam, w, h, st.zenith, st.nadir, 8u32, 1u32, paths.len != 0u64)
   for (k in 0u64 until 6u64) { s[30u64 + k] = bnc[k] }
-  PenOut(s, err, st.cam, if (st.anim) st.cam1 else st.cam)
+  PenOut(s, err, st.cam, if (st.anim) st.cam1 else st.cam, meshPaths)
 }

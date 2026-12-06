@@ -21,7 +21,7 @@ import std.*
 //     57..58 lens shift in normalized screen coordinates  59 horizontal aperture scale
 //     60 render flags (bit 0: hide F_NOCAM lights through smooth transmission)
 //     61 scene time in seconds  62..63 exported camera endpoint rolls in radians
-//   primitives, PSTRIDE=20 words each (reordered into BVH leaf order; T_GROUP stripped)
+//   primitives, PSTRIDE=20 words each (BVH leaf order, or source order for mesh scenes; T_GROUP stripped)
 //   lights, LSTRIDE=20 words each:
 //     0 ty  1 prim  2..4 rad  5..7 centre  8..10 u (or r at 8)  11..13 v  14 power
 //     15..17 precomputed unit normal (rect)  18 invArea (rect)  19 bounding radius
@@ -91,6 +91,19 @@ fun primHead(p: &mut Buf<F32>, ty: U32, mat: U32, flags: U32, light: F32): U64 {
 }
 fun primEnd(p: &mut Buf<F32>, start: U64) { pad(p, start + PSTRIDE) }
 fun primCount(p: &Buf<F32>): U32 = (p.len / PSTRIDE).truncU32()
+
+const T_MESH: U32 = 8u32
+
+// Mesh payload: position, Euler rotation, scale, asset ordinal, smooth flag.
+fun meshPrim(p: &mut Buf<F32>, pos: V3e, rot: V3e, scale: V3e, mat: U32, asset: U64, smooth: Bool) {
+  val start = primHead(p, T_MESH, mat, 0u32, -1.0f32)
+  put3(p, pos)
+  put3(p, rot)
+  put3(p, scale)
+  p.push(asset.toF32())
+  p.push(if (smooth) 1.0f32 else 0.0f32)
+  primEnd(p, start)
+}
 
 fun sphere(p: &mut Buf<F32>, c: V3e, r: F32, mat: U32) {
   val s = primHead(p, T_SPHERE, mat, 0u32, -1.0f32)
@@ -551,8 +564,19 @@ fun lerpCam(a: Cam, b: Cam, t: F32): Cam {
     a.fstop, elerp(a.focus, b.focus, t), a.shiftX, a.shiftY, a.bokehAspect, a.roll + (b.roll - a.roll) * t)
 }
 
-fun assemble(pIn: &Buf<F32>, l: &Buf<F32>, m: &Buf<F32>, cam: Cam, w: U32, h: U32, zenith: V3e, nadir: V3e, bounces: U32, rr: U32): Buf<F32> {
-  val bvh = buildBvh(pIn)
+fun assemble(pIn: &Buf<F32>, l: &Buf<F32>, m: &Buf<F32>, cam: Cam, w: U32, h: U32, zenith: V3e, nadir: V3e,
+    bounces: U32, rr: U32, hardwareOnly: Bool = false): Buf<F32> {
+  val bvh = if (hardwareOnly) {
+    // Metal builds its own acceleration structures. Keep Obj IDs in scene order.
+    var ordered = Buf<F32>()
+    for (i in 0u64 until pIn.len / PSTRIDE) {
+      val start = i * PSTRIDE
+      if (pIn[start].truncU32() != T_GROUP) {
+        for (j in 0u64 until PSTRIDE) { ordered.push(pIn[start + j]) }
+      }
+    }
+    BvhBuilt(ordered, Buf<F32>())
+  } else { buildBvh(pIn) }
   val p = bvh.prims.share()
   val bnodes = bvh.nodes.share()
   var s = Buf<F32>()

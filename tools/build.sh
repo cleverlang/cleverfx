@@ -6,6 +6,7 @@
 #   out/build/cleverfx_rt_hwrt.metallib       renderPass_k0 on Apple Silicon hardware RT
 #   out/build/cleverfx_gbuf_hwrt.metallib     renderPrimaryGbuf_k2 on hardware RT
 #   out/build/cleverfx_wavefront.metallib     compact HW-RT wavefront backend
+#   out/build/cleverfx_{rt,gbuf,wavefront}_mesh.metallib  corresponding HW-RT mesh variants
 #   out/build/cleverfx_fx_bridge.metallib     MetalFX/OIDN packing, adaptive sampler, tonemap & film grade
 #   out/cleverfx-rt                           Metal 4 + OIDN/MetalFX + VideoToolbox renderer
 set -euo pipefail
@@ -24,15 +25,12 @@ cp "$B/core/cleverfx_rt" out/cleverfx_core
 
 echo "[2/5] Emitting Metal kernels and moving the scene buffer to constant address space..."
 "$CLEVER" metal engine/src/main.clvr --msl -o "$B/all_kernels.metal"
+python3 runtime/mesh_variant.py engine "$B/mesh_engine"
+"$CLEVER" metal "$B/mesh_engine/src/main.clvr" --msl -o "$B/mesh_all_kernels.metal"
 python3 - "$B" << 'EOF'
 import sys
 b = sys.argv[1]
-src = open(f"{b}/all_kernels.metal").read()
 marker = "// Clever kernel "
-parts = src.split(marker)
-# parts[1] = renderPass_k0, parts[2] = untileRgb_k1, parts[3] = renderPrimaryGbuf_k2
-assert len(parts) == 4, f"expected 3 kernels, found {len(parts) - 1}"
-assert "renderPass_k0" in parts[1] and "renderPrimaryGbuf_k2" in parts[3]
 
 def upgrade_constant_scene(code, entry_prefix):
     # buffer(1) holds the read-only 256 KB scene + BVH + blue-noise words
@@ -54,9 +52,12 @@ def upgrade_constant_scene(code, entry_prefix):
             out.append(line.replace("device uint*", "constant uint*"))
     return "\n".join(out) + "\n"
 
-open(f"{b}/cleverfx_rt.metal", "w").write(upgrade_constant_scene(marker + parts[1], "clv_f0_gpu_0_"))
-open(f"{b}/cleverfx_gbuf.metal", "w").write(upgrade_constant_scene(marker + parts[3], "clv_f0_gpu_2_"))
-print(f"  wrote {b}/cleverfx_rt.metal and {b}/cleverfx_gbuf.metal")
+for prefix in ("", "mesh_"):
+    parts = open(f"{b}/{prefix}all_kernels.metal").read().split(marker)
+    assert len(parts) == 4, f"expected 3 kernels, found {len(parts) - 1}"
+    assert "renderPass_k0" in parts[1] and "renderPrimaryGbuf_k2" in parts[3]
+    open(f"{b}/{prefix}cleverfx_rt.metal", "w").write(upgrade_constant_scene(marker + parts[1], "clv_f0_gpu_0_"))
+    open(f"{b}/{prefix}cleverfx_gbuf.metal", "w").write(upgrade_constant_scene(marker + parts[3], "clv_f0_gpu_2_"))
 EOF
 
 MFLAGS="-O3 -fno-fast-math -fmetal-math-mode=safe -ffp-contract=fast"
@@ -78,11 +79,16 @@ metallib "$B/cleverfx_rt_hwrt.metal"   cleverfx_rt_hwrt   $MFLAGS
 metallib "$B/cleverfx_gbuf_hwrt.metal" cleverfx_gbuf_hwrt $MFLAGS
 
 metallib runtime/wavefront.metal cleverfx_wavefront $MFLAGS -I "$B"
+python3 runtime/hwrt_xform.py "$B/mesh_cleverfx_rt.metal" "$B/cleverfx_rt_mesh.metal" rt "$B/wavefront_mesh_helpers.h" --mesh
+python3 runtime/hwrt_xform.py "$B/mesh_cleverfx_gbuf.metal" "$B/cleverfx_gbuf_mesh.metal" gbuf --mesh
+metallib "$B/cleverfx_rt_mesh.metal" cleverfx_rt_mesh $MFLAGS -I runtime
+metallib "$B/cleverfx_gbuf_mesh.metal" cleverfx_gbuf_mesh $MFLAGS -I runtime
+metallib runtime/wavefront.metal cleverfx_wavefront_mesh $MFLAGS -I "$B" -I runtime -DHWRT_MESH=1
 
 echo "[5/5] Linking out/cleverfx-rt (Metal 4 + MetalFX + VideoToolbox)..."
 clang -O2 -fobjc-arc -Wall -Wno-deprecated-declarations -Iruntime runtime/cleverfx_rt.m \
   -framework Metal -framework MetalFX -framework CoreVideo -framework VideoToolbox \
-  -framework AVFoundation -framework CoreMedia -framework Foundation \
+  -framework AVFoundation -framework CoreMedia -framework Foundation -framework CoreGraphics -framework ImageIO \
   -o out/cleverfx-rt
 
 ls -l out/cleverfx_core out/cleverfx-rt "$B"/*.metallib | awk '{printf "  %8d  %s\n", $5, $NF}'

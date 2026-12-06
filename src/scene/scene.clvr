@@ -21,6 +21,17 @@ private fun putStr(b: &mut Buf<U8>, s: &String) {
   for (i in 0u64 until bs.len) { b.push(bs[i]) }
 }
 
+private fun putPath(b: &mut Buf<U8>, s: &String) {
+  b.push(34u8)
+  val bs = s.utf8
+  for (i in 0u64 until bs.len) {
+    val ch = bs[i]
+    if (ch == 34u8 || ch == 92u8) { b.push(92u8) }
+    b.push(ch)
+  }
+  b.push(34u8)
+}
+
 private fun putU32(b: &mut Buf<U8>, x: U32) {
   var d = Buf<U8>()
   var v = x
@@ -252,6 +263,27 @@ impl Scene {
   }
 
   // ── Geometry primitives (respect scoped `at` & `withMat`) ────────────────
+
+  fun mesh(&mut this, m: Mesh): Obj {
+    val id = this.nextPrim()
+    val p = this.origin() + (m.pos ?: Vec3(0.0f32, 0.0f32, 0.0f32))
+    putBytes(this.ir, b"mesh path "); putPath(this.ir, m.path)
+    putBytes(this.ir, b" pos "); putVec3Ir(this.ir, p)
+    if (m.rot != null) { putBytes(this.ir, b" rot "); putVec3Ir(this.ir, m.rot!!) }
+    if (m.scale != null) { putBytes(this.ir, b" scale "); putVec3Ir(this.ir, m.scale!!) }
+    if (m.mat != null || this.matStack.len > 1u64) {
+      putBytes(this.ir, b" mat "); putMatName(this.ir, this.resolveMat(m.mat))
+    }
+    val tex = m.tex.share()
+    val normalMap = m.normalMap.share()
+    val roughMap = m.roughMap.share()
+    if (tex != null) { putBytes(this.ir, b" tex "); putPath(this.ir, tex) }
+    if (normalMap != null) { putBytes(this.ir, b" norm "); putPath(this.ir, normalMap) }
+    if (roughMap != null) { putBytes(this.ir, b" rough "); putPath(this.ir, roughMap) }
+    if (!m.smooth) { putBytes(this.ir, b" nosmooth") }
+    this.ir.push(10u8)
+    id
+  }
 
   fun floor(&mut this, z: F32 = 0.0f32, half: F32 = 40.0f32, mat: Mat? = null): Obj {
     val mi = this.resolveMat(mat)
