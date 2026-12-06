@@ -278,6 +278,36 @@ static id<MTLComputePipelineState> load_pso(id<MTLDevice> dev, NSString *libPath
   return pso;
 }
 
+#include "wavefront.h"
+
+static void encode_trace_pass(id<MTLCommandBuffer> cb, id<MTLComputePipelineState> pso,
+                              const Wavefront *wf, const HwRtAccel *hw, int slot,
+                              id<MTLBuffer> scene, id<MTLBuffer> acc, id<MTLBuffer> trap,
+                              id<MTLBuffer> tiles, id<MTLBuffer> indirect, BOOL adaptive,
+                              uint32_t w, uint32_t h, uint32_t first, uint32_t n, uint32_t seed,
+                              NSUInteger tg) {
+  if (wf) {
+    encode_wavefront(cb, wf, hw, slot, scene, acc, tiles, indirect, w, h, first, n, seed);
+    return;
+  }
+  id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+  [enc setComputePipelineState:pso];
+  [enc setBuffer:acc offset:0 atIndex:0];
+  [enc setBuffer:scene offset:0 atIndex:1];
+  uint64_t caps[6] = { 0, w, h, first, n, seed };
+  [enc setBytes:caps length:sizeof(caps) atIndex:2];
+  [enc setBuffer:trap offset:0 atIndex:3];
+  if (hw) {
+    bind_hwrt(enc, hw, slot);
+    [enc setBuffer:tiles offset:0 atIndex:7];
+    [enc setBuffer:indirect offset:0 atIndex:8];
+  }
+  MTLSize group = MTLSizeMake(tg, 1, 1);
+  if (adaptive) [enc dispatchThreadgroupsWithIndirectBuffer:indirect indirectBufferOffset:0 threadsPerThreadgroup:group];
+  else [enc dispatchThreads:MTLSizeMake((NSUInteger)w * h, 1, 1) threadsPerThreadgroup:group];
+  [enc endEncoding];
+}
+
 static void save_cvpb_ppm(CVPixelBufferRef pb, const char *path) {
   CVPixelBufferLockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
   size_t w = CVPixelBufferGetWidth(pb);
@@ -353,6 +383,7 @@ static void usage(void) {
     "  --tpg N             threads/threadgroup for RT kernel (default 64)\n"
     "  --adaptive F        GPU adaptive noise threshold (default 0.015 for hwrt spp>=32; 0=off)\n"
     "  --hwrt              use Apple Silicon Hardware RT cores (default)\n"
+    "  --wavefront        use the compact hardware-RT wavefront backend\n"
     "  --swrt              use software stackless SAH BVH instead of Hardware RT\n"
     "  --dump-frame N F    save frame N as PPM to F\n");
 }
@@ -377,6 +408,7 @@ int main(int argc, char **argv) {
     float temporalAlpha = 0.72f;
     float adaptiveThresh = -1.0f; // -1 = auto (0.015 when hwrt && spp >= 32)
     int useHwRt = 1;
+    BOOL useWavefront = NO;
 
     for (int i = 1; i < argc; i++) {
       if (!strcmp(argv[i], "-h") || !strcmp(argv[i], "--help")) { usage(); return 0; }
@@ -404,6 +436,7 @@ int main(int argc, char **argv) {
       else if (!strcmp(argv[i], "--grade") && i + 1 < argc) gradeName = argv[++i];
       else if (!strcmp(argv[i], "--glass-split") && i + 1 < argc) glassSplit = strcmp(argv[++i], "off") != 0;
       else if (!strcmp(argv[i], "--hwrt")) useHwRt = 1;
+      else if (!strcmp(argv[i], "--wavefront")) useWavefront = YES;
       else if (!strcmp(argv[i], "--swrt")) useHwRt = 0;
       else if (!strcmp(argv[i], "--no-fx")) denoiserName = "none";
       else if (!strcmp(argv[i], "--dump-frame") && i + 2 < argc) {
@@ -416,6 +449,7 @@ int main(int argc, char **argv) {
       }
     }
 
+    if (useWavefront && !useHwRt) die("--wavefront requires hardware ray tracing");
     if (streamPath && !useHwRt) die("--stream requires hardware ray tracing");
     if (strcmp(gradeName, "none") && strcmp(gradeName, "film")) die("--grade must be none or film");
     if (!fps || (!streamPath && !frames)) die("frame rate and frame count must be positive");
@@ -469,7 +503,7 @@ int main(int argc, char **argv) {
     if (!dev) die("no Metal device");
     id<MTLCommandQueue> queue = [dev newCommandQueue];
 
-    id<MTLComputePipelineState> psoRT         = load_pso(dev, useHwRt ? @"out/build/cleverfx_rt_hwrt.metallib" : @"out/build/cleverfx_rt.metallib", @"clever_metal_cleverfx_rt___rt__renderPass_k0");
+    id<MTLComputePipelineState> psoRT         = useWavefront ? nil : load_pso(dev, useHwRt ? @"out/build/cleverfx_rt_hwrt.metallib" : @"out/build/cleverfx_rt.metallib", @"clever_metal_cleverfx_rt___rt__renderPass_k0");
     id<MTLComputePipelineState> psoGbuf       = load_pso(dev, useHwRt ? @"out/build/cleverfx_gbuf_hwrt.metallib" : @"out/build/cleverfx_gbuf.metallib", @"clever_metal_cleverfx_rt___rt__renderPrimaryGbuf_k2");
     HwRtAccel hwrt = {0};
     double hwrtBuildMs = 0.0;
@@ -479,6 +513,10 @@ int main(int argc, char **argv) {
       hwrt = build_hwrt_accel(dev, queue, sceneWords, streamPath != NULL);
       hwrtBuildMs = (now_s() - b0) * 1000.0;
     }
+    Wavefront wavefront = {0};
+    if (useWavefront) wavefront = make_wavefront(dev);
+    const Wavefront *wf = useWavefront ? &wavefront : NULL;
+    const HwRtAccel *traceHw = useHwRt ? &hwrt : NULL;
     id<MTLComputePipelineState> psoPackMfx    = load_pso(dev, @"out/build/cleverfx_fx_bridge.metallib", @"cleverfx_pack_mfx");
     id<MTLComputePipelineState> psoUnpackOidn = load_pso(dev, @"out/build/cleverfx_fx_bridge.metallib", @"cleverfx_unpack_oidn");
     id<MTLComputePipelineState> psoToneTex    = load_pso(dev, @"out/build/cleverfx_fx_bridge.metallib", @"cleverfx_tonemap_bgra");
@@ -719,7 +757,7 @@ int main(int argc, char **argv) {
       id<MTLCommandBuffer> cb1 = [queue commandBuffer];
       if (streamPath && !tlasCB) hwrt_encode_tlas(&hwrt, slot, cb1, YES);
       NSUInteger tg = tpg;
-      if (tg > psoRT.maxTotalThreadsPerThreadgroup) tg = psoRT.maxTotalThreadsPerThreadgroup;
+      if (psoRT && tg > psoRT.maxTotalThreadsPerThreadgroup) tg = psoRT.maxTotalThreadsPerThreadgroup;
       float normInvSpp = 1.0f / (float)spp;
 
       if (useAdaptive) {
@@ -744,18 +782,9 @@ int main(int argc, char **argv) {
         // Pass 0 (even, all pixels -> bufAcc) & Pass 1 (odd, all pixels -> bufOdd)
         uint32_t done = 0u;
         for (int pIdx = 0; pIdx < 2; pIdx++) {
-          id<MTLComputeCommandEncoder> enc = [cb1 computeCommandEncoder];
-          [enc setComputePipelineState:psoRT];
-          [enc setBuffer:(pIdx == 0 ? bufAcc : bufOdd) offset:0 atIndex:0];
-          [enc setBuffer:bufScene[slot] offset:0 atIndex:1];
-          uint64_t caps[6] = { 0ull, (uint64_t)inW, (uint64_t)inH, (uint64_t)done, (uint64_t)initN, (uint64_t)(step + 1u) };
-          [enc setBytes:caps length:sizeof(caps) atIndex:2];
-          [enc setBuffer:bufTrap offset:0 atIndex:3];
-          bind_hwrt(enc, &hwrt, slot);
-          [enc setBuffer:bufAct offset:0 atIndex:7];
-          [enc setBuffer:bufLinInd offset:0 atIndex:8];
-          [enc dispatchThreads:MTLSizeMake(npix, 1, 1) threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
-          [enc endEncoding];
+          encode_trace_pass(cb1, psoRT, wf, traceHw, slot, bufScene[slot],
+                            pIdx == 0 ? bufAcc : bufOdd, bufTrap, bufAct, bufLinInd, NO,
+                            inW, inH, done, initN, step + 1u, tg);
           done += initN;
         }
 
@@ -806,20 +835,9 @@ int main(int argc, char **argv) {
             [enc dispatchThreads:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
             [enc endEncoding];
           }
-          {
-            id<MTLComputeCommandEncoder> enc = [cb1 computeCommandEncoder];
-            [enc setComputePipelineState:psoRT];
-            [enc setBuffer:(isEven ? bufAcc : bufOdd) offset:0 atIndex:0];
-            [enc setBuffer:bufScene[slot] offset:0 atIndex:1];
-            uint64_t caps[6] = { 0ull, (uint64_t)inW, (uint64_t)inH, (uint64_t)done, (uint64_t)m, (uint64_t)(step + 1u) };
-            [enc setBytes:caps length:sizeof(caps) atIndex:2];
-            [enc setBuffer:bufTrap offset:0 atIndex:3];
-            bind_hwrt(enc, &hwrt, slot);
-            [enc setBuffer:bufAct offset:0 atIndex:7];
-            [enc setBuffer:bufInd offset:0 atIndex:8];
-            [enc dispatchThreadgroupsWithIndirectBuffer:bufInd indirectBufferOffset:0 threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
-            [enc endEncoding];
-          }
+          encode_trace_pass(cb1, psoRT, wf, traceHw, slot, bufScene[slot],
+                            isEven ? bufAcc : bufOdd, bufTrap, bufAct, bufInd, YES,
+                            inW, inH, done, m, step + 1u, tg);
           done += m;
           passIdx++;
         }
@@ -842,20 +860,9 @@ int main(int argc, char **argv) {
         uint32_t done = 0;
         while (done < spp) {
           uint32_t m = (spp - done < perPass) ? (spp - done) : perPass;
-          id<MTLComputeCommandEncoder> enc = [cb1 computeCommandEncoder];
-          [enc setComputePipelineState:psoRT];
-          [enc setBuffer:bufAcc offset:0 atIndex:0];
-          [enc setBuffer:bufScene[slot] offset:0 atIndex:1];
-          uint64_t caps[6] = { 0ull, (uint64_t)inW, (uint64_t)inH, (uint64_t)done, (uint64_t)m, (uint64_t)(step + 1u) };
-          [enc setBytes:caps length:sizeof(caps) atIndex:2];
-          [enc setBuffer:bufTrap offset:0 atIndex:3];
-          if (useHwRt) {
-            bind_hwrt(enc, &hwrt, slot);
-            [enc setBuffer:bufAct offset:0 atIndex:7];
-            [enc setBuffer:bufLinInd offset:0 atIndex:8];
-          }
-          [enc dispatchThreads:MTLSizeMake(npix, 1, 1) threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
-          [enc endEncoding];
+          encode_trace_pass(cb1, psoRT, wf, traceHw, slot, bufScene[slot],
+                            bufAcc, bufTrap, bufAct, bufLinInd, NO,
+                            inW, inH, done, m, step + 1u, tg);
           done += m;
         }
       }
@@ -1044,7 +1051,7 @@ int main(int argc, char **argv) {
       "cleverfx-rt: %ux%u -> %ux%u (rt=%s, denoiser=%s%s%s, grade=%s), %u spp (avg=%.1f, adapt=%.3f, RIS=%u), %u frames, codec=%s\n"
       "  setup: %.0f ms (hwrt_build: %.1f ms, tris=%u) | enc_wait: %.0f ms | finalize: %.0f ms\n"
       "  RENDER: %.2f s (%.1f ms/frame, %.1f FPS) | TOTAL WALL: %.2f s (%.1f ms/frame)\n",
-      inW, inH, outW, outH, useHwRt ? "HW-RT" : "SW-BVH", denoiserName, modeOidn ? ":" : "", modeOidn ? oidnQName : "",
+      inW, inH, outW, outH, useWavefront ? "wavefront HW-RT" : (useHwRt ? "HW-RT" : "SW-BVH"), denoiserName, modeOidn ? ":" : "", modeOidn ? oidnQName : "",
       useGrade ? "film" : "none",
       spp, avgSpp, useAdaptive ? adaptiveThresh : 0.0f, risM, frames, codecName,
       (tSetupEnd - tStart) * 1000.0, hwrtBuildMs, hwrt.totalTris, encWaitS * 1000.0, (tAllEnd - tRenderEnd) * 1000.0,

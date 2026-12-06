@@ -1,8 +1,8 @@
 # CleverFX
 
 A GPU path tracer and a declarative 3D scene DSL, written in [CleverLang](../cleverlang). Scenes are
-CleverLang programs. The engine is a CleverLang megakernel compiled to Metal and run on Apple Silicon
-hardware ray tracing. Output is denoised with OIDN or MetalFX and encoded to HEVC/H.264 with VideoToolbox.
+CleverLang programs. The engine runs a CleverLang megakernel or a compact Metal wavefront pipeline
+on Apple Silicon hardware ray tracing. Output is denoised with OIDN or MetalFX and encoded to HEVC/H.264 with VideoToolbox.
 
 ```
 ./cleverfx build                                   # out/cleverfx_core, Metal libraries, out/cleverfx-rt
@@ -15,7 +15,10 @@ hardware ray tracing. Output is denoised with OIDN or MetalFX and encoded to HEV
 `render` accepts a scene package directory, a `.clvr` file, or a raw `.cfx` scene. It forwards renderer
 options to `out/cleverfx-rt`: `--out`, `--spp`, `--fps`, `--frames`, `--w`/`--h`, `--grade none|film`,
 `--denoiser oidn|metalfx|none`, `--oidn-q`, `--dump-frame N FILE` (`.ppm`, or `.png`/`.jpg` converted
-with `sips`), `--swrt`, and the rest. Run `out/cleverfx-rt --help` for the full list.
+with `sips`), `--wavefront`, `--swrt`, and the rest. Run `out/cleverfx-rt --help` for the full list.
+
+`--wavefront` enables the compact hardware RT backend. It uses the same scene, glass splitting,
+adaptive sampler, and finishing passes. See [BENCH_WAVEFRONT.md](BENCH_WAVEFRONT.md) for measurements.
 
 The compiler defaults to `/Users/betterclever/projects/clever/worktrees/gpu-reg-lean/.lake/build/bin/clever`.
 Set `CLEVER_BIN` to override it.
@@ -39,7 +42,7 @@ Set `CLEVER_BIN` to override it.
 2. `./cleverfx` splits that output into `out/scenes/<name>/scene.cfx` and `stream.jsonl`.
 3. `out/cleverfx-rt` calls `out/cleverfx_core --dump-gpu-scene` to parse the `.cfx`, build the SAH BVH,
    and pack the blue-noise tables. It then builds per-primitive Metal acceleration structures, renders
-   with `cleverfx_rt_hwrt.metallib`, runs the adaptive sampler, denoises, grades, and encodes.
+   with the selected hardware RT backend, runs the adaptive sampler, denoises, grades, and encodes.
 
 ## Writing a scene
 
