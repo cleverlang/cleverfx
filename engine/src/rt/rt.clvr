@@ -794,12 +794,15 @@ fun tracePath(sc: &Array<U32, 65568>, x: U32, y: U32, w: U32, h: U32, fseed: U32
       val wi = V3(-dot(d, tb), -dot(d, bb), -dot(d, n))
       val dim = 2u32 +% depth *% 4u32
 
-      var lw: Array<FastF32, 16> = [0.0; 16]
       var wsum: FastF32 = 0.0
+      var w4: FastF32 = 0.0
+      var w8: FastF32 = 0.0
+      var w12: FastF32 = 0.0
       for (k in 0u32 until nLights) {
-        val xw = lightWeight(sc, k, p, n)
-        lw[k & 15u32] = xw
-        wsum = wsum + xw
+        wsum = wsum + lightWeight(sc, k, p, n)
+        if (k == 3u32) { w4 = wsum }
+        if (k == 7u32) { w8 = wsum }
+        if (k == 11u32) { w12 = wsum }
       }
 
       if (nLights > 0u32 && wsum > 0.0) {
@@ -813,14 +816,29 @@ fun tracePath(sc: &Array<U32, 65568>, x: U32, y: U32, w: U32, h: U32, fseed: U32
         for (ci in 0u32 until mCand) {
           val ul = rand1(sc, x, y, fseed, si, dim +% ci *% 7u32)
           val (u1, u2) = sample2(sc, x, y, fseed, si, dim +% 1u32 +% ci *% 7u32)
-          var pick = ul * wsum
+          // Use three scalar CDF checkpoints. Each draw revisits at most four
+          // lights, and a one-light scene can use the total directly.
           var l = 0u32
-          var wl: FastF32 = 0.0
-          for (k in 0u32 until nLights) {
-            wl = lw[k & 15u32]
-            l = k
-            if (pick < wl) { break }
-            pick = pick - wl
+          var wl = wsum
+          if (nLights > 1u32) {
+            val target = ul * wsum
+            var cdf: FastF32 = 0.0
+            if (nLights > 12u32 && target >= w12) {
+              l = 12u32
+              cdf = w12
+            } else if (nLights > 8u32 && target >= w8) {
+              l = 8u32
+              cdf = w8
+            } else if (nLights > 4u32 && target >= w4) {
+              l = 4u32
+              cdf = w4
+            }
+            for (k in l until nLights) {
+              l = k
+              wl = lightWeight(sc, l, p, n)
+              cdf = cdf + wl
+              if (target < cdf) { break }
+            }
           }
           val ls = lightSample(sc, l, p, u1, u2)
           val cosl = dot(ls.dir, n)
