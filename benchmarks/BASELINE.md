@@ -6,8 +6,8 @@ OIDN `high` (Metal, loaded from Blender's `libOpenImageDenoise.dylib`), HEVC, RI
 sampler (threshold 0.020, 3x3 tile dilation, initN=16 at spp>=64, 8 below).
 
 Timings are the renderer's own `RENDER` (GPU render + denoise + grade + encode of all frames) and `TOTAL WALL`
-(adds setup: scene export, BVH/TLAS build, pipeline creation) lines. Three warm runs each; the first
-cold run after a build pays ~1 s of extra Metal pipeline compilation in `setup` and is excluded.
+(adds setup: scene export, BVH/TLAS build, pipeline creation) lines. The first (cold) run after a build
+pays ~1 s of extra Metal pipeline compilation in `setup`; it is shown separately and left out of the medians.
 
 ## door7 — fixed benchmark scene
 
@@ -39,7 +39,7 @@ cold run after a build pays ~1 s of extra Metal pipeline compilation in `setup` 
 | 2   | 293 ms | 5.06 s (1264 ms) | 5.36 s (1340 ms) |
 | 3   | 301 ms | 5.57 s (1391 ms) | 5.88 s (1470 ms) |
 
-Warm median is about **1.33 s per frame** for RENDER, and the run-to-run spread is about 10%.
+Warm runs average about **1.33 s per frame** for RENDER, and the run-to-run spread is about 10%.
 
 ## Build artefacts
 
@@ -53,5 +53,18 @@ Warm median is about **1.33 s per frame** for RENDER, and the run-to-run spread 
 | out/cleverfx_core                     | 229,992 |
 | out/cleverfx-rt                       | 119,352 |
 
+The metallibs match penumbra's last build to within 300 bytes (rt 76,826 / rt_hwrt 75,114 / gbuf 30,369 /
+gbuf_hwrt 30,209 / fx_bridge 71,210). The small growth comes from the vertical+horizontal `ribNormal`.
+
 `cleverfx_core` is built with `clever build --release`. It exports door7 at 1080p (`--dump-gpu-scene`) in about 3.2 ms,
 compared with about 3.9 ms for `clever c --exe`, and the output bytes are identical.
+
+## Notes for benchmarking
+
+- Kernel symbols are module-qualified: `clever_metal_cleverfx_rt___rt__renderPass_k0` and
+  `clever_metal_cleverfx_rt___rt__renderPrimaryGbuf_k2`. Helpers follow the same pattern
+  (`cleverfx_rt___<module>__<fn>`, e.g. `cleverfx_rt___math__norm`).
+- `out/cleverfx-rt --stream FILE` always plays the stream to EOF and ignores `--frames`. `./cleverfx render`
+  honours `--frames N` for animated scenes by truncating the stream to its first N records. For a static
+  `.cfx` such as door7, `--frames N` renders N frames directly.
+- `--dump-frame N FILE` writes PPM. `./cleverfx` converts `.png`/`.jpg` targets with `sips`.
