@@ -1,0 +1,58 @@
+package cleverfx
+import std.*
+import self.math.*
+
+const GEO_INDEX_LIMIT: U64 = 0xffffffffu64
+const GEO_NONE: U64 = 0xffffffffffffffffu64
+
+fun geoMin(a: F32, b: F32): F32 = if (a < b) { a } else { b }
+fun geoMax(a: F32, b: F32): F32 = if (a > b) { a } else { b }
+fun geoFinite(x: F32): Bool = (x.toBits() & 0x7f800000u32) != 0x7f800000u32
+fun geoFinite3(p: Vec3): Bool = geoFinite(p.x) && geoFinite(p.y) && geoFinite(p.z)
+
+fun geoUnit(p: Vec3): Vec3 {
+  val s = geoMax(p.x.abs(), geoMax(p.y.abs(), p.z.abs()))
+  if (s == 0.0f32 || !geoFinite(s)) { return Vec3(0.0f32, 0.0f32, 1.0f32) }
+  val q = Vec3(p.x / s, p.y / s, p.z / s)
+  q.scale(1.0f32 / q.len())
+}
+
+fun geoEdgeKey(a: U32, b: U32): U64 =
+  if (a < b) { (a.toU64() << 32) | b.toU64() } else { (b.toU64() << 32) | a.toU64() }
+
+data GeoWide3(val x: F64, val y: F64, val z: F64)
+
+fun geoArea(a: Vec3, b: Vec3, c: Vec3): GeoWide3 {
+  val sx = b.x.toF64() - a.x.toF64()
+  val sy = b.y.toF64() - a.y.toF64()
+  val sz = b.z.toF64() - a.z.toF64()
+  val tx = c.x.toF64() - a.x.toF64()
+  val ty = c.y.toF64() - a.y.toF64()
+  val tz = c.z.toF64() - a.z.toF64()
+  GeoWide3(sy * tz - sz * ty, sz * tx - sx * tz, sx * ty - sy * tx)
+}
+
+fun geoWideUnit(x: F64, y: F64, z: F64): Vec3 {
+  val length = (x * x + y * y + z * z).sqrt()
+  if (length > 0.0f64) {
+    Vec3((x / length).toF32(), (y / length).toF32(), (z / length).toF32())
+  } else { Vec3(0.0f32, 0.0f32, 1.0f32) }
+}
+
+fun geoRoot(parents: &mut Buf<U64>, id: U64): U64 {
+  var k = id
+  while (parents[k] != k) decreases (k) {
+    val parent = parents[k]
+    val grandparent = parents[parent]
+    parents[k] = grandparent
+    k = grandparent
+  }
+  k
+}
+
+fun geoUnion(parents: &mut Buf<U64>, a: U64, b: U64) {
+  val ra = geoRoot(parents, a)
+  val rb = geoRoot(parents, b)
+  if (ra < rb) { parents[rb] = ra }
+  else if (rb < ra) { parents[ra] = rb }
+}

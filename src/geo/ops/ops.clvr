@@ -1,0 +1,915 @@
+package cleverfx
+import std.*
+import self.math.*
+import self.geo.detail.*
+import self.geo.spatial.*
+import self.geo.mesh.*
+
+// A filled annulus has two independent boundary loops.
+data RingProfile(val outer: Buf<Vec2>, val inner: Buf<Vec2>)
+
+private fun finite2(p: Vec2): Bool = geoFinite(p.x) && geoFinite(p.y)
+private fun same2(a: Vec2, b: Vec2): Bool = a.x == b.x && a.y == b.y
+private fun same3(a: Vec3, b: Vec3): Bool = a.x == b.x && a.y == b.y && a.z == b.z
+
+fun profileCircle(r: F32, segs: U32): Buf<Vec2> {
+  var profile = Buf<Vec2>()
+  if (r <= 0.0f32 || !geoFinite(r) || segs < 3u32) { return profile }
+  for (i in 0u32 until segs) {
+    val a = TAU * i.toF32() / segs.toF32()
+    profile.push(Vec2(r * a.cos(), r * a.sin()))
+  }
+  profile
+}
+
+fun profileRing(rOuter: F32, rInner: F32, segs: U32): RingProfile {
+  if (rInner <= 0.0f32 || rInner >= rOuter || !geoFinite(rInner) || !geoFinite(rOuter)) {
+    return RingProfile(Buf<Vec2>(), Buf<Vec2>())
+  }
+  RingProfile(profileCircle(rOuter, segs), profileCircle(rInner, segs))
+}
+
+fun profileFlumeU(radius: F32, wallHeight: F32, thick: F32, segs: U32): Buf<Vec2> {
+  var profile = Buf<Vec2>()
+  if (!geoFinite(radius) || !geoFinite(wallHeight) || !geoFinite(thick) || radius <= 0.0f32 ||
+      wallHeight < 0.0f32 || thick < 0.0f32 || segs < 2u32) { return profile }
+  val outer = radius + thick
+  if (!geoFinite(outer)) { return profile }
+  // The inner wall runs right to left. The outer wall returns left to right.
+  if (wallHeight > 0.0f32) { profile.push(Vec2(radius, wallHeight)) }
+  profile.push(Vec2(radius, 0.0f32))
+  for (i in 1u32 until segs) {
+    val a = PI * i.toF32() / segs.toF32()
+    profile.push(Vec2(radius * a.cos(), -radius * a.sin()))
+  }
+  profile.push(Vec2(-radius, 0.0f32))
+  if (wallHeight > 0.0f32) { profile.push(Vec2(-radius, wallHeight)) }
+  if (thick == 0.0f32) { return profile }
+  if (wallHeight > 0.0f32) { profile.push(Vec2(-outer, wallHeight)) }
+  profile.push(Vec2(-outer, 0.0f32))
+  for (i in 1u32 until segs) {
+    val a = PI * i.toF32() / segs.toF32()
+    profile.push(Vec2(-outer * a.cos(), -outer * a.sin()))
+  }
+  profile.push(Vec2(outer, 0.0f32))
+  if (wallHeight > 0.0f32) { profile.push(Vec2(outer, wallHeight)) }
+  profile
+}
+
+fun profileRoundedRect(w: F32, h: F32, r: F32, segs: U32): Buf<Vec2> {
+  var profile = Buf<Vec2>()
+  if (!finite2(Vec2(w, h)) || !geoFinite(r) || w <= 0.0f32 || h <= 0.0f32 || r < 0.0f32) { return profile }
+  val x = w * 0.5f32
+  val y = h * 0.5f32
+  val radius = geoMin(r, geoMin(x, y))
+  if (radius == 0.0f32 || segs == 0u32) {
+    profile.push(Vec2(x, y)); profile.push(Vec2(-x, y))
+    profile.push(Vec2(-x, -y)); profile.push(Vec2(x, -y))
+    return profile
+  }
+  val qx = x - radius
+  val qy = y - radius
+  for (corner in 0u64 until 4u64) {
+    val cx = if (corner == 0u64 || corner == 3u64) { qx } else { -qx }
+    val cy = if (corner < 2u64) { qy } else { -qy }
+    val from = [Vec2(1.0f32, 0.0f32), Vec2(0.0f32, 1.0f32), Vec2(-1.0f32, 0.0f32), Vec2(0.0f32, -1.0f32)]
+    val a0 = from[corner]
+    val a1 = from[(corner + 1u64) % 4u64]
+    for (i in 0u64 until segs.toU64() + 1u64) {
+      val angle = HALF_PI * i.toF32() / segs.toF32()
+      val dx = if (i == segs.toU64()) { a1.x } else { a0.x * angle.cos() + a1.x * angle.sin() }
+      val dy = if (i == segs.toU64()) { a1.y } else { a0.y * angle.cos() + a1.y * angle.sin() }
+      val p = Vec2(cx + radius * dx, cy + radius * dy)
+      if (profile.len == 0u64 || !same2(p, profile[profile.len - 1u64])) { profile.push(p) }
+    }
+  }
+  if (same2(profile[0u64], profile[profile.len - 1u64])) { profile.pop() }
+  profile
+}
+
+private data SweepFrame(val right: Vec3, val up: Vec3, val dist: F32)
+private data SweepPath(val points: Buf<Vec3>, val frames: Buf<SweepFrame>)
+
+private fun sweepTangent(pts: &Buf<Vec3>, i: U64, closed: Bool): Vec3 {
+  val last = pts.len - 1u64
+  val prev = if (i > 0u64) { i - 1u64 } else if (closed) { last } else { i }
+  val next = if (i < last) { i + 1u64 } else if (closed) { 0u64 } else { i }
+  if (prev == i) { return geoUnit(pts[next] - pts[i]) }
+  if (next == i) { return geoUnit(pts[i] - pts[prev]) }
+  val outgoing = geoUnit(pts[next] - pts[i])
+  val sum = geoUnit(pts[i] - pts[prev]) + outgoing
+  if (sum.dot(sum) < 0.00000001f32) { outgoing } else { geoUnit(sum) }
+}
+
+private fun parallelTransport(right: Vec3, from: Vec3, to: Vec3): Vec3 {
+  val axis = from.cross(to)
+  val d = clampf(from.dot(to), -1.0f32, 1.0f32)
+  // Rodrigues' formula with sin(theta) already included in axis.
+  val r = if (d <= -0.999999f32) { right }
+    else { right + axis.cross(right) + axis.cross(axis.cross(right)).scale(1.0f32 / (1.0f32 + d)) }
+  geoUnit(r - to.scale(r.dot(to)))
+}
+
+private fun sweepPath(pts: &Buf<Vec3>, rolls: &Buf<F32>, closed: Bool, guideUp: Vec3? = null): SweepPath {
+  var points = Buf<Vec3>()
+  var bank = Buf<F32>()
+  var frames = Buf<SweepFrame>()
+  if (rolls.len != 0u64 && rolls.len != pts.len) { return SweepPath(points, frames) }
+  for (i in 0u64 until pts.len) {
+    val p = pts[i]
+    val roll = if (rolls.len == 0u64) { 0.0f32 } else { rolls[i] }
+    if (!geoFinite3(p) || !geoFinite(roll)) { return SweepPath(Buf<Vec3>(), frames) }
+    if (points.len == 0u64 || !same3(p, points[points.len - 1u64])) { points.push(p); bank.push(roll) }
+  }
+  if (closed && points.len > 1u64 && same3(points[0u64], points[points.len - 1u64])) {
+    points.pop(); bank.pop()
+  }
+  if (points.len < 2u64 || (closed && points.len < 3u64)) { return SweepPath(points, frames) }
+  val start = sweepTangent(points, 0u64, closed)
+  val worldZ = Vec3(0.0f32, 0.0f32, 1.0f32)
+  val guide = if (start.z.abs() < 0.999f32) { worldZ } else { Vec3(0.0f32, 1.0f32, 0.0f32) }
+  var right = geoUnit(guide.cross(start))
+  val startRight = right
+  var prev = start
+  var dist = 0.0f32
+  frames.push(SweepFrame(right, start.cross(right), dist))
+  for (i in 1u64 until points.len) {
+    val t = sweepTangent(points, i, closed)
+    right = parallelTransport(right, prev, t)
+    dist += (points[i] - points[i - 1u64]).len()
+    frames.push(SweepFrame(right, t.cross(right), dist))
+    prev = t
+  }
+  var twist = 0.0f32
+  if (closed) {
+    val end = parallelTransport(right, prev, start)
+    twist = start.dot(end.cross(startRight)).atan2(clampf(end.dot(startRight), -1.0f32, 1.0f32))
+    dist += (points[0u64] - points[points.len - 1u64]).len()
+  }
+  if (dist == 0.0f32 || !geoFinite(dist)) { return SweepPath(points, Buf<SweepFrame>()) }
+  val level = guideUp ?: Vec3()
+  for (i in 0u64 until frames.len) {
+    val f = frames[i]
+    val v = f.dist / dist
+    val t = f.right.cross(f.up)
+    val guideRight = level.cross(t)
+    val guided = guideRight.dot(guideRight) > 0.00000001f32
+    val guideAxis = if (guided) { geoUnit(guideRight) } else { f.right }
+    val up = if (guided) { t.cross(guideAxis) } else { f.up }
+    val a = if (guided) { bank[i] } else { bank[i] + twist * v }
+    val c = a.cos()
+    val s = a.sin()
+    frames[i] = SweepFrame(guideAxis.scale(c) + up.scale(s), up.scale(c) - guideAxis.scale(s), v)
+  }
+  SweepPath(points, frames)
+}
+
+private fun profileDistances(profile: &Buf<Vec2>, closed: Bool): Buf<F32> {
+  var distance = Buf<F32>()
+  var total = 0.0f32
+  distance.push(total)
+  for (i in 1u64 until profile.len) {
+    val p = profile[i - 1u64]
+    val q = profile[i]
+    total += Vec3(q.x - p.x, q.y - p.y, 0.0f32).len()
+    distance.push(total)
+  }
+  if (closed) {
+    val first = profile[0u64]
+    val last = profile[profile.len - 1u64]
+    total += Vec3(first.x - last.x, first.y - last.y, 0.0f32).len()
+  }
+  if (total == 0.0f32 || !geoFinite(total)) { return Buf<F32>() }
+  for (i in 0u64 until distance.len) { distance[i] = distance[i] / total }
+  distance
+}
+
+private fun cleanedProfile(profile: &Buf<Vec2>, closed: Bool): Buf<Vec2> {
+  var result = Buf<Vec2>()
+  for (i in 0u64 until profile.len) {
+    val p = profile[i]
+    if (!finite2(p)) { return Buf<Vec2>() }
+    if (result.len == 0u64 || !same2(p, result[result.len - 1u64])) { result.push(p) }
+  }
+  if (closed && result.len > 1u64 && same2(result[0u64], result[result.len - 1u64])) { result.pop() }
+  result
+}
+
+private fun joinRings(mesh: &mut TriMesh, start: U32, end: U32, count: U32, closed: Bool, flip: Bool) {
+  val segments = if (closed) { count } else { count - 1u32 }
+  for (i in 0u32 until segments) {
+    val j = (i + 1u32) % count
+    if (flip) {
+      mesh.addTriangle(start + i, end + i, start + j)
+      mesh.addTriangle(start + j, end + i, end + j)
+    } else {
+      mesh.addTriangle(start + i, start + j, end + i)
+      mesh.addTriangle(start + j, end + j, end + i)
+    }
+  }
+}
+
+private fun sweepSurface(mesh: &mut TriMesh, path: &SweepPath, profile: &Buf<Vec2>,
+  closedProfile: Bool, closedPath: Bool, flip: Bool): Bool {
+  val n = profile.len
+  val stations = path.frames.len
+  if (n < 2u64 || (closedProfile && n < 3u64) || stations == 0u64 ||
+      n > (GEO_INDEX_LIMIT - mesh.vertexCount()) / stations) { return false }
+  val uv = profileDistances(profile, closedProfile)
+  if (uv.len == 0u64) { return false }
+  val start = mesh.vertexCount()
+  for (i in 0u64 until stations) {
+    val frame = path.frames[i]
+    val p = path.points[i]
+    for (j in 0u64 until n) {
+      val q = profile[j]
+      mesh.addVertex(p + frame.right.scale(q.x) + frame.up.scale(q.y), uv[j], frame.dist)
+    }
+  }
+  val spans = if (closedPath) { stations } else { stations - 1u64 }
+  for (i in 0u64 until spans) {
+    val j = (i + 1u64) % stations
+    joinRings(mesh, (start + i * n).truncU32(), (start + j * n).truncU32(),
+      n.truncU32(), closedProfile, flip)
+  }
+  true
+}
+
+fun sweep(pts: &Buf<Vec3>, rolls: &Buf<F32>, profile: &Buf<Vec2>,
+  closedProfile: Bool, closedPath: Bool, capEnds: Bool = false, guideUp: Vec3? = null): TriMesh {
+  val path = sweepPath(pts, rolls, closedPath, guideUp)
+  val poly = cleanedProfile(profile, closedProfile)
+  var mesh = TriMesh()
+  val span = loopIndices(0u64, poly.len)
+  val flip = closedProfile && polygonArea(poly, span) < 0.0f64
+  if (!sweepSurface(mesh, path, poly, closedProfile, closedPath, flip)) { return TriMesh() }
+  if (closedProfile && !closedPath && capEnds) {
+    val tris = triangulate(poly, span)
+    if (tris.len == 0u64) { return TriMesh() }
+    meshCap(mesh, tris, 0u32, !flip)
+    meshCap(mesh, tris, ((path.frames.len - 1u64) * poly.len).truncU32(), flip)
+  }
+  mesh.recomputeSmoothNormals()
+  mesh
+}
+
+fun sweepRing(pts: &Buf<Vec3>, rolls: &Buf<F32>, profile: &RingProfile,
+  closedPath: Bool, capEnds: Bool = true): TriMesh {
+  val path = sweepPath(pts, rolls, closedPath)
+  val n = profile.outer.len
+  if (n != profile.inner.len || n < 3u64) { return TriMesh() }
+  var mesh = TriMesh()
+  if (!sweepSurface(mesh, path, profile.outer, true, closedPath, false) ||
+      !sweepSurface(mesh, path, profile.inner, true, closedPath, true)) { return TriMesh() }
+  if (!closedPath && capEnds) {
+    val last = (path.frames.len - 1u64) * n
+    val inner = path.frames.len * n
+    joinRings(mesh, 0u32, inner.truncU32(), n.truncU32(), true, true)
+    joinRings(mesh, last.truncU32(), (inner + last).truncU32(), n.truncU32(), true, false)
+  }
+  mesh.recomputeSmoothNormals()
+  mesh
+}
+
+// Rings are sampled in corresponding order, CCW as viewed from the next station.
+fun loftRings(rings: &Buf<Vec3>, ringCount: U32, segs: U32, capEnds: Bool,
+  closedProfile: Bool = true): TriMesh =
+  loftSurface(rings, ringCount, segs, capEnds, closedProfile, Buf<Bool>())
+
+// The closing strip starts and ends on explicit closed sections. On an open section,
+// the first and last samples remain the two free edges of the surface.
+fun loftSections(rings: &Buf<Vec3>, ringCount: U32, segs: U32, closed: &Buf<Bool>,
+  capEnds: Bool = false): TriMesh {
+  if (closed.len != ringCount.toU64()) { return TriMesh() }
+  loftSurface(rings, ringCount, segs, capEnds, false, closed)
+}
+
+private fun loftSurface(rings: &Buf<Vec3>, ringCount: U32, segs: U32, capEnds: Bool,
+  allClosed: Bool, closed: &Buf<Bool>): TriMesh {
+  val n = segs.toU64()
+  val stations = ringCount.toU64()
+  val count = stations * n
+  if (stations < 2u64 || n < 2u64 || count != rings.len || count > GEO_INDEX_LIMIT) { return TriMesh() }
+  var mesh = TriMesh()
+  // Use one UV convention along the entire loft, including mixed sections.
+  val divisor = if (allClosed || closed.len != 0u64) { segs } else { segs - 1u32 }
+  val firstClosed = allClosed || (closed.len > 0u64 && closed[0u64])
+  var prevClosed = firstClosed
+  for (i in 0u64 until stations) {
+    val sectionClosed = allClosed || (closed.len > 0u64 && closed[i])
+    if (sectionClosed && n < 3u64) { return TriMesh() }
+    for (j in 0u64 until n) {
+      val p = rings[i * n + j]
+      if (!geoFinite3(p)) { return TriMesh() }
+      mesh.addVertex(p, j.toF32() / divisor.toF32(), i.toF32() / (stations - 1u64).toF32())
+    }
+    if (i > 0u64) {
+      joinRings(mesh, ((i - 1u64) * n).truncU32(), (i * n).truncU32(), segs, prevClosed && sectionClosed, false)
+    }
+    prevClosed = sectionClosed
+  }
+  if (capEnds && firstClosed) {
+    val front = triangulate(projectRing(rings, 0u64, n), loopIndices(0u64, n))
+    if (front.len == 0u64) { return TriMesh() }
+    meshCap(mesh, front, 0u32, true)
+  }
+  if (capEnds && prevClosed) {
+    val last = (stations - 1u64) * n
+    val back = triangulate(projectRing(rings, last, n), loopIndices(0u64, n))
+    if (back.len == 0u64) { return TriMesh() }
+    meshCap(mesh, back, last.truncU32(), false)
+  }
+  mesh.recomputeSmoothNormals()
+  mesh
+}
+
+private fun projectRing(rings: &Buf<Vec3>, start: U64, n: U64): Buf<Vec2> {
+  val origin = rings[start]
+  var x = 0.0f64
+  var y = 0.0f64
+  var z = 0.0f64
+  for (i in 1u64 until n - 1u64) {
+    val p = geoArea(origin, rings[start + i], rings[start + i + 1u64])
+    x += p.x; y += p.y; z += p.z
+  }
+  var poly = Buf<Vec2>()
+  for (i in 0u64 until n) {
+    val p = rings[start + i]
+    val q = if (x.abs() >= y.abs() && x.abs() >= z.abs()) { Vec2(p.y, p.z) }
+      else if (y.abs() >= z.abs()) { Vec2(p.z, p.x) } else { Vec2(p.x, p.y) }
+    poly.push(q)
+  }
+  poly
+}
+
+fun lathe(profile: &Buf<Vec2>, segs: U32): TriMesh {
+  val n = segs.toU64()
+  val points = cleanedProfile(profile, false)
+  if (points.len < 2u64 || n < 3u64 || points.len > GEO_INDEX_LIMIT / n) { return TriMesh() }
+  val closed = same2(points[0u64], points[points.len - 1u64])
+  val v = profileDistances(points, false)
+  if (v.len == 0u64) { return TriMesh() }
+  val stations = if (closed) { points.len - 1u64 } else { points.len }
+  if (closed && stations < 3u64) { return TriMesh() }
+  val first = points[0u64]
+  val last = points[stations - 1u64]
+  // Closed radial profiles conventionally run from the outer bottom toward the top.
+  val flip = if (closed || (first.x == 0.0f32 && last.x == 0.0f32)) {
+    polygonArea(points, loopIndices(0u64, stations)) < 0.0f64
+  }
+    else { last.y < first.y }
+  var mesh = TriMesh()
+  var starts = Buf<U32>()
+  var circles = Buf<Vec2>()
+  for (i in 0u64 until n) {
+    val a = TAU * i.toF32() / n.toF32()
+    circles.push(Vec2(a.cos(), a.sin()))
+  }
+  for (i in 0u64 until stations) {
+    val p = points[i]
+    if (p.x < 0.0f32) { return TriMesh() }
+    starts.push(mesh.vertexCount().truncU32())
+    if (p.x == 0.0f32) {
+      val before = i > 0u64 || closed
+      val after = i + 1u64 < stations || closed
+      val a = before && points[(i + stations - 1u64) % stations].x > 0.0f32
+      val b = after && points[(i + 1u64) % stations].x > 0.0f32
+      if (a && b) { return TriMesh() }
+      if (a || b) { mesh.addVertex(Vec3(0.0f32, 0.0f32, p.y), 0.5f32, v[i]) }
+    } else {
+      for (j in 0u64 until n) {
+        val c = circles[j]
+        mesh.addVertex(Vec3(p.x * c.x, p.x * c.y, p.y), j.toF32() / n.toF32(), v[i])
+      }
+    }
+  }
+  val spans = if (closed) { stations } else { stations - 1u64 }
+  for (i in 0u64 until spans) {
+    val j = (i + 1u64) % stations
+    val a = starts[i]
+    val b = starts[j]
+    if (points[i].x > 0.0f32 && points[j].x > 0.0f32) {
+      joinRings(mesh, a, b, segs, true, flip)
+    } else if (points[i].x > 0.0f32 || points[j].x > 0.0f32) {
+      for (k in 0u32 until segs) {
+        val next = (k + 1u32) % segs
+        if (points[i].x == 0.0f32) { emitTriangle(mesh, a, b + next, b + k, flip) }
+        else { emitTriangle(mesh, a + k, a + next, b, flip) }
+      }
+    }
+  }
+  mesh.recomputeSmoothNormals()
+  mesh
+}
+
+// XY coordinates are centered on the footprint. The callback returns world Z.
+fun heightfield(nx: U32, nz: U32, sizeX: F32, sizeY: F32, fn: (F32, F32) -> F32): TriMesh {
+  val cols = nx.toU64()
+  val rows = nz.toU64()
+  if (cols < 2u64 || rows < 2u64 || cols * rows > GEO_INDEX_LIMIT ||
+      sizeX <= 0.0f32 || sizeY <= 0.0f32 || !geoFinite(sizeX) || !geoFinite(sizeY)) { return TriMesh() }
+  var mesh = TriMesh()
+  for (j in 0u64 until rows) {
+    val v = j.toF32() / (rows - 1u64).toF32()
+    val y = (v - 0.5f32) * sizeY
+    for (i in 0u64 until cols) {
+      val u = i.toF32() / (cols - 1u64).toF32()
+      val x = (u - 0.5f32) * sizeX
+      val z = fn(x, y)
+      if (!geoFinite(z)) { return TriMesh() }
+      mesh.addVertex(Vec3(x, y, z), u, v)
+      if (i > 0u64 && j > 0u64) {
+        val d = (j * cols + i).truncU32()
+        val a = d - nx - 1u32
+        val b = a + 1u32
+        val c = d - 1u32
+        if ((i + j) % 2u64 == 0u64) {
+          mesh.addTriangle(a, b, d); mesh.addTriangle(a, d, c)
+        } else {
+          mesh.addTriangle(a, b, c); mesh.addTriangle(b, d, c)
+        }
+      }
+    }
+  }
+  mesh.recomputeSmoothNormals()
+  mesh
+}
+
+private data PolyTri(val a: U32, val b: U32, val c: U32)
+
+private fun loopIndices(start: U64, end: U64): Buf<U32> {
+  var ids = Buf<U32>()
+  for (i in start until end) { ids.push(i.truncU32()) }
+  ids
+}
+
+private fun orient2(a: Vec2, b: Vec2, c: Vec2): F64 =
+  (b.x.toF64() - a.x.toF64()) * (c.y.toF64() - a.y.toF64()) -
+  (b.y.toF64() - a.y.toF64()) * (c.x.toF64() - a.x.toF64())
+
+private fun polygonArea(poly: &Buf<Vec2>, ids: &Buf<U32>): F64 {
+  if (ids.len < 3u64) { return 0.0f64 }
+  val origin = poly[ids[0u64].toU64()]
+  var area = 0.0f64
+  for (i in 1u64 until ids.len - 1u64) {
+    area += orient2(origin, poly[ids[i].toU64()], poly[ids[i + 1u64].toU64()])
+  }
+  area
+}
+
+private fun isEar(poly: &Buf<Vec2>, ids: &Buf<U32>, next: &Buf<U64>,
+  left: U64, mid: U64, right: U64, sign: F64): Bool {
+  val ia = ids[left]
+  val ib = ids[mid]
+  val ic = ids[right]
+  val a = poly[ia.toU64()]
+  val b = poly[ib.toU64()]
+  val c = poly[ic.toU64()]
+  if (orient2(a, b, c) * sign <= 0.0f64) { return false }
+  var i = next[right]
+  for (step in 0u64 until ids.len) {
+    if (i == left) { break }
+    val id = ids[i]
+    if (id != ia && id != ib && id != ic) {
+      val p = poly[id.toU64()]
+      if (orient2(a, b, p) * sign >= 0.0f64 && orient2(b, c, p) * sign >= 0.0f64 &&
+          orient2(c, a, p) * sign >= 0.0f64) { return false }
+    }
+    i = next[i]
+  }
+  true
+}
+
+private fun triangulate(poly: &Buf<Vec2>, ids: &Buf<U32>): Buf<PolyTri> {
+  var triangles = Buf<PolyTri>()
+  val area = polygonArea(poly, ids)
+  if (area == 0.0f64) { return triangles }
+  val sign = if (area > 0.0f64) { 1.0f64 } else { -1.0f64 }
+  var next = Buf<U64>()
+  var prev = Buf<U64>()
+  for (i in 0u64 until ids.len) {
+    next.push((i + 1u64) % ids.len)
+    prev.push((i + ids.len - 1u64) % ids.len)
+  }
+  var size = ids.len
+  var misses = 0u64
+  var mid = 0u64
+  while (size >= 3u64) decreases (size * size - misses) {
+    val left = prev[mid]
+    val right = next[mid]
+    if (isEar(poly, ids, next, left, mid, right, sign)) {
+      triangles.push(PolyTri(ids[left], ids[mid], ids[right]))
+      next[left] = right
+      prev[right] = left
+      size -= 1u64
+      misses = 0u64
+    } else {
+      misses += 1u64
+      if (misses == size) { return Buf<PolyTri>() }
+    }
+    mid = right
+  }
+  triangles
+}
+
+private fun emitTriangle(mesh: &mut TriMesh, a: U32, b: U32, c: U32, flip: Bool) {
+  if (flip) { mesh.addTriangle(a, c, b) } else { mesh.addTriangle(a, b, c) }
+}
+
+private fun meshCap(mesh: &mut TriMesh, tris: &Buf<PolyTri>, offset: U32, flip: Bool) {
+  for (i in 0u64 until tris.len) {
+    val t = tris[i]
+    emitTriangle(mesh, offset + t.a, offset + t.b, offset + t.c, flip)
+  }
+}
+
+private fun onSegment(a: Vec2, b: Vec2, p: Vec2): Bool =
+  geoMin(a.x, b.x) <= p.x && p.x <= geoMax(a.x, b.x) &&
+  geoMin(a.y, b.y) <= p.y && p.y <= geoMax(a.y, b.y)
+
+private fun segmentsIntersect(a: Vec2, b: Vec2, c: Vec2, d: Vec2): Bool {
+  val cSide = orient2(a, b, c)
+  val dSide = orient2(a, b, d)
+  val aSide = orient2(c, d, a)
+  val bSide = orient2(c, d, b)
+  if (cSide == 0.0f64 && onSegment(a, b, c)) { return true }
+  if (dSide == 0.0f64 && onSegment(a, b, d)) { return true }
+  if (aSide == 0.0f64 && onSegment(c, d, a)) { return true }
+  if (bSide == 0.0f64 && onSegment(c, d, b)) { return true }
+  cSide * dSide < 0.0f64 && aSide * bSide < 0.0f64
+}
+
+private fun insideLoop(poly: &Buf<Vec2>, start: U64, end: U64, p: Vec2): Bool {
+  var inside = false
+  var a = poly[end - 1u64]
+  for (i in start until end) {
+    val b = poly[i]
+    if ((a.y > p.y) != (b.y > p.y)) {
+      val side = orient2(a, b, p)
+      if ((side > 0.0f64 && b.y > a.y) || (side < 0.0f64 && b.y < a.y)) { inside = !inside }
+    }
+    a = b
+  }
+  inside
+}
+
+private fun polygonLoopsValid(poly: &Buf<Vec2>, ends: &Buf<U32>): Bool {
+  var starts = Buf<U64>()
+  var next = Buf<U64>()
+  var start = 0u64
+  for (i in 0u64 until ends.len) {
+    val end = ends[i].toU64()
+    if (end < start + 3u64 || end > poly.len) { return false }
+    val area = polygonArea(poly, loopIndices(start, end))
+    if ((i == 0u64 && area <= 0.0f64) || (i > 0u64 && area >= 0.0f64)) { return false }
+    if (i > 0u64 && !insideLoop(poly, 0u64, ends[0u64].toU64(), poly[start])) { return false }
+    starts.push(start)
+    for (j in start until end) {
+      next.push(if (j + 1u64 == end) { start } else { j + 1u64 })
+    }
+    start = end
+  }
+  if (start != poly.len) { return false }
+  for (i in 0u64 until poly.len) {
+    val a = poly[i]
+    val ia = next[i]
+    val b = poly[ia]
+    if (!finite2(a) || same2(a, b)) { return false }
+    val c = poly[next[ia]]
+    if (orient2(a, b, c) == 0.0f64 && (onSegment(a, b, c) || onSegment(b, c, a))) { return false }
+    for (j in i + 1u64 until poly.len) {
+      val jb = next[j]
+      if (ia != j && jb != i && segmentsIntersect(a, b, poly[j], poly[jb])) { return false }
+    }
+  }
+  for (i in 1u64 until ends.len) {
+    for (j in 1u64 until i) {
+      if (insideLoop(poly, starts[j], ends[j].toU64(), poly[starts[i]]) ||
+          insideLoop(poly, starts[i], ends[i].toU64(), poly[starts[j]])) { return false }
+    }
+  }
+  true
+}
+
+private fun bridgeCrosses(poly: &Buf<Vec2>, a: U64, b: U64, i: U64, j: U64): Bool {
+  if ((a == i && b == j) || (a == j && b == i)) { return true }
+  if (a == i || a == j || b == i || b == j) {
+    val other = if (i == a || i == b) { j } else { i }
+    return orient2(poly[a], poly[b], poly[other]) == 0.0f64 && onSegment(poly[a], poly[b], poly[other])
+  }
+  segmentsIntersect(poly[a], poly[b], poly[i], poly[j])
+}
+
+private fun visibleBridge(poly: &Buf<Vec2>, ends: &Buf<U32>, chain: &Buf<U32>, a: U64, b: U64): Bool {
+  var start = 0u64
+  val mid = Vec2(poly[a].x * 0.5f32 + poly[b].x * 0.5f32, poly[a].y * 0.5f32 + poly[b].y * 0.5f32)
+  for (i in 0u64 until ends.len) {
+    val end = ends[i].toU64()
+    val inside = insideLoop(poly, start, end, mid)
+    if (inside != (i == 0u64)) { return false }
+    var prev = end - 1u64
+    for (j in start until end) {
+      if (bridgeCrosses(poly, a, b, prev, j)) { return false }
+      prev = j
+    }
+    start = end
+  }
+  for (i in 0u64 until chain.len) {
+    val j = (i + 1u64) % chain.len
+    if (bridgeCrosses(poly, a, b, chain[i].toU64(), chain[j].toU64())) { return false }
+  }
+  true
+}
+
+private fun bridgeInWedge(poly: &Buf<Vec2>, chain: &Buf<U32>, i: U64, b: Vec2): Bool {
+  val a = poly[chain[i].toU64()]
+  val prev = poly[chain[(i + chain.len - 1u64) % chain.len].toU64()]
+  val next = poly[chain[(i + 1u64) % chain.len].toU64()]
+  val leftIn = orient2(prev, a, b) >= 0.0f64
+  val leftOut = orient2(a, next, b) >= 0.0f64
+  if (orient2(prev, a, next) >= 0.0f64) { leftIn && leftOut } else { leftIn || leftOut }
+}
+
+private fun capPolygon(poly: &Buf<Vec2>, ends: &Buf<U32>): Buf<PolyTri> {
+  var chain = loopIndices(0u64, ends[0u64].toU64())
+  for (h in 1u64 until ends.len) {
+    val start = ends[h - 1u64].toU64()
+    val end = ends[h].toU64()
+    var cut = GEO_NONE
+    var hole = GEO_NONE
+    var best = 0.0f64
+    for (i in 0u64 until chain.len) {
+      val a = poly[chain[i].toU64()]
+      for (j in start until end) {
+        val b = poly[j]
+        val dx = a.x.toF64() - b.x.toF64()
+        val dy = a.y.toF64() - b.y.toF64()
+        val ds = dx * dx + dy * dy
+        if ((cut == GEO_NONE || ds < best) && bridgeInWedge(poly, chain, i, b) &&
+            visibleBridge(poly, ends, chain, chain[i].toU64(), j)) {
+          cut = i; hole = j; best = ds
+        }
+      }
+    }
+    if (cut == GEO_NONE) { return Buf<PolyTri>() }
+    var joined = Buf<U32>()
+    for (i in 0u64 until cut + 1u64) { joined.push(chain[i]) }
+    for (i in 0u64 until end - start + 1u64) {
+      joined.push((start + (hole - start + i) % (end - start)).truncU32())
+    }
+    for (i in cut until chain.len) { joined.push(chain[i]) }
+    chain = joined
+  }
+  triangulate(poly, chain)
+}
+
+private fun inwardOffset(poly: &Buf<Vec2>, ends: &Buf<U32>, d: F32): Buf<Vec2> {
+  var out = Buf<Vec2>()
+  var start = 0u64
+  for (h in 0u64 until ends.len) {
+    val end = ends[h].toU64()
+    val n = end - start
+    for (i in 0u64 until n) {
+      val p = poly[start + i]
+      val a = poly[start + (i + n - 1u64) % n]
+      val b = poly[start + (i + 1u64) % n]
+      val before = geoWideUnit(a.y.toF64() - p.y.toF64(), p.x.toF64() - a.x.toF64(), 0.0f64)
+      val after = geoWideUnit(p.y.toF64() - b.y.toF64(), b.x.toF64() - p.x.toF64(), 0.0f64)
+      val denom = 1.0f32 + before.dot(after)
+      if (denom <= 0.0f32) { return Buf<Vec2>() }
+      val delta = d / denom
+      out.push(Vec2(p.x + (before.x + after.x) * delta, p.y + (before.y + after.y) * delta))
+    }
+    start = end
+  }
+  out
+}
+
+private fun validInset(poly: &Buf<Vec2>, inset: &Buf<Vec2>, ends: &Buf<U32>): Bool {
+  if (inset.len != poly.len || !polygonLoopsValid(inset, ends)) { return false }
+  var start = 0u64
+  for (h in 0u64 until ends.len) {
+    val end = ends[h].toU64()
+    var i = end - 1u64
+    for (j in start until end) {
+      val a = poly[i]
+      val b = poly[j]
+      val c = inset[i]
+      val d = inset[j]
+      if ((b.x.toF64() - a.x.toF64()) * (d.x.toF64() - c.x.toF64()) +
+          (b.y.toF64() - a.y.toF64()) * (d.y.toF64() - c.y.toF64()) <= 0.0f64) { return false }
+      i = j
+    }
+    start = end
+  }
+  true
+}
+
+private fun safeInset(poly: &Buf<Vec2>, ends: &Buf<U32>, limit: F32): F32 {
+  if (validInset(poly, inwardOffset(poly, ends, limit), ends)) { return limit }
+  var low = 0.0f32
+  var high = limit
+  for (i in 0u32 until 20u32) {
+    val mid = low * 0.5f32 + high * 0.5f32
+    if (validInset(poly, inwardOffset(poly, ends, mid), ends)) { low = mid } else { high = mid }
+  }
+  low * 0.98f32
+}
+
+private fun extrusionRing(mesh: &mut TriMesh, rim: &Buf<Vec2>, ends: &Buf<U32>, z: F32,
+  min: Vec2, size: Vec2) {
+  val start = mesh.vertexCount()
+  for (i in 0u64 until rim.len) {
+    val p = rim[i]
+    mesh.addVertex(Vec3(p.x, p.y, z), (p.x - min.x) / size.x, (p.y - min.y) / size.y)
+  }
+  if (start == 0u64) { return }
+  var prev = 0u64
+  for (h in 0u64 until ends.len) {
+    val end = ends[h].toU64()
+    joinRings(mesh, (start - rim.len + prev).truncU32(), (start + prev).truncU32(),
+      (end - prev).truncU32(), true, false)
+    prev = end
+  }
+}
+
+fun extrude(poly2d: &Buf<Vec2>, depth: F32, bevel: F32 = 0.0f32, bevelSegs: U32 = 3u32): TriMesh {
+  val poly = cleanedProfile(poly2d, true)
+  var ends = Buf<U32>()
+  ends.push(poly.len.truncU32())
+  extrudeContours(poly, ends, depth, bevel, bevelSegs)
+}
+
+// Contour ends are exclusive cumulative indices. The outer loop is first, then any holes.
+fun extrudeContours(points: &Buf<Vec2>, ends: &Buf<U32>, depth: F32,
+  bevel: F32 = 0.0f32, bevelSegs: U32 = 3u32): TriMesh {
+  if (!geoFinite(depth) || !geoFinite(bevel) || depth <= 0.0f32 || bevel < 0.0f32 ||
+      ends.len == 0u64 || points.len > GEO_INDEX_LIMIT) { return TriMesh() }
+  var poly = Buf<Vec2>()
+  var start = 0u64
+  for (h in 0u64 until ends.len) {
+    val end = ends[h].toU64()
+    if (end < start + 3u64 || end > points.len) { return TriMesh() }
+    val area = polygonArea(points, loopIndices(start, end))
+    val reverse = (area < 0.0f64) == (h == 0u64)
+    for (i in start until end) {
+      poly.push(points[if (reverse) { end - 1u64 - (i - start) } else { i }])
+    }
+    start = end
+  }
+  if (start != points.len || !polygonLoopsValid(poly, ends)) { return TriMesh() }
+  var min = poly[0u64]
+  var max = min
+  for (i in 1u64 until poly.len) {
+    val p = poly[i]
+    min = Vec2(geoMin(min.x, p.x), geoMin(min.y, p.y))
+    max = Vec2(geoMax(max.x, p.x), geoMax(max.y, p.y))
+  }
+  val size = Vec2(max.x - min.x, max.y - min.y)
+  val b = if (bevel > 0.0f32 && bevelSegs > 0u32) { safeInset(poly, ends, geoMin(depth * 0.49f32, bevel)) } else { 0.0f32 }
+  val steps = if (b > 0.0f32) { bevelSegs.toU64() } else { 0u64 }
+  if (poly.len > GEO_INDEX_LIMIT / (2u64 * (steps + 1u64))) { return TriMesh() }
+  val rim = if (steps == 0u64) { poly.share() } else { inwardOffset(poly, ends, b) }
+  val caps = capPolygon(rim, ends)
+  if (caps.len == 0u64) { return TriMesh() }
+  var mesh = TriMesh()
+  extrusionRing(mesh, rim, ends, 0.0f32, min, size)
+  for (i in 1u64 until steps) {
+    val angle = HALF_PI * i.toF32() / steps.toF32()
+    val ring = inwardOffset(poly, ends, b * (1.0f32 - angle.sin()))
+    extrusionRing(mesh, ring, ends, b * (1.0f32 - angle.cos()), min, size)
+  }
+  if (steps > 0u64) {
+    extrusionRing(mesh, poly, ends, b, min, size)
+    extrusionRing(mesh, poly, ends, depth - b, min, size)
+    for (i in 1u64 until steps) {
+      val angle = HALF_PI * (steps - i).toF32() / steps.toF32()
+      val ring = inwardOffset(poly, ends, b * (1.0f32 - angle.sin()))
+      extrusionRing(mesh, ring, ends, depth - b * (1.0f32 - angle.cos()), min, size)
+    }
+  }
+  val back = mesh.vertexCount().truncU32()
+  extrusionRing(mesh, rim, ends, depth, min, size)
+  meshCap(mesh, caps, 0u32, true)
+  meshCap(mesh, caps, back, false)
+  mesh.recomputeSmoothNormals()
+  if (steps > 0u64) {
+    for (i in 0u64 until poly.len) {
+      mesh.setNormal(i, Vec3(0.0f32, 0.0f32, -1.0f32))
+      mesh.setNormal(back.toU64() + i, Vec3(0.0f32, 0.0f32, 1.0f32))
+    }
+  }
+  mesh
+}
+
+private data LoopEdge(val a: U32, val b: U32, val c: U32, val d: U64)
+private data LoopPoint(val p: Vec3, val u: F32, val v: F32)
+
+private fun loopEdge(keys: &mut HashMap<U64, U64>, edges: &mut Buf<LoopEdge>, a: U32, b: U32, c: U32): U64 {
+  val key = geoEdgeKey(a, b)
+  val index = keys.get(key) ?: GEO_NONE
+  if (index == GEO_NONE) {
+    val i = edges.len
+    keys.set(key, i)
+    edges.push(LoopEdge(a, b, c, GEO_NONE))
+    return i
+  }
+  val e = edges[index]
+  edges[index] = LoopEdge(e.a, e.b, e.c, c.toU64())
+  index
+}
+
+private fun loopPoint(mesh: &TriMesh, i: U64): LoopPoint = LoopPoint(mesh.position(i), mesh.u[i], mesh.v[i])
+
+private fun blendPoints(a: LoopPoint, b: LoopPoint, wa: F32, wb: F32): LoopPoint =
+  LoopPoint(a.p.scale(wa) + b.p.scale(wb), a.u * wa + b.u * wb, a.v * wa + b.v * wb)
+
+private fun loopStep(mesh: &TriMesh): TriMesh {
+  val nv = mesh.vertexCount()
+  val nt = mesh.triangleCount()
+  var keys = hashMapOf<U64, U64>()
+  keys.reserve(nt + nt / 2u64)
+  var edges = Buf<LoopEdge>()
+  var faceEdges = Buf<U64>()
+  for (i in 0u64 until nt) {
+    val a = mesh.ia[i]
+    val b = mesh.ib[i]
+    val c = mesh.ic[i]
+    faceEdges.push(loopEdge(keys, edges, a, b, c))
+    faceEdges.push(loopEdge(keys, edges, b, c, a))
+    faceEdges.push(loopEdge(keys, edges, c, a, b))
+  }
+  if (edges.len > GEO_INDEX_LIMIT - nv) { return TriMesh() }
+  var degree = Buf<U64>()
+  var boundary = Buf<Bool>()
+  var ring = Buf<LoopPoint>()
+  var rim = Buf<LoopPoint>()
+  for (i in 0u64 until nv) {
+    degree.push(0u64); boundary.push(false)
+    val zero = LoopPoint(Vec3(), 0.0f32, 0.0f32)
+    ring.push(zero); rim.push(zero)
+  }
+  for (i in 0u64 until edges.len) {
+    val e = edges[i]
+    val a = e.a.toU64()
+    val b = e.b.toU64()
+    val ap = loopPoint(mesh, a)
+    val bp = loopPoint(mesh, b)
+    degree[a] += 1u64; degree[b] += 1u64
+    ring[a] = blendPoints(ring[a], bp, 1.0f32, 1.0f32)
+    ring[b] = blendPoints(ring[b], ap, 1.0f32, 1.0f32)
+    if (e.d == GEO_NONE) {
+      boundary[a] = true; boundary[b] = true
+      rim[a] = blendPoints(rim[a], bp, 1.0f32, 1.0f32)
+      rim[b] = blendPoints(rim[b], ap, 1.0f32, 1.0f32)
+    }
+  }
+  var result = TriMesh()
+  for (i in 0u64 until nv) {
+    val p = loopPoint(mesh, i)
+    var q = p
+    if (boundary[i]) {
+      q = blendPoints(p, rim[i], 0.75f32, 0.125f32)
+    } else if (degree[i] > 0u64) {
+      val d = degree[i].toF32()
+      val k = 0.375f32 + 0.25f32 * (TAU / d).cos()
+      val beta = (0.625f32 - k * k) / d
+      q = blendPoints(p, ring[i], 1.0f32 - d * beta, beta)
+    }
+    result.addVertex(q.p, q.u, q.v)
+  }
+  for (i in 0u64 until edges.len) {
+    val e = edges[i]
+    val a = loopPoint(mesh, e.a.toU64())
+    val b = loopPoint(mesh, e.b.toU64())
+    var p = blendPoints(a, b, 0.5f32, 0.5f32)
+    if (e.d != GEO_NONE) {
+      val c = loopPoint(mesh, e.c.toU64())
+      val d = loopPoint(mesh, e.d)
+      p = blendPoints(p, blendPoints(c, d, 0.5f32, 0.5f32), 0.75f32, 0.25f32)
+    }
+    result.addVertex(p.p, p.u, p.v)
+  }
+  for (i in 0u64 until nt) {
+    val ab = (nv + faceEdges[3u64 * i]).truncU32()
+    val bc = (nv + faceEdges[3u64 * i + 1u64]).truncU32()
+    val ca = (nv + faceEdges[3u64 * i + 2u64]).truncU32()
+    result.addTriangle(mesh.ia[i], ab, ca)
+    result.addTriangle(mesh.ib[i], bc, ab)
+    result.addTriangle(mesh.ic[i], ca, bc)
+    result.addTriangle(ab, bc, ca)
+  }
+  result
+}
+
+fun loopSubdiv(mesh: &TriMesh, iters: U32): TriMesh {
+  if (iters == 0u32) { return mesh.share() }
+  if (!mesh.validate().valid) { return TriMesh() }
+  var result = mesh.share()
+  for (i in 0u32 until iters) {
+    result = loopStep(result)
+    if (result.vertexCount() == 0u64) { return result }
+  }
+  result.recomputeSmoothNormals()
+  result
+}

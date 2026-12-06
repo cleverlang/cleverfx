@@ -75,11 +75,15 @@ cmd_render() {
     "$CLEVER" c "$clvr" --exe -o "$work/scene" >/dev/null
     "$work/scene" > "$work/raw.out"
     cfx="$work/scene.cfx"; ndj="$work/stream.jsonl"
-    python3 - "$work/raw.out" "$cfx" "$ndj" "$MARKER" << 'EOF'
+    python3 - "$work/raw.out" "$cfx" "$ndj" "$MARKER" "$ROOT/tools" << 'EOF'
 import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[5])
+from mesh_assets import materialize_assets
 raw = open(sys.argv[1], encoding="utf-8").read()
 marker = sys.argv[4] + "\n"
 scene, _, stream = raw.partition(marker)
+scene = materialize_assets(scene, Path(sys.argv[2]).parent)
 open(sys.argv[2], "w", encoding="utf-8").write(scene)
 open(sys.argv[3], "w", encoding="utf-8").write(stream)
 frames = len(stream.splitlines())

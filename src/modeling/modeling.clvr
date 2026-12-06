@@ -1,0 +1,44 @@
+package cleverfx
+import std.*
+import self.geo.mesh.*
+import self.geo.metaballs.*
+import self.geo.ops.*
+import self.geo.spatial.*
+import self.geo.text3d.*
+import self.math.*
+import self.scene.*
+import self.types.*
+
+// Keep procedural geometry in the scene program's standard output. The CLI
+// materializes each embedded OBJ beside the evaluated scene before tracing.
+fun Scene.triMesh(&mut this, geometry: &TriMesh, mat: Mat? = null, pos: Vec3? = null,
+    rot: Vec3? = null, scale: Vec3? = null, smooth: Bool = true): Obj {
+  val id = this.meta[1u64].toU64().toStringRadix(10u32)
+  var path = Bytes()
+  path.append(b"@cleverfx-obj/"); path.append(id.utf8); path.append(b".obj")
+  val instance = this.mesh(Mesh(path = String(path), pos = pos, rot = rot, scale = scale, mat = mat, smooth = smooth))
+  this.ir.append(b"#@cleverfx-obj "); this.ir.append(id.utf8); this.ir.push(10u8)
+  val payload = geometry.toObj()
+  var atStart = true
+  for (i in 0u64 until payload.len) {
+    if (atStart) { this.ir.append(b"#|") }
+    val byte = payload[i]
+    this.ir.push(byte)
+    atStart = byte == 10u8
+  }
+  if (!atStart) { this.ir.push(10u8) }
+  this.ir.append(b"#@cleverfx-end\n")
+  instance
+}
+
+fun Scene.sweep(&mut this, pts: &Buf<Vec3>, rolls: &Buf<F32>, profile: &Buf<Vec2>,
+    closedProfile: Bool, closedPath: Bool, mat: Mat? = null, capEnds: Bool = false, guideUp: Vec3? = null): Obj =
+  this.triMesh(sweep(pts, rolls, profile, closedProfile, closedPath, capEnds, guideUp), mat)
+
+fun Scene.metaballs(&mut this, balls: &Buf<Metaball>, boundsMin: Vec3, boundsMax: Vec3,
+    resX: U32, resY: U32, resZ: U32, iso: F32 = 1.0f32, mat: Mat? = null): Obj =
+  this.triMesh(metaballMesh(balls, boundsMin, boundsMax, resX, resY, resZ, iso), mat)
+
+fun Scene.text3d(&mut this, text: String, size: F32 = 1.0f32, depth: F32 = 0.2f32,
+    bevel: F32 = 0.03f32, mat: Mat? = null): Obj =
+  this.triMesh(text3d(text, size, depth, bevel), mat)
