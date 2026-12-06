@@ -49,7 +49,8 @@ static float3 mesh_unit(float3 v, float3 fallback) {
     return lengthSq > 1e-30f ? v * rsqrt(lengthSq) : fallback;
 }
 
-static MeshSurface mesh_surface(thread const HwRtCtx& hw, uint instance, uint triangle, float2 bary) {
+static MeshSurface mesh_surface(thread const HwRtCtx& hw, uint instance, uint triangle, float2 bary,
+                                float3x3 normalMatrix) {
     device const MeshInfo& info = hw.meshInstances[instance];
     if (!(info.flags & MESH_INSTANCE)) return {float3(0), float3(0), float3(1), -1.0f, -1.0f};
 
@@ -93,9 +94,12 @@ static MeshSurface mesh_surface(thread const HwRtCtx& hw, uint instance, uint tr
     }
     // The complete local normal frame follows the inverse transpose, including
     // nonuniform scales and reflected instances.
-    float3x3 normalMatrix = hw.instances[instance].normal;
     geom = mesh_unit(normalMatrix * geom, float3(0, 0, 1));
     return {geom, mesh_unit(normalMatrix * n, geom), color, rough, metal};
+}
+
+static MeshSurface mesh_surface(thread const HwRtCtx& hw, uint instance, uint triangle, float2 bary) {
+    return mesh_surface(hw, instance, triangle, bary, hw.instances[instance].normal);
 }
 
 static void mesh_write_hit(thread uint* hit, MeshSurface surface) {

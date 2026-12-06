@@ -13,22 +13,29 @@ static id<MTLBuffer> wf_buffer(id<MTLDevice> dev, NSUInteger size) {
   return buf;
 }
 
-static Wavefront make_wavefront(id<MTLDevice> dev, BOOL meshes) {
-  NSString *library = meshes ? @"out/build/cleverfx_wavefront_mesh.metallib" : @"out/build/cleverfx_wavefront.metallib";
+static NSString *wavefront_library(BOOL meshes, BOOL optics) {
+  if (optics) return meshes ? @"out/build/cleverfx_optics_mesh.metallib" : @"out/build/cleverfx_optics.metallib";
+  return meshes ? @"out/build/cleverfx_wavefront_mesh.metallib" : @"out/build/cleverfx_wavefront.metallib";
+}
+
+static void load_wavefront_pipelines(Wavefront *wf, id<MTLDevice> dev, NSString *library) {
   NSString *names[WF_DISPATCH_COUNT] = {
     @"wf_generate_primary", @"wf_intersect", @"wf_shade_emit", @"wf_shade_glass",
     @"wf_shade_opaque", @"wf_trace_shadow", @"wf_resolve",
   };
-  Wavefront wf = {0};
   for (unsigned i = 0; i < WF_DISPATCH_COUNT; ++i) {
-    wf.stages[i] = load_pso(dev, library, names[i]);
-    if (wf.stages[i].threadExecutionWidth != WF_SIMD ||
-        wf.stages[i].maxTotalThreadsPerThreadgroup < WF_GROUP)
+    wf->stages[i] = load_pso(dev, library, names[i]);
+    if (wf->stages[i].threadExecutionWidth != WF_SIMD ||
+        wf->stages[i].maxTotalThreadsPerThreadgroup < WF_GROUP)
       die("wavefront requires 32-wide SIMD groups");
   }
-  wf.begin = load_pso(dev, library, @"wf_begin");
-  wf.prepareShade = load_pso(dev, library, @"wf_prepare_shade");
-  wf.prepareNext = load_pso(dev, library, @"wf_prepare_next");
+  wf->begin = load_pso(dev, library, @"wf_begin");
+  wf->prepareShade = load_pso(dev, library, @"wf_prepare_shade");
+  wf->prepareNext = load_pso(dev, library, @"wf_prepare_next");
+}
+
+static Wavefront make_wavefront(id<MTLDevice> dev, BOOL meshes) {
+  Wavefront wf = {0};
   wf.paths = wf_buffer(dev, WF_CAPACITY * (WF_PATH_WORDS + (meshes ? WF_MESH_HIT_WORDS : 0)) * sizeof(uint32_t));
   wf.roots = wf_buffer(dev, WF_CAPACITY * WF_ROOT_WORDS * sizeof(uint32_t));
   wf.queues = wf_buffer(dev, WF_CAPACITY * WF_QUEUE_WORDS * sizeof(uint32_t));
@@ -50,7 +57,7 @@ static void wf_dispatch(id<MTLComputeCommandEncoder> enc, const Wavefront *wf, e
 }
 
 static void encode_wavefront(id<MTLCommandBuffer> cb, const Wavefront *wf,
-                             const HwRtAccel *hw, int slot, id<MTLBuffer> scene,
+                             const HwRtAccel *hw, const OpticsFrame *optics, int slot, id<MTLBuffer> scene,
                              id<MTLBuffer> accumulation, id<MTLBuffer> tiles, id<MTLBuffer> indirect,
                              uint32_t w, uint32_t h, uint32_t first, uint32_t count, uint32_t seed) {
   const uint32_t *words = scene.contents;
@@ -69,6 +76,7 @@ static void encode_wavefront(id<MTLCommandBuffer> cb, const Wavefront *wf,
   [enc setBuffer:wf->roots offset:0 atIndex:2];
   [enc setBuffer:wf->queues offset:0 atIndex:3];
   bind_hwrt(enc, hw, slot);
+  if (optics) bind_optics(enc, optics, hw);
   [enc setBuffer:wf->control offset:0 atIndex:6];
   [enc setBuffer:tiles offset:0 atIndex:8];
   [enc setBuffer:indirect offset:0 atIndex:9];
@@ -78,7 +86,7 @@ static void encode_wavefront(id<MTLCommandBuffer> cb, const Wavefront *wf,
 
   for (uint32_t done = 0; done < count;) {
     uint32_t start = first + done;
-    BOOL split = start < 32u && !(words[60] & 2u);
+    BOOL split = !optics && start < 32u && !(words[60] & 2u);
     uint32_t stride = (WF_CAPACITY / (split ? WF_BRANCHES : 1) / 32u) * 32u;
     uint32_t samples = MIN(count - done, stride / 32u);
     if (split) samples = MIN(samples, 32u - start);

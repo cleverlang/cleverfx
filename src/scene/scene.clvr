@@ -63,6 +63,16 @@ private fun putMatName(b: &mut Buf<U8>, id: U32) {
   putU32(b, id)
 }
 
+private fun putOpticsMaterial(b: &mut Buf<U8>, pattern: U32, scale: F32, color: Vec3?, wetness: F32, filmNm: F32) {
+  if (pattern != 0u32) {
+    putBytes(b, b" pattern "); putU32(b, pattern)
+    putBytes(b, b" patscale "); putF32(b, scale)
+    if (color != null) { putBytes(b, b" patcol2 "); putVec3Ir(b, color) }
+  }
+  if (wetness != 0.0f32) { putBytes(b, b" wetness "); putF32(b, wetness) }
+  if (filmNm != 0.0f32) { putBytes(b, b" filmnm "); putF32(b, filmNm) }
+}
+
 // ── Scene Builder ──────────────────────────────────────────────────────────
 
 data Scene(
@@ -72,7 +82,7 @@ data Scene(
   val origY: Buf<F32>,
   val origZ: Buf<F32>,
   val matStack: Buf<U32>,
-  val meta: Buf<U32> // [0]=matCount, [1]=primCount, [2]=frameObjs, [3]=hasStream, [4]=inFrame
+  val meta: Buf<U32> // [0]=matCount, [1]=primCount, [2]=frameObjs, [3]=hasStream, [4]=inFrame, [5]=shutter authored
 )
 
 fun newScene(): Scene {
@@ -82,6 +92,7 @@ fun newScene(): Scene {
   var ms = Buf<U32>(); ms.push(0u32)
   var meta = Buf<U32>()
   meta.push(0u32); meta.push(0u32); meta.push(0u32); meta.push(0u32); meta.push(0u32)
+  meta.push(0u32)
   var sc = Scene(Buf<U8>(), Buf<U8>(), ox, oy, oz, ms, meta)
   putBytes(sc.ir, b"# CleverFX Scene IR (generated from CleverLang)\n")
   sc
@@ -133,6 +144,46 @@ impl Scene {
 
   // ── Environment & Camera ─────────────────────────────────────────────────
 
+  fun sunSky(&mut this, s: SunSky) {
+    val dir = s.sunDir ?: Vec3(-0.45f32, 0.62f32, 0.64f32)
+    val col = s.sunColor ?: Vec3(1.0f32, 0.98f32, 0.94f32)
+    putBytes(this.ir, b"sunsky sundir "); putVec3Ir(this.ir, dir)
+    putBytes(this.ir, b" suncolor "); putVec3Ir(this.ir, col)
+    putBytes(this.ir, b" sunradius "); putF32(this.ir, s.sunRadius)
+    putBytes(this.ir, b" turbidity "); putF32(this.ir, s.turbidity)
+    putBytes(this.ir, b" clouds "); putF32(this.ir, s.clouds)
+    putBytes(this.ir, b" exposure "); putF32(this.ir, s.exposure)
+    this.ir.push(10u8)
+  }
+
+  fun hdri(&mut this, h: Hdri) {
+    putBytes(this.ir, b"hdri path ")
+    this.ir.push(34u8)
+    val path = h.path.utf8
+    for (i in 0u64 until path.len) {
+      val c = path[i]
+      if (c == 10u8 || c == 13u8) {
+        this.ir.push(92u8)
+        this.ir.push(if (c == 10u8) 110u8 else 114u8)
+      } else {
+        if (c == 34u8 || c == 92u8) { this.ir.push(92u8) }
+        this.ir.push(c)
+      }
+    }
+    this.ir.push(34u8)
+    putBytes(this.ir, b" rot "); putF32(this.ir, h.rot)
+    putBytes(this.ir, b" strength "); putF32(this.ir, h.strength)
+    this.ir.push(10u8)
+  }
+
+  fun haze(&mut this, h: Haze) {
+    putBytes(this.ir, b"haze density "); putF32(this.ir, h.density)
+    if (h.color != null) { putBytes(this.ir, b" color "); putVec3Ir(this.ir, h.color!!) }
+    putBytes(this.ir, b" heightfalloff "); putF32(this.ir, h.heightFalloff)
+    putBytes(this.ir, b" sunscatter "); putF32(this.ir, h.sunScatter)
+    this.ir.push(10u8)
+  }
+
   fun sky(&mut this, s: Sky) {
     val zen = s.zenith ?: Vec3(0.03f32, 0.032f32, 0.04f32)
     val nad = s.nadir ?: Vec3(0.02f32, 0.02f32, 0.025f32)
@@ -164,6 +215,8 @@ impl Scene {
       putBytes(this.stream, b",\"shift\":["); putF32(this.stream, c.shiftX); this.stream.push(44u8); putF32(this.stream, c.shiftY); this.stream.push(93u8)
       putBytes(this.stream, b",\"bokeh\":"); putF32(this.stream, c.bokeh)
       putBytes(this.stream, b",\"roll\":"); putF32(this.stream, c.roll)
+      if (c.shutter != 0.0f32) { this.meta[5u64] = 1u32 }
+      if (this.meta[5u64] != 0u32) { putBytes(this.stream, b",\"shutter\":"); putF32(this.stream, c.shutter) }
       putBytes(this.stream, b"},")
     } else {
       putBytes(this.ir, b"camera pos "); putVec3Ir(this.ir, pos)
@@ -180,6 +233,10 @@ impl Scene {
       if (c.roll != 0.0f32) {
         putBytes(this.ir, b" roll "); putF32(this.ir, c.roll)
       }
+      if (c.shutter != 0.0f32) {
+        putBytes(this.ir, b" shutter "); putF32(this.ir, c.shutter)
+        this.meta[5u64] = 1u32
+      }
       this.ir.push(10u8)
     }
   }
@@ -195,6 +252,7 @@ impl Scene {
     putBytes(this.ir, b" ior "); putF32(this.ir, p.ior)
     putBytes(this.ir, b" coat "); putF32(this.ir, p.coat)
     putBytes(this.ir, b" coatrough "); putF32(this.ir, p.coatRough)
+    putOpticsMaterial(this.ir, p.pattern, p.patScale, p.patCol2, p.wetness, p.filmNm)
     this.ir.push(10u8)
     m
   }
@@ -205,6 +263,7 @@ impl Scene {
     putBytes(this.ir, b"material "); putMatName(this.ir, m.id)
     putBytes(this.ir, b" metal col "); putVec3Ir(this.ir, col)
     putBytes(this.ir, b" rough "); putF32(this.ir, p.rough)
+    putOpticsMaterial(this.ir, p.pattern, p.patScale, p.patCol2, p.wetness, p.filmNm)
     this.ir.push(10u8)
     m
   }
@@ -258,6 +317,7 @@ impl Scene {
     putBytes(this.ir, b" sss "); putF32(this.ir, c.sss)
     putBytes(this.ir, b" bump "); putF32(this.ir, c.bump)
     putBytes(this.ir, b" bumpscale "); putF32(this.ir, c.bumpScale)
+    putOpticsMaterial(this.ir, c.pattern, c.patScale, c.patCol2, c.wetness, c.filmNm)
     this.ir.push(10u8)
     m
   }

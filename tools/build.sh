@@ -7,6 +7,7 @@
 #   out/build/cleverfx_gbuf_hwrt.metallib     renderPrimaryGbuf_k2 on hardware RT
 #   out/build/cleverfx_wavefront.metallib     compact HW-RT wavefront backend
 #   out/build/cleverfx_{rt,gbuf,wavefront}_mesh.metallib  corresponding HW-RT mesh variants
+#   out/build/cleverfx_optics{,_mesh}.metallib optical megakernel and wavefront pipelines
 #   out/build/cleverfx_fx_bridge.metallib     MetalFX/OIDN packing, adaptive sampler, tonemap & film grade
 #   out/cleverfx-rt                           Metal 4 + OIDN/MetalFX + VideoToolbox renderer
 set -euo pipefail
@@ -84,6 +85,8 @@ python3 runtime/hwrt_xform.py "$B/mesh_cleverfx_gbuf.metal" "$B/cleverfx_gbuf_me
 metallib "$B/cleverfx_rt_mesh.metal" cleverfx_rt_mesh $MFLAGS -I runtime
 metallib "$B/cleverfx_gbuf_mesh.metal" cleverfx_gbuf_mesh $MFLAGS -I runtime
 metallib runtime/wavefront.metal cleverfx_wavefront_mesh $MFLAGS -I "$B" -I runtime -DHWRT_MESH=1
+metallib runtime/wavefront.metal cleverfx_optics $MFLAGS -std=metal3.1 -DCFX_OPTICS=1 -I "$B"
+metallib runtime/wavefront.metal cleverfx_optics_mesh $MFLAGS -std=metal3.1 -DCFX_OPTICS=1 -DHWRT_MESH=1 -I "$B" -I runtime
 
 echo "[5/5] Linking out/cleverfx-rt (Metal 4 + MetalFX + VideoToolbox)..."
 clang -O2 -fobjc-arc -Wall -Wno-deprecated-declarations -Iruntime runtime/cleverfx_rt.m \

@@ -228,6 +228,10 @@ static Sampler sampler_for(constant uint* sc, constant WfParams& p, uint pixel, 
     return {sc, pixel % p.width, pixel / p.width, clv_hash32(p.seed + 0x5bd1e995u), sample};
 }
 
+#if CFX_OPTICS
+#include "optics_msl.h"
+#endif
+
 static void store_ray(device Paths& paths, uint i, float3 o, float3 d, float3 weight, uint flags) {
     paths.origin[i] = packed_float3(o);
     paths.dir[i] = packed_float3(d);
@@ -242,6 +246,9 @@ kernel void wf_generate_primary(device Paths& paths [[buffer(0)]],
                                 constant WfParams& p [[buffer(7)]],
                                 device const uint* tiles [[buffer(8)]],
                                 device const uint* adaptive [[buffer(9)]],
+#if CFX_OPTICS
+                                OPT_UNIFORMS,
+#endif
                                 uint i [[thread_position_in_grid]]) {
     if (i >= ctl.args[WF_GENERATE].count) return;
     uint tile = p.firstTile + (i / 32) / p.samples;
@@ -251,6 +258,10 @@ kernel void wf_generate_primary(device Paths& paths [[buffer(0)]],
     if (pixel >= p.width * p.height) return;
 
     Sampler rng = sampler_for(sc, p, pixel, sample_of(i, p));
+#if CFX_OPTICS
+    float3 o, d;
+    optics_camera(optics, sc, rng, p.width, p.height, shutter_time(optics, rng), o, d);
+#else
     float2 j = sc[52] ? 0.5f + float2(sf(sc, 50), sf(sc, 51)) : rng.two(0);
     float ndx = (fast::divide(float(rng.x) + j.x, float(p.width))) * 2.0f - 1.0f;
     float ndy = 1.0f - (fast::divide(float(rng.y) + j.y, float(p.height))) * 2.0f;
@@ -273,6 +284,7 @@ kernel void wf_generate_primary(device Paths& paths [[buffer(0)]],
            + hwrt_read3(up) * (radius * as_type<float>(disk.r1));
         d = unit(fp - o);
     }
+#endif
     store_ray(paths, i, o, d, float3(1), STRAIGHT | SPECULAR);
 }
 
@@ -289,6 +301,10 @@ kernel void wf_intersect(device Paths& paths [[buffer(0)]],
                          device const HwRtInstance* instances [[buffer(5)]],
                          device Control& ctl [[buffer(6)]],
                          constant WfParams& p [[buffer(7)]],
+#if CFX_OPTICS
+                         OPT_UNIFORMS, OPT_ACCEL,
+#endif
+                         HWRT_MESH_KERNEL_ARGS
                          uint local [[thread_index_in_threadgroup]],
                            uint i [[thread_position_in_grid]]) {
     uint which = 0, path = 0;
@@ -298,7 +314,19 @@ kernel void wf_intersect(device Paths& paths [[buffer(0)]],
         path = ctl.first ? i : queues.active[i];
         uint f = paths.flags[path];
         bool cam = probe_of(f) == 0 && (depth_of(f) == 0 || ((f & STRAIGHT) && (sc[60] & 1)));
-#if HWRT_MESH
+#if CFX_OPTICS
+        uint root = root_of(path, p);
+        Sampler rng = sampler_for(sc, p, rootData[root], sample_of(root, p));
+        OpticalRay rt = {{HWRT_MESH_CONTEXT}, motion, bool(optics.flags & OPT_MOTION), shutter_time(optics, rng)};
+        OpticalHit hit = optics_hit(sc, paths.origin[path], paths.dir[path], cam, rt);
+        if (optics.flags & OPT_HAZE) {
+            float3 weight = paths.throughput[path];
+            float3 c = haze_segment(optics, sc, paths.origin[path], paths.dir[path], hit.distance, weight);
+            paths.radiance[path] = packed_float3(float3(paths.radiance[path]) + c);
+            paths.throughput[path] = packed_float3(weight);
+        }
+        uint prim = hit.primitive;
+#elif HWRT_MESH
         ray r;
         r.origin = paths.origin[path];
         r.direction = paths.dir[path];
@@ -324,7 +352,15 @@ kernel void wf_intersect(device Paths& paths [[buffer(0)]],
             else if (probe_of(f) != 2) which = WF_OPAQUE;
         }
         if (which) {
-#if HWRT_MESH
+#if CFX_OPTICS
+            paths.distance[path] = hit.distance;
+  #if HWRT_MESH
+            if (prim != MISS) {
+                paths.triangle[path] = hit.triangle;
+                paths.bary[path] = hit.bary;
+            }
+  #endif
+#elif HWRT_MESH
             paths.distance[path] = prim == MISS ? 1.0e30f : res.distance;
             if (prim != MISS && which != WF_EMIT) {
                 paths.triangle[path] = res.primitive_id;
@@ -379,6 +415,10 @@ static float3 hit_normal(constant uint* sc, uint prim, float3 point, thread cons
     return hwrt_read3(result);
 }
 
+#if CFX_OPTICS
+#include "optics_shading.h"
+#endif
+
 static float3 limit_sum(float3 c, float limit) {
     uint out[3], in[3];
     hwrt_write3(in, c);
@@ -401,6 +441,9 @@ kernel void wf_shade_emit(device Paths& paths [[buffer(0)]],
                           device const Control& ctl [[buffer(6)]],
                           constant WfParams& p [[buffer(7)]],
                           HWRT_MESH_KERNEL_ARGS
+#if CFX_OPTICS
+                          OPT_UNIFORMS, OPT_ACCEL, OPT_ENVIRONMENT,
+#endif
                           uint i [[thread_position_in_grid]]) {
     if (i >= ctl.args[WF_EMIT].count) return;
     uint path = queues.emit[i], prim = paths.primitive[path], flags = paths.flags[path];
@@ -411,16 +454,35 @@ kernel void wf_shade_emit(device Paths& paths [[buffer(0)]],
     hwrt_write3(dBits, d);
     float weight = 1.0f;
     if (prim == MISS) {
+#if CFX_OPTICS
+        float pdf = flags & SPECULAR ? 0.0f : roots_at(rootData, p.stride).prevPdf[path];
+        hwrt_write3(emitted, optics_world(optics, sc, cdf, hdri, d, pdf));
+#else
         clv_world(emitted, sc, dBits);
+#endif
     } else {
         uint pb = primitive_base(prim), light = sc[pb + 3];
+#if CFX_OPTICS
+        uint root = root_of(path, p);
+        Sampler rng = sampler_for(sc, p, rootData[root], sample_of(root, p));
+        OpticalRay rt = {{HWRT_MESH_CONTEXT}, motion, bool(optics.flags & OPT_MOTION), shutter_time(optics, rng)};
+#endif
         if ((!probe && (flags & GLASS_AFTER_ROUGH) && light != NO_LIGHT && !(sc[pb + 2] & CAUSTIC))
+#if CFX_OPTICS
+            || optics_emitter_backface(sc, prim, light, d, rt)) return;
+#else
             || clv_behindOneSided(sc, light, dBits)) return;
-        uint mat[14], point[3], trap = 0;
+#endif
+        uint mat[14], point[3];
         load_material(mat, sc, material_base(sc, pb));
         float t = paths.distance[path];
         hwrt_write3(point, fma(d, t, float3(paths.origin[path])));
+#if CFX_OPTICS
+        hwrt_write3(emitted, optics_emission(sc, mat, prim, hwrt_read3(point), rt));
+#else
+        uint trap = 0;
         clv_emission(emitted, sc, mat, prim, point, &trap, {HWRT_MESH_CONTEXT});
+#endif
         if (!probe && !(flags & SPECULAR) && light != NO_LIGHT) {
             Roots roots = roots_at(rootData, p.stride);
             uint prevP[3], prevN[3];
@@ -458,7 +520,37 @@ static uint probe_slot(uint path, uint depth, uint probe, uint stride) {
 }
 
 static bool shade_glass(device Paths& paths, constant uint* sc, uint path, Sampler rng,
+#if CFX_OPTICS
+                        thread const OpticalRay& rt) {
+#else
                         constant WfParams& p, thread const HwRtCtx& hw, thread uint& child) {
+#endif
+#if CFX_OPTICS
+    uint flags = paths.flags[path], depth = depth_of(flags);
+    uint prim = paths.primitive[path];
+    float t = paths.distance[path];
+    float3 o = paths.origin[path], d = paths.dir[path], thr = paths.throughput[path];
+    float3 point = fma(d, t, o);
+    uint mat[14];
+    load_material(mat, sc, material_base(sc, primitive_base(prim)));
+#if HWRT_MESH
+    MeshSurface surface = optics_mesh_surface(rt, prim, paths.triangle[path], paths.bary[path]);
+    bool isMesh = surface.roughness >= 0.0f;
+    float3 geom = isMesh ? surface.geom : optics_normal(sc, prim, point, rt);
+    texture_material(mat, surface);
+    bool entering = dot3(d, geom) < 0.0f;
+    float3 face = entering ? geom : -geom;
+    float3 normal = isMesh ? mesh_face_normal(surface, face, d) : face;
+    if (!entering) normal = -normal;
+#else
+    float3 geom = optics_normal(sc, prim, point, rt), normal = geom;
+#endif
+    if (!optics_glass(sc, prim, mat, t, point, geom, normal, 2 + depth * 4, rng, o, d, thr, flags)) return false;
+    if (main_limit(sc, flags)) flags |= LAST;
+    if (depth == 31 || !roulette(sc, rng, depth, thr)) return false;
+    store_ray(paths, path, o, d, thr, flags + DEPTH);
+    return true;
+#else
     uint flags = paths.flags[path], depth = depth_of(flags), probe = probe_of(flags);
     uint prim = paths.primitive[path], pb = primitive_base(prim), mb = material_base(sc, pb);
     float t = paths.distance[path];
@@ -562,6 +654,7 @@ static bool shade_glass(device Paths& paths, constant uint* sc, uint path, Sampl
     }
     store_ray(paths, path, o, d, thr, flags + DEPTH);
     return true;
+#endif
 }
 
 kernel void wf_shade_glass(device Paths& paths [[buffer(0)]],
@@ -573,6 +666,9 @@ kernel void wf_shade_glass(device Paths& paths [[buffer(0)]],
                            device Control& ctl [[buffer(6)]],
                            constant WfParams& p [[buffer(7)]],
                            HWRT_MESH_KERNEL_ARGS
+#if CFX_OPTICS
+                           OPT_UNIFORMS, OPT_ACCEL,
+#endif
                            uint local [[thread_index_in_threadgroup]],
                            uint i [[thread_position_in_grid]]) {
     bool live = false;
@@ -580,8 +676,13 @@ kernel void wf_shade_glass(device Paths& paths [[buffer(0)]],
     if (i < ctl.args[WF_GLASS].count) {
         path = queues.glass[i];
         uint root = root_of(path, p);
-        live = shade_glass(paths, sc, path, sampler_for(sc, p, rootData[root], sample_of(root, p)),
-                           p, {HWRT_MESH_CONTEXT}, child);
+        Sampler rng = sampler_for(sc, p, rootData[root], sample_of(root, p));
+#if CFX_OPTICS
+        OpticalRay rt = {{HWRT_MESH_CONTEXT}, motion, bool(optics.flags & OPT_MOTION), shutter_time(optics, rng)};
+        live = shade_glass(paths, sc, path, rng, rt);
+#else
+        live = shade_glass(paths, sc, path, rng, p, {HWRT_MESH_CONTEXT}, child);
+#endif
     }
     uint positions[1] = {uint(live) + uint(child != MISS)};
     threadgroup uint sums[1][SUBGROUPS];
@@ -684,14 +785,33 @@ static ShadowRay sample_lights(constant uint* sc, Sampler rng, uint nLights,
     return shadow;
 }
 
+#if CFX_OPTICS
+#include "optics_nee.h"
+#endif
+
 static bool shade_opaque(device Paths& paths, Roots roots, constant uint* sc, uint path, Sampler rng,
-                         thread const HwRtCtx& hw, thread ShadowRay& shadow) {
+#if CFX_OPTICS
+                         thread const OpticalRay& rt, constant OpticsUniforms& optics,
+                         device const OpticsSurface* surfaces, device const float* cdf,
+                         texture2d<float, access::read> hdri,
+#else
+                         thread const HwRtCtx& hw,
+#endif
+                         thread ShadowRay& shadow) {
     uint flags = paths.flags[path], depth = depth_of(flags);
     bool probe = probe_of(flags) != 0;
     uint prim = paths.primitive[path], pb = primitive_base(prim);
     float3 d = paths.dir[path], thr = paths.throughput[path];
     float3 point = fma(d, paths.distance[path], float3(paths.origin[path]));
-#if HWRT_MESH
+#if CFX_OPTICS
+  #if HWRT_MESH
+    MeshSurface surface = optics_mesh_surface(rt, prim, paths.triangle[path], paths.bary[path]);
+    bool isMesh = surface.roughness >= 0.0f;
+    float3 geomN = isMesh ? surface.geom : optics_normal(sc, prim, point, rt);
+  #else
+    float3 geomN = optics_normal(sc, prim, point, rt);
+  #endif
+#elif HWRT_MESH
     MeshSurface surface = mesh_surface(hw, prim, paths.triangle[path], paths.bary[path]);
     bool isMesh = surface.roughness >= 0.0f;
     float3 geomN = isMesh ? surface.geom : hit_normal(sc, prim, point, hw);
@@ -705,7 +825,11 @@ static bool shade_opaque(device Paths& paths, Roots roots, constant uint* sc, ui
 #if HWRT_MESH
     texture_material(mat, surface);
     hwrt_write3(gBits, isMesh ? mesh_face_normal(surface, geomN, d) : geomN);
-#else
+#endif
+#if CFX_OPTICS
+    optics_surface(optics, surfaces, sc, prim, point, geomN, d, rt, mat);
+#endif
+#if !HWRT_MESH
     hwrt_write3(gBits, geomN);
 #endif
     hwrt_write3(pBits, point);
@@ -731,6 +855,12 @@ static bool shade_opaque(device Paths& paths, Roots roots, constant uint* sc, ui
 #endif
                            );
 
+#if CFX_OPTICS
+    float3 shadowOrigin = optics_shadow_origin(sc, prim, point, geomN, rt);
+    shadow.origin = shadowOrigin;
+    add_radiance(paths, path, environment_nee(optics, sc, cdf, hdri, rng, rt, depth,
+                                              mat, wi, shadowOrigin, geomN, n, tb, bb, thr));
+#endif
     if (depth == (probe ? 3u : 31u)) return false;
     float pdf = 0.0f;
     float3 f;
@@ -770,6 +900,9 @@ kernel void wf_shade_opaque(device Paths& paths [[buffer(0)]],
                             constant WfParams& p [[buffer(7)]],
                             device Shadows& shadows [[buffer(WF_SHADOW_SLOT)]],
                             HWRT_MESH_KERNEL_ARGS
+#if CFX_OPTICS
+                            OPT_UNIFORMS, OPT_ACCEL, OPT_SURFACES, OPT_ENVIRONMENT,
+#endif
                             uint local [[thread_index_in_threadgroup]],
                             uint i [[thread_position_in_grid]]) {
     bool live = false, visible = false;
@@ -781,9 +914,13 @@ kernel void wf_shade_opaque(device Paths& paths [[buffer(0)]],
         depth = probe_of(flags) ? 1 : depth_of(flags);
         Roots roots = roots_at(rootData, p.stride);
         uint root = root_of(path, p);
-        live = shade_opaque(paths, roots, sc, path,
-                            sampler_for(sc, p, roots.pixel[root], sample_of(root, p)),
-                            {HWRT_MESH_CONTEXT}, shadow);
+        Sampler rng = sampler_for(sc, p, roots.pixel[root], sample_of(root, p));
+#if CFX_OPTICS
+        OpticalRay rt = {{HWRT_MESH_CONTEXT}, motion, bool(optics.flags & OPT_MOTION), shutter_time(optics, rng)};
+        live = shade_opaque(paths, roots, sc, path, rng, rt, optics, surfaces, cdf, hdri, shadow);
+#else
+        live = shade_opaque(paths, roots, sc, path, rng, {HWRT_MESH_CONTEXT}, shadow);
+#endif
         visible = shadow.tMax > 0.0f;
     }
     uint positions[2] = {live, visible};
@@ -807,13 +944,26 @@ kernel void wf_trace_shadow(device Paths& paths [[buffer(0)]],
                             device const Control& ctl [[buffer(6)]],
                             device const Shadows& shadows [[buffer(WF_SHADOW_SLOT)]],
                             HWRT_MESH_KERNEL_ARGS
+#if CFX_OPTICS
+                            device const uint* rootData [[buffer(2)]],
+                            constant WfParams& p [[buffer(7)]], OPT_UNIFORMS, OPT_ACCEL,
+#endif
                             uint i [[thread_position_in_grid]]) {
     if (i >= ctl.args[WF_SHADOW].count) return;
+#if CFX_OPTICS
+    uint root = root_of(shadows.path[i] & 0x7fffffffu, p);
+    Sampler rng = sampler_for(sc, p, rootData[root], sample_of(root, p));
+    OpticalRay rt = {{HWRT_MESH_CONTEXT}, motion, bool(optics.flags & OPT_MOTION), shutter_time(optics, rng)};
+    float3 o = shadows.origin[i], d = shadows.dir[i];
+    float3 visibility = optics_visibility(sc, o, d, shadows.tMax[i], rt) *
+                        exp(-haze_depth(optics, o, d, shadows.tMax[i]));
+#else
     uint tr[3], o[3], d[3];
     hwrt_write3(o, shadows.origin[i]);
     hwrt_write3(d, shadows.dir[i]);
     clv_intersectShadow(tr, sc, o, d, bits(shadows.tMax[i]), {HWRT_MESH_CONTEXT});
     float3 visibility = hwrt_read3(tr);
+#endif
     if (max3(visibility) > 0.0f) {
         uint path = shadows.path[i];
         float limit = (path & 0x80000000u) ? sf(sc, 34) : 0.0f;
@@ -856,3 +1006,8 @@ kernel void wf_resolve(device const Paths& paths [[buffer(0)]],
     if (!p.reset) sum += float3(accumulation[index]);
     accumulation[index] = packed_float3(sum);
 }
+
+
+#if CFX_OPTICS
+#include "optics_mega.h"
+#endif

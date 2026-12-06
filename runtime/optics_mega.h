@@ -1,0 +1,153 @@
+static float3 trace_optics(constant OpticsUniforms& optics, constant uint* sc,
+                           device const OpticsSurface* surfaces, device const float* cdf,
+                           texture2d<float, access::read> hdri, Sampler rng,
+                           uint w, uint h, thread const OpticalRay& rt) {
+    float3 o, d;
+    optics_camera(optics, sc, rng, w, h, rt.time, o, d);
+    float3 throughput = 1.0f, radiance = 0.0f;
+    float3 prevPoint = 0.0f, prevNormal = 0.0f;
+    float prevPdf = 0.0f, prevWeight = 0.0f;
+    uint flags = STRAIGHT | SPECULAR;
+    uint nLights = min(sc[1], 16u);
+
+    for (uint depth = 0; depth < 32; ++depth) {
+        bool cam = depth == 0 || ((flags & STRAIGHT) && (sc[60] & 1));
+        OpticalHit hit = optics_hit(sc, o, d, cam, rt);
+        float t = hit.distance;
+        uint prim = hit.primitive;
+        radiance += haze_segment(optics, sc, o, d, t, throughput);
+        if (prim == MISS) {
+            float3 le = optics_world(optics, sc, cdf, hdri, d, flags & SPECULAR ? 0.0f : prevPdf);
+            radiance += limit_sum(throughput * le, depth >= 2 ? sf(sc, 34) : 0.0f);
+            break;
+        }
+        uint pb = primitive_base(prim), mb = material_base(sc, pb), type = sc[mb];
+        float3 point = fma(d, t, o);
+        uint mat[14];
+        load_material(mat, sc, mb);
+        if (type == EMIT || type == BRAND) {
+            uint light = sc[pb + 3];
+            if (((flags & GLASS_AFTER_ROUGH) && light != NO_LIGHT && !(sc[pb + 2] & CAUSTIC)) ||
+                optics_emitter_backface(sc, prim, light, d, rt)) break;
+            float weight = 1.0f;
+            if (!(flags & SPECULAR) && light != NO_LIGHT) {
+                uint pBits[3], nBits[3], dBits[3];
+                hwrt_write3(dBits, d);
+                hwrt_write3(pBits, prevPoint);
+                hwrt_write3(nBits, prevNormal);
+                float selection = as_type<float>(clv_lightWeight(sc, light, pBits, nBits)) / max(prevWeight, 1e-10f);
+                float pdf = as_type<float>(clv_lightPdf(sc, light, pBits, dBits, bits(t)));
+                weight = mis(prevPdf, selection * pdf);
+            }
+            float3 le = optics_emission(sc, mat, prim, point, rt);
+            radiance += limit_sum(throughput * le * weight, depth >= 2 ? sf(sc, 34) : 0.0f);
+            break;
+        }
+        if (flags & LAST) break;
+#if HWRT_MESH
+        MeshSurface surface = optics_mesh_surface(rt, prim, hit.triangle, hit.bary);
+        bool isMesh = surface.roughness >= 0.0f;
+        float3 normal = isMesh ? surface.geom : optics_normal(sc, prim, point, rt);
+        texture_material(mat, surface);
+#else
+        float3 normal = optics_normal(sc, prim, point, rt);
+#endif
+        bool entering = dot3(d, normal) < 0.0f;
+        float3 geom = entering ? normal : -normal;
+        float3 shading = geom;
+#if HWRT_MESH
+        if (isMesh) shading = mesh_face_normal(surface, geom, d);
+#endif
+        uint dim = 2 + 4 * depth;
+        if (type == GLASS) {
+            if (!optics_glass(sc, prim, mat, t, point, normal, entering ? shading : -shading,
+                              dim, rng, o, d, throughput, flags)) break;
+        } else {
+            uint nBits[3], gBits[3], pBits[3], dBits[3], trap = 0;
+            hwrt_write3(dBits, d);
+            optics_surface(optics, surfaces, sc, prim, point, geom, d, rt, mat);
+            hwrt_write3(pBits, point);
+            hwrt_write3(gBits, shading);
+            clv_shadingNormal(nBits, mat, gBits, pBits, dBits, &trap);
+            float3 n = hwrt_read3(nBits);
+            float s = n.z < 0.0f ? -1.0f : 1.0f;
+            float a = -1.0f / (s + n.z), b = n.x * n.y * a;
+            float3 tb = float3(1.0f + s * n.x * n.x * a, s * b, -s * n.x);
+            float3 bb = float3(b, s + n.y * n.y * a, -n.y);
+            uint wi[3] = {bits(-dot3(d, tb)), bits(-dot3(d, bb)), bits(-dot3(d, n))};
+
+            float weights[16];
+            float sum = light_weights(sc, nLights, pBits, nBits, weights);
+            uint candidates = depth <= 1 ? clamp(sc[56], 1u, 8u) : 1u;
+            ShadowRay shadow = sample_lights(sc, rng, nLights, weights, sum, dim, candidates,
+                                             mat, wi, pBits, n, geom, tb, bb, throughput, false
+#if HWRT_MESH
+                                             , isMesh
+#endif
+                                             );
+            float3 shadowOrigin = optics_shadow_origin(sc, prim, point, geom, rt);
+            if (shadow.tMax > 0.0f) {
+                shadow.origin = shadowOrigin;
+                float3 tr = optics_visibility(sc, shadow.origin, shadow.dir, shadow.tMax, rt);
+                tr *= exp(-haze_depth(optics, shadow.origin, shadow.dir, shadow.tMax));
+                radiance += limit_sum(shadow.contribution * tr, depth > 0 ? sf(sc, 34) : 0.0f);
+            }
+            radiance += environment_nee(optics, sc, cdf, hdri, rng, rt, depth, mat, wi,
+                                        shadowOrigin, geom, n, tb, bb, throughput);
+
+            float pdf = 0.0f;
+            float3 f;
+            float3 wo = sample_bsdf(mat, wi, rng, dim + 3, dim + 2, f, pdf);
+            if (pdf <= 0.0f) break;
+            throughput *= f / pdf;
+            d = (tb * wo.x + bb * wo.y) + n * wo.z;
+#if HWRT_MESH
+            if ((isMesh || mat[0] == CLAY) && dot3(d, geom) <= 0.0f) break;
+#else
+            if (mat[0] == CLAY && dot3(d, geom) <= 0.0f) break;
+#endif
+            o = fma(geom, RAY_OFFSET, point);
+            flags = (flags & ~(STRAIGHT | SPECULAR)) | ROUGH;
+            flags += mat[0] == METAL || (mat[0] == PLASTIC && as_type<float>(mat[5]) < 0.5f) ? GLOSSY : DIFFUSE;
+            prevPoint = point;
+            prevNormal = n;
+            prevPdf = pdf;
+            prevWeight = sum;
+        }
+        if (main_limit(sc, flags)) flags |= LAST;
+        if (!roulette(sc, rng, depth, throughput)) break;
+    }
+    return radiance;
+}
+
+kernel void cfx_optics_trace(device packed_float3* out [[buffer(0)]],
+                             constant uint* sc [[buffer(1)]],
+                             constant ulong* caps [[buffer(2)]],
+                             instance_acceleration_structure tlas [[buffer(4)]],
+                             device const HwRtInstance* instances [[buffer(5)]],
+                             device const uint* tiles [[buffer(7)]],
+                             device const uint* indirect [[buffer(8)]],
+                             OPT_UNIFORMS, OPT_SURFACES, OPT_ENVIRONMENT, OPT_ACCEL,
+                             HWRT_MESH_KERNEL_ARGS
+                             uint index [[thread_position_in_grid]]) {
+    uint w = uint(caps[1]), h = uint(caps[2]);
+    if (indirect[3] != MISS) {
+        if (index >= indirect[3]) return;
+        index = tiles[index >> 5] * 32u + (index & 31u);
+    }
+    uint x = index % w, y = index / w;
+    if (!(w & 7u) && !(h & 3u)) {
+        uint tile = index / 32u, tw = w / 8u;
+        x = (tile % tw) * 8u + (index & 7u);
+        y = (tile / tw) * 4u + ((index & 31u) >> 3);
+    }
+    Sampler rng = {sc, x, y, clv_hash32(uint(caps[5]) + 0x5bd1e995u), uint(caps[3])};
+    float3 sum = 0.0f;
+    for (uint i = 0; i < uint(caps[4]); ++i, ++rng.sample) {
+        OpticalRay rt = {{HWRT_MESH_CONTEXT}, motion, bool(optics.flags & OPT_MOTION), shutter_time(optics, rng)};
+        float3 color = trace_optics(optics, sc, surfaces, cdf, hdri, rng, w, h, rt);
+        if (color.x + color.y + color.z < 1e20f) sum += color;
+    }
+    if (caps[3] > 0) sum += float3(out[index]);
+    out[index] = packed_float3(sum);
+}

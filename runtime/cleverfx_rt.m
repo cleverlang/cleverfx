@@ -294,16 +294,18 @@ static id<MTLComputePipelineState> load_pso(id<MTLDevice> dev, NSString *libPath
   return pso;
 }
 
+#include "optics.h"
+#include "optics_motion.h"
 #include "wavefront.h"
 
 static void encode_trace_pass(id<MTLCommandBuffer> cb, id<MTLComputePipelineState> pso,
-                              const Wavefront *wf, const HwRtAccel *hw, int slot,
+                              const Wavefront *wf, const HwRtAccel *hw, const OpticsFrame *optics, int slot,
                               id<MTLBuffer> scene, id<MTLBuffer> acc, id<MTLBuffer> trap,
                               id<MTLBuffer> tiles, id<MTLBuffer> indirect, BOOL adaptive,
                               uint32_t w, uint32_t h, uint32_t first, uint32_t n, uint32_t seed,
                               NSUInteger tg) {
   if (wf) {
-    encode_wavefront(cb, wf, hw, slot, scene, acc, tiles, indirect, w, h, first, n, seed);
+    encode_wavefront(cb, wf, hw, optics, slot, scene, acc, tiles, indirect, w, h, first, n, seed);
     return;
   }
   id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
@@ -315,6 +317,7 @@ static void encode_trace_pass(id<MTLCommandBuffer> cb, id<MTLComputePipelineStat
   [enc setBuffer:trap offset:0 atIndex:3];
   if (hw) {
     bind_hwrt(enc, hw, slot);
+    if (optics) bind_optics(enc, optics, hw);
     [enc setBuffer:tiles offset:0 atIndex:7];
     [enc setBuffer:indirect offset:0 atIndex:8];
   }
@@ -331,6 +334,7 @@ static void save_cvpb_ppm(CVPixelBufferRef pb, const char *path) {
   size_t bpr = CVPixelBufferGetBytesPerRow(pb);
   const uint8_t *src = (const uint8_t *)CVPixelBufferGetBaseAddress(pb);
   uint8_t *rgb = malloc(w * h * 3);
+  if (!rgb) die("could not allocate frame dump pixels");
   for (size_t y = 0; y < h; y++) {
     const uint8_t *row = src + y * bpr;
     uint8_t *dst = rgb + y * w * 3;
@@ -342,19 +346,19 @@ static void save_cvpb_ppm(CVPixelBufferRef pb, const char *path) {
   }
   CVPixelBufferUnlockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
   FILE *f = fopen(path, "wb");
-  if (f) {
-    fprintf(f, "P6\n%zu %zu\n255\n", w, h);
-    fwrite(rgb, 1, w * h * 3, f);
-    fclose(f);
-  }
+  if (!f) die(path);
+  int header = fprintf(f, "P6\n%zu %zu\n255\n", w, h);
+  size_t written = fwrite(rgb, 1, w * h * 3, f);
+  int closed = fclose(f);
   free(rgb);
+  if (header < 0 || written != w * h * 3 || closed != 0) die(path);
 }
 
 static void finish_frame(id<MTLCommandBuffer> render, id<MTLCommandBuffer> rt,
                            id<MTLCommandBuffer> tlas, dispatch_group_t postSubmitted, int frame,
                            CVPixelBufferRef pb, CVMetalTextureRef cvTex, AVAssetWriter *writer,
                            AVAssetWriterInput *input, AVAssetWriterInputPixelBufferAdaptor *adaptor,
-                           uint32_t fps, int dumpFrame, const char *dumpPath, double *encWaitS) {
+                           uint32_t fps, NSArray<NSString *> *dumpPaths, double *encWaitS) {
   if (postSubmitted) {
     dispatch_group_wait(postSubmitted, DISPATCH_TIME_FOREVER);
   } else if (rt) {
@@ -368,7 +372,7 @@ static void finish_frame(id<MTLCommandBuffer> render, id<MTLCommandBuffer> rt,
   if (tlas && tlas.status != MTLCommandBufferStatusCompleted)
     die(tlas.error.localizedDescription.UTF8String ?: "GPU TLAS update failed");
   if (!pb) return;
-  if (frame == dumpFrame && dumpPath) save_cvpb_ppm(pb, dumpPath);
+  for (NSString *path in dumpPaths) save_cvpb_ppm(pb, path.fileSystemRepresentation);
   double start = now_s();
   while (!input.readyForMoreMediaData && writer.status == AVAssetWriterStatusWriting) usleep(200);
   if (![adaptor appendPixelBuffer:pb withPresentationTime:CMTimeMake(frame, (int32_t)fps)])
@@ -410,8 +414,9 @@ static void usage(void) {
     "  --hwrt              use Apple Silicon Hardware RT cores (default)\n"
     "  --wavefront         use the compact hardware-RT wavefront backend (faster on raw glass-heavy scenes)\n"
     "  --megakernel        use the single-pass megakernel backend (default)\n"
+    "  --motion-blur       use a half-frame shutter when the scene does not specify one\n"
     "  --swrt              use software stackless SAH BVH instead of Hardware RT\n"
-    "  --dump-frame N F    save frame N as PPM to F\n");
+    "  --dump-frame N F    save frame N as PPM to F (repeatable)\n");
 }
 
 int main(int argc, char **argv) {
@@ -420,13 +425,13 @@ int main(int argc, char **argv) {
     const char *assetDir = NULL;
     const char *streamPath = NULL;
     const char *outPath = "out/cleverfx.mp4";
-    const char *dumpPpmPath = NULL;
+    NSMutableDictionary<NSNumber *, NSMutableArray<NSString *> *> *frameDumps = nil;
+    BOOL motionBlur = NO;
     const char *codecName = "hevc";
     const char *denoiserName = "oidn";
     const char *oidnQName = "high";
     const char *gradeName = "none";
     int glassSplit = 1;
-    int dumpFrameIdx = -1;
     uint32_t outW = 1920, outH = 1080;
     uint32_t inW = 0, inH = 0;
     uint32_t spp = 0, perPass = 16, frames = 72, fps = 24, risM = 4, warmup = 6, tpg = 0;
@@ -442,6 +447,8 @@ int main(int argc, char **argv) {
       else if (!strcmp(argv[i], "--scene") && i + 1 < argc) scenePath = argv[++i];
       else if (!strcmp(argv[i], "--asset-dir") && i + 1 < argc) assetDir = argv[++i];
       else if (!strcmp(argv[i], "--stream") && i + 1 < argc) streamPath = argv[++i];
+      else if (!strcmp(argv[i], "--asset-root") && i + 1 < argc) assetDir = argv[++i];
+      else if (!strcmp(argv[i], "--motion-blur")) motionBlur = YES;
       else if (!strcmp(argv[i], "--out") && i + 1 < argc) outPath = argv[++i];
       else if (!strcmp(argv[i], "--denoiser") && i + 1 < argc) denoiserName = argv[++i];
       else if (!strcmp(argv[i], "--oidn-q") && i + 1 < argc) oidnQName = argv[++i];
@@ -469,8 +476,14 @@ int main(int argc, char **argv) {
       else if (!strcmp(argv[i], "--swrt")) useHwRt = 0;
       else if (!strcmp(argv[i], "--no-fx")) denoiserName = "none";
       else if (!strcmp(argv[i], "--dump-frame") && i + 2 < argc) {
-        dumpFrameIdx = atoi(argv[++i]);
-        dumpPpmPath = argv[++i];
+        const char *index = argv[++i];
+        char *end;
+        long frame = strtol(index, &end, 10);
+        if (end == index || *end || frame < 0 || frame > INT32_MAX) die("invalid --dump-frame index");
+        if (!frameDumps) frameDumps = [NSMutableDictionary dictionary];
+        NSNumber *key = @(frame);
+        if (!frameDumps[key]) frameDumps[key] = [NSMutableArray array];
+        [frameDumps[key] addObject:@(argv[++i])];
       } else {
         fprintf(stderr, "unknown option: %s\n", argv[i]);
         usage();
@@ -516,9 +529,16 @@ int main(int argc, char **argv) {
                                                  [NSURL fileURLWithPath:@(scenePath)].URLByDeletingLastPathComponent.path) : nil;
     if (!glassSplit) sceneWords[60] |= 2u; // R_NO_GLASS_SPLIT
 
+    id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+    if (!dev) die("no Metal device");
+    Optics optics = parse_optics(scenePath, assetDir, sceneWords, dev, streamPath || motionBlur);
+    if (!useHwRt && (optics.defaults.flags || optics.shutter > 0 || optics.endShutter > 0 || motionBlur))
+      die("scene optics require hardware ray tracing");
+
     PenStream stream = {0};
     PenStreamCam baseCam = {.base = cam0, .shift = {bits_f32(sceneWords[57]), bits_f32(sceneWords[58])},
-                            .bokeh = bits_f32(sceneWords[59]), .roll = bits_f32(sceneWords[62])};
+                            .bokeh = bits_f32(sceneWords[59]), .roll = bits_f32(sceneWords[62]),
+                            .shutter = optics.shutter, .shutterAuthored = optics.shutterAuthored};
     const float endRoll = bits_f32(sceneWords[63]);
     PenStreamCam streamCam = baseCam;
     size_t sceneBytes = sizeof(sceneWords);
@@ -536,9 +556,7 @@ int main(int argc, char **argv) {
       if (!stream_next(&stream, &streamCam)) die("--stream contains no frames");
     }
 
-    // 2. Metal device, queue, and pipelines
-    id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
-    if (!dev) die("no Metal device");
+    // 2. Metal queues and pipelines
     id<MTLCommandQueue> queue = [dev newCommandQueue];
     int pipelineOidn = modeOidn && (streamPath || frames > 1u);
     id<MTLCommandQueue> postQueue = pipelineOidn ? [dev newCommandQueue] : queue;
@@ -563,7 +581,14 @@ int main(int argc, char **argv) {
     }
     Wavefront wavefront = {0};
     if (useWavefront) wavefront = make_wavefront(dev, hasMeshes);
-    const Wavefront *wf = useWavefront ? &wavefront : NULL;
+    NSString *opticsLibrary = wavefront_library(hasMeshes, YES);
+    Wavefront opticsWavefront = wavefront;
+    id<MTLComputePipelineState> psoOptics = nil;
+    if (optics.defaults.flags) {
+      if (useWavefront) load_wavefront_pipelines(&opticsWavefront, dev, opticsLibrary);
+      else psoOptics = load_pso(dev, opticsLibrary, @"cfx_optics_trace");
+    }
+    OpticsMotion motion = {0};
     const HwRtAccel *traceHw = useHwRt ? &hwrt : NULL;
     id<MTLComputePipelineState> psoPackMfx    = load_pso(dev, @"out/build/cleverfx_fx_bridge.metallib", @"cleverfx_pack_mfx");
     id<MTLComputePipelineState> psoUnpackOidn = load_pso(dev, @"out/build/cleverfx_fx_bridge.metallib", @"cleverfx_unpack_oidn");
@@ -786,7 +811,23 @@ int main(int argc, char **argv) {
       } else {
         curCam.base = lerp_cam(cam0, cam1, tf);
         curCam.roll += (endRoll - baseCam.roll) * tf;
+        curCam.shutter += (optics.endShutter - baseCam.shutter) * tf;
       }
+      float shutter = f ? (curCam.shutterAuthored ? curCam.shutter : motionBlur ? 0.5f : 0.0f) : 0.0f;
+      BOOL useOptics = optics.defaults.flags || shutter > 0.0f;
+      BOOL movingInstances = streamPath && shutter > 0.0f;
+      if (movingInstances && !motion.tlas) motion = make_optics_motion(dev, &hwrt);
+      if (useWavefront) {
+        Wavefront *active = useOptics ? &opticsWavefront : &wavefront;
+        if (!active->begin) load_wavefront_pipelines(active, dev, wavefront_library(hasMeshes, useOptics));
+      } else if (useOptics && !psoOptics) {
+        psoOptics = load_pso(dev, opticsLibrary, @"cfx_optics_trace");
+      }
+      const Wavefront *wf = useWavefront ? (useOptics ? &opticsWavefront : &wavefront) : NULL;
+      id<MTLComputePipelineState> frameRT = useOptics ? psoOptics : psoRT;
+      OpticsFrame frameOptics = optics_frame(&optics, prevCam, shutter, inW, inH,
+                                             movingInstances ? motion.tlas : nil);
+      const OpticsFrame *opt = useOptics ? &frameOptics : NULL;
       const float fexp = (streamPath && stream.exposure > 0.0f) ? stream.exposure : exposure;
 
       uint32_t jIdx = (step % 16u) + 1u;
@@ -828,7 +869,11 @@ int main(int argc, char **argv) {
       cb1.label = @"CleverFX trace and guides";
       if (streamPath && !tlasCB) hwrt_encode_tlas(&hwrt, slot, cb1, YES);
       NSUInteger tg = tpg;
-      if (psoRT && tg > psoRT.maxTotalThreadsPerThreadgroup) tg = psoRT.maxTotalThreadsPerThreadgroup;
+      if (movingInstances) {
+        optics_disable_moving_light_nee(&hwrt, slot, sceneWords, frameScene);
+        encode_optics_motion(&motion, &hwrt, slot, cb1);
+      }
+      if (frameRT && tg > frameRT.maxTotalThreadsPerThreadgroup) tg = frameRT.maxTotalThreadsPerThreadgroup;
       float normInvSpp = 1.0f / (float)spp;
 
       if (useAdaptive) {
@@ -853,7 +898,7 @@ int main(int argc, char **argv) {
         // Pass 0 (even, all pixels -> bufAcc) & Pass 1 (odd, all pixels -> bufOdd)
         uint32_t done = 0u;
         for (int pIdx = 0; pIdx < 2; pIdx++) {
-          encode_trace_pass(cb1, psoRT, wf, traceHw, slot, bufScene[slot],
+          encode_trace_pass(cb1, frameRT, wf, traceHw, opt, slot, bufScene[slot],
                             pIdx == 0 ? bufAcc : bufOdd, bufTrap, bufAct, bufLinInd, NO,
                             inW, inH, done, initN, step + 1u, tg);
           done += initN;
@@ -906,7 +951,7 @@ int main(int argc, char **argv) {
             [enc dispatchThreads:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
             [enc endEncoding];
           }
-          encode_trace_pass(cb1, psoRT, wf, traceHw, slot, bufScene[slot],
+          encode_trace_pass(cb1, frameRT, wf, traceHw, opt, slot, bufScene[slot],
                             isEven ? bufAcc : bufOdd, bufTrap, bufAct, bufInd, YES,
                             inW, inH, done, m, step + 1u, tg);
           done += m;
@@ -931,7 +976,7 @@ int main(int argc, char **argv) {
         uint32_t done = 0;
         while (done < spp) {
           uint32_t m = (spp - done < perPass) ? (spp - done) : perPass;
-          encode_trace_pass(cb1, psoRT, wf, traceHw, slot, bufScene[slot],
+          encode_trace_pass(cb1, frameRT, wf, traceHw, opt, slot, bufScene[slot],
                             bufAcc, bufTrap, bufAct, bufLinInd, NO,
                             inW, inH, done, m, step + 1u, tg);
           done += m;
@@ -1090,7 +1135,7 @@ int main(int argc, char **argv) {
       // Retire the previous frame in encode order before its slot can be reused.
       if (pendingCB) {
         finish_frame(pendingCB, pendingRTCB, pendingTlasCB, pendingPost, pendingFrame, pendingPB, pendingCvTex,
-                     writer, vInput, adaptor, fps, dumpFrameIdx, dumpPpmPath, &encWaitS);
+                     writer, vInput, adaptor, fps, frameDumps ? frameDumps[@(pendingFrame)] : nil, &encWaitS);
         if (streamPath && pendingFrame >= 0) tlasUpdateMs += hwrt_update_ms(&hwrt, pendingSlot, pendingTlasCB);
         if (useAdaptive && pendingFrame >= 0) {
           totalSamplesTraced += *(const uint32_t *)bufSumSpp[pendingSlot].contents;
@@ -1116,7 +1161,7 @@ int main(int argc, char **argv) {
     frames = renderedFrames;
     if (pendingCB) {
       finish_frame(pendingCB, pendingRTCB, pendingTlasCB, pendingPost, pendingFrame, pendingPB, pendingCvTex,
-                   writer, vInput, adaptor, fps, dumpFrameIdx, dumpPpmPath, &encWaitS);
+                   writer, vInput, adaptor, fps, frameDumps ? frameDumps[@(pendingFrame)] : nil, &encWaitS);
       if (streamPath && pendingFrame >= 0) tlasUpdateMs += hwrt_update_ms(&hwrt, pendingSlot, pendingTlasCB);
       if (useAdaptive && pendingFrame >= 0) {
         totalSamplesTraced += *(const uint32_t *)bufSumSpp[pendingSlot].contents;

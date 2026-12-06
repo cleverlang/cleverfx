@@ -1,0 +1,106 @@
+import std.*
+import cleverfx.*
+
+fun slab(sc: &mut Scene, mat: Mat, x: F32, y: F32, z: F32, hx: F32, hy: F32, hz: F32): Obj {
+  sc.box(Box(c = v3(x, y, z), half = v3(hx, hy, hz), mat = mat))
+}
+
+fun shot(x: F32): Cam {
+  Cam(pos = v3(x, -11.6f32, 3.55f32), target = v3(0.25f32, 1.8f32, 2.55f32),
+    lens = 26.0f32, shutter = 0.65f32)
+}
+
+fun main(io: Io): U8 {
+  val (stdout, _, _, _, _, _, _, _) = io
+  var out = stdout
+  runScene(out) {
+    it.camera(shot(0.0f32))
+    it.sunSky(SunSky(sunDir = v3(0.38f32, 0.91f32, 0.23f32), sunRadius = 0.012f32,
+      turbidity = 2.8f32, clouds = 0.51f32, exposure = 0.86f32))
+    it.hdri(Hdri(path = "../../assets/hdri/studio.hdr", rot = 0.3f32, strength = 0.20f32))
+    it.haze(Haze(density = 0.0085f32, heightFalloff = 0.21f32, sunScatter = 0.09f32))
+    it.bounces(Bounces(diffuse = 3u32, glossy = 6u32, trans = 7u32, total = 8u32, clamp = 18.0f32))
+
+    val concrete = it.clay(Clay(col = rgb(0.61f32, 0.51f32, 0.40f32), rough = 0.57f32,
+      sss = 0.06f32, bump = 0.021f32, pattern = PAT_CONCRETE, patScale = 1.8f32,
+      patCol2 = rgb(0.32f32, 0.28f32, 0.23f32), wetness = 0.46f32))
+    val tile = it.plastic(Plastic(col = rgb(0.026f32, 0.35f32, 0.43f32), rough = 0.19f32,
+      pattern = PAT_TILE, patScale = 4.1f32, patCol2 = rgb(0.50f32, 0.62f32, 0.55f32), wetness = 0.44f32))
+    val coping = it.plastic(Plastic(col = rgb(0.82f32, 0.74f32, 0.60f32), rough = 0.24f32,
+      pattern = PAT_TILE, patScale = 2.5f32, patCol2 = rgb(0.28f32, 0.30f32, 0.26f32)))
+    val band = it.plastic(Plastic(col = rgb(0.15f32, 0.31f32, 0.32f32), rough = 0.32f32,
+      pattern = PAT_STRIPE, patScale = 2.3f32, patCol2 = rgb(0.73f32, 0.59f32, 0.42f32)))
+    val walnut = it.plastic(Plastic(col = rgb(0.42f32, 0.21f32, 0.10f32), rough = 0.34f32,
+      pattern = PAT_WOOD, patScale = 2.9f32, patCol2 = rgb(0.12f32, 0.06f32, 0.04f32), coat = 0.22f32))
+    val water = it.water(Water(rough = 0.007f32, waveAmp = 0.035f32,
+      waveScale = 2.7f32, flowSpeed = 0.22f32, absorb = rgb(0.63f32, 0.12f32, 0.065f32)))
+    val ocean = it.water(Water(rough = 0.036f32, waveAmp = 0.008f32,
+      waveScale = 0.88f32, flowSpeed = 0.18f32, absorb = rgb(0.87f32, 0.34f32, 0.18f32)))
+    val drops = it.glass(Glass(col = rgb(0.90f32, 0.99f32, 1.0f32), ior = 1.333f32))
+    val silver = it.metal(Metal(col = rgb(0.92f32, 0.94f32, 0.98f32), rough = 0.038f32))
+    val blue = it.metal(Metal(col = rgb(0.43f32, 0.71f32, 0.85f32), rough = 0.115f32, filmNm = 237.0f32))
+    val copper = it.metal(Metal(col = rgb(0.97f32, 0.59f32, 0.26f32), rough = 0.16f32))
+    val ivory = it.plastic(Plastic(col = rgb(0.94f32, 0.83f32, 0.61f32), rough = 0.20f32, coat = 0.40f32))
+    val coral = it.plastic(Plastic(col = rgb(0.63f32, 0.075f32, 0.045f32), rough = 0.31f32, coat = 0.55f32))
+    val headland = it.clay(Clay(col = rgb(0.12f32, 0.19f32, 0.21f32), sss = 0.0f32, bump = 0.0f32))
+
+    // The courtyard deck frames the submerged tiles without intersecting the water.
+    slab(it, concrete, 2.3f32, -0.9f32, -0.35f32, 4.05f32, 7.2f32, 0.35f32)
+    slab(it, concrete, -6.7f32, -0.9f32, -0.35f32, 1.5f32, 7.2f32, 0.35f32)
+    slab(it, concrete, -3.46f32, -6.2f32, -0.35f32, 1.74f32, 1.9f32, 0.35f32)
+    slab(it, concrete, -3.46f32, 4.62f32, -0.35f32, 1.74f32, 1.68f32, 0.35f32)
+    slab(it, tile, -3.47f32, -0.68f32, -0.66f32, 1.73f32, 3.61f32, 0.15f32)
+    slab(it, tile, -5.15f32, -0.68f32, -0.30f32, 0.06f32, 3.62f32, 0.256f32)
+    slab(it, tile, -1.78f32, -0.68f32, -0.30f32, 0.06f32, 3.62f32, 0.256f32)
+    slab(it, tile, -3.47f32, 2.89f32, -0.30f32, 1.72f32, 0.06f32, 0.256f32)
+    slab(it, water, -3.47f32, -0.675f32, -0.302f32, 1.62f32, 3.50f32, 0.21f32)
+    slab(it, coping, -5.24f32, -0.68f32, 0.035f32, 0.14f32, 3.67f32, 0.065f32)
+    slab(it, coping, -1.70f32, -0.68f32, 0.035f32, 0.14f32, 3.67f32, 0.065f32)
+    slab(it, coping, -3.47f32, 3.00f32, 0.035f32, 1.84f32, 0.14f32, 0.065f32)
+    // Two dry tile steps remain visible above the waterline.
+    slab(it, tile, -4.43f32, 2.48f32, 0.015f32, 0.54f32, 0.42f32, 0.13f32)
+    slab(it, tile, -4.43f32, 2.00f32, -0.07f32, 0.54f32, 0.31f32, 0.13f32)
+
+    slab(it, band, 2.78f32, 1.06f32, 0.145f32, 2.20f32, 0.80f32, 0.145f32)
+    slab(it, walnut, 2.78f32, 1.06f32, 0.32f32, 2.23f32, 0.83f32, 0.04f32)
+    it.sphere(Sphere(c = v3(2.49f32, 1.04f32, 1.15f32), r = 0.79f32, mat = silver))
+    it.sphere(Sphere(c = v3(4.09f32, 1.08f32, 0.95f32), r = 0.59f32, mat = blue))
+
+    val center = v3(-0.62f32, 3.8f32, 2.32f32)
+    it.cyl(Cyl(a = v3(-0.62f32, 3.8f32, 0.0f32), b = v3(-0.62f32, 3.8f32, 0.4f32),
+      r = 0.65f32, mat = concrete))
+    it.cyl(Cyl(a = v3(-0.62f32, 3.8f32, 0.4f32), b = v3(-0.62f32, 3.8f32, 0.97f32),
+      r = 0.14f32, mat = copper))
+    val outer = it.torus(Torus(c = center, axis = 121u8, major = 1.31f32, minor = 0.071f32, mat = copper))
+    val inner = it.torus(Torus(c = center, axis = 120u8, major = 1.06f32, minor = 0.081f32, mat = coral))
+    val middle = it.torus(Torus(c = center, axis = 122u8, major = 0.80f32, minor = 0.055f32, mat = ivory))
+    it.sphere(Sphere(c = center, r = 0.43f32, mat = blue))
+
+    // Low islands let the haze show its distance gradient.
+    it.sphere(Sphere(c = v3(-48.0f32, 74.0f32, -7.4f32), r = 13.4f32, mat = headland))
+    it.sphere(Sphere(c = v3(-77.0f32, 137.0f32, -12.0f32), r = 23.5f32, mat = headland))
+    it.sphere(Sphere(c = v3(50.0f32, 100.0f32, -8.7f32), r = 13.2f32, mat = headland))
+    slab(it, ocean, 0.0f32, 124.0f32, -1.84f32, 175.0f32, 155.0f32, 0.52f32)
+
+    var spray = Buf<Obj>()
+    for (i in 0u32 until 22u32) {
+      val u = i.toF32() / 21.0f32
+      val offset = (u * 91.5f32).sin()
+      spray.push(it.sphere(Sphere(c = v3(-4.84f32 + 3.0f32 * u, 0.2f32 + u * 1.0f32 + offset * 0.26f32,
+        0.27f32 + u * (1.0f32 - u) * 8.6f32 + offset * 0.12f32),
+        r = 0.044f32 + 0.073f32 * (1.0f32 + offset) * 0.5f32, mat = drops)))
+    }
+    it.animate(8u32, 24u32) { sc, f, _ ->
+      val k = f.toF32()
+      sc.camera(shot(k * 0.025f32))
+      sc.set(outer, Pose(rot = v3(0.13f32, 0.0f32, 0.21f32 + k * 0.13f32)))
+      sc.set(inner, Pose(rot = v3(0.40f32 + k * 0.31f32, 0.61f32 + k * 0.24f32, 0.40f32)))
+      sc.set(middle, Pose(rot = v3(0.56f32 + k * 0.24f32, -0.12f32 - k * 0.24f32, 0.2f32)))
+      for (i in 0u64 until spray.len) {
+        val u = i.toF32() / 21.0f32
+        sc.set(spray[i], Pose(pos = v3(k * (0.36f32 + u * 0.40f32), 0.14f32 * k,
+          k * (0.36f32 - u * 0.58f32) - k * k * 0.024f32)))
+      }
+    }
+  }
+}

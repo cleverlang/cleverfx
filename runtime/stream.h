@@ -3,7 +3,8 @@
 
 typedef struct {
   PenCam base;
-  float shift[2], bokeh, roll;
+  float shift[2], bokeh, roll, shutter;
+  BOOL shutterAuthored;
 } PenStreamCam;
 
 typedef struct {
@@ -179,6 +180,12 @@ static BOOL stream_next(PenStream *stream, PenStreamCam *camera) {
       if (cam[@"fstop"]) c->fstop = stream_number(stream, cam[@"fstop"], @"cam.fstop");
       if (cam[@"shift"]) stream_vector(stream, cam[@"shift"], @"cam.shift", camera->shift, 2);
       if (cam[@"bokeh"]) camera->bokeh = stream_number(stream, cam[@"bokeh"], @"cam.bokeh");
+      if (cam[@"shutter"]) {
+        camera->shutter = stream_number(stream, cam[@"shutter"], @"cam.shutter");
+        if (camera->shutter < 0.0f || camera->shutter > 1.0f)
+          stream_error(stream, @"cam.shutter must be between 0 and 1");
+        camera->shutterAuthored = YES;
+      }
       if (cam[@"roll"]) camera->roll = stream_number(stream, cam[@"roll"], @"cam.roll");
       if (!(c->lensMm > 0.0f) || c->fstop < 0.0f)
         stream_error(stream, @"cam requires lens > 0 and fstop >= 0");
