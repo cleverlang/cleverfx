@@ -172,6 +172,7 @@ fun main(io: Io): U8 {
     return 2u8
   }
   var sc = Buf<F32>()
+  var meshPaths = Buf<U8>()
   var cam0 = door7Cam()
   var cam1 = door7Cam()
   if (scenePath.len > 0u64) {
@@ -189,6 +190,7 @@ fun main(io: Io): U8 {
       return 2u8
     }
     sc = r.scene.share()
+    meshPaths = r.meshPaths.share()
     cam0 = r.cam
     cam1 = r.cam1
   } else {
@@ -218,15 +220,21 @@ fun main(io: Io): U8 {
   fillBlueNoise(scene)
 
   if (dumpGpu) {
-    // Binary format for cleverfx-rt: 65568 U32 words + cam0 (11 F32) + cam1 (11 F32)
+    // Binary format: scene words, two cameras, then any mesh asset paths.
     scene[62u64] = cam0.roll.toBits()
     scene[63u64] = cam1.roll.toBits()
     var b = Buf<U8>()
     for (k in 0u64 until 65568u64) { putU32(b, scene[k]) }
     putCam(b, cam0)
     putCam(b, cam1)
+    for (k in 0u64 until meshPaths.len) { b.push(meshPaths[k]) }
     out.write(b)
     return 0u8
+  }
+
+  if (meshPaths.len != 0u64) {
+    eout.println(b"cleverfx-core: mesh scenes require the Metal hardware renderer")
+    return 2u8
   }
 
   val npix = w * h

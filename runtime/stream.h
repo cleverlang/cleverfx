@@ -108,6 +108,13 @@ static NSData *stream_primitive_order(const char *path, const uint32_t *scene,
   return order;
 }
 
+static NSData *stream_source_order(uint32_t count) {
+  NSMutableData *order = [NSMutableData dataWithLength:count * sizeof(uint32_t)];
+  uint32_t *indices = order.mutableBytes;
+  for (uint32_t i = 0; i < count; ++i) indices[i] = i;
+  return order;
+}
+
 static void stream_error(const PenStream *stream, NSString *message) {
   fprintf(stderr, "cleverfx-rt: stream line %zu: %s\n", stream->lineNumber, message.UTF8String);
   exit(1);

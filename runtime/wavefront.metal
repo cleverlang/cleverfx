@@ -1,5 +1,17 @@
-#include "wavefront_helpers.h"
 #include "wavefront_shared.h"
+#if HWRT_MESH
+#include "wavefront_mesh_helpers.h"
+#define WF_SHADOW_SLOT WF_MESH_SHADOW_SLOT
+#define WF_ACCUM_SLOT WF_MESH_ACCUM_SLOT
+#define WF_GLASS_COLOR color
+#else
+#include "wavefront_helpers.h"
+#define HWRT_MESH_KERNEL_ARGS
+#define HWRT_MESH_CONTEXT tlas, instances
+#define WF_SHADOW_SLOT 10
+#define WF_ACCUM_SLOT 11
+#define WF_GLASS_COLOR sv(sc, mb + 1)
+#endif
 
 constant uint MISS = 0xffffffffu;
 constant uint NO_LIGHT = 0xffffffu;
@@ -23,6 +35,10 @@ struct Paths {
     packed_float3 radiance[WF_CAPACITY];
     float distance[WF_CAPACITY];
     uint primitive[WF_CAPACITY];
+#if HWRT_MESH
+    uint triangle[WF_CAPACITY];
+    float2 bary[WF_CAPACITY];
+#endif
 };
 
 struct Roots {
@@ -63,7 +79,11 @@ struct Control {
     uint first;
 };
 
+#if HWRT_MESH
+static_assert(sizeof(Paths) == WF_CAPACITY * (WF_PATH_WORDS + WF_MESH_HIT_WORDS) * sizeof(uint), "mesh path layout");
+#else
 static_assert(sizeof(Paths) == WF_CAPACITY * WF_PATH_WORDS * sizeof(uint), "path layout");
+#endif
 static_assert(sizeof(Queues) == WF_CAPACITY * WF_QUEUE_WORDS * sizeof(uint), "queue layout");
 static_assert(sizeof(Shadows) == WF_CAPACITY * WF_SHADOW_WORDS * sizeof(uint), "shadow layout");
 static_assert(sizeof(Dispatch) == WF_DISPATCH_WORDS * sizeof(uint), "indirect arg layout");
@@ -278,11 +298,25 @@ kernel void wf_intersect(device Paths& paths [[buffer(0)]],
         path = ctl.first ? i : queues.active[i];
         uint f = paths.flags[path];
         bool cam = probe_of(f) == 0 && (depth_of(f) == 0 || ((f & STRAIGHT) && (sc[60] & 1)));
+#if HWRT_MESH
+        ray r;
+        r.origin = paths.origin[path];
+        r.direction = paths.dir[path];
+        r.min_distance = 1e-5f;
+        r.max_distance = 1.0e30f;
+        intersector<triangle_data, instancing> it;
+        it.assume_geometry_type(geometry_type::triangle);
+        it.force_opacity(forced_opacity::opaque);
+        it.accept_any_intersection(false);
+        auto res = it.intersect(r, tlas, cam ? 0xBu : 0xFu);
+        uint prim = res.type == intersection_type::triangle ? res.instance_id : MISS;
+#else
         uint hit[2], o[3], d[3];
         hwrt_write3(o, paths.origin[path]);
         hwrt_write3(d, paths.dir[path]);
         clv_intersect(hit, sc, o, d, bits(0.0f), bits(1.0e30f), 0, cam, {tlas, instances});
         uint prim = hit[1];
+#endif
         uint type = prim == MISS ? EMIT : sc[material_base(sc, primitive_base(prim))];
         if (type == EMIT || type == BRAND) which = WF_EMIT;
         else if (!(f & LAST)) {
@@ -290,7 +324,15 @@ kernel void wf_intersect(device Paths& paths [[buffer(0)]],
             else if (probe_of(f) != 2) which = WF_OPAQUE;
         }
         if (which) {
+#if HWRT_MESH
+            paths.distance[path] = prim == MISS ? 1.0e30f : res.distance;
+            if (prim != MISS && which != WF_EMIT) {
+                paths.triangle[path] = res.primitive_id;
+                paths.bary[path] = res.triangle_barycentric_coord;
+            }
+#else
             paths.distance[path] = as_type<float>(hit[0]);
+#endif
             paths.primitive[path] = prim;
         }
     }
@@ -314,6 +356,21 @@ static void load_material(thread uint* mat, constant uint* sc, uint mb) {
     mat[12] = sc[mb + 10];
     mat[13] = sc[mb + 11];
 }
+
+#if HWRT_MESH
+static void texture_material(thread uint* mat, MeshSurface surface) {
+    if (surface.roughness < 0.0f) return;
+    hwrt_write3(mat + 1, hwrt_read3(mat + 1) * surface.color);
+    float r = clamp(as_type<float>(mat[4]) * surface.roughness, 0.0f, 1.0f);
+    mat[4] = bits(r);
+    mat[5] = bits(max(r * r, mat[0] == GLASS ? 0.000001f : 0.001f));
+    float metal = surface.metallic;
+    if (metal >= 0.0f && (mat[0] == 0 || mat[0] == PLASTIC || mat[0] == METAL)) {
+        mat[0] = metal == 0.0f ? PLASTIC : metal >= 1.0f ? METAL : 7u; // M_MESH_PBR
+        if (mat[0] == 7u) mat[13] = bits(metal);
+    }
+}
+#endif
 
 static float3 hit_normal(constant uint* sc, uint prim, float3 point, thread const HwRtCtx& hw) {
     uint result[3], p[3], trap = 0;
@@ -343,6 +400,7 @@ kernel void wf_shade_emit(device Paths& paths [[buffer(0)]],
                           device const HwRtInstance* instances [[buffer(5)]],
                           device const Control& ctl [[buffer(6)]],
                           constant WfParams& p [[buffer(7)]],
+                          HWRT_MESH_KERNEL_ARGS
                           uint i [[thread_position_in_grid]]) {
     if (i >= ctl.args[WF_EMIT].count) return;
     uint path = queues.emit[i], prim = paths.primitive[path], flags = paths.flags[path];
@@ -362,7 +420,7 @@ kernel void wf_shade_emit(device Paths& paths [[buffer(0)]],
         load_material(mat, sc, material_base(sc, pb));
         float t = paths.distance[path];
         hwrt_write3(point, fma(d, t, float3(paths.origin[path])));
-        clv_emission(emitted, sc, mat, prim, point, &trap, {tlas, instances});
+        clv_emission(emitted, sc, mat, prim, point, &trap, {HWRT_MESH_CONTEXT});
         if (!probe && !(flags & SPECULAR) && light != NO_LIGHT) {
             Roots roots = roots_at(rootData, p.stride);
             uint prevP[3], prevN[3];
@@ -406,9 +464,23 @@ static bool shade_glass(device Paths& paths, constant uint* sc, uint path, Sampl
     float t = paths.distance[path];
     float3 d = paths.dir[path], thr = paths.throughput[path];
     float3 point = fma(d, t, float3(paths.origin[path]));
+#if HWRT_MESH
+    MeshSurface surface = mesh_surface(hw, prim, paths.triangle[path], paths.bary[path]);
+    bool isMesh = surface.roughness >= 0.0f;
+    float3 normal = isMesh ? surface.geom : hit_normal(sc, prim, point, hw);
+    float3 color = sv(sc, mb + 1) * surface.color;
+    float rough = isMesh ? clamp(sf(sc, mb + 4) * surface.roughness, 0.0f, 1.0f) : sf(sc, mb + 4);
+#else
     float3 normal = hit_normal(sc, prim, point, hw);
+#endif
     bool entering = dot3(d, normal) < 0.0f;
     float3 geom = entering ? normal : -normal;
+#if HWRT_MESH
+    if (isMesh) {
+        float3 face = mesh_face_normal(surface, geom, d);
+        normal = entering ? face : -face;
+    } else
+#endif
     if (sf(sc, mb + 9) > 0.0f) {
         uint pointBits[3], normalBits[3], dirBits[3], result[3], trap = 0;
         hwrt_write3(pointBits, point);
@@ -426,7 +498,9 @@ static bool shade_glass(device Paths& paths, constant uint* sc, uint path, Sampl
     float ior = sf(sc, mb + 8);
     float eta = entering ? fast::divide(1.0f, ior) : ior;
     float3 n = entering ? normal : -normal;
+#if !HWRT_MESH
     float rough = sf(sc, mb + 4);
+#endif
     uint dim = probe == 2 ? 112 + depth * 4 : probe == 1 ? 96 + depth * 4 : 2 + depth * 4;
     float3 o;
     bool reflected;
@@ -443,11 +517,11 @@ static bool shade_glass(device Paths& paths, constant uint* sc, uint path, Sampl
         reflected = sample[3] != 0;
         d = hwrt_read3(sample);
         o = fma(geom, reflected ? RAY_OFFSET : -RAY_OFFSET, point);
-        if (probe) thr *= (reflected ? float3(1) : sv(sc, mb + 1)) * w;
+        if (probe) thr *= (reflected ? float3(1) : WF_GLASS_COLOR) * w;
         else {
             flags &= ~STRAIGHT;
             thr *= w;
-            if (!reflected) thr *= sv(sc, mb + 1);
+            if (!reflected) thr *= WF_GLASS_COLOR;
         }
     } else {
         float c = clamp(abs(ci), 0.0f, 1.0f);
@@ -473,7 +547,7 @@ static bool shade_glass(device Paths& paths, constant uint* sc, uint path, Sampl
         } else {
             o = fma(geom, -RAY_OFFSET, point);
             d = unit(d * eta + n * (eta * c - ct));
-            float3 col = sv(sc, mb + 1);
+            float3 col = WF_GLASS_COLOR;
             thr *= (probe || rootSplit) ? col * (1.0f - fr) : col;
         }
     }
@@ -498,6 +572,7 @@ kernel void wf_shade_glass(device Paths& paths [[buffer(0)]],
                            device const HwRtInstance* instances [[buffer(5)]],
                            device Control& ctl [[buffer(6)]],
                            constant WfParams& p [[buffer(7)]],
+                           HWRT_MESH_KERNEL_ARGS
                            uint local [[thread_index_in_threadgroup]],
                            uint i [[thread_position_in_grid]]) {
     bool live = false;
@@ -506,7 +581,7 @@ kernel void wf_shade_glass(device Paths& paths [[buffer(0)]],
         path = queues.glass[i];
         uint root = root_of(path, p);
         live = shade_glass(paths, sc, path, sampler_for(sc, p, rootData[root], sample_of(root, p)),
-                           p, {tlas, instances}, child);
+                           p, {HWRT_MESH_CONTEXT}, child);
     }
     uint positions[1] = {uint(live) + uint(child != MISS)};
     threadgroup uint sums[1][SUBGROUPS];
@@ -552,7 +627,11 @@ static float light_weights(constant uint* sc, uint count, thread uint* p, thread
 static ShadowRay sample_lights(constant uint* sc, Sampler rng, uint nLights,
                                thread const float* weights, float wsum, uint dim, uint nCandidates,
                                thread uint* mat, thread uint* wi, thread uint* p,
-                               float3 n, float3 geomN, float3 tb, float3 bb, float3 thr, bool probe) {
+                               float3 n, float3 geomN, float3 tb, float3 bb, float3 thr, bool probe
+#if HWRT_MESH
+                               , bool isMesh
+#endif
+                               ) {
     ShadowRay shadow = {};
     float rWsum = 0.0f, rPhat = 0.0f;
     if (wsum <= 0.0f) return shadow;
@@ -572,7 +651,11 @@ static ShadowRay sample_lights(constant uint* sc, Sampler rng, uint nLights,
         clv_lightSample(ls, sc, l, p, bits(u.x), bits(u.y));
         float3 dir = hwrt_read3(ls);
         float lpdf = as_type<float>(ls[4]), cosl = dot3(dir, n);
+#if HWRT_MESH
+        if (lpdf <= 0.0f || cosl <= 0.0f || ((isMesh || mat[0] == CLAY) && dot3(dir, geomN) <= 0.0f)) continue;
+#else
         if (lpdf <= 0.0f || cosl <= 0.0f || (mat[0] == CLAY && dot3(dir, geomN) <= 0.0f)) continue;
+#endif
         uint wo[3] = {bits(dot3(dir, tb)), bits(dot3(dir, bb)), bits(cosl)};
         float bpdf;
         float3 f = eval_bsdf(mat, wi, wo, bpdf);
@@ -608,12 +691,23 @@ static bool shade_opaque(device Paths& paths, Roots roots, constant uint* sc, ui
     uint prim = paths.primitive[path], pb = primitive_base(prim);
     float3 d = paths.dir[path], thr = paths.throughput[path];
     float3 point = fma(d, paths.distance[path], float3(paths.origin[path]));
+#if HWRT_MESH
+    MeshSurface surface = mesh_surface(hw, prim, paths.triangle[path], paths.bary[path]);
+    bool isMesh = surface.roughness >= 0.0f;
+    float3 geomN = isMesh ? surface.geom : hit_normal(sc, prim, point, hw);
+#else
     float3 geomN = hit_normal(sc, prim, point, hw);
+#endif
     if (dot3(d, geomN) > 0.0f) geomN = -geomN;
 
     uint mat[14], nBits[3], gBits[3], pBits[3], dBits[3], trap = 0;
     load_material(mat, sc, material_base(sc, pb));
+#if HWRT_MESH
+    texture_material(mat, surface);
+    hwrt_write3(gBits, isMesh ? mesh_face_normal(surface, geomN, d) : geomN);
+#else
     hwrt_write3(gBits, geomN);
+#endif
     hwrt_write3(pBits, point);
     hwrt_write3(dBits, d);
     clv_shadingNormal(nBits, mat, gBits, pBits, dBits, &trap);
@@ -631,7 +725,11 @@ static bool shade_opaque(device Paths& paths, Roots roots, constant uint* sc, ui
     uint dim = 2 + depth * 4;
     uint candidates = !probe && depth <= 1 ? clamp(sc[56], 1u, 8u) : 1;
     shadow = sample_lights(sc, rng, nLights, weights, sum, probe ? 64 + depth * 4 : dim,
-                           candidates, mat, wi, pBits, n, geomN, tb, bb, thr, probe);
+                           candidates, mat, wi, pBits, n, geomN, tb, bb, thr, probe
+#if HWRT_MESH
+                           , isMesh
+#endif
+                           );
 
     if (depth == (probe ? 3u : 31u)) return false;
     float pdf = 0.0f;
@@ -642,7 +740,11 @@ static bool shade_opaque(device Paths& paths, Roots roots, constant uint* sc, ui
     if (pdf <= 0.0f) return false;
     thr *= f * (fast::divide(1.0f, pdf));
     d = (tb * wo.x + bb * wo.y) + n * wo.z;
+#if HWRT_MESH
+    if ((isMesh || mat[0] == CLAY) && dot3(d, geomN) <= 0.0f) return false;
+#else
     if (mat[0] == CLAY && dot3(d, geomN) <= 0.0f) return false;
+#endif
     if (!probe) {
         bool glossy = mat[0] == METAL || (mat[0] == PLASTIC && as_type<float>(mat[5]) < 0.5f);
         flags = (flags & ~(STRAIGHT | SPECULAR)) | ROUGH;
@@ -666,7 +768,8 @@ kernel void wf_shade_opaque(device Paths& paths [[buffer(0)]],
                             device const HwRtInstance* instances [[buffer(5)]],
                             device Control& ctl [[buffer(6)]],
                             constant WfParams& p [[buffer(7)]],
-                            device Shadows& shadows [[buffer(10)]],
+                            device Shadows& shadows [[buffer(WF_SHADOW_SLOT)]],
+                            HWRT_MESH_KERNEL_ARGS
                             uint local [[thread_index_in_threadgroup]],
                             uint i [[thread_position_in_grid]]) {
     bool live = false, visible = false;
@@ -680,7 +783,7 @@ kernel void wf_shade_opaque(device Paths& paths [[buffer(0)]],
         uint root = root_of(path, p);
         live = shade_opaque(paths, roots, sc, path,
                             sampler_for(sc, p, roots.pixel[root], sample_of(root, p)),
-                            {tlas, instances}, shadow);
+                            {HWRT_MESH_CONTEXT}, shadow);
         visible = shadow.tMax > 0.0f;
     }
     uint positions[2] = {live, visible};
@@ -702,13 +805,14 @@ kernel void wf_trace_shadow(device Paths& paths [[buffer(0)]],
                             instance_acceleration_structure tlas [[buffer(4)]],
                             device const HwRtInstance* instances [[buffer(5)]],
                             device const Control& ctl [[buffer(6)]],
-                            device const Shadows& shadows [[buffer(10)]],
+                            device const Shadows& shadows [[buffer(WF_SHADOW_SLOT)]],
+                            HWRT_MESH_KERNEL_ARGS
                             uint i [[thread_position_in_grid]]) {
     if (i >= ctl.args[WF_SHADOW].count) return;
     uint tr[3], o[3], d[3];
     hwrt_write3(o, shadows.origin[i]);
     hwrt_write3(d, shadows.dir[i]);
-    clv_intersectShadow(tr, sc, o, d, bits(shadows.tMax[i]), {tlas, instances});
+    clv_intersectShadow(tr, sc, o, d, bits(shadows.tMax[i]), {HWRT_MESH_CONTEXT});
     float3 visibility = hwrt_read3(tr);
     if (max3(visibility) > 0.0f) {
         uint path = shadows.path[i];
@@ -737,7 +841,7 @@ kernel void wf_resolve(device const Paths& paths [[buffer(0)]],
                        device const uint* rootData [[buffer(2)]],
                        device const Control& ctl [[buffer(6)]],
                        constant WfParams& p [[buffer(7)]],
-                       device packed_float3* accumulation [[buffer(11)]],
+                       device packed_float3* accumulation [[buffer(WF_ACCUM_SLOT)]],
                        uint i [[thread_position_in_grid]]) {
     if (i >= ctl.args[WF_RESOLVE].count) return;
     uint firstRoot = (i / 32) * (32 * p.samples) + (i & 31);

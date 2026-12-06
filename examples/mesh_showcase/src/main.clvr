@@ -1,0 +1,30 @@
+package mesh_showcase
+import std.*
+import cleverfx.*
+
+@limits(heap = 64 MiB)
+fun main(io: Io): U8 {
+  val (sout, _, _, _, _, _, _, _) = io
+  var out = sout
+  runScene(out) {
+    it.sky(Sky(zenith = Vec3(0.19f32, 0.23f32, 0.32f32), nadir = Vec3(0.045f32, 0.06f32, 0.085f32)))
+    it.camera(Cam(pos = Vec3(0.1f32, -8.8f32, 4.0f32), target = Vec3(0.0f32, 0.1f32, 1.3f32), lens = 48.0f32))
+    val floor = it.plastic(Plastic(col = Vec3(0.105f32, 0.125f32, 0.16f32), rough = 0.19f32))
+    val alloy = it.metal(Metal(col = Vec3(0.26f32, 0.56f32, 0.95f32), rough = 0.21f32))
+    it.floor(half = 100.0f32, mat = floor)
+    it.softbox(Softbox(pos = Vec3(-3.5f32, -3.0f32, 5.4f32), size = 1.65f32, oneside = false,
+      rad = Vec3(13.0f32, 11.0f32, 9.0f32)))
+    val knot = it.mesh(Mesh(path = "assets/trefoil.obj", pos = Vec3(-1.35f32, 0.0f32, 1.31f32),
+      rot = Vec3(0.0f32, -0.05f32, -0.15f32), mat = alloy))
+    it.softbox(Softbox(pos = Vec3(1.2f32, 2.4f32, 4.7f32), aim = Vec3(0.5f32, 0.0f32, 1.2f32),
+      size = 1.5f32, oneside = false, rad = Vec3(11.0f32, 14.0f32, 20.0f32)))
+    val tile = it.mesh(Mesh(path = "assets/tile plaque.glb", pos = Vec3(1.38f32, 0.0f32, 0.99f32),
+      rot = Vec3(0.99f32, 0.12f32, -0.18f32), scale = Vec3(1.07f32, 1.13f32, 1.0f32)))
+    it.softbox(Softbox(pos = Vec3(4.0f32, -2.1f32, 2.8f32), size = 0.95f32, oneside = false,
+      rad = Vec3(12.0f32, 12.0f32, 11.0f32)))
+    it.animate(48u32, 30u32) { sc, _, t ->
+      sc.set(knot, Pose(rot = Vec3(0.0f32, -0.05f32 + 0.5f32 * t, -0.15f32 + 1.6f32 * t)))
+      sc.set(tile, Pose(rot = Vec3(0.99f32, 0.12f32 - 0.4f32 * t, -0.18f32 - 0.8f32 * t)))
+    }
+  }
+}

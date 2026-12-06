@@ -52,15 +52,17 @@ cmd_render() {
   [[ -e "$scene" ]] || die "no such scene: $scene"
   need_runtime
 
-  local clvr="" cfx="" ndj="" name
+  local clvr="" cfx="" ndj="" asset_dir="" name
   if [[ -d "$scene" ]]; then
     clvr="$scene/src/main.clvr"
+    asset_dir="$scene"
     [[ -f "$clvr" ]] || die "$scene has no src/main.clvr"
     name=$(basename "$scene")
   elif [[ "$scene" == *.clvr ]]; then
     clvr="$scene"
-    name=$(basename "$(dirname "$scene")")
-    [[ "$name" == src ]] && name=$(basename "$(dirname "$(dirname "$scene")")")
+    asset_dir=$(dirname "$scene")
+    [[ $(basename "$asset_dir") == src ]] && asset_dir=$(dirname "$asset_dir")
+    name=$(basename "$asset_dir")
   else
     cfx="$scene"
   fi
@@ -93,8 +95,11 @@ EOF
     case "$a" in
       --frames)
         frames_limit=$1; args+=("$a" "$1"); shift ;;
-      --out|--stream|--scene)
+      --out|--scene|--asset-dir)
         args+=("$a" "$(abspath "$1")"); shift ;;
+      --stream)
+        if [[ "$1" == "-" ]]; then args+=("$a" "-"); else args+=("$a" "$(abspath "$1")"); fi
+        shift ;;
       --dump-frame)
         # the renderer writes PPM; other extensions are converted afterwards with sips
         local dump; dump=$(abspath "$2")
@@ -110,6 +115,7 @@ EOF
   done
 
   local cmd=("$ROOT/out/cleverfx-rt" --scene "$cfx")
+  if [[ -n "$asset_dir" ]]; then cmd+=(--asset-dir "$asset_dir"); fi
   if [[ -n "$ndj" && -s "$ndj" ]]; then
     # the renderer plays a stream to EOF and ignores --frames; honour it by truncating
     if [[ -n "$frames_limit" ]]; then

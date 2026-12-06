@@ -51,17 +51,14 @@ static inline BOOL pen_decal_find_uv(NSDictionary *manifest, NSString *label, Pe
 /*
  * Decode into straight-alpha, sRGB RGBA8. The bitmap's first row is uploaded
  * as Metal row zero. Caller uses alpha to composite in linear space after
- * sampling the sRGB texture. Returns nil if the image cannot be loaded.
+ * sampling the sRGB texture. Consumes the image source and returns nil if
+ * decoding fails. Use a linear Metal format for numeric data maps.
  */
-static inline id<MTLTexture> pen_load_texture_png(id<MTLDevice> dev, const char *path) {
-    if (!dev || !path) return nil;
-    NSString *file = [NSString stringWithUTF8String:path];
-    if (!file) return nil;
-    NSURL *url = [NSURL fileURLWithPath:file];
-    CGImageSourceRef source = CGImageSourceCreateWithURL((__bridge CFURLRef)url, NULL);
+static inline id<MTLTexture> pen_load_texture_source(id<MTLDevice> dev, CGImageSourceRef source,
+                                                    BOOL srgb, BOOL pngOnly) {
     if (!source) return nil;
     CFStringRef type = CGImageSourceGetType(source);
-    CGImageRef image = type && CFEqual(type, CFSTR("public.png"))
+    CGImageRef image = type && (!pngOnly || CFEqual(type, CFSTR("public.png")))
         ? CGImageSourceCreateImageAtIndex(source, 0, NULL) : NULL;
     CFRelease(source);
     if (!image) return nil;
@@ -73,7 +70,8 @@ static inline id<MTLTexture> pen_load_texture_png(id<MTLDevice> dev, const char 
         return nil;
     }
     MTLTextureDescriptor *descriptor = [MTLTextureDescriptor
-        texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm_sRGB width:width height:height mipmapped:NO];
+        texture2DDescriptorWithPixelFormat:srgb ? MTLPixelFormatRGBA8Unorm_sRGB : MTLPixelFormatRGBA8Unorm
+        width:width height:height mipmapped:NO];
     descriptor.usage = MTLTextureUsageShaderRead;
     id<MTLTexture> texture = [dev newTextureWithDescriptor:descriptor];
     if (!texture) {
@@ -84,6 +82,15 @@ static inline id<MTLTexture> pen_load_texture_png(id<MTLDevice> dev, const char 
     size_t bytesPerRow = width * 4;
     uint8_t *pixels = calloc(height, bytesPerRow);
     CGColorSpaceRef color = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    CGColorSpaceRef sourceColor = CGImageGetColorSpace(image);
+    if (!srgb && color && sourceColor && CGColorSpaceGetModel(sourceColor) == kCGColorSpaceModelRGB) {
+        // Treat RGB data maps as numbers, regardless of their embedded ICC profile.
+        CGImageRef reinterpreted = CGImageCreateCopyWithColorSpace(image, color);
+        if (reinterpreted) {
+            CGImageRelease(image);
+            image = reinterpreted;
+        }
+    }
     CGContextRef bitmap = pixels && color ? CGBitmapContextCreate(pixels, width, height, 8, bytesPerRow,
         color, kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big) : NULL;
     if (color) CGColorSpaceRelease(color);
@@ -110,6 +117,14 @@ static inline id<MTLTexture> pen_load_texture_png(id<MTLDevice> dev, const char 
                  withBytes:pixels bytesPerRow:bytesPerRow];
     free(pixels);
     return texture;
+}
+
+static inline id<MTLTexture> pen_load_texture_png(id<MTLDevice> dev, const char *path) {
+    if (!dev || !path) return nil;
+    NSString *file = [NSString stringWithUTF8String:path];
+    if (!file) return nil;
+    NSURL *url = [NSURL fileURLWithPath:file];
+    return pen_load_texture_source(dev, CGImageSourceCreateWithURL((__bridge CFURLRef)url, NULL), YES, YES);
 }
 
 #endif // PEN_DECAL_ATLAS_H

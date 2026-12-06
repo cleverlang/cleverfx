@@ -17,6 +17,9 @@ typedef struct {
 // Structure-of-arrays columns. Float3 columns use Metal packed_float3.
 enum {
   WF_PATH_WORDS = 3 + 3 + 3 + 1 + 3 + 2, // o, d, throughput, flags, radiance, hit
+  WF_MESH_HIT_WORDS = 3,                 // triangle ID and two barycentric coordinates
+  WF_MESH_SHADOW_SLOT = 18,
+  WF_MESH_ACCUM_SLOT = 19,
   WF_ROOT_WORDS = 1 + 3 + 3 + 1 + 1,     // pixel, previous P/N, PDF, light weight sum
   WF_QUEUE_WORDS = 4,                   // continuation, emit, glass, opaque
   WF_SHADOW_WORDS = 3 + 3 + 1 + 3 + 1,  // o, d, tMax, contribution, path

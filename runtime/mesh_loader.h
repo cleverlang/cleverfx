@@ -24,6 +24,8 @@ typedef struct {
     float *pos, *nrm, *uv;
     uint32_t *idx;
     uint32_t nVerts, nTris;
+    float *tangent;           // Optional glTF xyz tangent and handedness, w=0 when absent.
+    uint32_t *triMaterial;    // Optional glTF material ordinal, UINT32_MAX for the default.
 } PenMesh;
 
 static inline void pen_mesh_free(PenMesh *mesh) {
@@ -31,12 +33,14 @@ static inline void pen_mesh_free(PenMesh *mesh) {
     free(mesh->nrm);
     free(mesh->uv);
     free(mesh->idx);
+    free(mesh->tangent);
+    free(mesh->triMaterial);
     memset(mesh, 0, sizeof(*mesh));
 }
 
 typedef struct {
     PenMesh mesh;
-    size_t vertexCapacity, triangleCapacity;
+    size_t vertexCapacity, triangleCapacity, tangentCapacity, materialCapacity;
 } PenMeshBuilder;
 
 static inline void *pen_mesh_grow(void *ptr, size_t *capacity, size_t count, size_t stride) {
@@ -365,7 +369,8 @@ static inline const uint8_t *pen_glb_view(NSDictionary *root, PenGlbBuffer buffe
 static inline int pen_glb_accessor(NSDictionary *root, PenGlbBuffer buffer, id accessorID,
                                    unsigned components, int uv, PenGlbAccessor *out) {
     NSDictionary *a = pen_glb_item(root[@"accessors"], accessorID);
-    NSString *type = components == 3 ? @"VEC3" : components == 2 ? @"VEC2" : @"SCALAR";
+    NSString *type = components == 4 ? @"VEC4" : components == 3 ? @"VEC3" :
+                     components == 2 ? @"VEC2" : @"SCALAR";
     if (!a || ![a[@"type"] isEqual:type]) return 0;
     size_t count = pen_glb_number(a[@"count"], 0);
     size_t component = pen_glb_number(a[@"componentType"], SIZE_MAX);
@@ -469,12 +474,14 @@ static inline int pen_glb_primitive(NSDictionary *root, PenGlbBuffer buffer, NSD
     if (mode <= 3) return 1; // Points and lines have no triangle representation.
     if (mode > 6 || pen_glb_dict(primitive[@"extensions"])[@"KHR_draco_mesh_compression"]) return 0;
     NSDictionary *attr = pen_glb_dict(primitive[@"attributes"]);
-    PenGlbAccessor pos = {0}, nrm = {0}, uv = {0}, idx = {0};
+    PenGlbAccessor pos = {0}, nrm = {0}, uv = {0}, idx = {0}, tangent = {0};
     if (!pen_glb_accessor(root, buffer, attr[@"POSITION"], 3, 0, &pos)) return 0;
     if (attr[@"NORMAL"] && (!pen_glb_accessor(root, buffer, attr[@"NORMAL"], 3, 0, &nrm) ||
                             nrm.count != pos.count)) return 0;
     if (attr[@"TEXCOORD_0"] && (!pen_glb_accessor(root, buffer, attr[@"TEXCOORD_0"], 2, 1, &uv) ||
                                 uv.count != pos.count)) return 0;
+    if (attr[@"TANGENT"] && (!pen_glb_accessor(root, buffer, attr[@"TANGENT"], 4, 0, &tangent) ||
+                             tangent.count != pos.count)) return 0;
     if (primitive[@"indices"] && !pen_glb_accessor(root, buffer, primitive[@"indices"], 1, 0, &idx))
         return 0;
     size_t count = idx.count ? idx.count : pos.count;
@@ -485,6 +492,16 @@ static inline int pen_glb_primitive(NSDictionary *root, PenGlbBuffer buffer, NSD
     size_t addedTriangles = mode == 4 ? count / 3 : count - 2;
     if (!pen_mesh_reserve_vertices(b, (size_t)firstVertex + pos.count) ||
         !pen_mesh_reserve_triangles(b, (size_t)firstTri + addedTriangles)) return 0;
+    float *tangents = pen_mesh_grow(mesh->tangent, &b->tangentCapacity, (size_t)firstVertex + pos.count,
+                                   4 * sizeof(float));
+    if (!tangents) return 0;
+    mesh->tangent = tangents;
+    uint32_t *materials = pen_mesh_grow(mesh->triMaterial, &b->materialCapacity,
+                                       (size_t)firstTri + addedTriangles, sizeof(uint32_t));
+    if (!materials) return 0;
+    mesh->triMaterial = materials;
+    size_t material = pen_glb_number(primitive[@"material"], SIZE_MAX);
+    if (primitive[@"material"] && material >= pen_glb_array(root[@"materials"]).count) return 0;
 
     simd_double3x3 linear = {
         (simd_double3){world.columns[0].x, world.columns[0].y, world.columns[0].z},
@@ -514,6 +531,17 @@ static inline int pen_glb_primitive(NSDictionary *root, PenGlbBuffer buffer, NSD
             if (!isfinite(u) || !isfinite(v)) return 0;
         }
         pen_mesh_write_vertex(mesh, (float[]){p.x, p.y, p.z}, n, u, v);
+        float *t = tangents + 4 * ((size_t)firstVertex + i);
+        memset(t, 0, 4 * sizeof(float));
+        if (tangent.count && determinant != 0.0) {
+            simd_float3 input = pen_glb_vec3(&tangent, i);
+            simd_double3 xyz = simd_mul(linear, (simd_double3){input.x, input.y, input.z});
+            float sign = pen_glb_float(pen_glb_element(&tangent, i) + 3 * sizeof(float));
+            if (!isfinite(xyz.x) || !isfinite(xyz.y) || !isfinite(xyz.z) || fabsf(sign) != 1.0f)
+                return 0;
+            pen_mesh_normalize(t, xyz.x, xyz.y, xyz.z);
+            t[3] = determinant < 0 ? -sign : sign;
+        }
     }
     uint32_t a = 0, prev = 0;
     for (size_t i = 0; i < count; ++i) {
@@ -523,6 +551,7 @@ static inline int pen_glb_primitive(NSDictionary *root, PenGlbBuffer buffer, NSD
         if (mode == 4 ? i % 3 == 0 : i == 0) a = index;
         if (mode == 4 ? i % 3 == 2 : i >= 2) {
             int flip = (determinant < 0) ^ (mode == 5 && i % 2 != 0);
+            materials[mesh->nTris] = material == SIZE_MAX ? UINT32_MAX : (uint32_t)material;
             pen_mesh_write_tri(mesh, a, flip ? index : prev, flip ? prev : index);
             if (mode == 5) a = prev;
         }
@@ -650,7 +679,8 @@ done:
  * and scene instances are flattened into one mesh. Skinning, morph targets,
  * compressed geometry and external buffers are outside this geometry API.
  */
-static inline int pen_load_glb(const char *path, PenMesh *out) {
+static inline int pen_load_glb_assets(const char *path, PenMesh *out, NSDictionary * __strong *json,
+                                     NSData * __strong *embeddedBin) {
     if (!path || !out) return 0;
     @autoreleasepool {
         NSString *filename = [NSString stringWithUTF8String:path];
@@ -695,8 +725,17 @@ static inline int pen_load_glb(const char *path, PenMesh *out) {
             return 0;
         }
         *out = b.mesh;
+        if (json) *json = root;
+        if (embeddedBin) {
+            *embeddedBin = buffer.bin
+                ? [file subdataWithRange:NSMakeRange((NSUInteger)(buffer.bin - bytes), buffer.binSize)] : nil;
+        }
         return 1;
     }
+}
+
+static inline int pen_load_glb(const char *path, PenMesh *out) {
+    return pen_load_glb_assets(path, out, NULL, NULL);
 }
 #endif // __OBJC__
 

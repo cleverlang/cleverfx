@@ -13,8 +13,8 @@ static id<MTLBuffer> wf_buffer(id<MTLDevice> dev, NSUInteger size) {
   return buf;
 }
 
-static Wavefront make_wavefront(id<MTLDevice> dev) {
-  NSString *library = @"out/build/cleverfx_wavefront.metallib";
+static Wavefront make_wavefront(id<MTLDevice> dev, BOOL meshes) {
+  NSString *library = meshes ? @"out/build/cleverfx_wavefront_mesh.metallib" : @"out/build/cleverfx_wavefront.metallib";
   NSString *names[WF_DISPATCH_COUNT] = {
     @"wf_generate_primary", @"wf_intersect", @"wf_shade_emit", @"wf_shade_glass",
     @"wf_shade_opaque", @"wf_trace_shadow", @"wf_resolve",
@@ -29,7 +29,7 @@ static Wavefront make_wavefront(id<MTLDevice> dev) {
   wf.begin = load_pso(dev, library, @"wf_begin");
   wf.prepareShade = load_pso(dev, library, @"wf_prepare_shade");
   wf.prepareNext = load_pso(dev, library, @"wf_prepare_next");
-  wf.paths = wf_buffer(dev, WF_CAPACITY * WF_PATH_WORDS * sizeof(uint32_t));
+  wf.paths = wf_buffer(dev, WF_CAPACITY * (WF_PATH_WORDS + (meshes ? WF_MESH_HIT_WORDS : 0)) * sizeof(uint32_t));
   wf.roots = wf_buffer(dev, WF_CAPACITY * WF_ROOT_WORDS * sizeof(uint32_t));
   wf.queues = wf_buffer(dev, WF_CAPACITY * WF_QUEUE_WORDS * sizeof(uint32_t));
   wf.shadows = wf_buffer(dev, WF_CAPACITY * WF_SHADOW_WORDS * sizeof(uint32_t));
@@ -72,8 +72,9 @@ static void encode_wavefront(id<MTLCommandBuffer> cb, const Wavefront *wf,
   [enc setBuffer:wf->control offset:0 atIndex:6];
   [enc setBuffer:tiles offset:0 atIndex:8];
   [enc setBuffer:indirect offset:0 atIndex:9];
-  [enc setBuffer:wf->shadows offset:0 atIndex:10];
-  [enc setBuffer:accumulation offset:0 atIndex:11];
+  BOOL meshes = hw->mesh.arguments != nil;
+  [enc setBuffer:wf->shadows offset:0 atIndex:meshes ? WF_MESH_SHADOW_SLOT : 10];
+  [enc setBuffer:accumulation offset:0 atIndex:meshes ? WF_MESH_ACCUM_SLOT : 11];
 
   for (uint32_t done = 0; done < count;) {
     uint32_t start = first + done;

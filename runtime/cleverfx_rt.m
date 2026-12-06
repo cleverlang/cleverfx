@@ -383,6 +383,7 @@ static void usage(void) {
     "cleverfx-rt: zero-copy Metal 4 + (OIDN Metal | MetalFX-TD) + VideoToolbox renderer\n\n"
     "usage: cleverfx-rt [options]\n"
     "  --scene FILE        .cfx scene file (default benchmarks/door7_shot.cfx)\n"
+    "  --asset-dir DIR     resolve relative mesh paths from DIR (default: scene directory)\n"
     "  --stream FILE       HW-RT NDJSON frames through EOF (- for stdin); a record's \"exposure\"\n"
     "                      overrides --exposure from that frame on\n"
     "  --out FILE          output .mp4 path (default out/cleverfx.mp4)\n"
@@ -416,6 +417,7 @@ static void usage(void) {
 int main(int argc, char **argv) {
   @autoreleasepool {
     const char *scenePath = "benchmarks/door7_shot.cfx";
+    const char *assetDir = NULL;
     const char *streamPath = NULL;
     const char *outPath = "out/cleverfx.mp4";
     const char *dumpPpmPath = NULL;
@@ -438,6 +440,7 @@ int main(int argc, char **argv) {
     for (int i = 1; i < argc; i++) {
       if (!strcmp(argv[i], "-h") || !strcmp(argv[i], "--help")) { usage(); return 0; }
       else if (!strcmp(argv[i], "--scene") && i + 1 < argc) scenePath = argv[++i];
+      else if (!strcmp(argv[i], "--asset-dir") && i + 1 < argc) assetDir = argv[++i];
       else if (!strcmp(argv[i], "--stream") && i + 1 < argc) streamPath = argv[++i];
       else if (!strcmp(argv[i], "--out") && i + 1 < argc) outPath = argv[++i];
       else if (!strcmp(argv[i], "--denoiser") && i + 1 < argc) denoiserName = argv[++i];
@@ -506,6 +509,11 @@ int main(int argc, char **argv) {
     memcpy(sceneWords, data, sizeof(sceneWords));
     memcpy(&cam0, data + sizeof(sceneWords), sizeof(cam0));
     memcpy(&cam1, data + sizeof(sceneWords) + sizeof(cam0), sizeof(cam1));
+    size_t pathOffset = sizeof(sceneWords) + sizeof(cam0) + sizeof(cam1);
+    BOOL hasMeshes = exported.length > pathOffset;
+    if (hasMeshes && !useHwRt) die("mesh scenes require hardware ray tracing");
+    NSArray *meshAssets = hasMeshes ? mesh_paths(exported, pathOffset, assetDir ? @(assetDir) :
+                                                 [NSURL fileURLWithPath:@(scenePath)].URLByDeletingLastPathComponent.path) : nil;
     if (!glassSplit) sceneWords[60] |= 2u; // R_NO_GLASS_SPLIT
 
     PenStream stream = {0};
@@ -515,10 +523,12 @@ int main(int argc, char **argv) {
     PenStreamCam streamCam = baseCam;
     size_t sceneBytes = sizeof(sceneWords);
     if (streamPath) {
-      stream.order = stream_primitive_order(scenePath, sceneWords, inW, inH, risM);
+      stream.order = hasMeshes ? stream_source_order(sceneWords[0])
+                              : stream_primitive_order(scenePath, sceneWords, inW, inH, risM);
       stream.objects = calloc(MAX(sceneWords[0], 1u), sizeof(*stream.objects));
       if (!stream.objects) die("could not allocate stream object state");
-      for (uint32_t pi = 0; pi < sceneWords[0]; pi++) stream.objects[pi].pose = hwrt_base_pose;
+      for (uint32_t pi = 0; pi < sceneWords[0]; pi++)
+        stream.objects[pi].pose = primitive_pose(sceneWords, 64u + pi * PEN_PRIM_WORDS);
       sceneBytes = (sceneWords[5] + (stream_material_first(sceneWords) + sceneWords[0]) * PEN_MAT_WORDS)
                    * sizeof(uint32_t);
       stream.file = !strcmp(streamPath, "-") ? stdin : fopen(streamPath, "r");
@@ -537,18 +547,22 @@ int main(int argc, char **argv) {
     queue.label = @"CleverFX RT";
     if (pipelineOidn) postQueue.label = @"CleverFX OIDN and grade";
 
-    id<MTLComputePipelineState> psoRT         = useWavefront ? nil : load_pso(dev, useHwRt ? @"out/build/cleverfx_rt_hwrt.metallib" : @"out/build/cleverfx_rt.metallib", @"clever_metal_cleverfx_rt___rt__renderPass_k0");
-    id<MTLComputePipelineState> psoGbuf       = load_pso(dev, useHwRt ? @"out/build/cleverfx_gbuf_hwrt.metallib" : @"out/build/cleverfx_gbuf.metallib", @"clever_metal_cleverfx_rt___rt__renderPrimaryGbuf_k2");
+    NSString *rtLibrary = hasMeshes ? @"out/build/cleverfx_rt_mesh.metallib" :
+        (useHwRt ? @"out/build/cleverfx_rt_hwrt.metallib" : @"out/build/cleverfx_rt.metallib");
+    NSString *gbufLibrary = hasMeshes ? @"out/build/cleverfx_gbuf_mesh.metallib" :
+        (useHwRt ? @"out/build/cleverfx_gbuf_hwrt.metallib" : @"out/build/cleverfx_gbuf.metallib");
+    id<MTLComputePipelineState> psoRT = useWavefront ? nil : load_pso(dev, rtLibrary, @"clever_metal_cleverfx_rt___rt__renderPass_k0");
+    id<MTLComputePipelineState> psoGbuf = load_pso(dev, gbufLibrary, @"clever_metal_cleverfx_rt___rt__renderPrimaryGbuf_k2");
     HwRtAccel hwrt = {0};
     double hwrtBuildMs = 0.0;
     if (useHwRt) {
       if (!dev.supportsRaytracing) die("Hardware ray tracing not supported on this GPU");
       double b0 = now_s();
-      hwrt = build_hwrt_accel(dev, queue, sceneWords, streamPath != NULL);
+      hwrt = build_hwrt_accel(dev, queue, sceneWords, streamPath != NULL, meshAssets);
       hwrtBuildMs = (now_s() - b0) * 1000.0;
     }
     Wavefront wavefront = {0};
-    if (useWavefront) wavefront = make_wavefront(dev);
+    if (useWavefront) wavefront = make_wavefront(dev, hasMeshes);
     const Wavefront *wf = useWavefront ? &wavefront : NULL;
     const HwRtAccel *traceHw = useHwRt ? &hwrt : NULL;
     id<MTLComputePipelineState> psoPackMfx    = load_pso(dev, @"out/build/cleverfx_fx_bridge.metallib", @"cleverfx_pack_mfx");
@@ -1133,15 +1147,18 @@ int main(int argc, char **argv) {
       : (double)spp;
     fprintf(stderr,
       "cleverfx-rt: %ux%u -> %ux%u (rt=%s, denoiser=%s%s%s, grade=%s), %u spp (avg=%.1f, adapt=%.3f, RIS=%u), %u frames, codec=%s\n"
-      "  setup: %.0f ms (hwrt_build: %.1f ms, tris=%u) | enc_wait: %.0f ms | finalize: %.0f ms\n"
+      "  setup: %.0f ms (hwrt_build: %.1f ms, tris=%llu) | enc_wait: %.0f ms | finalize: %.0f ms\n"
       "  RENDER: %.2f s (%.1f ms/frame, %.1f FPS) | TOTAL WALL: %.2f s (%.1f ms/frame)\n",
       inW, inH, outW, outH, useWavefront ? "wavefront HW-RT" : (useHwRt ? "HW-RT" : "SW-BVH"), denoiserName, modeOidn ? ":" : "", modeOidn ? oidnQName : "",
       useGrade ? "film" : "none",
       spp, avgSpp, useAdaptive ? adaptiveThresh : 0.0f, risM, frames, codecName,
-      (tSetupEnd - tStart) * 1000.0, hwrtBuildMs, hwrt.totalTris, encWaitS * 1000.0, (tAllEnd - tRenderEnd) * 1000.0,
+      (tSetupEnd - tStart) * 1000.0, hwrtBuildMs, (unsigned long long)hwrt.totalTris, encWaitS * 1000.0, (tAllEnd - tRenderEnd) * 1000.0,
       renderWallS, (renderWallS * 1000.0) / (double)frames, (double)frames / renderWallS,
       wallS, (wallS * 1000.0) / (double)frames);
     if (streamPath) fprintf(stderr, "  tlas_update_ms: %.3f (GPU average per frame)\n", tlasUpdateMs / frames);
+    if (hasMeshes) fprintf(stderr, "  meshes: %u instances, %u BLASes, %llu unique triangles, %lu textures\n",
+                           hwrt.meshInstances, hwrt.meshBlases, (unsigned long long)hwrt.uniqueMeshTris,
+                           (unsigned long)hwrt.mesh.textures.count);
   }
   return 0;
 }

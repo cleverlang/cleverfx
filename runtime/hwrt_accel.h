@@ -6,6 +6,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include "hwrt_mesh.h"
 
 typedef struct {
   float *verts;      // 3 floats per vertex (non-indexed triangle soup: 9 floats/tri)
@@ -201,7 +202,9 @@ typedef struct {
   MTLInstanceAccelerationStructureDescriptor *desc[2];
   id<MTLBuffer> bufInstInvXform[2];
   MTLAccelerationStructurePassDescriptor *timedPass[2];
-  uint32_t totalTris;
+  uint64_t totalTris, uniqueMeshTris;
+  uint32_t meshBlases, meshInstances;
+  MeshGpu mesh;
 } HwRtAccel;
 
 static simd_float3 primitive_origin(const uint32_t *sc, uint32_t p, uint32_t type) {
@@ -209,6 +212,18 @@ static simd_float3 primitive_origin(const uint32_t *sc, uint32_t p, uint32_t typ
   if (type == 1u || type == 3u) return (a + sc_v3(sc, p + 3u)) * 0.5f;
   if (type == 5u) return simd_normalize(a) * -bits_f32(sc[p + 3u]);
   return a;
+}
+
+static HwRtPose primitive_pose(const uint32_t *sc, uint32_t pb) {
+  HwRtPose pose = hwrt_base_pose;
+  if (sc[pb] == HWRT_MESH_TYPE) {
+    pose.rot = sc_v3(sc, pb + 7u);
+    pose.scale = sc_v3(sc, pb + 10u);
+    simd_float3 inv = 1.0f / pose.scale;
+    if (!isfinite(inv.x) || !isfinite(inv.y) || !isfinite(inv.z))
+      die("mesh scale must be invertible");
+  }
+  return pose;
 }
 
 static uint32_t primitive_mask(const uint32_t *sc, uint32_t pb) {
@@ -244,7 +259,6 @@ static void hwrt_set_instance(const HwRtAccel *hw, int slot, uint32_t pi, simd_f
   }
   inst[pi].options = MTLAccelerationStructureInstanceOptionOpaque;
   inst[pi].mask = pose.visible ? mask : 0u;
-  inst[pi].accelerationStructureIndex = pi;
 
   shader[pi].inverse = (simd_float4x3){{inv.columns[0], inv.columns[1], inv.columns[2],
                                         -simd_mul(inv, world.columns[3])}};
@@ -308,19 +322,71 @@ static double hwrt_update_ms(const HwRtAccel *hw, int slot, id<MTLCommandBuffer>
 }
 
 static HwRtAccel build_hwrt_accel(id<MTLDevice> dev, id<MTLCommandQueue> queue, const uint32_t *sc,
-                                  BOOL streaming) {
+                                  BOOL streaming, NSArray<NSArray<NSString *> *> *assets) {
   uint32_t nPrims = sc[0], count = nPrims ? nPrims : 1;
   HwRtAccel out = {0};
   NSMutableArray<id<MTLAccelerationStructure>> *blases = [NSMutableArray arrayWithCapacity:count];
   NSMutableArray<MTLPrimitiveAccelerationStructureDescriptor *> *descs = [NSMutableArray arrayWithCapacity:count];
   id<MTLCommandBuffer> cb = [queue commandBuffer];
   NSUInteger scratchSize = 0;
+  NSMutableData *blasIndices = assets.count ? [NSMutableData dataWithLength:count * sizeof(uint32_t)] : nil;
+  uint32_t *blasIndex = blasIndices.mutableBytes;
+  NSMutableDictionary<NSString *, NSNumber *> *meshIndices = assets.count ? [NSMutableDictionary dictionary] : nil;
+  NSMutableData *meshInfos = assets.count ? [NSMutableData dataWithLength:count * sizeof(MeshInfo)] : nil;
+  MeshInfo *infos = meshInfos.mutableBytes;
+  MeshUpload meshes = {0};
+  if (assets.count) {
+    if (dev.argumentBuffersSupport != MTLArgumentBuffersTier2) die("mesh textures require Metal tier 2 argument buffers");
+    meshes = (MeshUpload){dev, [NSMutableData data], [NSMutableData data], [NSMutableData data],
+                         [NSMutableArray array], [NSMutableDictionary dictionary]};
+  }
   // Preserve the original world-coordinate tessellation for static renders. Stream BLASes
   // use the very same triangles translated to the primitive's pivot.
   TriBucket triangles = {0};
   for (uint32_t pi = 0; pi < count; pi++) {
     uint32_t p = 64u + pi * 20u + 4u;
     uint32_t ty = pi < nPrims ? sc[p - 4u] : UINT32_MAX;
+    if (ty == HWRT_MESH_TYPE) {
+      uint32_t asset = (uint32_t)bits_f32(sc[p + 9u]);
+      if (asset >= assets.count) die("missing mesh asset in scene export");
+      NSArray<NSString *> *paths = assets[asset];
+      NSString *path = paths[0];
+      NSNumber *cached = meshIndices[path];
+      if (cached) {
+        uint32_t first = cached.unsignedIntValue;
+        blasIndex[pi] = blasIndex[first];
+        infos[pi] = infos[first];
+      } else {
+        blasIndex[pi] = (uint32_t)blases.count;
+        meshIndices[path] = @(pi);
+      }
+      MeshInfo *info = &infos[pi];
+      if (!cached) {
+        MTLAccelerationStructureTriangleGeometryDescriptor *geo = mesh_geometry(&meshes, path, info);
+        MTLPrimitiveAccelerationStructureDescriptor *desc = [MTLPrimitiveAccelerationStructureDescriptor descriptor];
+        desc.geometryDescriptors = @[geo];
+        desc.usage = MTLAccelerationStructureUsagePreferFastIntersection;
+        MTLAccelerationStructureSizes size = [dev accelerationStructureSizesWithDescriptor:desc];
+        id<MTLAccelerationStructure> blas = [dev newAccelerationStructureWithSize:size.accelerationStructureSize];
+        if (!blas) die("could not allocate mesh BLAS");
+        [blases addObject:blas];
+        [descs addObject:desc];
+        scratchSize = MAX(scratchSize, size.buildScratchBufferSize);
+        out.uniqueMeshTris += geo.triangleCount;
+        out.meshBlases++;
+      }
+      MTLAccelerationStructureTriangleGeometryDescriptor *geo =
+        (MTLAccelerationStructureTriangleGeometryDescriptor *)descs[blasIndex[pi]].geometryDescriptors[0];
+      info->albedoTex = mesh_texture(&meshes, paths[1], nil, nil, nil, YES, paths[1].length != 0);
+      info->normalTex = mesh_texture(&meshes, paths[2], nil, nil, nil, NO, paths[2].length != 0);
+      info->roughTex = mesh_texture(&meshes, paths[3], nil, nil, nil, NO, paths[3].length != 0);
+      info->flags = MESH_INSTANCE | (bits_f32(sc[p + 10u]) != 0 ? MESH_SMOOTH : 0) |
+                    (info->roughTex >= 0 ? MESH_ROUGH_RED : 0);
+      out.totalTris += geo.triangleCount;
+      out.meshInstances++;
+      continue;
+    }
+    if (blasIndex) blasIndex[pi] = (uint32_t)blases.count;
     simd_float3 a = pi < nPrims ? sc_v3(sc, p) : (simd_float3){0};
     triangles.triCount = 0;
     if (ty == 0u)      tess_sphere(&triangles, a, bits_f32(sc[p + 3u]));
@@ -366,10 +432,11 @@ static HwRtAccel build_hwrt_accel(id<MTLDevice> dev, id<MTLCommandQueue> queue, 
     scratchSize = MAX(scratchSize, size.buildScratchBufferSize);
   }
   free(triangles.verts);
+  if (assets.count) out.mesh = mesh_upload(&meshes, mesh_buffer(dev, meshInfos));
 
   id<MTLBuffer> scratch = [dev newBufferWithLength:MAX(scratchSize, 1u) options:MTLResourceStorageModePrivate];
   if (!scratch) die("could not allocate BLAS scratch buffer");
-  for (uint32_t pi = 0; pi < count; pi++) {
+  for (NSUInteger pi = 0; pi < blases.count; pi++) {
     id<MTLAccelerationStructureCommandEncoder> enc = [cb accelerationStructureCommandEncoder];
     [enc buildAccelerationStructure:blases[pi] descriptor:descs[pi] scratchBuffer:scratch scratchBufferOffset:0];
     [enc endEncoding];
@@ -384,12 +451,16 @@ static HwRtAccel build_hwrt_accel(id<MTLDevice> dev, id<MTLCommandQueue> queue, 
     out.desc[slot] = desc;
     out.bufInstInvXform[slot] = [dev newBufferWithLength:count * sizeof(HwRtInstance) options:MTLResourceStorageModeShared];
     if (!desc.instanceDescriptorBuffer || !out.bufInstInvXform[slot]) die("could not allocate TLAS instance buffers");
+    MTLAccelerationStructureInstanceDescriptor *inst = desc.instanceDescriptorBuffer.contents;
     for (uint32_t pi = 0; pi < count; pi++) {
       uint32_t pb = 64u + pi * 20u;
-      simd_float3 origin = streaming && pi < nPrims ? primitive_origin(sc, pb + 4u, sc[pb]) : (simd_float3){0};
+      simd_float3 origin = pi < nPrims && (streaming || sc[pb] == HWRT_MESH_TYPE)
+                            ? primitive_origin(sc, pb + 4u, sc[pb]) : (simd_float3){0};
       uint32_t mask = pi < nPrims ? primitive_mask(sc, pb) : 0u;
-      simd_float4x3 base = pose_matrix(origin, hwrt_base_pose, matrix_identity_float3x3);
-      hwrt_set_instance(&out, slot, pi, origin, mask, hwrt_base_pose, base);
+      HwRtPose pose = pi < nPrims ? primitive_pose(sc, pb) : hwrt_base_pose;
+      simd_float4x3 base = pose_matrix(origin, pose, pose_rotation(pose));
+      inst[pi].accelerationStructureIndex = blasIndex ? blasIndex[pi] : pi;
+      hwrt_set_instance(&out, slot, pi, origin, mask, pose, base);
     }
   }
 
@@ -410,4 +481,5 @@ static void bind_hwrt(id<MTLComputeCommandEncoder> enc, const HwRtAccel *hw, int
   [enc setBuffer:hw->bufInstInvXform[slot] offset:0 atIndex:5];
   for (id<MTLAccelerationStructure> blas in hw->desc[slot].instancedAccelerationStructures)
     [enc useResource:blas usage:MTLResourceUsageRead];
+  if (hw->mesh.arguments) mesh_bind(enc, &hw->mesh);
 }

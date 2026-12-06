@@ -3,7 +3,8 @@
 import re
 import sys
 
-src_path, dst_path, mode = sys.argv[1], sys.argv[2], sys.argv[3]
+mesh = "--mesh" in sys.argv
+src_path, dst_path, mode, *wavefront_header = [arg for arg in sys.argv[1:] if arg != "--mesh"]
 s = open(src_path).read()
 
 # 1. Include <metal_raytracing> and define HwRtCtx right after `using namespace metal;`
@@ -45,6 +46,14 @@ static void hwrt_shift_ray(thread uint* p, constant uint* sc) {
 }
 
 """
+if mesh:
+    hwrt_header = hwrt_header.replace("""struct HwRtCtx {
+  instance_acceleration_structure tlas;
+  device const HwRtInstance* instances;
+};
+
+""", "")
+    hwrt_header += '#include "hwrt_mesh.metal"\n'
 if mode == "gbuf":
     hwrt_header += """
 static void hwrt_prev_hit(thread uint* p, uint pi, thread const HwRtCtx& hw) {
@@ -171,6 +180,22 @@ shadow_body = """  // Apple Silicon Fixed-Function Hardware RT Shadow Ray:
   l0[0] = as_type<uint>(tr.x);
   l0[1] = as_type<uint>(tr.y);
   l0[2] = as_type<uint>(tr.z);"""
+
+if mesh:
+    isect_body = isect_body.replace(
+        "    l0[1] = res.instance_id;",
+        """    l0[1] = res.instance_id;
+    mesh_write_hit(l0, mesh_surface(clv_hw, res.instance_id, res.primitive_id,
+                                    res.triangle_barycentric_coord));""")
+    isect_body = isect_body.replace(
+        "    l0[1] = 0xFFFFFFFFu;",
+        """    l0[1] = 0xFFFFFFFFu;
+    mesh_write_hit(l0, {float3(0), float3(0), float3(1), -1.0f, -1.0f});""")
+    shadow_body = shadow_body.replace(
+        "      tr *= gcol * 0.92f;",
+        """      if (clv_hw.meshInstances[pi].flags & MESH_INSTANCE)
+        gcol *= mesh_surface(clv_hw, pi, gh.primitive_id, gh.triangle_barycentric_coord).color;
+      tr *= gcol * 0.92f;""")
 
 s = replace_fn_body(s, fn_isect, isect_body)
 if fn_shadow:
@@ -367,12 +392,18 @@ else:
     assert old_k in s, "Expected renderPrimaryGbuf_k2 signature not found"
     s = s.replace(old_k, new_k, 1)
 
+if mesh:
+    s = s.replace("    uint clv_gid [[thread_position_in_grid]]) {\n",
+                  "    HWRT_MESH_KERNEL_ARGS\n    uint clv_gid [[thread_position_in_grid]]) {\n", 1)
+    s = s.replace("  HwRtCtx clv_hw = { clv_tlas, clv_instances };",
+                  "  HwRtCtx clv_hw = {clv_tlas, clv_instances, meshVerts, meshTris, meshInstances, &meshArgs};", 1)
+
 open(dst_path, "w").write(s)
 print(f"Wrote Hardware RT Metal shader: {dst_path} (threaded {len(threaded_fns)} functions: {threaded_fns})")
 
 # Expose the generated shading helpers to the wavefront scheduler. Resolve names
 # here so Metal source does not depend on CleverLang's function numbering.
-if mode == "rt" and len(sys.argv) == 5:
+if mode == "rt" and wavefront_header:
     wavefront_helpers = {
         "rt": ("cameraDirection", "world", "clampSum", "behindOneSided", "emission",
                "lightWeight", "lightPdf", "power2", "normalAt", "waterNormal", "glassAttenuation",
@@ -392,5 +423,5 @@ if mode == "rt" and len(sys.argv) == 5:
     # Elide the exported megakernel. The Metal compiler discards any unused
     # static functions and their dependencies when building the wavefront library.
     entry = s.index(f"kernel void {kernel_name}(")
-    with open(sys.argv[4], "w") as header:
+    with open(wavefront_header[0], "w") as header:
         header.write(s[:entry] + "\n".join(aliases) + "\n")
