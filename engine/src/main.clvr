@@ -1,0 +1,337 @@
+package cleverfx_rt
+import self.math.*
+import self.sampler.*
+import self.geom.*
+import self.scene.*
+import self.scene.ir.*
+import self.rt.*
+import std.*
+
+fun usage(o: &mut Out) {
+  o.write(b"cleverfx-core: SAH BVH + STBN Blue Noise + RIS GPU path tracer in CleverLang\n\n")
+  o.write(b"usage: cleverfx-core [options] > image\n")
+  o.write(b"  --w N --h N        image size (default 1920 x 1080)\n")
+  o.write(b"  --spp N            samples a pixel (default 64)\n")
+  o.write(b"  --pass N           samples a pixel in one GPU launch (default 8)\n")
+  o.write(b"  --first N          first sample index (default 0)\n")
+  o.write(b"  --bounces N        total bounce limit (default 8)\n")
+  o.write(b"  --ris N            RIS direct-light candidates per bounce (default 4; 1: classic NEE)\n")
+  o.write(b"  --raw              write linear image: w*h*3 little-endian F32 (else ACES PPM)\n")
+  o.write(b"  --seed N           decorrelates runs (default 0)\n")
+  o.write(b"  --rr N             first bounce with russian roulette (default 1; 64: off)\n")
+  o.write(b"  --diffuse N --glossy N --transmission N   bounce limits by kind (default 3, 4, 8)\n")
+  o.write(b"  --clamp N          indirect sample clamp (default 8; 0: off)\n")
+  o.write(b"  --exposure N       exposure in hundredths for PPM (default 100)\n")
+  o.write(b"  --aov              with --raw: append 1-bounce albedo + normal planes for OIDN\n")
+  o.write(b"  --frames N         N animated frames on stdout\n")
+  o.write(b"  --scene FILE       CleverFX scene IR file (default door 7)\n")
+  o.write(b"  --dump-scene       write raw F32 scene buffer and stop\n")
+  o.write(b"  --dump-gpu-scene   write encoded 65568-word U32 GPU scene + cam0/cam1 (for cleverfx-rt)\n")
+}
+
+fun num(a: &Bytes): U64 {
+  var v = 0u64
+  var ok = a.len > 0u64
+  for (k in 0u64 until a.len) {
+    val c = a[k]
+    if (c < 48u8 || c > 57u8 || v > 100000000000u64) { ok = false } else { v = v * 10u64 + (c - 48u8).toU64() }
+  }
+  if (ok) v else 0xffffffffffffffffu64
+}
+
+fun putU32(b: &mut Buf<U8>, u: U32) {
+  b.push((u & 0xffu32).truncU8())
+  b.push(((u >> 8u32) & 0xffu32).truncU8())
+  b.push(((u >> 16u32) & 0xffu32).truncU8())
+  b.push(((u >> 24u32) & 0xffu32).truncU8())
+}
+
+fun putF32(b: &mut Buf<U8>, x: F32) { putU32(b, x.toBits()) }
+
+fun setF32(b: &mut Buf<U8>, k: U64, x: F32) {
+  val u = x.toBits()
+  b[k] = (u & 0xffu32).truncU8()
+  b[k + 1u64] = ((u >> 8u32) & 0xffu32).truncU8()
+  b[k + 2u64] = ((u >> 16u32) & 0xffu32).truncU8()
+  b[k + 3u64] = ((u >> 24u32) & 0xffu32).truncU8()
+}
+
+fun putCam(b: &mut Buf<U8>, c: Cam) {
+  putF32(b, c.pos.x); putF32(b, c.pos.y); putF32(b, c.pos.z)
+  putF32(b, c.target.x); putF32(b, c.target.y); putF32(b, c.target.z)
+  putF32(b, c.lensMm); putF32(b, c.fstop)
+  putF32(b, c.focus.x); putF32(b, c.focus.y); putF32(b, c.focus.z)
+}
+
+fun putDec(b: &mut Buf<U8>, x: U64) {
+  var digits = Buf<U8>()
+  var v = x
+  for (k in 0u64 until 20u64) {
+    digits.push((v % 10u64).truncU8() + 48u8)
+    v = v / 10u64
+    if (v == 0u64) { break }
+  }
+  for (k in 0u64 until digits.len) { b.push(digits[digits.len - 1u64 - k]) }
+}
+
+fun tone(x0: F32): U8 {
+  val x = if (x0 > 0.0f32) x0 else 0.0f32
+  val a = x * (2.51f32 * x + 0.03f32) / (x * (2.43f32 * x + 0.59f32) + 0.14f32)
+  val c = if (a > 1.0f32) 1.0f32 else a
+  val s = if (c <= 0.0031308f32) c * 12.92f32 else 1.055f32 * c.pow(1.0f32 / 2.4f32) - 0.055f32
+  val v = s * 255.0f32 + 0.5f32
+  if (v >= 255.0f32) 255u8 else if (v <= 0.0f32) 0u8 else v.truncU32().truncU8()
+}
+
+const UNSET: U64 = 0xfffffffffffffffeu64
+
+fun readAll(fs: &mut Fs, path: &Bytes): Bytes {
+  var t = Bytes()
+  val h = fs.open(path, 0u64)
+  if (h == 0u64) { return t }
+  var chunk = Bytes()
+  for (k in 0u64 until 65536u64) { chunk.push(0u8) }
+  var more = true
+  var guard = 0u64
+  while (more && guard < 65536u64) decreases (65536u64 - guard) {
+    guard = guard + 1u64
+    val n = fs.read(h, chunk)
+    if (n == 0u64 || n > chunk.len) { more = false }
+    else { for (k in 0u64 until n) { t.push(chunk[k]) } }
+  }
+  fs.close(h)
+  t
+}
+
+@limits(heap = 4096 MiB)
+fun main(io: Io): U8 {
+  val (sout, err, _, fs0, clock0, _, _, args) = io
+  var fs = fs0
+  var out = sout
+  var eout = err
+  var clock = clock0
+  val t0 = clock.now()
+  var w = 1920u64
+  var h = 1080u64
+  var spp = 64u64
+  var per = 8u64
+  var first = 0u64
+  var bounces = UNSET
+  var exposure = 100u64
+  var seed = 0u64
+  var rr = UNSET
+  var clampv = UNSET
+  var nDiff = UNSET
+  var nGloss = UNSET
+  var nTrans = UNSET
+  var risM = UNSET
+  var scenePath = Bytes()
+  var raw = false
+  var dump = false
+  var dumpGpu = false
+  var aov = false
+  var frames = 1u64
+  var i = 0u64
+  while (i < args.len()) decreases (args.len() - i) {
+    val a = args.bytes(i)
+    i = i + 1u64
+    if (a == b"-h" || a == b"--help") { usage(out); return 0u8 }
+    else if (a == b"--raw") { raw = true }
+    else if (a == b"--dump-scene") { dump = true }
+    else if (a == b"--dump-gpu-scene") { dumpGpu = true }
+    else if (a == b"--aov") { aov = true }
+    else if (a == b"--scene") {
+      if (i >= args.len()) { usage(eout); return 2u8 }
+      scenePath = args.bytes(i)
+      i = i + 1u64
+    } else {
+      if (i >= args.len()) { usage(eout); return 2u8 }
+      val x = num(args.bytes(i))
+      i = i + 1u64
+      if (x == 0xffffffffffffffffu64) { eout.println(b"cleverfx-core: not a number"); return 2u8 }
+      if (a == b"--w") { w = x }
+      else if (a == b"--h") { h = x }
+      else if (a == b"--spp") { spp = x }
+      else if (a == b"--pass") { per = x }
+      else if (a == b"--first") { first = x }
+      else if (a == b"--bounces") { bounces = x }
+      else if (a == b"--exposure") { exposure = x }
+      else if (a == b"--seed") { seed = x }
+      else if (a == b"--rr") { rr = x }
+      else if (a == b"--clamp") { clampv = x }
+      else if (a == b"--diffuse") { nDiff = x }
+      else if (a == b"--glossy") { nGloss = x }
+      else if (a == b"--transmission") { nTrans = x }
+      else if (a == b"--ris") { risM = x }
+      else if (a == b"--frames") { frames = x }
+      else { usage(eout); return 2u8 }
+    }
+  }
+  if (frames == 0u64 || w == 0u64 || h == 0u64 || w > 16384u64 || h > 16384u64 || per == 0u64 || first + spp > 65536u64) {
+    eout.println(b"cleverfx-core: bad size, pass, or more than 65,536 samples a pixel")
+    return 2u8
+  }
+  var sc = Buf<F32>()
+  var cam0 = door7Cam()
+  var cam1 = door7Cam()
+  if (scenePath.len > 0u64) {
+    val text = readAll(fs, scenePath)
+    if (text.len == 0u64) {
+      eout.println(b"cleverfx-core: cannot read the scene file")
+      return 2u8
+    }
+    val r = parsePen(text, w.truncU32(), h.truncU32())
+    if (r.err.len > 0u64) {
+      eout.write(b"cleverfx-core: ")
+      eout.write(scenePath)
+      eout.write(b", ")
+      eout.println(r.err)
+      return 2u8
+    }
+    sc = r.scene.share()
+    cam0 = r.cam
+    cam1 = r.cam1
+  } else {
+    sc = door7(w.truncU32(), h.truncU32(), 8u32, 1u32)
+  }
+  if (bounces != UNSET) { sc[33u64] = bounces.toF32() }
+  if (rr != UNSET) { sc[35u64] = rr.toF32() }
+  if (clampv != UNSET) { sc[34u64] = clampv.toF32() }
+  if (nDiff != UNSET) { sc[30u64] = nDiff.toF32() }
+  if (nGloss != UNSET) { sc[31u64] = nGloss.toF32() }
+  if (nTrans != UNSET) { sc[32u64] = nTrans.toF32() }
+  if (risM != UNSET) { sc[56u64] = risM.toF32() }
+
+  if (dump) {
+    var b = Buf<U8>()
+    for (k in 0u64 until sc.len) { putF32(b, sc[k]) }
+    out.write(b)
+    return 0u8
+  }
+  encodeInts(sc)
+  if (sc.len > BN_BASE) {
+    eout.write(b"cleverfx-core: the scene exceeds BN_BASE words\n")
+    return 1u8
+  }
+  var scene = [0u32; 65568]
+  for (k in 0u64 until sc.len) { scene[k & SMASK] = sc[k].toBits() }
+  fillBlueNoise(scene)
+
+  if (dumpGpu) {
+    // Binary format for cleverfx-rt: 65568 U32 words + cam0 (11 F32) + cam1 (11 F32)
+    var b = Buf<U8>()
+    for (k in 0u64 until 65568u64) { putU32(b, scene[k]) }
+    putCam(b, cam0)
+    putCam(b, cam1)
+    out.write(b)
+    return 0u8
+  }
+
+  val npix = w * h
+  val n = npix * 3u64
+  var acc = Buf<F32>()
+  var rgb = Buf<F32>()
+  var gbuf = Buf<F32>()
+  for (k in 0u64 until n) { acc.push(0.0f32) }
+  for (k in 0u64 until n) { rgb.push(0.0f32) }
+  if (aov) { for (k in 0u64 until npix * 16u64) { gbuf.push(0.0f32) } }
+
+  // Warm up GPU pipelines during setup
+  renderPass(acc, scene, w.truncU32(), h.truncU32(), 0u32, 0u32, 0u32)
+  untileRgb(rgb, acc, w.truncU32(), h.truncU32(), 1.0f32)
+  if (aov) { renderPrimaryGbuf(gbuf, scene, w.truncU32(), h.truncU32()) }
+
+  // Pre-allocate output byte buffer ONCE outside the frame loop (zero per-frame reallocation!)
+  var outBytes = Buf<U8>()
+  if (raw) {
+    val nr = if (aov) 3u64 * n else n
+    for (k in 0u64 until 4u64 * nr) { outBytes.push(0u8) }
+  }
+
+  val t1 = clock.now()
+  var gpuNs = 0u64
+  var hostNs = 0u64
+  var prevCam = cam0
+
+  for (f in 0u64 until frames) {
+    if (frames > 1u64) {
+      val tf = f.toF32() / (frames - 1u64).toF32()
+      val curCam = lerpCam(cam0, cam1, tf)
+      setCam(sc, curCam, w.truncU32(), h.truncU32())
+      setPrevCam(sc, prevCam, w.truncU32(), h.truncU32())
+      for (k in 8u64 until 24u64) { scene[k] = sc[k].toBits() }
+      for (k in 36u64 until 50u64) { scene[k] = sc[k].toBits() }
+      prevCam = curCam
+    }
+
+    var done = 0u64
+    while (done < spp) decreases (spp - done) {
+      val m = if (spp - done < per) spp - done else per
+      val g0 = clock.now()
+      renderPass(acc, scene, w.truncU32(), h.truncU32(), (first + done).truncU32(), m.truncU32(), (seed +% f).truncU32())
+      gpuNs = gpuNs + (clock.now() - g0)
+      done = done + m
+    }
+
+    val g1 = clock.now()
+    val invSpp = 1.0f32 / spp.toF32()
+    untileRgb(rgb, acc, w.truncU32(), h.truncU32(), invSpp)
+    if (aov) { renderPrimaryGbuf(gbuf, scene, w.truncU32(), h.truncU32()) }
+    gpuNs = gpuNs + (clock.now() - g1)
+
+    val o0 = clock.now()
+    if (raw) {
+      for (k in 0u64 until n) { setF32(outBytes, 4u64 * k, rgb[k]) }
+      if (aov) {
+        val albOff = 4u64 * n
+        val nrmOff = 8u64 * n
+        for (p in 0u64 until npix) {
+          val g = p * 16u64
+          val q = p * 12u64
+          // OIDN albedo = clamp(diffuse + specular), normal = world normal
+          setF32(outBytes, albOff + q, gbuf[g] + gbuf[g + 3u64])
+          setF32(outBytes, albOff + q + 4u64, gbuf[g + 1u64] + gbuf[g + 4u64])
+          setF32(outBytes, albOff + q + 8u64, gbuf[g + 2u64] + gbuf[g + 5u64])
+          setF32(outBytes, nrmOff + q, gbuf[g + 6u64])
+          setF32(outBytes, nrmOff + q + 4u64, gbuf[g + 7u64])
+          setF32(outBytes, nrmOff + q + 8u64, gbuf[g + 8u64])
+        }
+      }
+      out.write(outBytes)
+    } else {
+      val ex = exposure.toF32() * 0.01f32
+      var b = Buf<U8>()
+      b.append(b"P6\n")
+      putDec(b, w)
+      b.push(32u8)
+      putDec(b, h)
+      b.append(b"\n255\n")
+      for (k in 0u64 until n) { b.push(tone(rgb[k] * ex)) }
+      out.write(b)
+    }
+    hostNs = hostNs + (clock.now() - o0)
+  }
+
+  val t2 = clock.now()
+  var msg = Buf<U8>()
+  msg.append(b"cleverfx-core: ")
+  putDec(msg, spp)
+  msg.append(b" spp, ")
+  putDec(msg, frames)
+  msg.append(b" frame(s), setup_ms ")
+  putDec(msg, (t1 - t0) / 1000000u64)
+  msg.append(b" kernel_ms ")
+  putDec(msg, gpuNs / 1000000u64)
+  msg.append(b" render_ms ")
+  putDec(msg, (t2 - t1) / 1000000u64)
+  msg.append(b" total_ms ")
+  putDec(msg, (t2 - t0) / 1000000u64)
+  msg.append(b" Msamples_per_s ")
+  putDec(msg, w * h * spp * frames * 1000u64 / (if (gpuNs > 0u64) gpuNs else 1u64))
+  msg.append(b" output_ms ")
+  putDec(msg, hostNs / 1000000u64)
+  msg.append(b" ms_per_frame ")
+  putDec(msg, (t2 - t1) / 1000000u64 / frames)
+  eout.println(msg)
+  0u8
+}

@@ -1,0 +1,353 @@
+package cleverfx_rt
+import self.math.*
+import self.scene.*
+import self.sampler.*
+import self.geom.*
+import self.rt.*
+import std.*
+
+// The scene as text (*.cfx), read at run time: no recompile per scene.
+//
+// One statement a line; `#` starts a comment. A statement is a word, then keys, each followed
+// by its values (numbers, a name, or nothing for a flag), in any order. Lengths in metres,
+// colours linear. Unknown words and keys are errors, with the line number.
+//
+//   camera pos X Y Z target X Y Z lens MM fstop F focus X Y Z [shift SX SY] [bokeh B]
+//   animate pos X Y Z target X Y Z [lens MM] [focus X Y Z]  (the camera at the last frame)
+//   sky zenith R G B nadir R G B
+//   bounces diffuse N glossy N transmission N total N clamp C rr R  (as Cycles'; any subset)
+//   material NAME lambert|metal|plastic|emit|brand  col R G B  rough X  emit R G B
+//            ior X  coat X  coatrough X
+//   material NAME glass col R G B [rough R] [ior I] [absorb AR AG AB]
+//   material NAME clay col R G B [rough R] [sss S] [sss_col R G B] [bump A] [bumpscale F]
+//            absorb R G B can also specify the clay SSS tint.
+//   sphere c X Y Z r R mat M [light rad R G B | light power W col R G B]
+//   box c X Y Z size X Y Z mat M                 or  box lo X Y Z hi X Y Z mat M
+//   rbox c X Y Z size X Y Z r R mat M [flip]     or  rbox c X Y Z half X Y Z r R mat M [flip]
+//   cyl a X Y Z b X Y Z r R mat M
+//   torus c X Y Z axis x|y|z major R minor r mat M
+//   rect c X Y Z u X Y Z v X Y Z mat M [light rad R G B [oneside]] [nocam]     (u, v: half sides;
+//            oneside: emits only along u x v)
+//   any primitive: [noshadow] (casts no shadow) [norefl] (smooth glass: transmits only)
+//            [caustics] (a light: its hits through glass after a rough bounce count, with MIS)
+//   box/rbox: [rib W] (the faces normal to z are half-round ribs of width W along x: reeded glass)
+//   arealight loc X Y Z target X Y Z size SX SY power W col R G B    (as Blender's area light)
+//   group lo X Y Z hi X Y Z      ... the primitives it bounds ...    end
+//
+// A sphere or rect with `light` is sampled by next-event estimation; `light power W` is a
+// Blender point light of power W and the sphere's radius. `flip` turns a rounded box's normal
+// inward (the hollow of a cut); `nocam` hides a rect from camera rays.
+
+data PenOut(val scene: Buf<F32>, val err: Buf<U8>, val cam: Cam, val cam1: Cam)
+// what a statement changes besides the buffers
+data PenState(val cam: Cam, val zenith: V3e, val nadir: V3e, val line: U64, val cam1: Cam, val anim: Bool)
+
+fun isSpace(c: U8): Bool = c == 32u8 || c == 9u8 || c == 13u8
+
+// the tokens of the line that starts at `from`: (start, end) pairs; where the next line starts
+fun lineTokens(t: &Bytes, from: U64, toks: &mut Buf<U64>): U64 {
+  toks.clear()
+  var i = from
+  var comment = false
+  while (i < t.len) decreases (t.len - i) {
+    val c = t[i]
+    if (c == 10u8) { return i + 1u64 }
+    if (c == 35u8) { comment = true }
+    if (comment || isSpace(c)) { i = i + 1u64 }
+    else {
+      val a = i
+      var j = i
+      while (j < t.len && !isSpace(t[j]) && t[j] != 10u8 && t[j] != 35u8) decreases (t.len - j) { j = j + 1u64 }
+      toks.push(a)
+      toks.push(j)
+      i = j
+    }
+  }
+  t.len
+}
+
+fun tokCount(toks: &Buf<U64>): U64 = toks.len / 2u64
+
+fun tokIs(t: &Bytes, toks: &Buf<U64>, k: U64, w: &Bytes): Bool {
+  if (k >= tokCount(toks)) { return false }
+  val a = toks[2u64 * k]
+  val b = toks[2u64 * k + 1u64]
+  if (b - a != w.len) { return false }
+  for (q in 0u64 until w.len) { if (t[a + q] != w[q]) { return false } }
+  true
+}
+
+// the token index of key `w`, or the count when absent (keys follow the statement word, and
+// for a material its name and type)
+fun keyAt(t: &Bytes, toks: &Buf<U64>, w: &Bytes): U64 {
+  val n = tokCount(toks)
+  val k0 = if (tokIs(t, toks, 0u64, b"material")) 3u64 else 1u64
+  for (k in k0 until n) { if (tokIs(t, toks, k, w)) { return k } }
+  n
+}
+fun hasKey(t: &Bytes, toks: &Buf<U64>, w: &Bytes): Bool = keyAt(t, toks, w) < tokCount(toks)
+
+fun pushDec(e: &mut Buf<U8>, x: U64) {
+  var d = Bytes()
+  var v = x
+  if (v == 0u64) { d.push(48u8) }
+  while (v > 0u64) decreases (v) {
+    d.push((48u64 + v % 10u64).truncU8())
+    v = v / 10u64
+  }
+  var k = d.len
+  while (k > 0u64) decreases (k) {
+    k = k - 1u64
+    e.push(d[k])
+  }
+}
+
+// the first error, with its line
+fun fail(err: &mut Buf<U8>, line: U64, msg: &Bytes) {
+  if (err.len == 0u64) {
+    err.append(b"line ")
+    pushDec(err, line)
+    err.append(b": ")
+    err.append(msg)
+  }
+}
+
+// the number at token k
+fun numAt(t: &Bytes, toks: &Buf<U64>, k: U64, err: &mut Buf<U8>, line: U64): F32 {
+  if (k >= tokCount(toks)) {
+    fail(err, line, b"a value is missing")
+    return 0.0f32
+  }
+  val r = parseF32In(t, toks[2u64 * k], toks[2u64 * k + 1u64])
+  when (r) {
+    is Ok -> r.value
+    is Err -> {
+      fail(err, line, b"not a number")
+      0.0f32
+    }
+  }
+}
+
+// the value after key `w`; `d` when the key is absent (an error when `need`)
+fun pnum(t: &Bytes, toks: &Buf<U64>, w: &Bytes, d: F32, need: Bool, err: &mut Buf<U8>, line: U64): F32 {
+  val k = keyAt(t, toks, w)
+  if (k >= tokCount(toks)) {
+    if (need) { fail(err, line, b"a key is missing") }
+    return d
+  }
+  numAt(t, toks, k + 1u64, err, line)
+}
+fun pvec(t: &Bytes, toks: &Buf<U64>, w: &Bytes, d: V3e, need: Bool, err: &mut Buf<U8>, line: U64): V3e {
+  val k = keyAt(t, toks, w)
+  if (k >= tokCount(toks)) {
+    if (need) { fail(err, line, b"a key is missing") }
+    return d
+  }
+  e3(numAt(t, toks, k + 1u64, err, line), numAt(t, toks, k + 2u64, err, line), numAt(t, toks, k + 3u64, err, line))
+}
+
+// the material named after `mat`
+fun matRef(t: &Bytes, toks: &Buf<U64>, names: &Buf<U64>, err: &mut Buf<U8>, line: U64): U32 {
+  val k = keyAt(t, toks, b"mat")
+  if (k + 1u64 >= tokCount(toks)) {
+    fail(err, line, b"`mat NAME` is missing")
+    return 0u32
+  }
+  val a = toks[2u64 * (k + 1u64)]
+  val b = toks[2u64 * (k + 1u64) + 1u64]
+  val nm = names.len / 2u64
+  for (i in 0u64 until nm) {
+    val na = names[2u64 * i]
+    val nb = names[2u64 * i + 1u64]
+    if (nb - na == b - a) {
+      var same = true
+      for (q in 0u64 until b - a) { if (t[na + q] != t[a + q]) { same = false } }
+      if (same) { return i.truncU32() }
+    }
+  }
+  fail(err, line, b"no such material")
+  0u32
+}
+
+fun statement(t: &Bytes, toks: &Buf<U64>, p: &mut Buf<F32>, l: &mut Buf<F32>, m: &mut Buf<F32>,
+    names: &mut Buf<U64>, groups: &mut Buf<U64>, bnc: &mut Buf<F32>, err: &mut Buf<U8>, st: PenState): PenState {
+  val z3 = e3(0.0f32, 0.0f32, 0.0f32)
+  val ln = st.line
+  if (tokIs(t, toks, 0u64, b"camera")) {
+    val target = pvec(t, toks, b"target", z3, true, err, ln)
+    val k = keyAt(t, toks, b"shift")
+    val shiftX = if (k < tokCount(toks)) numAt(t, toks, k + 1u64, err, ln) else 0.0f32
+    val shiftY = if (k < tokCount(toks)) numAt(t, toks, k + 2u64, err, ln) else 0.0f32
+    val bokeh = pnum(t, toks, b"bokeh", 1.0f32, false, err, ln)
+    return PenState(Cam(pvec(t, toks, b"pos", z3, true, err, ln), target,
+      pnum(t, toks, b"lens", 50.0f32, false, err, ln), pnum(t, toks, b"fstop", 0.0f32, false, err, ln),
+      pvec(t, toks, b"focus", target, false, err, ln), shiftX, shiftY, if (bokeh > 0.0f32) bokeh else 1.0f32),
+      st.zenith, st.nadir, ln, st.cam1, st.anim)
+  }
+  if (tokIs(t, toks, 0u64, b"animate")) {
+    // the camera at the last frame (--frames): the shot moves linearly to it
+    val target = pvec(t, toks, b"target", st.cam.target, false, err, ln)
+    return PenState(st.cam, st.zenith, st.nadir, ln, Cam(pvec(t, toks, b"pos", st.cam.pos, false, err, ln), target,
+      pnum(t, toks, b"lens", st.cam.lensMm, false, err, ln), st.cam.fstop,
+      pvec(t, toks, b"focus", st.cam.focus, false, err, ln), st.cam.shiftX, st.cam.shiftY, st.cam.bokehAspect), true)
+  }
+  if (tokIs(t, toks, 0u64, b"sky")) {
+    return PenState(st.cam, pvec(t, toks, b"zenith", z3, false, err, ln), pvec(t, toks, b"nadir", z3, false, err, ln), ln, st.cam1, st.anim)
+  }
+  if (tokIs(t, toks, 0u64, b"bounces")) {
+    bnc[0u64] = pnum(t, toks, b"diffuse", bnc[0u64], false, err, ln)
+    bnc[1u64] = pnum(t, toks, b"glossy", bnc[1u64], false, err, ln)
+    bnc[2u64] = pnum(t, toks, b"transmission", bnc[2u64], false, err, ln)
+    bnc[3u64] = pnum(t, toks, b"total", bnc[3u64], false, err, ln)
+    bnc[4u64] = pnum(t, toks, b"clamp", bnc[4u64], false, err, ln)
+    bnc[5u64] = pnum(t, toks, b"rr", bnc[5u64], false, err, ln)
+    return st
+  }
+  if (tokIs(t, toks, 0u64, b"material")) {
+    if (tokCount(toks) < 3u64) {
+      fail(err, ln, b"`material NAME TYPE` expected")
+      return st
+    }
+    val ty = if (tokIs(t, toks, 2u64, b"lambert")) M_LAMBERT
+      else if (tokIs(t, toks, 2u64, b"metal")) M_METAL
+      else if (tokIs(t, toks, 2u64, b"glass")) M_GLASS
+      else if (tokIs(t, toks, 2u64, b"plastic")) M_PLASTIC
+      else if (tokIs(t, toks, 2u64, b"emit")) M_EMIT
+      else if (tokIs(t, toks, 2u64, b"brand")) M_BRAND
+      else if (tokIs(t, toks, 2u64, b"clay")) M_CLAY
+      else 99u32
+    if (ty == 99u32) {
+      fail(err, ln, b"unknown material type")
+      return st
+    }
+    val col = pvec(t, toks, b"col", z3, false, err, ln)
+    val rough = pnum(t, toks, b"rough", if (ty == M_CLAY) 0.72f32 else 0.0f32, false, err, ln)
+    val ior = pnum(t, toks, b"ior", if (ty == M_CLAY) 1.45f32 else 1.5f32, false, err, ln)
+    if (ty == M_CLAY) {
+      val tintKey = if (hasKey(t, toks, b"sss_col")) b"sss_col" else b"absorb"
+      val tint = pvec(t, toks, tintKey, escale(col, 1.15f32), false, err, ln)
+      val sss = emin(emax(pnum(t, toks, b"sss", 0.35f32, false, err, ln), 0.0f32), 1.0f32)
+      val bump = emin(emax(pnum(t, toks, b"bump", 0.06f32, false, err, ln), 0.0f32), 0.3f32)
+      val mi = mat(m, ty, col, rough, tint, ior, sss, bump)
+      m[mi.toU64() * MSTRIDE + 11u64] = pnum(t, toks, b"bumpscale", 18.0f32, false, err, ln)
+    } else {
+      val aux = if (ty == M_GLASS) pvec(t, toks, b"absorb", z3, false, err, ln)
+        else pvec(t, toks, b"emit", z3, false, err, ln)
+      mat(m, ty, col, rough, aux, ior, pnum(t, toks, b"coat", 0.0f32, false, err, ln),
+        pnum(t, toks, b"coatrough", 0.0f32, false, err, ln))
+    }
+    names.push(toks[2u64])
+    names.push(toks[3u64])
+    return st
+  }
+  if (tokIs(t, toks, 0u64, b"group")) {
+    groups.push(group(p, pvec(t, toks, b"lo", z3, true, err, ln), pvec(t, toks, b"hi", z3, true, err, ln)))
+    return st
+  }
+  if (tokIs(t, toks, 0u64, b"end")) {
+    if (groups.len == 0u64) { fail(err, ln, b"`end` without `group`") }
+    else {
+      groupEnd(p, groups[groups.len - 1u64])
+      groups.pop()
+    }
+    return st
+  }
+  if (tokIs(t, toks, 0u64, b"arealight")) {
+    val k = keyAt(t, toks, b"size")
+    areaLight(p, l, m, pvec(t, toks, b"loc", z3, true, err, ln), pvec(t, toks, b"target", z3, true, err, ln),
+      numAt(t, toks, k + 1u64, err, ln), numAt(t, toks, k + 2u64, err, ln), pnum(t, toks, b"power", 0.0f32, true, err, ln),
+      pvec(t, toks, b"col", e3(1.0f32, 1.0f32, 1.0f32), false, err, ln))
+    // its material has no name (an empty span, which no `mat NAME` matches)
+    names.push(0u64)
+    names.push(0u64)
+    return st
+  }
+  val mi = matRef(t, toks, names, err, ln)
+  if (tokIs(t, toks, 0u64, b"sphere")) {
+    val c = pvec(t, toks, b"c", z3, true, err, ln)
+    val r = pnum(t, toks, b"r", 0.0f32, true, err, ln)
+    if (hasKey(t, toks, b"light")) {
+      val rad = if (hasKey(t, toks, b"power"))
+        pointRad(pnum(t, toks, b"power", 0.0f32, true, err, ln), r, pvec(t, toks, b"col", e3(1.0f32, 1.0f32, 1.0f32), false, err, ln))
+        else pvec(t, toks, b"rad", z3, true, err, ln)
+      sphereLight(p, l, c, r, mi, rad)
+    } else { sphere(p, c, r, mi) }
+  } else if (tokIs(t, toks, 0u64, b"box")) {
+    if (hasKey(t, toks, b"lo")) {
+      val s = primHead(p, T_BOX, mi, 0u32, -1.0f32)
+      put3(p, pvec(t, toks, b"lo", z3, true, err, ln))
+      put3(p, pvec(t, toks, b"hi", z3, true, err, ln))
+      primEnd(p, s)
+    } else { box(p, pvec(t, toks, b"size", z3, true, err, ln), pvec(t, toks, b"c", z3, true, err, ln), mi) }
+  } else if (tokIs(t, toks, 0u64, b"rbox")) {
+    val fl = if (hasKey(t, toks, b"flip")) F_FLIP else 0u32
+    val size = if (hasKey(t, toks, b"half")) escale(pvec(t, toks, b"half", z3, true, err, ln), 2.0f32) else pvec(t, toks, b"size", z3, true, err, ln)
+    rbox(p, size, pvec(t, toks, b"c", z3, true, err, ln), pnum(t, toks, b"r", 0.0f32, true, err, ln), mi, fl)
+  } else if (tokIs(t, toks, 0u64, b"cyl")) {
+    cyl(p, pvec(t, toks, b"a", z3, true, err, ln), pvec(t, toks, b"b", z3, true, err, ln), pnum(t, toks, b"r", 0.0f32, true, err, ln), mi)
+  } else if (tokIs(t, toks, 0u64, b"torus")) {
+    val k = keyAt(t, toks, b"axis")
+    val ax = if (tokIs(t, toks, k + 1u64, b"x")) 0u32 else if (tokIs(t, toks, k + 1u64, b"y")) 1u32 else 2u32
+    torus(p, pvec(t, toks, b"c", z3, true, err, ln), ax, pnum(t, toks, b"major", 0.0f32, true, err, ln), pnum(t, toks, b"minor", 0.0f32, true, err, ln), mi)
+  } else if (tokIs(t, toks, 0u64, b"rect")) {
+    val fl = if (hasKey(t, toks, b"nocam")) F_NOCAM else 0u32
+    val c = pvec(t, toks, b"c", z3, true, err, ln)
+    val u = pvec(t, toks, b"u", z3, true, err, ln)
+    val v = pvec(t, toks, b"v", z3, true, err, ln)
+    if (hasKey(t, toks, b"light")) {
+      rectLight(p, l, c, u, v, mi, pvec(t, toks, b"rad", z3, true, err, ln), fl)
+      if (hasKey(t, toks, b"oneside")) { l[l.len - LSTRIDE] = 2.0f32 }
+    }
+    else {
+      val s = primHead(p, T_RECT, mi, fl, -1.0f32)
+      put3(p, c)
+      put3(p, u)
+      put3(p, v)
+      primEnd(p, s)
+    }
+  } else {
+    fail(err, ln, b"unknown statement")
+  }
+  // flags any primitive may carry: reeded faces (box/rbox), transmit-only glass, no shadow
+  val extra = (if (hasKey(t, toks, b"rib")) F_RIB else 0u32) | (if (hasKey(t, toks, b"norefl")) F_NOREFL else 0u32) |
+    (if (hasKey(t, toks, b"noshadow")) F_NOSHADOW else 0u32) | (if (hasKey(t, toks, b"caustics")) F_CAUSTIC else 0u32)
+  if (extra != 0u32 && p.len >= PSTRIDE) {
+    val s0 = p.len - PSTRIDE
+    p[s0 + 2u64] = (p[s0 + 2u64].truncU32() | extra).toF32()
+    if (hasKey(t, toks, b"rib")) { p[s0 + 11u64] = pnum(t, toks, b"rib", 0.0f32, true, err, ln) }
+  }
+  st
+}
+
+// the scene of a .cfx text at w x h, or the first error
+fun parsePen(t: &Bytes, w: U32, h: U32): PenOut {
+  val z3 = e3(0.0f32, 0.0f32, 0.0f32)
+  var p = Buf<F32>()
+  var l = Buf<F32>()
+  var m = Buf<F32>()
+  var names = Buf<U64>()
+  var groups = Buf<U64>()
+  var err = Buf<U8>()
+  var bnc = Buf<F32>()
+  bnc.push(3.0f32)
+  bnc.push(4.0f32)
+  bnc.push(8.0f32)
+  bnc.push(8.0f32)
+  bnc.push(8.0f32)
+  bnc.push(1.0f32)
+  val c0 = Cam(e3(0.0f32, -5.0f32, 1.0f32), e3(0.0f32, 0.0f32, 1.0f32), 50.0f32, 0.0f32,
+    e3(0.0f32, 0.0f32, 1.0f32), 0.0f32, 0.0f32, 1.0f32)
+  var st = PenState(c0, z3, z3, 0u64, c0, false)
+  var toks = Buf<U64>()
+  var i = 0u64
+  while (i < t.len) decreases (t.len - i) {
+    val next = lineTokens(t, i, toks)
+    st = PenState(st.cam, st.zenith, st.nadir, st.line + 1u64, st.cam1, st.anim)
+    if (toks.len > 0u64) { st = statement(t, toks, p, l, m, names, groups, bnc, err, st) }
+    i = if (next > i) next else i + 1u64
+  }
+  if (groups.len > 0u64) { fail(err, st.line, b"a `group` is not closed") }
+  var s = assemble(p, l, m, st.cam, w, h, st.zenith, st.nadir, 8u32, 1u32)
+  for (k in 0u64 until 6u64) { s[30u64 + k] = bnc[k] }
+  PenOut(s, err, st.cam, if (st.anim) st.cam1 else st.cam)
+}

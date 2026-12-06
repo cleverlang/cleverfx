@@ -1,0 +1,70 @@
+package cleverfx
+import self.math.*
+import self.types.*
+import self.scene.*
+
+// ============================================================================
+// cleverfx :: presets
+// Reusable studio lighting rigs, architectural backdrops, and material presets
+// composed as inherent `impl Scene` extensions (PR #32).
+// ============================================================================
+
+impl Scene {
+  // Classic three-point cinema studio lighting rig aimed at `target`
+  fun threePointRig(&mut this, target: Vec3, warmScale: F32 = 1.0f32, coolScale: F32 = 1.0f32) {
+    this.softbox(Softbox(
+      pos = v3(4.2f32, -3.2f32, 4.4f32),
+      aim = target,
+      size = 1.5f32,
+      rad = rgb(14.0f32 * warmScale, 11.5f32 * warmScale, 8.5f32 * warmScale)
+    ))
+    this.softbox(Softbox(
+      pos = v3(-4.5f32, 2.2f32, 3.2f32),
+      aim = target,
+      size = 1.2f32,
+      rad = rgb(4.5f32 * coolScale, 8.0f32 * coolScale, 14.5f32 * coolScale)
+    ))
+    this.softbox(Softbox(
+      pos = v3(0.5f32, 5.2f32, 2.6f32),
+      aim = target,
+      size = 1.6f32,
+      rad = rgb(10.0f32 * warmScale, 4.2f32 * warmScale, 6.8f32 * coolScale)
+    ))
+  }
+
+  // Dark satin studio floor with subtle clearcoat reflections
+  fun darkStudioFloor(&mut this, z: F32 = 0.0f32, rough: F32 = 0.22f32): Obj {
+    val m = this.plastic(Plastic(
+      col = rgb(0.032f32, 0.034f32, 0.04f32),
+      rough = rough,
+      coat = 0.35f32,
+      coatRough = 0.06f32
+    ))
+    this.floor(z = z, half = 32.0f32, mat = m)
+  }
+
+  // Backlit vertical reeded glass feature wall with warm & cool bokeh orbs behind it
+  fun reededBackdrop(&mut this, y: F32 = 5.4f32, z: F32 = 2.4f32, width: F32 = 8.4f32, height: F32 = 4.8f32) {
+    val glass = this.glass(Glass(
+      col = rgb(0.93f32, 0.96f32, 0.99f32),
+      ior = 1.52f32,
+      absorb = rgb(0.10f32, 0.07f32, 0.05f32)
+    ))
+    val warmOrb = this.emit(Emit(rad = rgb(11.0f32, 5.8f32, 2.0f32)))
+    val coolOrb = this.emit(Emit(rad = rgb(2.4f32, 6.5f32, 13.5f32)))
+    val accentBar = this.emit(Emit(rad = rgb(14.0f32, 4.5f32, 2.5f32)))
+    this.at(v3(0.0f32, y, z)) {
+      it.reededWall(ReededWall(width = width, height = height, depth = 0.08f32, rib = 0.16f32, mat = glass))
+      it.sphere(Sphere(c = v3(-2.0f32, 1.8f32, 0.45f32), r = 1.05f32, mat = warmOrb, noshadow = true))
+      it.sphere(Sphere(c = v3(2.1f32, 1.8f32, -0.25f32), r = 0.95f32, mat = coolOrb, noshadow = true))
+      it.cyl(Cyl(a = v3(0.0f32, 2.1f32, -1.6f32), b = v3(0.0f32, 2.1f32, 1.8f32), r = 0.14f32, mat = accentBar, noshadow = true))
+    }
+  }
+
+  // Clean dark-steel & brushed-brass museum pedestal
+  fun museumPedestal(&mut this, darkSteel: Mat, brass: Mat) {
+    this.cyl(Cyl(a = v3(0.0f32, 0.0f32, 0.0f32), b = v3(0.0f32, 0.0f32, 0.14f32), r = 1.85f32, mat = darkSteel))
+    this.rbox(RBox(c = v3(0.0f32, 0.0f32, 0.24f32), half = v3(1.18f32, 1.18f32, 0.10f32), r = 0.035f32, mat = darkSteel))
+    this.torus(Torus(c = v3(0.0f32, 0.0f32, 0.145f32), axis = 122u8, major = 1.82f32, minor = 0.016f32, mat = brass))
+  }
+}

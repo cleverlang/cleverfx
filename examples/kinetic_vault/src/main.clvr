@@ -1,0 +1,80 @@
+package kinetic_vault
+import std.*
+import cleverfx.*
+
+// Kinetic Vault — CleverFX flagship scene.
+// A hollow crystal vault on a museum pedestal, a pulsing amber core, three counter-rotating
+// brass/steel gimbal rings, and eight clay / frosted-amber satellites in orbit.
+// 72 frames (3 s @ 24 fps) streamed straight to the Metal hardware-RT renderer.
+
+@limits(heap = 256 MiB)
+fun main(io: Io): U8 {
+  val (sout, _, _, _, _, _, _, _) = io
+  var out = sout
+  runScene(out) {
+    val center = v3(0.0f32, 0.0f32, 1.32f32)
+
+    it.sky(Sky(zenith = rgb(0.03f32, 0.035f32, 0.048f32), nadir = rgb(0.015f32, 0.015f32, 0.02f32)))
+    it.bounces(Bounces(diffuse = 3u32, glossy = 4u32, trans = 8u32, total = 8u32, clamp = 8.0f32))
+    it.camera(Cam(pos = v3(-3.8f32, -6.2f32, 2.35f32), target = center, lens = 62.0f32, fstop = 2.4f32))
+
+    // Studio: three-point rig, dark satin floor, backlit reeded glass wall
+    it.threePointRig(center)
+    it.darkStudioFloor()
+    it.reededBackdrop()
+
+    // Materials
+    val darkSteel = it.metal(Metal(col = rgb(0.11f32, 0.12f32, 0.14f32), rough = 0.28f32))
+    val brass = it.metal(Metal(col = rgb(0.86f32, 0.68f32, 0.34f32), rough = 0.18f32))
+    val crystal = it.glass(Glass(col = rgb(0.96f32, 0.99f32, 0.98f32), ior = 1.52f32, absorb = rgb(0.12f32, 0.04f32, 0.02f32)))
+    val frostedAmber = it.glass(Glass(col = rgb(0.99f32, 0.84f32, 0.58f32), rough = 0.14f32, ior = 1.5f32, absorb = rgb(0.10f32, 0.45f32, 0.95f32)))
+    val clayCoral = it.clay(Clay(col = rgb(0.84f32, 0.36f32, 0.26f32), rough = 0.65f32, sssCol = rgb(0.98f32, 0.32f32, 0.18f32), sss = 0.48f32, bump = 0.04f32))
+    val coreGlow = it.emit(Emit(rad = rgb(48.0f32, 26.0f32, 9.0f32)))
+
+    it.museumPedestal(darkSteel, brass)
+
+    // Hollow crystal vault built at the origin so the streamed pose rotates it about its own center
+    val vault = it.hollowBox(HollowBox(half = v3(0.92f32, 0.92f32, 0.92f32), r = 0.055f32, wall = 0.055f32, mat = crystal))
+    val core = it.sphere(Sphere(c = center, r = 0.16f32, mat = coreGlow, lightRad = rgb(48.0f32, 26.0f32, 9.0f32)))
+
+    // Gimbal rings (x / y / z axes), posed per frame around the core
+    val ring1 = it.torus(Torus(axis = 122u8, major = 0.38f32, minor = 0.022f32, mat = brass))
+    val ring2 = it.torus(Torus(axis = 120u8, major = 0.52f32, minor = 0.020f32, mat = brass))
+    val ring3 = it.torus(Torus(axis = 121u8, major = 0.66f32, minor = 0.018f32, mat = darkSteel))
+
+    // 8 satellites: alternating clay spheres and frosted-amber rounded cubes
+    var sats = Buf<Obj>()
+    it.repeat(8u32) { sc, idx ->
+      val o = if ((idx & 1u32) == 0u32) {
+        sc.sphere(Sphere(r = 0.13f32, mat = clayCoral))
+      } else {
+        sc.rbox(RBox(half = v3(0.11f32, 0.11f32, 0.11f32), r = 0.025f32, mat = frostedAmber))
+      }
+      sats.push(o)
+    }
+
+    it.animate(72u32, 24u32) { sc, f, t ->
+      val u = easeInOut(f.toF32() / 72.0f32)
+      val camPos = orbit(center, lerpf(6.8f32, 5.6f32, u), lerpf(-0.55f32, 0.55f32, u), lerpf(2.35f32, 1.95f32, u))
+      sc.camera(Cam(pos = camPos, target = center, lens = 62.0f32, fstop = 2.4f32))
+
+      // Pulsing core + slow vault twist
+      val p = pulse(t, 0.66f32, 0.35f32)
+      sc.set(core, Pose(em = rgb(48.0f32 * p, 26.0f32 * p, 9.0f32 * p)))
+      sc.setHollow(vault, Pose(pos = center, rot = v3(0.0f32, 0.0f32, 0.18f32 * (t * 0.8f32).sin())))
+
+      // Counter-rotating gimbal rings
+      sc.set(ring1, Pose(pos = center, rot = v3(t * 1.4f32, t * 0.9f32, 0.0f32)))
+      sc.set(ring2, Pose(pos = center, rot = v3(-t * 0.8f32, t * 1.6f32, t * 0.5f32)))
+      sc.set(ring3, Pose(pos = center, rot = v3(t * 0.6f32, -t * 1.1f32, t * 0.9f32)))
+
+      // Orbiting satellites
+      for (k in 0u64 until sats.len) {
+        val a = (k.toF32() / 8.0f32) * TAU + t * 0.85f32
+        val r = 1.48f32 + 0.14f32 * (t * 2.0f32 + k.toF32()).sin()
+        val z = 1.25f32 + 0.38f32 * (a * 2.0f32).sin()
+        sc.set(sats[k], Pose(pos = v3(a.cos() * r, a.sin() * r, z), rot = v3(t * 1.2f32, t * 0.9f32, a)))
+      }
+    }
+  }
+}

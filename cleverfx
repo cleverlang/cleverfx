@@ -1,0 +1,144 @@
+#!/usr/bin/env bash
+# CleverFX command-line entry point.
+#
+#   ./cleverfx build                          build out/cleverfx_core, Metal libraries, out/cleverfx-rt
+#   ./cleverfx check                          type-check the DSL, the engine and every example
+#   ./cleverfx render <scene> [renderer opts] render a scene package dir, a .clvr file, or a .cfx scene
+#   ./cleverfx preview <scene> [opts]         render at 1280x720, 16 spp, fast OIDN, film grade
+#
+# Renderer options are forwarded to out/cleverfx-rt (--out, --spp, --fps, --frames, --w, --h,
+# --grade, --denoiser, --oidn-q, --dump-frame N FILE, --swrt, ...); run `out/cleverfx-rt --help`.
+set -euo pipefail
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+CLEVER=${CLEVER_BIN:-/Users/betterclever/projects/clever/worktrees/gpu-reg-lean/.lake/build/bin/clever}
+export CLEVER_BIN="$CLEVER"
+MARKER="===CLEVERFX_STREAM==="
+
+die() { echo "cleverfx: $*" >&2; exit 1; }
+
+usage() {
+  sed -n '2,10p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+}
+
+abspath() { # resolve against the caller's working directory
+  local p=$1
+  [[ "$p" = /* ]] || p="$PWD/$p"
+  if [[ -d "$p" ]]; then (cd "$p" && pwd); else echo "$(cd "$(dirname "$p")" && pwd)/$(basename "$p")"; fi
+}
+
+cmd_check() {
+  [[ -x "$CLEVER" ]] || die "CleverLang compiler not found at $CLEVER (set CLEVER_BIN)"
+  local fail=0 f
+  cd "$ROOT"
+  for f in src/cleverfx.clvr engine/src/main.clvr examples/*/src/main.clvr; do
+    [[ -f "$f" ]] || continue
+    printf '%-40s ' "$f"
+    if out=$("$CLEVER" check "$f" 2>&1); then
+      echo "${out##*$'\n'}"
+    else
+      echo "FAILED"; echo "$out" | sed 's/^/    /'; fail=1
+    fi
+  done
+  return $fail
+}
+
+need_runtime() {
+  [[ -x "$ROOT/out/cleverfx-rt" && -x "$ROOT/out/cleverfx_core" ]] || die "renderer not built: run ./cleverfx build"
+}
+
+cmd_render() {
+  [[ $# -ge 1 ]] || die "usage: cleverfx render <scene-dir | scene.clvr | scene.cfx> [renderer options]"
+  local scene; scene=$(abspath "$1"); shift
+  [[ -e "$scene" ]] || die "no such scene: $scene"
+  need_runtime
+
+  local clvr="" cfx="" ndj="" name
+  if [[ -d "$scene" ]]; then
+    clvr="$scene/src/main.clvr"
+    [[ -f "$clvr" ]] || die "$scene has no src/main.clvr"
+    name=$(basename "$scene")
+  elif [[ "$scene" == *.clvr ]]; then
+    clvr="$scene"
+    name=$(basename "$(dirname "$scene")")
+    [[ "$name" == src ]] && name=$(basename "$(dirname "$(dirname "$scene")")")
+  else
+    cfx="$scene"
+  fi
+
+  if [[ -n "$clvr" ]]; then
+    [[ -x "$CLEVER" ]] || die "CleverLang compiler not found at $CLEVER (set CLEVER_BIN)"
+    local work="$ROOT/out/scenes/$name"
+    mkdir -p "$work"
+    echo "cleverfx: compiling $clvr" >&2
+    "$CLEVER" c "$clvr" --exe -o "$work/scene" >/dev/null
+    "$work/scene" > "$work/raw.out"
+    cfx="$work/scene.cfx"; ndj="$work/stream.jsonl"
+    python3 - "$work/raw.out" "$cfx" "$ndj" "$MARKER" << 'EOF'
+import sys
+raw = open(sys.argv[1], encoding="utf-8").read()
+marker = sys.argv[4] + "\n"
+scene, _, stream = raw.partition(marker)
+open(sys.argv[2], "w", encoding="utf-8").write(scene)
+open(sys.argv[3], "w", encoding="utf-8").write(stream)
+frames = len(stream.splitlines())
+print(f"cleverfx: scene {len(scene.splitlines())} lines" + (f", stream {frames} frames" if frames else " (static)"), file=sys.stderr)
+EOF
+  fi
+
+  # Make path-valued options absolute before moving to the repo root (the renderer
+  # loads out/build/*.metallib and out/cleverfx_core relative to it).
+  local args=() a convert_to="" convert_from="" frames_limit=""
+  while [[ $# -gt 0 ]]; do
+    a=$1; shift
+    case "$a" in
+      --frames)
+        frames_limit=$1; args+=("$a" "$1"); shift ;;
+      --out|--stream|--scene)
+        args+=("$a" "$(abspath "$1")"); shift ;;
+      --dump-frame)
+        # the renderer writes PPM; other extensions are converted afterwards with sips
+        local dump; dump=$(abspath "$2")
+        if [[ "$dump" == *.ppm ]]; then
+          args+=("$a" "$1" "$dump")
+        else
+          convert_to="$dump"; convert_from="${dump%.*}.ppm"
+          args+=("$a" "$1" "$convert_from")
+        fi
+        shift 2 ;;
+      *) args+=("$a") ;;
+    esac
+  done
+
+  local cmd=("$ROOT/out/cleverfx-rt" --scene "$cfx")
+  if [[ -n "$ndj" && -s "$ndj" ]]; then
+    # the renderer plays a stream to EOF and ignores --frames; honour it by truncating
+    if [[ -n "$frames_limit" ]]; then
+      head -n "$frames_limit" "$ndj" > "${ndj%.jsonl}.first$frames_limit.jsonl"
+      ndj="${ndj%.jsonl}.first$frames_limit.jsonl"
+    fi
+    cmd+=(--stream "$ndj")
+  fi
+  cd "$ROOT"
+  mkdir -p out
+  "${cmd[@]}" ${args[@]+"${args[@]}"}
+  if [[ -n "$convert_to" ]]; then
+    [[ -f "$convert_from" ]] || die "renderer did not write $convert_from"
+    local fmt=${convert_to##*.}; [[ "$fmt" == jpg ]] && fmt=jpeg
+    sips -s format "$fmt" "$convert_from" --out "$convert_to" >/dev/null
+    rm -f "$convert_from"
+    echo "cleverfx: wrote $convert_to" >&2
+  fi
+}
+
+sub=${1:-help}; shift || true
+case "$sub" in
+  build)   exec "$ROOT/tools/build.sh" "$@" ;;
+  check)   cmd_check ;;
+  render)  cmd_render "$@" ;;
+  preview)
+    [[ $# -ge 1 ]] || die "usage: cleverfx preview <scene> [renderer options]"
+    s=$1; shift
+    cmd_render "$s" --w 1280 --h 720 --spp 16 --denoiser oidn --oidn-q fast --grade film "$@" ;;
+  help|-h|--help) usage ;;
+  *) usage >&2; exit 2 ;;
+esac

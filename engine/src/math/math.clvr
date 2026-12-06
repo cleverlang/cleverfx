@@ -1,0 +1,78 @@
+package cleverfx_rt
+
+// Vectors and scalar helpers in FastF32: the GPU's native float, with explicit FMA for
+// single-instruction dot/madd across all targets (Metal, CUDA, WebGPU).
+
+data V3(val x: FastF32, val y: FastF32, val z: FastF32)
+
+fun v3(x: FastF32, y: FastF32, z: FastF32): V3 = V3(x, y, z)
+fun vs(s: FastF32): V3 = V3(s, s, s)
+fun vzero(): V3 = V3(0.0, 0.0, 0.0)
+fun add(a: V3, b: V3): V3 = V3(a.x + b.x, a.y + b.y, a.z + b.z)
+fun sub(a: V3, b: V3): V3 = V3(a.x - b.x, a.y - b.y, a.z - b.z)
+fun mul(a: V3, b: V3): V3 = V3(a.x * b.x, a.y * b.y, a.z * b.z)
+fun scale(a: V3, s: FastF32): V3 = V3(a.x * s, a.y * s, a.z * s)
+fun madd(a: V3, b: V3, s: FastF32): V3 = V3(b.x.fma(s, a.x), b.y.fma(s, a.y), b.z.fma(s, a.z))
+fun neg(a: V3): V3 = V3(-a.x, -a.y, -a.z)
+fun dot(a: V3, b: V3): FastF32 = a.x.fma(b.x, a.y.fma(b.y, a.z * b.z))
+fun cross(a: V3, b: V3): V3 = V3(a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x)
+fun len(a: V3): FastF32 = dot(a, a).sqrt()
+fun norm(a: V3): V3 = scale(a, 1.0 / dot(a, a).sqrt())
+fun lum(a: V3): FastF32 = a.x.fma(0.2126, a.y.fma(0.7152, a.z * 0.0722))
+fun csum(a: V3): FastF32 = a.x + a.y + a.z
+fun maxc(a: V3): FastF32 = fmax(a.x, fmax(a.y, a.z))
+
+fun fmin(a: FastF32, b: FastF32): FastF32 = if (a < b) a else b
+fun fmax(a: FastF32, b: FastF32): FastF32 = if (a > b) a else b
+fun clamp01(a: FastF32): FastF32 = fmin(fmax(a, 0.0), 1.0)
+fun sqrt0(a: FastF32): FastF32 = fmax(a, 0.0).sqrt()
+fun vabs(a: V3): V3 = V3(a.x.abs(), a.y.abs(), a.z.abs())
+fun vmax0(a: V3): V3 = V3(fmax(a.x, 0.0), fmax(a.y, 0.0), fmax(a.z, 0.0))
+fun sgn(a: FastF32): FastF32 = if (a < 0.0) -1.0 else 1.0
+
+// floor of a small float (|x| < 2^31) through an exact integer conversion
+fun ffloor(x: FastF32): FastF32 {
+  val i = x.exact().truncI32()
+  val f = i.toF32().fast()
+  if (f > x) f - 1.0 else f
+}
+fun fract(x: FastF32): FastF32 = x - ffloor(x)
+
+// sin and cos of a in [-pi, pi]: fold into [-pi/2, pi/2], then odd/even Taylor-minimax
+// polynomials (max error about 2e-7 on the folded interval).
+const PI: F32 = 3.14159265f32
+
+fun sinHalf(a: FastF32): FastF32 {
+  val a2 = a * a
+  a * (1.0 + a2 * (-0.16666667 + a2 * (0.0083333310 + a2 * (-0.00019840874 + a2 * (0.0000027525562 - a2 * 0.000000023889859)))))
+}
+fun cosHalf(a: FastF32): FastF32 {
+  val a2 = a * a
+  1.0 + a2 * (-0.5 + a2 * (0.041666638 + a2 * (-0.0013888378 + a2 * (0.000024760495 - a2 * 0.00000025940146))))
+}
+// (cos, sin) of 2*pi*u for u in [0, 1)
+fun cosSin2Pi(u: FastF32): (FastF32, FastF32) {
+  val pi = PI.fast()
+  val a = (u + u - 1.0) * pi
+  var b = a
+  var cs: FastF32 = -1.0
+  if (a > pi * 0.5) { b = pi - a; cs = 1.0 }
+  else if (a < -pi * 0.5) { b = -pi - a; cs = 1.0 }
+  (cs * cosHalf(b), -sinHalf(b))
+}
+
+// an orthonormal basis around n (Duff et al. 2017): (t, b) with t x b = n
+fun basisT(n: V3): V3 {
+  val s = sgn(n.z)
+  val a = -1.0 / (s + n.z)
+  val b = n.x * n.y * a
+  V3(1.0 + s * n.x * n.x * a, s * b, -s * n.x)
+}
+fun basisB(n: V3): V3 {
+  val s = sgn(n.z)
+  val a = -1.0 / (s + n.z)
+  val b = n.x * n.y * a
+  V3(b, s + n.y * n.y * a, -n.y)
+}
+fun toWorld(l: V3, t: V3, b: V3, n: V3): V3 = add(add(scale(t, l.x), scale(b, l.y)), scale(n, l.z))
+fun clamp3(a: V3): V3 = V3(clamp01(a.x), clamp01(a.y), clamp01(a.z))

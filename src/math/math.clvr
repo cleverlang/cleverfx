@@ -1,0 +1,86 @@
+package cleverfx
+import std.*
+
+// ============================================================================
+// cleverfx :: math
+// 3D vectors (`impl Vec3`), color helpers, easing curves, and camera motion.
+// ============================================================================
+
+const PI: F32 = 3.14159265f32
+const TAU: F32 = 6.2831853f32
+const HALF_PI: F32 = 1.5707963f32
+
+data Vec3(val x: F32 = 0.0f32, val y: F32 = 0.0f32, val z: F32 = 0.0f32)
+
+fun v3(x: F32, y: F32, z: F32): Vec3 = Vec3(x, y, z)
+fun rgb(r: F32, g: F32, b: F32): Vec3 = Vec3(r, g, b)
+fun gray(v: F32): Vec3 = Vec3(v, v, v)
+
+// Convert HSV (h in [0, 1], s in [0, 1], v >= 0) to linear-ish RGB
+fun hsv(h0: F32, s: F32, v: F32): Vec3 {
+  val h = (h0 - h0.floor()) * 6.0f32
+  val i = h.floor()
+  val f = h - i
+  val p = v * (1.0f32 - s)
+  val q = v * (1.0f32 - s * f)
+  val t = v * (1.0f32 - s * (1.0f32 - f))
+  if (i < 1.0f32) { Vec3(v, t, p) }
+  else if (i < 2.0f32) { Vec3(q, v, p) }
+  else if (i < 3.0f32) { Vec3(p, v, t) }
+  else if (i < 4.0f32) { Vec3(p, q, v) }
+  else if (i < 5.0f32) { Vec3(t, p, v) }
+  else { Vec3(v, p, q) }
+}
+
+impl Vec3 {
+  operator fun plus(&this, o: &Vec3): Vec3 = Vec3(x + o.x, y + o.y, z + o.z)
+  operator fun minus(&this, o: &Vec3): Vec3 = Vec3(x - o.x, y - o.y, z - o.z)
+  fun neg(&this): Vec3 = Vec3(-x, -y, -z)
+  fun scale(&this, s: F32): Vec3 = Vec3(x * s, y * s, z * s)
+  fun mul(&this, o: &Vec3): Vec3 = Vec3(x * o.x, y * o.y, z * o.z)
+  fun dot(&this, o: &Vec3): F32 = x * o.x + y * o.y + z * o.z
+  fun cross(&this, o: &Vec3): Vec3 = Vec3(y * o.z - z * o.y, z * o.x - x * o.z, x * o.y - y * o.x)
+  fun len(&this): F32 = (x * x + y * y + z * z).sqrt()
+  fun norm(&this): Vec3 {
+    val l = this.len()
+    if (l > 0.000001f32) { Vec3(x / l, y / l, z / l) } else { Vec3(0.0f32, 0.0f32, 1.0f32) }
+  }
+  fun lerp(&this, o: &Vec3, t: F32): Vec3 =
+    Vec3(x + (o.x - x) * t, y + (o.y - y) * t, z + (o.z - z) * t)
+}
+
+// ── Scalar math & animation curves ─────────────────────────────────────────
+
+fun clampf(x: F32, lo: F32, hi: F32): F32 =
+  if (x < lo) { lo } else if (x > hi) { hi } else { x }
+
+fun lerpf(a: F32, b: F32, t: F32): F32 = a + (b - a) * t
+
+fun smoothstep(a: F32, b: F32, x: F32): F32 {
+  val t = clampf((x - a) / (b - a), 0.0f32, 1.0f32)
+  t * t * (3.0f32 - 2.0f32 * t)
+}
+
+fun easeInOut(t: F32): F32 = smoothstep(0.0f32, 1.0f32, t)
+
+fun easeOutCubic(t0: F32): F32 {
+  val t = clampf(t0, 0.0f32, 1.0f32)
+  val inv = 1.0f32 - t
+  1.0f32 - inv * inv * inv
+}
+
+fun easeInOutCubic(t0: F32): F32 {
+  val t = clampf(t0, 0.0f32, 1.0f32)
+  if (t < 0.5f32) { 4.0f32 * t * t * t }
+  else {
+    val u = -2.0f32 * t + 2.0f32
+    1.0f32 - (u * u * u) * 0.5f32
+  }
+}
+
+fun pingPong(t: F32): F32 = 0.5f32 - 0.5f32 * (t * TAU).cos()
+
+fun pulse(t: F32, freq: F32, amp: F32): F32 = 1.0f32 + amp * (t * TAU * freq).sin()
+
+fun orbit(center: Vec3, radius: F32, angle: F32, height: F32): Vec3 =
+  Vec3(center.x + angle.sin() * radius, center.y - angle.cos() * radius, height)

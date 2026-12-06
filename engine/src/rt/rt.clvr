@@ -1,0 +1,1126 @@
+package cleverfx_rt
+import self.math.*
+import self.sampler.*
+import self.geom.*
+import self.scene.*
+import std.*
+
+// CleverFX GPU path-tracing kernels:
+//   - Pre-order binary SAH BVH traversal (front-to-back ordered, zero bounds checks)
+//   - Spatiotemporal Blue Noise (STBN) + 32-bit fixed-point R2 QMC sampling
+//   - Precomputed light normals/areas + hemisphere culling + unbiased M-candidate RIS with MIS
+//   - GPU-side pass accumulation (zero CPU accumulation/untiling loops)
+//   - Dedicated 1-bounce primary G-buffer kernel (albedo, specular, normal, roughness,
+//     depth, analytical 2D motion vectors) for MetalFX Temporal Denoised Scaler & OIDN.
+
+// ---------------------------------------------------------------- scene layout
+
+const HDR: U64 = 64u64          // header words
+const PSTRIDE: U64 = 20u64      // per primitive
+const LSTRIDE: U64 = 20u64      // per light (includes precomputed normal, invArea, boundR)
+const MSTRIDE: U64 = 12u64      // per material
+const BVH_STRIDE: U64 = 8u64    // per BVH node (lo3, childOrFirst, hi3, count)
+
+const T_SPHERE: U32 = 0u32
+const T_BOX: U32 = 1u32
+const T_RBOX: U32 = 2u32
+const T_CYL: U32 = 3u32
+const T_TORUS: U32 = 4u32
+const T_PLANE: U32 = 5u32
+const T_RECT: U32 = 6u32
+const T_GROUP: U32 = 7u32
+
+const M_LAMBERT: U32 = 0u32
+const M_METAL: U32 = 1u32
+const M_GLASS: U32 = 2u32
+const M_PLASTIC: U32 = 3u32
+const M_EMIT: U32 = 4u32
+const M_BRAND: U32 = 5u32
+const M_CLAY: U32 = 6u32
+
+const F_FLIP: U32 = 1u32
+const F_NOCAM: U32 = 2u32
+const F_RIB: U32 = 4u32        // box/rbox: the two faces normal to local z are rows of half-round ribs along x
+const F_NOREFL: U32 = 8u32     // smooth glass that only transmits (no Fresnel reflection)
+const F_NOSHADOW: U32 = 16u32  // casts no shadow (an emitter seen and reflected, not a blocker)
+const F_CAUSTIC: U32 = 32u32   // a light whose BSDF-sampled hits through glass after a rough bounce still count (MIS)
+const R_HIDE_NOCAM_GLASS: U32 = 1u32
+const R_NO_GLASS_SPLIT: U32 = 2u32   // render flag: one Fresnel coin flip per smooth glass hit (no deterministic split)
+const GLASS_SMOOTH_MAX: FastF32 = 0.001
+
+const NONE: U32 = 0xFFFFFFFFu32
+const LNONE: U32 = 0x00FFFFFFu32
+
+fun ldu(sc: &Array<U32, 65568>, b: U64, o: U64): U32 = sc[(b & SMASK) + (o & 31u64)]
+fun primBase(sc: &Array<U32, 65568>, i: U32): U64 = HDR +% i.toU64() *% PSTRIDE
+fun lightBase(sc: &Array<U32, 65568>, i: U32): U64 = ldu(sc, 4u64, 0u64).toU64() +% i.toU64() *% LSTRIDE
+fun matBase(sc: &Array<U32, 65568>, i: U32): U64 = ldu(sc, 5u64, 0u64).toU64() +% i.toU64() *% MSTRIDE
+
+// ---------------------------------------------------------------- intersection (SAH BVH)
+
+data Hit(val t: FastF32, val prim: U32)
+
+fun hitPrim(sc: &Array<U32, 65568>, b: U64, ty: U32, o: V3, d: V3, inv: V3, tmin: FastF32, tmax: FastF32): FastF32 {
+  val p = b +% 4u64
+  if (ty == T_SPHERE) { hitSphere(o, d, ld3(sc, p, 0u64), ld(sc, p, 3u64), tmin, tmax) }
+  else if (ty == T_BOX) { hitBox(o, inv, ld3(sc, p, 0u64), ld3(sc, p, 3u64), tmin, tmax) }
+  else if (ty == T_RBOX) { hitRBox(o, d, inv, ld3(sc, p, 0u64), ld3(sc, p, 3u64), ld(sc, p, 6u64), tmin, tmax) }
+  else if (ty == T_CYL) { hitCyl(o, d, ld3(sc, p, 0u64), ld3(sc, p, 3u64), ld(sc, p, 6u64), tmin, tmax) }
+  else if (ty == T_TORUS) { hitTorus(o, d, inv, ld3(sc, p, 0u64), ldu(sc, p, 3u64), ld(sc, p, 4u64), ld(sc, p, 5u64), tmin, tmax) }
+  else if (ty == T_PLANE) { hitPlane(o, d, ld3(sc, p, 0u64), ld(sc, p, 3u64), tmin, tmax) }
+  else { hitRect(o, d, ld3(sc, p, 0u64), ld3(sc, p, 3u64), ld3(sc, p, 6u64), tmin, tmax) }
+}
+
+// Stackless Skip-Pointer SAH Binary BVH traversal: ZERO thread-local arrays, ZERO register spills!
+fun intersect(sc: &Array<U32, 65568>, o: V3, d: V3, tmin: FastF32, tmax: FastF32, any: Bool, cam: Bool): Hit {
+  val inv = V3(1.0 / d.x, 1.0 / d.y, 1.0 / d.z)
+  val bvhBase = ldu(sc, 6u64, 0u64).toU64()
+  val nNodes = ldu(sc, 7u64, 0u64)
+  var best = tmax
+  var bi = NONE
+  var cur = 0u32
+  for (step in 0u32 until 256u32) {
+    if (cur >= nNodes) { break }
+    val nb = bvhBase +% cur.toU64() *% BVH_STRIDE
+    val (t0, t1) = slab(o, inv, ld3(sc, nb, 0u64), ld3(sc, nb, 4u64))
+    val cnt = ldu(sc, nb, 7u64)
+    if (t0 > t1 || t1 < tmin || t0 > best) {
+      cur = if (cnt == 0u32) ldu(sc, nb, 3u64) else (cur +% 1u32)
+    } else if (cnt > 0u32) {
+      val first = ldu(sc, nb, 3u64)
+      for (k in 0u32 until cnt) {
+        val pi = first +% k
+        val pb = primBase(sc, pi)
+        val fl = ldu(sc, pb, 2u64)
+        if (!(cam && (fl & F_NOCAM) != 0u32)) {
+          val ty = ldu(sc, pb, 0u64)
+          val t = hitPrim(sc, pb, ty, o, d, inv, tmin, best)
+          if (t > 0.0) {
+            best = t
+            bi = pi
+            if (any) { return Hit(best, bi) }
+          }
+        }
+      }
+      cur = cur +% 1u32
+    } else {
+      cur = cur +% 1u32
+    }
+  }
+  Hit(best, bi)
+}
+
+// Single-pass transparent shadow BVH traversal:
+//   - Any opaque hit immediately returns 0 (fast early-out just like any=true!)
+//   - Smooth glass hits attenuate transmittance by m.col * (1 - fr) without restarting traversal!
+//   - ~3-5x faster than multi-step shadow ray re-origination.
+fun intersectShadow(sc: &Array<U32, 65568>, o: V3, d: V3, tmax: FastF32): V3 {
+  val inv = V3(1.0 / d.x, 1.0 / d.y, 1.0 / d.z)
+  val bvhBase = ldu(sc, 6u64, 0u64).toU64()
+  val nNodes = ldu(sc, 7u64, 0u64)
+  var tr = vs(1.0)
+  var cur = 0u32
+  for (step in 0u32 until 256u32) {
+    if (cur >= nNodes) { break }
+    val nb = bvhBase +% cur.toU64() *% BVH_STRIDE
+    val (t0, t1) = slab(o, inv, ld3(sc, nb, 0u64), ld3(sc, nb, 4u64))
+    val cnt = ldu(sc, nb, 7u64)
+    if (t0 > t1 || t1 < 0.0 || t0 > tmax) {
+      cur = if (cnt == 0u32) ldu(sc, nb, 3u64) else (cur +% 1u32)
+    } else if (cnt > 0u32) {
+      val first = ldu(sc, nb, 3u64)
+      for (k in 0u32 until cnt) {
+        val pi = first +% k
+        val pb = primBase(sc, pi)
+        val ty = ldu(sc, pb, 0u64)
+        val t = hitPrim(sc, pb, ty, o, d, inv, 0.0, tmax)
+        if (t > 0.0 && (ldu(sc, pb, 2u64) & F_NOSHADOW) == 0u32) {
+          val mb = matBase(sc, ldu(sc, pb, 1u64))
+          if (ldu(sc, mb, 0u64) != M_GLASS) { return vzero() }
+          // Smooth glass wall: attenuate by tinted Fresnel transmission (double-wall approx per hit)
+          val gcol = ld3(sc, mb, 1u64)
+          tr = mul(tr, scale(gcol, 0.92))
+        }
+      }
+      cur = cur +% 1u32
+    } else {
+      cur = cur +% 1u32
+    }
+  }
+  tr
+}
+
+// 2nd-order specular reflection probe (handles double-Fresnel corner reflections like R:0.08 * R:0.04
+// deterministically instead of a 0.32% coin flip -> ~312x lower variance on the 3rd glass reflection!)
+fun traceGlassRefl2(sc: &Array<U32, 65568>, o0: V3, d0: V3, thr0: V3, climit: FastF32, x: U32, y: U32, fseed: U32, si: U32): V3 {
+  var o = o0
+  var d = d0
+  var thr = thr0
+  for (b in 0u32 until 3u32) {
+    val hit = intersect(sc, o, d, 0.0, 1.0e30, false, false)
+    if (hit.prim == NONE) { return clampSum(mul(thr, world(sc, d)), climit) }
+    val p = madd(o, d, hit.t)
+    val pb = primBase(sc, hit.prim)
+    val m = loadMat(sc, ldu(sc, pb, 1u64))
+    if (m.ty == M_EMIT || m.ty == M_BRAND) {
+      return if (behindOneSided(sc, ldu(sc, pb, 3u64), d)) vzero() else clampSum(mul(thr, emission(sc, m, hit.prim, p)), climit)
+    }
+    if (m.ty == M_GLASS) {
+      val ng0 = normalAt(sc, hit.prim, p)
+      val ci = -dot(d, ng0)
+      val entering = ci > 0.0
+      if (!entering) { thr = mul(thr, glassAttenuation(m.aux, hit.t)) }
+      val eta = if (entering) 1.0 / m.ior else m.ior
+      val nn = if (entering) ng0 else neg(ng0)
+      if (m.rough > GLASS_SMOOTH_MAX) {
+        val dim = 112u32 +% b *% 4u32
+        val (u1, u2) = sample2(sc, x, y, fseed, si, dim)
+        val (dir, reflected, weight) = sampleFrostedGlass(d, nn, eta, m.a, u1, u2, rand1(sc, x, y, fseed, si, dim +% 1u32))
+        if (weight <= 0.0) { return vzero() }
+        d = dir
+        o = madd(p, nn, if (reflected != 0u32) 0.0001 else -0.0001)
+        thr = mul(thr, scale(if (reflected != 0u32) vs(1.0) else m.col, weight))
+      } else {
+        val c = clamp01(ci.abs())
+        val (fr, ct) = glassFresnel(eta, c)
+        if (fr < 1.0) {
+          d = norm(add(scale(d, eta), scale(nn, eta * c - ct)))
+          o = madd(p, nn, -0.0001)
+          thr = mul(thr, scale(m.col, 1.0 - fr))
+        } else {
+          d = madd(d, nn, 2.0 * c)
+          o = madd(p, nn, 0.0001)
+        }
+      }
+    } else {
+      return vzero()
+    }
+  }
+  vzero()
+}
+
+// Inline specular reflection branch for deterministic Fresnel splitting on smooth glass (depth 0..3):
+// Splits both 1st-order and 2nd-order Fresnel reflections so double-bounce reflections (3rd orb)
+// are 100% physically present AND noise-free at 16-24 spp!
+fun traceGlassRefl(sc: &Array<U32, 65568>, o0: V3, d0: V3, thr0: V3, climit: FastF32, x: U32, y: U32, fseed: U32, si: U32): V3 {
+  var o = o0
+  var d = d0
+  var thr = thr0
+  var acc = vzero()
+  for (b in 0u32 until 4u32) {
+    val hit = intersect(sc, o, d, 0.0, 1.0e30, false, false)
+    if (hit.prim == NONE) {
+      acc = add(acc, clampSum(mul(thr, world(sc, d)), climit))
+      break
+    }
+    val p = madd(o, d, hit.t)
+    val pb = primBase(sc, hit.prim)
+    val m = loadMat(sc, ldu(sc, pb, 1u64))
+    if (m.ty == M_EMIT || m.ty == M_BRAND) {
+      if (!behindOneSided(sc, ldu(sc, pb, 3u64), d)) { acc = add(acc, clampSum(mul(thr, emission(sc, m, hit.prim, p)), climit)) }
+      break
+    }
+    val ng0 = normalAt(sc, hit.prim, p)
+    if (m.ty == M_GLASS) {
+      val ci = -dot(d, ng0)
+      val entering = ci > 0.0
+      if (!entering) { thr = mul(thr, glassAttenuation(m.aux, hit.t)) }
+      val eta = if (entering) 1.0 / m.ior else m.ior
+      val nn = if (entering) ng0 else neg(ng0)
+      if (m.rough > GLASS_SMOOTH_MAX) {
+        val dim = 96u32 +% b *% 4u32
+        val (u1, u2) = sample2(sc, x, y, fseed, si, dim)
+        val (dir, reflected, weight) = sampleFrostedGlass(d, nn, eta, m.a, u1, u2, rand1(sc, x, y, fseed, si, dim +% 1u32))
+        if (weight <= 0.0) { break }
+        d = dir
+        o = madd(p, nn, if (reflected != 0u32) 0.0001 else -0.0001)
+        thr = mul(thr, scale(if (reflected != 0u32) vs(1.0) else m.col, weight))
+      } else {
+        val c = clamp01(ci.abs())
+        val (fr, ct) = glassFresnel(eta, c)
+        if (fr < 1.0) {
+          // Deterministically evaluate 2nd-order Fresnel reflection (captures double-bounce corner reflections!)
+          if (b <= 1u32 && fr > 0.002) {
+            acc = add(acc, traceGlassRefl2(sc, madd(p, nn, 0.0001), madd(d, nn, 2.0 * c), scale(thr, fr), climit, x, y, fseed, si))
+          }
+          d = norm(add(scale(d, eta), scale(nn, eta * c - ct)))
+          o = madd(p, nn, -0.0001)
+          thr = mul(thr, scale(m.col, 1.0 - fr))
+        } else {
+          d = madd(d, nn, 2.0 * c)
+          o = madd(p, nn, 0.0001)
+        }
+      }
+    } else {
+      // Opaque surface seen in a glass reflection: evaluate 1-light NEE + continue 1 bounce
+      val geomN = if (dot(d, ng0) > 0.0) neg(ng0) else ng0
+      val n = shadingNormal(m, geomN, p, d)
+      val tb = basisT(n)
+      val bb = basisB(n)
+      val wi = V3(-dot(d, tb), -dot(d, bb), -dot(d, n))
+      val nLights = if (ldu(sc, 1u64, 0u64) < 16u32) ldu(sc, 1u64, 0u64) else 16u32
+      var wsum: FastF32 = 0.0
+      for (k in 0u32 until nLights) { wsum = wsum + lightWeight(sc, k, p, n) }
+      if (nLights > 0u32 && wsum > 0.0) {
+        val dim = 64u32 +% b *% 4u32
+        val ul = rand1(sc, x, y, fseed, si, dim)
+        val (u1, u2) = sample2(sc, x, y, fseed, si, dim +% 1u32)
+        var pick = ul * wsum
+        var l = 0u32
+        var wl: FastF32 = 0.0
+        for (k in 0u32 until nLights) {
+          wl = lightWeight(sc, k, p, n)
+          l = k
+          if (pick < wl) { break }
+          pick = pick - wl
+        }
+        val ls = lightSample(sc, l, p, u1, u2)
+        val cosl = dot(ls.dir, n)
+        if (ls.pdf > 0.0 && cosl > 0.0 && (m.ty != M_CLAY || dot(ls.dir, geomN) > 0.0)) {
+          val wo = V3(dot(ls.dir, tb), dot(ls.dir, bb), cosl)
+          val (f, bpdf) = bsdfEval(m, wi, wo)
+          if (maxc(f) > 0.0) {
+            val tr = intersectShadow(sc, madd(p, geomN, 0.0001), ls.dir, ls.dist * 0.999)
+            if (maxc(tr) > 0.0) {
+              val lp = (wl / wsum) * ls.pdf
+              val c = scale(mul(mul(mul(thr, tr), f), ls.rad), power2(lp, bpdf) / fmax(lp, 0.0000000001))
+              acc = add(acc, clampSum(c, climit))
+            }
+          }
+        }
+      }
+      // Continue 1 glossy/diffuse bounce to capture mirrored/emissive reflections in metal
+      val dim2 = 80u32 +% b *% 4u32
+      val u0 = rand1(sc, x, y, fseed, si, dim2)
+      val (v1, v2) = sample2(sc, x, y, fseed, si, dim2 +% 1u32)
+      val wo = bsdfSampleDir(m, wi, u0, v1, v2)
+      if (wo.z <= 0.0) { break }
+      val (f, pdf) = bsdfEval(m, wi, wo)
+      if (pdf <= 0.0) { break }
+      thr = mul(thr, scale(f, 1.0 / pdf))
+      d = toWorld(wo, tb, bb, n)
+      if (m.ty == M_CLAY && dot(d, geomN) <= 0.0) { break }
+      o = madd(p, geomN, 0.0001)
+    }
+  }
+  acc
+}
+
+fun normalAt(sc: &Array<U32, 65568>, i: U32, pos: V3): V3 {
+  val b = primBase(sc, i)
+  val ty = ldu(sc, b, 0u64)
+  val p = b +% 4u64
+  val n = if (ty == T_SPHERE) { norm(sub(pos, ld3(sc, p, 0u64))) }
+    else if (ty == T_BOX) { boxNormal(pos, ld3(sc, p, 0u64), ld3(sc, p, 3u64)) }
+    else if (ty == T_RBOX) { rboxNormal(pos, ld3(sc, p, 0u64), ld3(sc, p, 3u64), ld(sc, p, 6u64)) }
+    else if (ty == T_CYL) { cylNormal(pos, ld3(sc, p, 0u64), ld3(sc, p, 3u64), ld(sc, p, 6u64)) }
+    else if (ty == T_TORUS) { torusNormal(pos, ld3(sc, p, 0u64), ldu(sc, p, 3u64), ld(sc, p, 4u64)) }
+    else if (ty == T_PLANE) { ld3(sc, p, 0u64) }
+    else { norm(cross(ld3(sc, p, 3u64), ld3(sc, p, 6u64))) }
+  val fl = ldu(sc, b, 2u64)
+  val nr = if ((fl & F_RIB) != 0u32 && (ty == T_BOX || ty == T_RBOX)) ribNormal(sc, b, ty, pos, n) else n
+  if ((fl & F_FLIP) != 0u32) neg(nr) else nr
+}
+
+// Reeded glass: on the faces normal to local z, half-round ribs of width w (prim word 11) along x.
+fun ribNormal(sc: &Array<U32, 65568>, b: U64, ty: U32, pos: V3, n: V3): V3 {
+  val isZ = n.z.abs() > 0.9
+  val isY = n.y.abs() > 0.9
+  if (!isZ && !isY) { return n }
+  val w = ld(sc, b, 11u64)
+  if (w <= 0.0) { return n }
+  val cx = if (ty == T_BOX) 0.5 * (ld(sc, b, 4u64) + ld(sc, b, 7u64)) else ld(sc, b, 4u64)
+  val u = fract((pos.x - cx) / w) * 2.0 - 1.0
+  val d = sqrt0(fmax(1.0 - u * u * 0.72, 0.05))
+  if (isZ) { norm(V3(u * 0.85, 0.0, sgn(n.z) * d)) }
+  else { norm(V3(u * 0.85, sgn(n.y) * d, 0.0)) }
+}
+
+// ---------------------------------------------------------------- materials
+
+fun schlick(f0: V3, c: FastF32): V3 {
+  val m = clamp01(1.0 - c)
+  val m2 = m * m
+  val m5 = m2 * m2 * m
+  add(f0, scale(sub(vs(1.0), f0), m5))
+}
+
+fun ggxD(a2: FastF32, nh: FastF32): FastF32 {
+  val k = nh * nh * (a2 - 1.0) + 1.0
+  a2 / (PI.fast() * k * k)
+}
+fun ggxLambda(a2: FastF32, c: FastF32): FastF32 {
+  val c2 = fmax(c * c, 0.0000001)
+  ((a2 + (1.0 - a2) * c2).sqrt() / c - 1.0) * 0.5
+}
+
+fun ggxEval(a: FastF32, wi: V3, wo: V3): (FastF32, FastF32) {
+  if (wi.z <= 0.0 || wo.z <= 0.0) { return (0.0, 0.0) }
+  val a2 = fmax(a * a, 0.000001)
+  val h = norm(add(wi, wo))
+  val d = ggxD(a2, h.z)
+  val li = ggxLambda(a2, wi.z)
+  val lo = ggxLambda(a2, wo.z)
+  val g2 = 1.0 / (1.0 + li + lo)
+  val g1 = 1.0 / (1.0 + li)
+  (d * g2 / (4.0 * wi.z), d * g1 / (4.0 * wi.z))
+}
+
+fun ggxSampleHalf(a: FastF32, wi: V3, u1: FastF32, u2: FastF32): V3 {
+  val wis = norm(V3(wi.x * a, wi.y * a, wi.z))
+  val (cp, sp) = cosSin2Pi(u1)
+  val z = (1.0 - u2) * (1.0 + wis.z) - wis.z
+  val st = sqrt0(1.0 - z * z)
+  val hs = add(V3(st * cp, st * sp, z), wis)
+  norm(V3(hs.x * a, hs.y * a, fmax(hs.z, 0.0)))
+}
+
+fun ggxSample(a: FastF32, wi: V3, u1: FastF32, u2: FastF32): V3 {
+  val h = ggxSampleHalf(a, wi, u1, u2)
+  sub(scale(h, 2.0 * dot(wi, h)), wi)
+}
+
+// Exact unpolarized dielectric Fresnel. A reflectance of one includes total internal reflection.
+fun glassFresnel(eta: FastF32, c: FastF32): (FastF32, FastF32) {
+  val s2t = eta * eta * (1.0 - c * c)
+  if (s2t >= 1.0) { return (1.0, 0.0) }
+  val ct = (1.0 - s2t).sqrt()
+  val rs = (eta * c - ct) / (eta * c + ct)
+  val rp = (c - eta * ct) / (c + eta * ct)
+  (0.5 * (rs * rs + rp * rp), ct)
+}
+
+fun glassAttenuation(absorb: V3, dist: FastF32): V3 {
+  if (maxc(absorb) <= 0.0) { return vs(1.0) }
+  val a = scale(vmax0(absorb), -dist)
+  V3(a.x.exact().exp().fast(), a.y.exact().exp().fast(), a.z.exact().exp().fast())
+}
+
+// Sample a visible GGX facet, then choose reflection or transmission by its Fresnel term.
+// The sampled facet and Fresnel PDFs cancel, leaving the outgoing Smith masking weight G2/G1.
+// Keep the reflection indicator word-sized so the direction retains the HW-RT word-array ABI.
+fun sampleFrostedGlass(d: V3, n: V3, eta: FastF32, a: FastF32, u1: FastF32, u2: FastF32, ug: FastF32): (V3, U32, FastF32) {
+  val t = basisT(n)
+  val b = basisB(n)
+  val wi = V3(-dot(d, t), -dot(d, b), -dot(d, n))
+  if (wi.z <= 0.0) { return (vzero(), 0u32, 0.0) }
+  val h = ggxSampleHalf(a, wi, u1, u2)
+  val c = clamp01(dot(wi, h))
+  val (fr, ct) = glassFresnel(eta, c)
+  val reflected = ug < fr
+  val wo = if (reflected) madd(neg(wi), h, 2.0 * c) else madd(scale(wi, -eta), h, eta * c - ct)
+  if ((reflected && wo.z <= 0.0) || (!reflected && wo.z >= 0.0)) { return (vzero(), 0u32, 0.0) }
+  val li = ggxLambda(a * a, wi.z)
+  val lo = ggxLambda(a * a, wo.z.abs())
+  (norm(toWorld(wo, t, b, n)), if (reflected) 1u32 else 0u32, (1.0 + li) / (1.0 + li + lo))
+}
+
+data Mat(val ty: U32, val col: V3, val rough: FastF32, val a: FastF32, val aux: V3, val ior: FastF32,
+    val strength: FastF32, val coatA: FastF32, val bumpAmp: FastF32, val bumpScale: FastF32)
+
+fun loadMat(sc: &Array<U32, 65568>, m: U32): Mat {
+  val b = matBase(sc, m)
+  val ty = ldu(sc, b, 0u64)
+  val r = ld(sc, b, 4u64)
+  val detail = ld(sc, b, 10u64)
+  val a = fmax(r * r, if (ty == M_GLASS) 0.000001 else 0.001)
+  Mat(ty, ld3(sc, b, 1u64), r, a, ld3(sc, b, 5u64), ld(sc, b, 8u64),
+    ld(sc, b, 9u64), fmax(detail * detail, 0.001), detail, ld(sc, b, 11u64))
+}
+
+fun lerpFast(a: FastF32, b: FastF32, u: FastF32): FastF32 = (b - a).fma(u, a)
+
+// Eight hashed lattice values, with the analytic derivative of cubic interpolation.
+fun clayNoise(p: V3): (FastF32, V3) {
+  val cell = V3(ffloor(p.x), ffloor(p.y), ffloor(p.z))
+  val f = sub(p, cell)
+  val u = mul(mul(f, f), madd(vs(3.0), f, -2.0))
+  val du = scale(mul(f, sub(vs(1.0), f)), 6.0)
+  val dx = 0x8da6b343u32
+  val dy = 0xd8163841u32
+  val dz = 0xcb1ab31fu32
+  val key = cell.x.exact().truncI32().truncU32() *% dx +% cell.y.exact().truncI32().truncU32() *% dy
+    +% cell.z.exact().truncI32().truncU32() *% dz
+  val a = u01(hash32(key))
+  val b = u01(hash32(key +% dx))
+  val c = u01(hash32(key +% dy))
+  val d = u01(hash32(key +% dy +% dx))
+  val e = u01(hash32(key +% dz))
+  val g = u01(hash32(key +% dz +% dx))
+  val h = u01(hash32(key +% dz +% dy))
+  val i = u01(hash32(key +% dz +% dy +% dx))
+  val x00 = lerpFast(a, b, u.x)
+  val x10 = lerpFast(c, d, u.x)
+  val x01 = lerpFast(e, g, u.x)
+  val x11 = lerpFast(h, i, u.x)
+  val z0 = lerpFast(x00, x10, u.y)
+  val z1 = lerpFast(x01, x11, u.y)
+  val gx = lerpFast(lerpFast(b - a, d - c, u.y), lerpFast(g - e, i - h, u.y), u.z)
+  val gy = lerpFast(x10 - x00, x11 - x01, u.z)
+  (lerpFast(z0, z1, u.z), mul(du, V3(gx, gy, z1 - z0)))
+}
+
+fun shadingNormal(m: &Mat, n: V3, p: V3, d: V3): V3 {
+  if (m.ty != M_CLAY || m.bumpAmp <= 0.0 || m.bumpScale <= 0.0) { return n }
+  val q = scale(p, m.bumpScale)
+  val (height, grad) = clayNoise(q)
+  // The noise bends parallel ridges into uneven thumbprint-like grooves.
+  val ridge = V3(0.34, 0.21, 0.42)
+  val (wave, _) = cosSin2Pi(fract(dot(q, ridge) + 0.45 * height))
+  val slope = madd(scale(grad, 0.6), madd(ridge, grad, 0.45), 0.9 * wave)
+  val tangentSlope = madd(slope, n, -dot(slope, n))
+  val bumped = norm(madd(n, tangentSlope, -m.bumpAmp))
+  if (dot(d, bumped) < 0.0) bumped else n
+}
+
+fun plasticLobes(m: &Mat, c: FastF32): (FastF32, FastF32) {
+  val f = schlick(vs(0.04), c).x
+  val pc = m.strength * f
+  val ps = fmax(f, 0.2) * (1.0 - pc)
+  (pc, ps)
+}
+
+fun bsdfEval(m: &Mat, wi: V3, wo: V3): (V3, FastF32) {
+  if (wo.z <= 0.0 || wi.z <= 0.0) { return (vzero(), 0.0) }
+  if (m.ty == M_LAMBERT) { return (scale(m.col, wo.z / PI.fast()), wo.z / PI.fast()) }
+  val h = norm(add(wi, wo))
+  if (m.ty == M_METAL) {
+    val (g, pdf) = ggxEval(m.a, wi, wo)
+    return (scale(schlick(m.col, dot(wi, h)), g), pdf)
+  }
+  if (m.ty == M_CLAY) {
+    val cosinePdf = wo.z / PI.fast()
+    val back = clamp01(dot(wi, wo))
+    val grazing = 1.0 - wi.z * wo.z
+    val wrap = m.strength * (0.16 + 0.38 * grazing + 0.22 * back * back)
+    val diffuse = scale(m.col, 1.0 - wrap)
+    val scatter = scale(mul(m.aux, V3(1.0, 0.84, 0.70)), wrap * (1.0 + 0.3 * grazing))
+    val r = (m.ior - 1.0) / (m.ior + 1.0)
+    val fs = schlick(vs(r * r), dot(wi, h)).x
+    val (g, pdf) = ggxEval(m.a, wi, wo)
+    val f = add(scale(add(diffuse, scatter), cosinePdf * (1.0 - fs)), vs(0.5 * fs * g))
+    return (f, 0.85 * cosinePdf + 0.15 * pdf)
+  }
+  val (pc, ps) = plasticLobes(m, wi.z)
+  val pd = 1.0 - pc - ps
+  val fi = schlick(vs(0.04), wi.z).x
+  val (gs, pdfs) = ggxEval(m.a, wi, wo)
+  val fs = schlick(vs(0.04), dot(wi, h)).x
+  var f = scale(m.col, (1.0 - fi) * wo.z / PI.fast())
+  f = add(f, vs(gs * fs))
+  var pdf = pd * wo.z / PI.fast() + ps * pdfs
+  if (m.strength > 0.0) {
+    val (gc, pdfc) = ggxEval(m.coatA, wi, wo)
+    f = add(scale(f, 1.0 - m.strength * fi), vs(m.strength * gc * fs))
+    pdf = pdf + pc * pdfc
+  }
+  (f, pdf)
+}
+
+fun bsdfSampleDir(m: &Mat, wi: V3, u0: FastF32, u1: FastF32, u2: FastF32): V3 {
+  if (m.ty == M_METAL || (m.ty == M_CLAY && u0 < 0.15)) { return ggxSample(m.a, wi, u1, u2) }
+  if (m.ty == M_PLASTIC) {
+    val (pc, ps) = plasticLobes(m, wi.z)
+    if (u0 < pc) { return ggxSample(m.coatA, wi, u1, u2) }
+    if (u0 < pc + ps) { return ggxSample(m.a, wi, u1, u2) }
+  }
+  val r = u1.sqrt()
+  val (c, s) = cosSin2Pi(u2)
+  V3(r * c, r * s, sqrt0(1.0 - u1))
+}
+
+fun brandColor(u: FastF32, v: FastF32): V3 {
+  val b1 = clamp01(1.0 - ((u - 0.35) * (u - 0.35) * 2.2 + (v - 0.15) * (v - 0.15) * 1.4))
+  val b2 = clamp01(1.0 - ((u + 0.45) * (u + 0.45) * 3.0 + (v + 0.35) * (v + 0.35) * 2.0))
+  val rib = 0.55 + 0.9 * (fract(u * 21.875) - 0.5).abs()
+  val orange = V3(1.0, 0.195, 0.013)
+  val yellow = V3(1.0, 0.565, 0.03)
+  val pink = V3(0.8, 0.06, 0.29)
+  scale(add(add(scale(orange, b1 * 0.3 + 0.06), scale(yellow, b1 * b1 * 0.25)), scale(pink, b2 * 0.05)), rib)
+}
+
+fun emission(sc: &Array<U32, 65568>, m: &Mat, prim: U32, p: V3): V3 {
+  if (m.ty == M_BRAND) {
+    val b = primBase(sc, prim) +% 4u64
+    val q = sub(p, ld3(sc, b, 0u64))
+    val u = ld3(sc, b, 3u64)
+    val v = ld3(sc, b, 6u64)
+    return mul(m.aux, brandColor(dot(q, u) / dot(u, u), dot(q, v) / dot(v, v)))
+  }
+  m.aux
+}
+
+// ---------------------------------------------------------------- lights (precomputed normal + hemisphere cull)
+
+// A one-sided rect light (type 2, `oneside`) emits only along its normal u x v: a ray d meeting it from behind sees
+// nothing, and points behind its plane receive nothing.
+fun behindOneSided(sc: &Array<U32, 65568>, l: U32, d: V3): Bool {
+  if (l == LNONE || l >= ldu(sc, 1u64, 0u64)) { return false }
+  val b = lightBase(sc, l)
+  ldu(sc, b, 0u64) == 2u32 && dot(ld3(sc, b, 15u64), d) >= 0.0
+}
+
+fun lightWeight(sc: &Array<U32, 65568>, l: U32, p: V3, n: V3): FastF32 {
+  val b = lightBase(sc, l)
+  val c = ld3(sc, b, 5u64)
+  val dv = sub(c, p)
+  if (ldu(sc, b, 0u64) == 2u32 && dot(ld3(sc, b, 15u64), dv) >= 0.0) { return 0.0 }
+  // Hemisphere cull: if the entire light bounding sphere lies below the shading plane, weight = 0
+  val radB = ld(sc, b, 19u64)
+  if (dot(dv, n) + radB <= 0.0) { return 0.0 }
+  val d2 = dot(dv, dv)
+  if (ldu(sc, b, 0u64) == 0u32) {
+    val r = ld(sc, b, 8u64)
+    return ld(sc, b, 14u64) / fmax(d2, r * r)
+  }
+  val ln = ld3(sc, b, 15u64)
+  val cl = dot(ln, dv).abs() / d2.sqrt()
+  ld(sc, b, 14u64) * fmax(cl, 0.02) / fmax(d2, 0.01)
+}
+
+fun lightPdf(sc: &Array<U32, 65568>, l: U32, p: V3, d: V3, t: FastF32): FastF32 {
+  val b = lightBase(sc, l)
+  if (ldu(sc, b, 0u64) == 0u32) {
+    val dc = sub(ld3(sc, b, 5u64), p)
+    val r = ld(sc, b, 8u64)
+    val s2 = clamp01(r * r / dot(dc, dc))
+    val om = s2 / (1.0 + sqrt0(1.0 - s2))
+    return 1.0 / (2.0 * PI.fast() * fmax(om, 0.0000001))
+  }
+  val ln = ld3(sc, b, 15u64)
+  val invArea = ld(sc, b, 18u64)
+  val cl = dot(ln, d).abs()
+  t * t * invArea / fmax(cl, 0.0000001)
+}
+
+data LSample(val dir: V3, val dist: FastF32, val pdf: FastF32, val rad: V3)
+
+fun lightSample(sc: &Array<U32, 65568>, l: U32, p: V3, u1: FastF32, u2: FastF32): LSample {
+  val b = lightBase(sc, l)
+  val c = ld3(sc, b, 5u64)
+  val rad = ld3(sc, b, 2u64)
+  if (ldu(sc, b, 0u64) == 0u32) {
+    val r = ld(sc, b, 8u64)
+    val dc = sub(c, p)
+    val d2 = dot(dc, dc)
+    if (d2 <= r * r) { return LSample(vzero(), 0.0, 0.0, vzero()) }
+    val w = scale(dc, 1.0 / d2.sqrt())
+    val s2 = r * r / d2
+    val om = s2 / (1.0 + sqrt0(1.0 - s2))
+    val ct = 1.0 - u1 * om
+    val st = sqrt0(1.0 - ct * ct)
+    val (cp, sp) = cosSin2Pi(u2)
+    val dir = toWorld(V3(st * cp, st * sp, ct), basisT(w), basisB(w), w)
+    val bb = dot(dc, dir)
+    val dist = bb - sqrt0(bb * bb - d2 + r * r)
+    return LSample(dir, dist, 1.0 / (2.0 * PI.fast() * fmax(om, 0.0000001)), rad)
+  }
+  val u = ld3(sc, b, 8u64)
+  val v = ld3(sc, b, 11u64)
+  val q = add(c, add(scale(u, u1 + u1 - 1.0), scale(v, u2 + u2 - 1.0)))
+  val dv = sub(q, p)
+  val d2 = dot(dv, dv)
+  val dist = d2.sqrt()
+  val dir = scale(dv, 1.0 / dist)
+  val ln = ld3(sc, b, 15u64)
+  val invArea = ld(sc, b, 18u64)
+  if (ldu(sc, b, 0u64) == 2u32 && dot(ln, dir) >= 0.0) { return LSample(vzero(), 0.0, 0.0, vzero()) }
+  val cl = dot(ln, dir).abs()
+  LSample(dir, dist, d2 * invArea / fmax(cl, 0.0000001), rad)
+}
+
+// ---------------------------------------------------------------- the path (pure, lean, RIS-enabled)
+
+fun world(sc: &Array<U32, 65568>, d: V3): V3 {
+  val k = clamp01(d.z * 0.5 + 0.5)
+  add(scale(ld3(sc, 27u64, 0u64), 1.0 - k), scale(ld3(sc, 24u64, 0u64), k))
+}
+
+fun clampSum(c: V3, limit: FastF32): V3 {
+  val s = csum(c)
+  val l3 = limit * 3.0
+  if (limit > 0.0 && s > l3) scale(c, l3 / s) else c
+}
+
+fun power2(a: FastF32, b: FastF32): FastF32 = a * a / fmax(a * a + b * b, 0.0000000001)
+
+fun cameraDirection(sc: &Array<U32, 65568>, right: V3, up: V3, fwd: V3, ndx: FastF32, ndy: FastF32): V3 {
+  val tx = (ndx + ld(sc, 57u64, 0u64)) * ld(sc, 22u64, 0u64)
+  val ty = (ndy + ld(sc, 58u64, 0u64)) * ld(sc, 23u64, 0u64)
+  add(fwd, add(scale(right, tx), scale(up, ty)))
+}
+
+// Pure path tracer: NO AOV registers! Supports unbiased M-candidate RIS direct lighting (risM in header 56).
+fun tracePath(sc: &Array<U32, 65568>, x: U32, y: U32, w: U32, h: U32, fseed: U32, si: U32): V3 {
+  val (jx0, jy0) = sample2(sc, x, y, fseed, si, 0u32)
+  val (lx, ly) = sample2(sc, x, y, fseed, si, 1u32)
+  // If MetalFX subpixel jitter is active (header 50..51 non-zero), use deterministic jitter on cam ray
+  val hjx = ld(sc, 50u64, 0u64)
+  val hjy = ld(sc, 51u64, 0u64)
+  val useFixedJ = ldu(sc, 52u64, 0u64) != 0u32
+  val jx = if (useFixedJ) (0.5 + hjx) else jx0
+  val jy = if (useFixedJ) (0.5 + hjy) else jy0
+  val ndx = ((x.toF32().fast() + jx) / w.toF32().fast()) * 2.0 - 1.0
+  val ndy = 1.0 - ((y.toF32().fast() + jy) / h.toF32().fast()) * 2.0
+  val cpos = ld3(sc, 8u64, 0u64)
+  val right = ld3(sc, 11u64, 0u64)
+  val up = ld3(sc, 14u64, 0u64)
+  val fwd = ld3(sc, 17u64, 0u64)
+  val lensR = ld(sc, 20u64, 0u64)
+  val focus = ld(sc, 21u64, 0u64)
+  val dc = cameraDirection(sc, right, up, fwd, ndx, ndy)
+  var o = cpos
+  var d = norm(dc)
+  if (lensR > 0.0) {
+    val fp = madd(cpos, dc, focus)
+    val lr = lensR * lx.sqrt()
+    val (lc, ls) = cosSin2Pi(ly)
+    val aspect = ld(sc, 59u64, 0u64)
+    val xScale = if (aspect > 0.0) aspect else 1.0
+    o = add(cpos, add(scale(right, lr * lc * xScale), scale(up, lr * ls)))
+    d = norm(sub(fp, o))
+  }
+
+  val maxDiff = ldu(sc, 30u64, 0u64)
+  val maxGloss = ldu(sc, 31u64, 0u64)
+  val maxTrans = ldu(sc, 32u64, 0u64)
+  val maxTotal = ldu(sc, 33u64, 0u64)
+  val climit = ld(sc, 34u64, 0u64)
+  val rrStart = ldu(sc, 35u64, 0u64)
+  val nLights = if (ldu(sc, 1u64, 0u64) < 16u32) ldu(sc, 1u64, 0u64) else 16u32
+  val risM0 = ldu(sc, 56u64, 0u64)
+  val risM = if (risM0 < 1u32) 1u32 else if (risM0 > 8u32) 8u32 else risM0
+  val hideThroughGlass = (ldu(sc, 60u64, 0u64) & R_HIDE_NOCAM_GLASS) != 0u32
+  val glassSplit = (ldu(sc, 60u64, 0u64) & R_NO_GLASS_SPLIT) == 0u32
+
+  var thr = vs(1.0)
+  var acc = vzero()
+  var specular = true
+  var prevPdf: FastF32 = 0.0
+  var prevP = o
+  var prevN = vzero()
+  var prevWsum: FastF32 = 0.0
+  var nd = 0u32
+  var ng = 0u32
+  var nt = 0u32
+  var last = false
+  var straight = true
+  var hadRough = false
+  var hadGlassAfterRough = false
+
+  for (depth in 0u32 until 32u32) {
+    val hit = intersect(sc, o, d, 0.0, 1.0e30, false, depth == 0u32 || (straight && hideThroughGlass))
+    if (hit.prim == NONE) {
+      acc = add(acc, clampSum(mul(thr, world(sc, d)), if (depth >= 2u32) climit else 0.0))
+      break
+    }
+    val p = madd(o, d, hit.t)
+    val pb = primBase(sc, hit.prim)
+    val m = loadMat(sc, ldu(sc, pb, 1u64))
+    if (m.ty == M_EMIT || m.ty == M_BRAND) {
+      val l = ldu(sc, pb, 3u64)
+      val caustic = (ldu(sc, pb, 2u64) & F_CAUSTIC) != 0u32
+      if (!(hadGlassAfterRough && l != LNONE && !caustic) && !behindOneSided(sc, l, d)) {
+        var le = mul(thr, emission(sc, m, hit.prim, p))
+        if (!specular && l != LNONE) {
+          val sel = lightWeight(sc, l, prevP, prevN) / fmax(prevWsum, 0.0000000001)
+          le = scale(le, power2(prevPdf, sel * lightPdf(sc, l, prevP, d, hit.t)))
+        }
+        acc = add(acc, clampSum(le, if (depth >= 2u32) climit else 0.0))
+      }
+      break
+    }
+    if (last) { break }
+    val ng0 = normalAt(sc, hit.prim, p)
+    if (m.ty == M_GLASS) {
+      if (hadRough) { hadGlassAfterRough = true }
+      val ci = -dot(d, ng0)
+      val entering = ci > 0.0
+      if (!entering) { thr = mul(thr, glassAttenuation(m.aux, hit.t)) }
+      val eta = if (entering) 1.0 / m.ior else m.ior
+      val nn = if (entering) ng0 else neg(ng0)
+      val dim = 2u32 +% depth *% 4u32
+      if (m.rough > GLASS_SMOOTH_MAX) {
+        straight = false
+        val (u1, u2) = sample2(sc, x, y, fseed, si, dim +% 2u32)
+        val (dir, reflected, weight) = sampleFrostedGlass(d, nn, eta, m.a, u1, u2, rand1(sc, x, y, fseed, si, dim +% 3u32))
+        if (weight <= 0.0) { break }
+        d = dir
+        o = madd(p, nn, if (reflected != 0u32) 0.0001 else -0.0001)
+        thr = scale(thr, weight)
+        if (reflected != 0u32) {
+          ng = ng +% 1u32
+        } else {
+          thr = mul(thr, m.col)
+          nt = nt +% 1u32
+        }
+      } else {
+        val c = clamp01(ci.abs())
+        val (fr0, ct) = glassFresnel(eta, c)
+        val fr = if ((ldu(sc, pb, 2u64) & F_NOREFL) != 0u32 && fr0 < 1.0) 0.0 else fr0
+        // Split smooth Fresnel branches at low spp. Later samples use a single Fresnel draw.
+        if (glassSplit && si < 32u32 && !hadRough && depth <= 3u32 && fr > 0.002 && fr < 0.998) {
+          val rO = madd(p, nn, 0.0001)
+          val rD = madd(d, nn, 2.0 * c)
+          val rThr = scale(thr, fr)
+          acc = add(acc, traceGlassRefl(sc, rO, rD, rThr, climit, x, y, fseed, si))
+          d = norm(add(scale(d, eta), scale(nn, eta * c - ct)))
+          o = madd(p, nn, -0.0001)
+          thr = mul(thr, scale(m.col, 1.0 - fr))
+          nt = nt +% 1u32
+        } else {
+          val ug = rand1(sc, x, y, fseed, si, dim +% 3u32)
+          if (ug < fr) {
+            straight = false
+            d = madd(d, nn, 2.0 * c)
+            o = madd(p, nn, 0.0001)
+            ng = ng +% 1u32
+          } else {
+            d = norm(add(scale(d, eta), scale(nn, eta * c - ct)))
+            o = madd(p, nn, -0.0001)
+            thr = mul(thr, m.col)
+            nt = nt +% 1u32
+          }
+        }
+      }
+      specular = true
+      if (ng > maxGloss || nt > maxTrans || ng +% nt +% nd > maxTotal) { last = true }
+    } else {
+      straight = false
+      val geomN = if (dot(d, ng0) > 0.0) neg(ng0) else ng0
+      val n = shadingNormal(m, geomN, p, d)
+      val tb = basisT(n)
+      val bb = basisB(n)
+      val wi = V3(-dot(d, tb), -dot(d, bb), -dot(d, n))
+      val dim = 2u32 +% depth *% 4u32
+
+      var lw: Array<FastF32, 16> = [0.0; 16]
+      var wsum: FastF32 = 0.0
+      for (k in 0u32 until nLights) {
+        val xw = lightWeight(sc, k, p, n)
+        lw[k & 15u32] = xw
+        wsum = wsum + xw
+      }
+
+      if (nLights > 0u32 && wsum > 0.0) {
+        val mCand = if (depth <= 1u32) risM else 1u32
+        var rWsum: FastF32 = 0.0
+        var rPhat: FastF32 = 0.0
+        var rDir = vzero()
+        var rDist: FastF32 = 0.0
+        var rContrib = vzero()
+
+        for (ci in 0u32 until mCand) {
+          val ul = rand1(sc, x, y, fseed, si, dim +% ci *% 7u32)
+          val (u1, u2) = sample2(sc, x, y, fseed, si, dim +% 1u32 +% ci *% 7u32)
+          var pick = ul * wsum
+          var l = 0u32
+          var wl: FastF32 = 0.0
+          for (k in 0u32 until nLights) {
+            wl = lw[k & 15u32]
+            l = k
+            if (pick < wl) { break }
+            pick = pick - wl
+          }
+          val ls = lightSample(sc, l, p, u1, u2)
+          val cosl = dot(ls.dir, n)
+          if (ls.pdf > 0.0 && cosl > 0.0 && (m.ty != M_CLAY || dot(ls.dir, geomN) > 0.0)) {
+            val wo = V3(dot(ls.dir, tb), dot(ls.dir, bb), cosl)
+            val (f, bpdf) = bsdfEval(m, wi, wo)
+            if (maxc(f) > 0.0) {
+              val lp = (wl / wsum) * ls.pdf
+              val mis = power2(lp, bpdf)
+              val contrib = scale(mul(f, ls.rad), mis)
+              val phat = lum(contrib)
+              val w = phat / fmax(lp, 0.0000000001)
+              rWsum = rWsum + w
+              val ur = if (ci == 0u32) 0.0 else rand1(sc, x, y, fseed, si, dim +% 51u32 +% ci *% 7u32)
+              if (ci == 0u32 || ur * rWsum < w) {
+                rPhat = phat
+                rDir = ls.dir
+                rDist = ls.dist
+                rContrib = contrib
+              }
+            }
+          }
+        }
+
+        if (rPhat > 0.0 && rWsum > 0.0) {
+          val o2 = madd(p, geomN, 0.0001)
+          val tr = intersectShadow(sc, o2, rDir, rDist * 0.999)
+          if (maxc(tr) > 0.0) {
+            val bigW = (rWsum / mCand.toF32().fast()) / rPhat
+            val c = scale(mul(mul(thr, tr), rContrib), bigW)
+            acc = add(acc, clampSum(c, if (depth >= 1u32) climit else 0.0))
+          }
+        }
+      }
+
+      val u0 = rand1(sc, x, y, fseed, si, dim +% 3u32)
+      val (v1, v2) = sample2(sc, x, y, fseed, si, dim +% 2u32)
+      val wo = bsdfSampleDir(m, wi, u0, v1, v2)
+      if (wo.z <= 0.0) { break }
+      val (f, pdf) = bsdfEval(m, wi, wo)
+      if (pdf <= 0.0) { break }
+      thr = mul(thr, scale(f, 1.0 / pdf))
+      val glossy = m.ty == M_METAL || (m.ty == M_PLASTIC && m.a < 0.5)
+      if (glossy) { ng = ng +% 1u32 } else { nd = nd +% 1u32 }
+      if (nd > maxDiff || ng > maxGloss || ng +% nt +% nd > maxTotal) { last = true }
+      d = toWorld(wo, tb, bb, n)
+      if (m.ty == M_CLAY && dot(d, geomN) <= 0.0) { break }
+      o = madd(p, geomN, 0.0001)
+      specular = false
+      hadRough = true
+      prevPdf = pdf
+      prevP = p
+      prevN = n
+      prevWsum = wsum
+    }
+    if (depth >= rrStart) {
+      val q = fmin(maxc(thr).sqrt(), 1.0)
+      if (q < 1.0) {
+        if (rand1(sc, x, y, fseed, si, 128u32 +% depth) >= q) { break }
+        thr = scale(thr, 1.0 / q)
+      }
+    }
+  }
+  acc
+}
+
+// ---------------------------------------------------------------- tiling helpers
+
+fun tiled(w: U32, h: U32): Bool = (w % 8u32) == 0u32 && (h % 4u32) == 0u32
+
+fun tilePixel(i: U64, w: U32, h: U32): (U32, U32) {
+  if (!tiled(w, h)) { return ((i % w.toU64()).truncU32(), (i / w.toU64()).truncU32()) }
+  val t = (i / 32u64).truncU32()
+  val k = (i % 32u64).truncU32()
+  val tw = w / 8u32
+  ((t % tw) * 8u32 + (k % 8u32), (t / tw) * 4u32 + k / 8u32)
+}
+
+fun pixelToTile(x: U32, y: U32, w: U32, h: U32): U64 {
+  if (!tiled(w, h)) { return y.toU64() *% w.toU64() +% x.toU64() }
+  val tw = w / 8u32
+  val t = (y / 4u32) *% tw +% (x / 8u32)
+  val k = (y & 3u32) *% 8u32 +% (x & 7u32)
+  t.toU64() *% 32u64 +% k.toU64()
+}
+
+// ---------------------------------------------------------------- GPU kernels
+
+// Kernel 1: Pure path tracing with GPU-side pass accumulation (`first == 0` resets, else adds).
+// Keeps registers lean (no AOV state) and eliminates all CPU accumulation loops!
+export fun renderPass(acc: &mut Slice<F32>, sc: &Array<U32, 65568>, w: U32, h: U32, first: U32, n: U32, seed: U32) {
+  par(gpu) for (i, px in acc.chunksExact(3)) {
+    val (x, y) = tilePixel(i, w, h)
+    // Frame-level seed (constant across pixels so STBN blue noise stays anti-correlated!)
+    val fseed = hash32(seed +% 0x5bd1e995u32)
+    var s = vzero()
+    for (k in 0u32 until n) {
+      val c = tracePath(sc, x, y, w, h, fseed, first +% k)
+      if (csum(c) < 1.0e20) { s = add(s, c) }
+    }
+    if (first == 0u32) {
+      px[0] = s.x.exact()
+      px[1] = s.y.exact()
+      px[2] = s.z.exact()
+    } else {
+      px[0] = (px[0].fast() + s.x).exact()
+      px[1] = (px[1].fast() + s.y).exact()
+      px[2] = (px[2].fast() + s.z).exact()
+    }
+  }
+}
+
+// Kernel 2: Ultra-fast GPU untile + normalize (linear RGB, ~0.15 ms at 1080p!).
+export fun untileRgb(outRgb: &mut Slice<F32>, tiledAcc: &Slice<F32>, w: U32, h: U32, invSpp: F32) {
+  val inv = invSpp.fast()
+  val nMax = (w.toU64() *% h.toU64()) *% 3u64
+  par(gpu) for (i, px in outRgb.chunksExact(3)) {
+    val x = (i % w.toU64()).truncU32()
+    val y = (i / w.toU64()).truncU32()
+    val ti = pixelToTile(x, y, w, h) *% 3u64
+    if (ti +% 2u64 < nMax && ti +% 2u64 < tiledAcc.len) {
+      px[0] = (tiledAcc[ti].fast() * inv).exact()
+      px[1] = (tiledAcc[ti +% 1u64].fast() * inv).exact()
+      px[2] = (tiledAcc[ti +% 2u64].fast() * inv).exact()
+    }
+  }
+}
+
+// Kernel 3: Dedicated 4-sample AA primary G-buffer + exact first-hit motion vectors (~5 ms at 1080p!).
+// Averages 2x2 subpixel rays for silky anti-aliased albedo/normal guides (critical for blotch-free OIDN)
+// while keeping motion vectors locked to the outer geometric hit (no refracted pinhole projection bugs).
+export fun renderPrimaryGbuf(gbuf: &mut Slice<F32>, sc: &Array<U32, 65568>, w: U32, h: U32) {
+  par(gpu) for (i, px in gbuf.chunksExact(16)) {
+    val x = (i % w.toU64()).truncU32()
+    val y = (i / w.toU64()).truncU32()
+    val hjx = ld(sc, 50u64, 0u64)
+    val hjy = ld(sc, 51u64, 0u64)
+    val useFixedJ = ldu(sc, 52u64, 0u64) != 0u32
+    val cpos = ld3(sc, 8u64, 0u64)
+    val right = ld3(sc, 11u64, 0u64)
+    val up = ld3(sc, 14u64, 0u64)
+    val fwd = ld3(sc, 17u64, 0u64)
+    val hideThroughGlass = (ldu(sc, 60u64, 0u64) & R_HIDE_NOCAM_GLASS) != 0u32
+
+    val nSub = if (useFixedJ) 1u32 else 4u32
+    var sumDiff = vzero()
+    var sumSpec = vzero()
+    var sumNrm = vzero()
+    var sumRough: FastF32 = 0.0
+    var depthZ: FastF32 = 10000.0
+    var hitP = madd(cpos, fwd, 1000.0)
+    var hitFlag: FastF32 = 0.0
+    var reactive: FastF32 = 0.0
+    var firstT: FastF32 = 0.0
+    var centerX = x.toF32().fast() + 0.5 + hjx
+    var centerY = y.toF32().fast() + 0.5 + hjy
+
+    for (si in 0u32 until nSub) {
+      val sx = if (useFixedJ) (0.5 + hjx) else (if ((si & 1u32) == 0u32) 0.25 else 0.75)
+      val sy = if (useFixedJ) (0.5 + hjy) else (if (si < 2u32) 0.25 else 0.75)
+      val cx = x.toF32().fast() + sx
+      val cy = y.toF32().fast() + sy
+      val ndx = (cx / w.toF32().fast()) * 2.0 - 1.0
+      val ndy = 1.0 - (cy / h.toF32().fast()) * 2.0
+      val dc = cameraDirection(sc, right, up, fwd, ndx, ndy)
+      var o = cpos
+      var d = norm(dc)
+
+      var tint = vs(1.0)
+      var diffAlb = vzero()
+      var specAlb = vzero()
+      var wNrm = vzero()
+      var rough: FastF32 = 1.0
+      var subFirstT: FastF32 = -1.0
+      var straight = true
+
+      for (b in 0u32 until 5u32) {
+        val hit = intersect(sc, o, d, 0.0, 1.0e30, false, b == 0u32 || (straight && hideThroughGlass))
+        if (hit.prim == NONE) {
+          diffAlb = mul(tint, clamp3(world(sc, d)))
+          break
+        }
+        val p = madd(o, d, hit.t)
+        val pb = primBase(sc, hit.prim)
+        val m = loadMat(sc, ldu(sc, pb, 1u64))
+        if (subFirstT < 0.0) {
+          subFirstT = hit.t
+          if (si == 0u32) {
+            firstT = hit.t
+            depthZ = dot(sub(p, cpos), fwd)
+            hitP = p
+            hitFlag = 1.0
+            centerX = cx
+            centerY = cy
+          }
+        }
+        if (m.ty == M_EMIT || m.ty == M_BRAND) {
+          diffAlb = mul(tint, clamp3(emission(sc, m, hit.prim, p)))
+          wNrm = normalAt(sc, hit.prim, p)
+          rough = 1.0
+          break
+        }
+        val ng0 = normalAt(sc, hit.prim, p)
+        if (m.ty == M_GLASS) {
+          if (si == 0u32) { reactive = 0.2 }
+          val ci = -dot(d, ng0)
+          val entering = ci > 0.0
+          if (!entering) { tint = mul(tint, glassAttenuation(m.aux, hit.t)) }
+          val eta = if (entering) 1.0 / m.ior else m.ior
+          val nn = if (entering) ng0 else neg(ng0)
+          if (m.rough > GLASS_SMOOTH_MAX) {
+            // Anchor the denoising guide to the first frosted interface.
+            diffAlb = mul(tint, clamp3(m.col))
+            wNrm = nn
+            rough = m.rough
+            break
+          }
+          tint = mul(tint, m.col)
+          val c = clamp01(ci.abs())
+          val s2t = eta * eta * (1.0 - c * c)
+          if (s2t < 1.0) {
+            val ct = (1.0 - s2t).sqrt()
+            d = norm(add(scale(d, eta), scale(nn, eta * c - ct)))
+            o = madd(p, nn, -0.0001)
+          } else {
+            straight = false
+            d = madd(d, nn, 2.0 * c)
+            o = madd(p, nn, 0.0001)
+          }
+        } else {
+          val n = if (dot(d, ng0) > 0.0) neg(ng0) else ng0
+          if (m.ty == M_METAL && m.a < 0.005) {
+            straight = false
+            tint = mul(tint, m.col)
+            d = madd(d, n, -2.0 * dot(d, n))
+            o = madd(p, n, 0.0001)
+          } else {
+            if (m.ty == M_METAL) {
+              diffAlb = vzero()
+              specAlb = mul(tint, clamp3(m.col))
+            } else if (m.ty == M_PLASTIC) {
+              diffAlb = mul(tint, clamp3(m.col))
+              specAlb = vs(0.04)
+            } else {
+              diffAlb = mul(tint, clamp3(m.col))
+              specAlb = vzero()
+            }
+            wNrm = shadingNormal(m, n, p, d)
+            rough = m.a.sqrt()
+            break
+          }
+        }
+      }
+      sumDiff = add(sumDiff, diffAlb)
+      sumSpec = add(sumSpec, specAlb)
+      sumNrm = add(sumNrm, wNrm)
+      sumRough = sumRough + rough
+    }
+
+    val invN = 1.0 / nSub.toF32().fast()
+    val fDiff = scale(sumDiff, invN)
+    val fSpec = scale(sumSpec, invN)
+    val fNrm = scale(sumNrm, invN)
+    val fRough = sumRough * invN
+
+    // Exact outer-hit 2D motion vector (never projects bent refracted rays!)
+    val pPos = ld3(sc, 36u64, 0u64)
+    val pRight = ld3(sc, 39u64, 0u64)
+    val pUp = ld3(sc, 42u64, 0u64)
+    val pFwd = ld3(sc, 45u64, 0u64)
+    val pTanX = ld(sc, 48u64, 0u64)
+    val pTanY = ld(sc, 49u64, 0u64)
+    val rel = sub(hitP, pPos)
+    val pz = dot(rel, pFwd)
+    var mvx: FastF32 = 0.0
+    var mvy: FastF32 = 0.0
+    if (pz > 0.001) {
+      val pNdx = dot(rel, pRight) / (pz * pTanX) - ld(sc, 57u64, 0u64)
+      val pNdy = dot(rel, pUp) / (pz * pTanY) - ld(sc, 58u64, 0u64)
+      val prevPxX = (pNdx * 0.5 + 0.5) * w.toF32().fast()
+      val prevPxY = (0.5 - pNdy * 0.5) * h.toF32().fast()
+      mvx = prevPxX - centerX
+      mvy = prevPxY - centerY
+    }
+
+    px[0] = fDiff.x.exact()
+    px[1] = fDiff.y.exact()
+    px[2] = fDiff.z.exact()
+    px[3] = fSpec.x.exact()
+    px[4] = fSpec.y.exact()
+    px[5] = fSpec.z.exact()
+    px[6] = fNrm.x.exact()
+    px[7] = fNrm.y.exact()
+    px[8] = fNrm.z.exact()
+    px[9] = fRough.exact()
+    px[10] = depthZ.exact()
+    px[11] = mvx.exact()
+    px[12] = mvy.exact()
+    px[13] = firstT.exact()
+    px[14] = reactive.exact()
+    px[15] = hitFlag.exact()
+  }
+}

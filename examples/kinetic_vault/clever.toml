@@ -1,0 +1,5 @@
+[package]
+name = "kinetic_vault"
+
+[deps]
+cleverfx = { path = "../.." }

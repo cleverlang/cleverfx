@@ -1,0 +1,615 @@
+package cleverfx_rt
+import self.math.*
+import self.sampler.*
+import self.geom.*
+import self.rt.*
+import std.*
+
+// The scene as one flat F32 buffer (converted to U32 bit patterns before GPU upload):
+//
+//   header (64 words)
+//     0 primitives  1 lights  2 materials  3 primitive base  4 light base  5 material base
+//     6 bvh base    7 bvh node count
+//     8..11 camera position  11..14 right (unit)  14..17 up (unit)  17..20 forward (unit)
+//     20 lens radius  21 focus distance  22 tan(half fov x)  23 tan(half fov y)
+//     24..27 sky colour (zenith)  27..30 sky colour (nadir)
+//     30 diffuse bounces  31 glossy bounces  32 transmission bounces  33 total bounces
+//     34 indirect sample clamp (0: off)  35 first bounce with russian roulette
+//     36..39 prev camera pos  39..42 prev right  42..45 prev up  45..48 prev fwd
+//     48 prev tanX  49 prev tanY  50..51 subpixel jitter (jx, jy) in pixels
+//     56 RIS candidate count (M, default 4; 1 = classic 1-light NEE)
+//     57..58 lens shift in normalized screen coordinates  59 horizontal aperture scale
+//     60 render flags (bit 0: hide F_NOCAM lights through smooth transmission)
+//   primitives, PSTRIDE=20 words each (reordered into BVH leaf order; T_GROUP stripped)
+//   lights, LSTRIDE=20 words each:
+//     0 ty  1 prim  2..4 rad  5..7 centre  8..10 u (or r at 8)  11..13 v  14 power
+//     15..17 precomputed unit normal (rect)  18 invArea (rect)  19 bounding radius
+//   materials, MSTRIDE=12 words each:
+//     0 type  1..3 colour  4 roughness  5..7 emission, glass absorption, or clay SSS tint
+//     8 IOR  9 coat or clay SSS strength  10 coat roughness or clay bump amplitude  11 clay bump scale
+//   bvh nodes, BVH_STRIDE=8 words each (pre-order binary SAH BVH):
+//     0..2 lo  3 rightIdx (if count==0) or firstPrim (if count>0)
+//     4..6 hi  7 primCount (0 = internal, left child is always nodeIdx + 1)
+
+data Cam(val pos: V3e, val target: V3e, val lensMm: F32, val fstop: F32, val focus: V3e,
+    val shiftX: F32, val shiftY: F32, val bokehAspect: F32)
+data V3e(val x: F32, val y: F32, val z: F32)
+
+fun e3(x: F32, y: F32, z: F32): V3e = V3e(x, y, z)
+fun eadd(a: V3e, b: V3e): V3e = V3e(a.x + b.x, a.y + b.y, a.z + b.z)
+fun esub(a: V3e, b: V3e): V3e = V3e(a.x - b.x, a.y - b.y, a.z - b.z)
+fun escale(a: V3e, s: F32): V3e = V3e(a.x * s, a.y * s, a.z * s)
+fun edot(a: V3e, b: V3e): F32 = a.x * b.x + a.y * b.y + a.z * b.z
+fun ecross(a: V3e, b: V3e): V3e = V3e(a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x)
+fun elerp(a: V3e, b: V3e, t: F32): V3e = eadd(a, escale(esub(b, a), t))
+fun enorm(a: V3e): V3e = escale(a, 1.0f32 / edot(a, a).sqrt())
+fun emin(a: F32, b: F32): F32 = if (a < b) a else b
+fun emax(a: F32, b: F32): F32 = if (a > b) a else b
+fun emin3(a: V3e, b: V3e): V3e = e3(emin(a.x, b.x), emin(a.y, b.y), emin(a.z, b.z))
+fun emax3(a: V3e, b: V3e): V3e = e3(emax(a.x, b.x), emax(a.y, b.y), emax(a.z, b.z))
+fun eabsmax(a: V3e): F32 {
+  var m = a.x.abs()
+  if (a.y.abs() > m) { m = a.y.abs() }
+  if (a.z.abs() > m) { m = a.z.abs() }
+  m
+}
+fun ecomp(v: V3e, ax: U32): F32 = if (ax == 0u32) v.x else if (ax == 1u32) v.y else v.z
+fun earea(lo: V3e, hi: V3e): F32 {
+  val dx = emax(hi.x - lo.x, 0.0f32)
+  val dy = emax(hi.y - lo.y, 0.0f32)
+  val dz = emax(hi.z - lo.z, 0.0f32)
+  2.0f32 * (dx * dy + dy * dz + dz * dx)
+}
+
+fun put3(b: &mut Buf<F32>, v: V3e) {
+  b.push(v.x)
+  b.push(v.y)
+  b.push(v.z)
+}
+fun pad(b: &mut Buf<F32>, to: U64) {
+  while (b.len < to) decreases (to - b.len) { b.push(0.0f32) }
+}
+fun setAt(b: &mut Buf<F32>, k: U64, v: F32) { b[k] = v }
+fun set3(b: &mut Buf<F32>, k: U64, v: V3e) {
+  b[k] = v.x
+  b[k + 1u64] = v.y
+  b[k + 2u64] = v.z
+}
+fun get3(b: &Buf<F32>, k: U64): V3e = e3(b[k], b[k + 1u64], b[k + 2u64])
+
+// ------------------------------------------------------------------ builders
+
+fun primHead(p: &mut Buf<F32>, ty: U32, mat: U32, flags: U32, light: F32): U64 {
+  val start = p.len
+  p.push(ty.toF32())
+  p.push(mat.toF32())
+  p.push(flags.toF32())
+  p.push(light)
+  start
+}
+fun primEnd(p: &mut Buf<F32>, start: U64) { pad(p, start + PSTRIDE) }
+fun primCount(p: &Buf<F32>): U32 = (p.len / PSTRIDE).truncU32()
+
+fun sphere(p: &mut Buf<F32>, c: V3e, r: F32, mat: U32) {
+  val s = primHead(p, T_SPHERE, mat, 0u32, -1.0f32)
+  put3(p, c)
+  p.push(r)
+  primEnd(p, s)
+}
+fun box(p: &mut Buf<F32>, size: V3e, c: V3e, mat: U32) {
+  val s = primHead(p, T_BOX, mat, 0u32, -1.0f32)
+  put3(p, esub(c, escale(size, 0.5f32)))
+  put3(p, eadd(c, escale(size, 0.5f32)))
+  primEnd(p, s)
+}
+fun rbox(p: &mut Buf<F32>, size: V3e, c: V3e, r: F32, mat: U32, flags: U32) {
+  val s = primHead(p, T_RBOX, mat, flags, -1.0f32)
+  put3(p, c)
+  put3(p, escale(size, 0.5f32))
+  p.push(r)
+  primEnd(p, s)
+}
+fun cyl(p: &mut Buf<F32>, a: V3e, b: V3e, r: F32, mat: U32) {
+  val s = primHead(p, T_CYL, mat, 0u32, -1.0f32)
+  put3(p, a)
+  put3(p, b)
+  p.push(r)
+  primEnd(p, s)
+}
+fun torus(p: &mut Buf<F32>, c: V3e, axis: U32, rr: F32, r: F32, mat: U32) {
+  val s = primHead(p, T_TORUS, mat, 0u32, -1.0f32)
+  put3(p, c)
+  p.push(axis.toF32())
+  p.push(rr)
+  p.push(r)
+  primEnd(p, s)
+}
+// Groups kept for .cfx backward compatibility; the SAH BVH replaces manual groups automatically.
+fun group(p: &mut Buf<F32>, lo: V3e, hi: V3e): U64 {
+  val s = primHead(p, T_GROUP, 0u32, 0u32, -1.0f32)
+  put3(p, lo)
+  put3(p, hi)
+  p.push(0.0f32)
+  primEnd(p, s)
+  s
+}
+fun groupEnd(p: &mut Buf<F32>, slot: U64) {
+  val n = (p.len - slot) / PSTRIDE - 1u64
+  p[slot + 10u64] = n.toF32()
+}
+
+fun lightHead(l: &mut Buf<F32>, ty: U32, prim: U32, rad: V3e): U64 {
+  val start = l.len
+  l.push(ty.toF32())
+  l.push(prim.toF32())
+  put3(l, rad)
+  start
+}
+
+fun lum3(c: V3e): F32 = 0.2126f32 * c.x + 0.7152f32 * c.y + 0.0722f32 * c.z
+
+fun sphereLight(p: &mut Buf<F32>, l: &mut Buf<F32>, c: V3e, r: F32, mat: U32, rad: V3e) {
+  val li = (l.len / LSTRIDE).toF32()
+  val idx = primCount(p)
+  val s = primHead(p, T_SPHERE, mat, 0u32, li)
+  put3(p, c)
+  p.push(r)
+  primEnd(p, s)
+  val ls = lightHead(l, 0u32, idx, rad)
+  put3(l, c)
+  l.push(r)
+  pad(l, ls + 14u64)
+  l.push(lum3(rad) * r * r * 3.14159265f32)
+  pad(l, ls + 19u64)
+  l.push(r)   // slot 19: bounding radius for hemisphere culling
+  pad(l, ls + LSTRIDE)
+}
+
+fun rectLight(p: &mut Buf<F32>, l: &mut Buf<F32>, c: V3e, u: V3e, v: V3e, mat: U32, rad: V3e, flags: U32) {
+  val li = (l.len / LSTRIDE).toF32()
+  val idx = primCount(p)
+  val s = primHead(p, T_RECT, mat, flags, li)
+  put3(p, c)
+  put3(p, u)
+  put3(p, v)
+  primEnd(p, s)
+  val ls = lightHead(l, 1u32, idx, rad)
+  put3(l, c)
+  put3(l, u)
+  put3(l, v)
+  val nn = ecross(u, v)
+  val nnLen = edot(nn, nn).sqrt()
+  val area = 4.0f32 * nnLen
+  val unitN = if (nnLen > 0.0f32) escale(nn, 1.0f32 / nnLen) else e3(0.0f32, 0.0f32, 1.0f32)
+  val radB = edot(u, u).sqrt() + edot(v, v).sqrt()
+  l.push(lum3(rad) * area)                       // slot 14: selection power
+  put3(l, unitN)                                 // slots 15..17: precomputed unit normal
+  l.push(if (area > 0.0f32) 1.0f32 / area else 0.0f32)  // slot 18: precomputed 1 / area
+  l.push(radB)                                   // slot 19: bounding radius for hemisphere culling
+  pad(l, ls + LSTRIDE)
+}
+
+fun mat(m: &mut Buf<F32>, ty: U32, col: V3e, rough: F32, aux: V3e, ior: F32, strength: F32, detail: F32): U32 {
+  val idx = (m.len / MSTRIDE).truncU32()
+  m.push(ty.toF32())
+  put3(m, col)
+  m.push(rough)
+  put3(m, aux)
+  m.push(ior)
+  m.push(strength)
+  m.push(detail)
+  pad(m, (idx.toU64() + 1u64) * MSTRIDE)
+  idx
+}
+
+fun aimX(loc: V3e, target: V3e): V3e {
+  val z = enorm(esub(loc, target))
+  val x = ecross(e3(0.0f32, 0.0f32, 1.0f32), z)
+  enorm(x)
+}
+fun aimY(loc: V3e, target: V3e): V3e {
+  val z = enorm(esub(loc, target))
+  ecross(z, aimX(loc, target))
+}
+
+fun areaLight(p: &mut Buf<F32>, l: &mut Buf<F32>, m: &mut Buf<F32>, loc: V3e, target: V3e, sx: F32, sy: F32, power: F32, col: V3e) {
+  val area = sx * sy
+  val rad = escale(col, power / (3.14159265f32 * area))
+  val mi = mat(m, M_EMIT, e3(0.0f32, 0.0f32, 0.0f32), 1.0f32, rad, 1.0f32, 0.0f32, 0.0f32)
+  rectLight(p, l, loc, escale(aimX(loc, target), sx * 0.5f32), escale(aimY(loc, target), sy * 0.5f32), mi, rad, F_NOCAM)
+}
+
+fun pointRad(power: F32, r: F32, col: V3e): V3e = escale(col, power / (39.4784176f32 * r * r))
+
+// ------------------------------------------------------------------ automatic SAH BVH
+
+// Tight AABB (lo, hi) of primitive at offset `b` in `p`
+fun primBounds(p: &Buf<F32>, b: U64): (V3e, V3e) {
+  val ty = p[b].truncU32()
+  val q = b + 4u64
+  val eps = e3(0.0005f32, 0.0005f32, 0.0005f32)
+  if (ty == T_SPHERE) {
+    val c = get3(p, q)
+    val r = p[q + 3u64]
+    val rv = e3(r, r, r)
+    return (esub(c, rv), eadd(c, rv))
+  }
+  if (ty == T_BOX) {
+    return (get3(p, q), get3(p, q + 3u64))
+  }
+  if (ty == T_RBOX) {
+    val c = get3(p, q)
+    val h = get3(p, q + 3u64)
+    return (esub(c, h), eadd(c, h))
+  }
+  if (ty == T_CYL) {
+    val a = get3(p, q)
+    val bb = get3(p, q + 3u64)
+    val r = p[q + 6u64]
+    val rv = e3(r, r, r)
+    return (esub(emin3(a, bb), rv), eadd(emax3(a, bb), rv))
+  }
+  if (ty == T_TORUS) {
+    val c = get3(p, q)
+    val ax = p[q + 3u64].truncU32()
+    val rr = p[q + 4u64]
+    val r = p[q + 5u64]
+    val o = rr + r
+    val e = if (ax == 0u32) e3(r, o, o) else if (ax == 1u32) e3(o, r, o) else e3(o, o, r)
+    return (esub(c, e), eadd(c, e))
+  }
+  if (ty == T_RECT) {
+    val c = get3(p, q)
+    val u = get3(p, q + 3u64)
+    val v = get3(p, q + 6u64)
+    val e = eadd(e3(u.x.abs() + v.x.abs(), u.y.abs() + v.y.abs(), u.z.abs() + v.z.abs()), eps)
+    return (esub(c, e), eadd(c, e))
+  }
+  (e3(-1.0e5f32, -1.0e5f32, -1.0e5f32), e3(1.0e5f32, 1.0e5f32, 1.0e5f32))
+}
+
+data BvhBuilt(val prims: Buf<F32>, val nodes: Buf<F32>)
+
+// Strip manual T_GROUP records, build a pre-order binary SAH BVH (8 floats/node), and
+// reorder primitives into contiguous leaf order.
+fun buildBvh(pIn: &Buf<F32>): BvhBuilt {
+  val nRaw = pIn.len / PSTRIDE
+  var realIdx = Buf<U64>()
+  var loX = Buf<F32>(); var loY = Buf<F32>(); var loZ = Buf<F32>()
+  var hiX = Buf<F32>(); var hiY = Buf<F32>(); var hiZ = Buf<F32>()
+  var cenX = Buf<F32>(); var cenY = Buf<F32>(); var cenZ = Buf<F32>()
+  var order = Buf<U64>()
+  for (i in 0u64 until nRaw) {
+    val b = i * PSTRIDE
+    if (pIn[b].truncU32() != T_GROUP) {
+      val (lo, hi) = primBounds(pIn, b)
+      val id = realIdx.len
+      realIdx.push(i)
+      order.push(id)
+      loX.push(lo.x); loY.push(lo.y); loZ.push(lo.z)
+      hiX.push(hi.x); hiY.push(hi.y); hiZ.push(hi.z)
+      cenX.push(0.5f32 * (lo.x + hi.x))
+      cenY.push(0.5f32 * (lo.y + hi.y))
+      cenZ.push(0.5f32 * (lo.z + hi.z))
+    }
+  }
+  val n = order.len
+  var nodes = Buf<F32>()
+  if (n == 0u64) { return BvhBuilt(Buf<F32>(), nodes) }
+
+  // Iterative pre-order stackless skip-pointer BVH builder:
+  // Each task on `stk` is 3 U64s: (tag, a, b).
+  //   tag == 0: build node for order[a .. a+b)
+  //   tag == 1: close internal node `a` -> patch its slot 3 (`missNext`) = current nodes.len / BVH_STRIDE!
+  var stk = Buf<U64>()
+  stk.push(0u64); stk.push(0u64); stk.push(n)
+
+  var guard = 0u64
+  while (stk.len >= 3u64 && guard < 16384u64) decreases (16384u64 - guard) {
+    guard = guard + 1u64
+    val bArg = stk[stk.len - 1u64]; stk.pop()
+    val aArg = stk[stk.len - 1u64]; stk.pop()
+    val tag = stk[stk.len - 1u64]; stk.pop()
+
+    if (tag == 1u64) {
+      nodes[aArg * BVH_STRIDE + 3u64] = (nodes.len / BVH_STRIDE).toF32()
+    } else {
+      val start = aArg
+      val count = bArg
+      val myIdx = nodes.len / BVH_STRIDE
+
+      // Compute node bounds and centroid bounds
+      var bLo = e3(1.0e30f32, 1.0e30f32, 1.0e30f32)
+      var bHi = e3(-1.0e30f32, -1.0e30f32, -1.0e30f32)
+      var cLo = e3(1.0e30f32, 1.0e30f32, 1.0e30f32)
+      var cHi = e3(-1.0e30f32, -1.0e30f32, -1.0e30f32)
+      for (k in 0u64 until count) {
+        val id = order[start + k]
+        bLo = emin3(bLo, e3(loX[id], loY[id], loZ[id]))
+        bHi = emax3(bHi, e3(hiX[id], hiY[id], hiZ[id]))
+        val cn = e3(cenX[id], cenY[id], cenZ[id])
+        cLo = emin3(cLo, cn)
+        cHi = emax3(cHi, cn)
+      }
+
+      put3(nodes, bLo)
+      nodes.push(start.toF32())
+      put3(nodes, bHi)
+      nodes.push(count.toF32())
+
+      if (count > 2u64) {
+        val pArea = earea(bLo, bHi)
+        var bestCost = count.toF32()
+        var bestAx = 0u32
+        var bestPos = 0.0f32
+        var found = false
+        for (ax in 0u32 until 3u32) {
+          val loC = ecomp(cLo, ax)
+          val hiC = ecomp(cHi, ax)
+          val span = hiC - loC
+          if (span > 0.00001f32) {
+            for (bin in 1u32 until 8u32) {
+              val split = loC + span * (bin.toF32() * 0.125f32)
+              var lLo = e3(1.0e30f32, 1.0e30f32, 1.0e30f32)
+              var lHi = e3(-1.0e30f32, -1.0e30f32, -1.0e30f32)
+              var rLo = e3(1.0e30f32, 1.0e30f32, 1.0e30f32)
+              var rHi = e3(-1.0e30f32, -1.0e30f32, -1.0e30f32)
+              var lCnt = 0u64
+              var rCnt = 0u64
+              for (k in 0u64 until count) {
+                val id = order[start + k]
+                val cc = if (ax == 0u32) cenX[id] else if (ax == 1u32) cenY[id] else cenZ[id]
+                if (cc < split) {
+                  lLo = emin3(lLo, e3(loX[id], loY[id], loZ[id]))
+                  lHi = emax3(lHi, e3(hiX[id], hiY[id], hiZ[id]))
+                  lCnt = lCnt + 1u64
+                } else {
+                  rLo = emin3(rLo, e3(loX[id], loY[id], loZ[id]))
+                  rHi = emax3(rHi, e3(hiX[id], hiY[id], hiZ[id]))
+                  rCnt = rCnt + 1u64
+                }
+              }
+              if (lCnt > 0u64 && rCnt > 0u64) {
+                val cost = 0.5f32 + (earea(lLo, lHi) * lCnt.toF32() + earea(rLo, rHi) * rCnt.toF32()) / emax(pArea, 0.000001f32)
+                if (!found || cost < bestCost) {
+                  bestCost = cost
+                  bestAx = ax
+                  bestPos = split
+                  found = true
+                }
+              }
+            }
+          }
+        }
+
+        if (found && (bestCost < count.toF32() || count > 4u64)) {
+          var i = start
+          var j = start + count
+          while (i < j) decreases (j - i) {
+            val id = order[i]
+            val cc = if (bestAx == 0u32) cenX[id] else if (bestAx == 1u32) cenY[id] else cenZ[id]
+            if (cc < bestPos) {
+              i = i + 1u64
+            } else {
+              j = j - 1u64
+              val tmp = order[i]
+              order[i] = order[j]
+              order[j] = tmp
+            }
+          }
+          var lCnt = i - start
+          if (lCnt == 0u64 || lCnt == count) { lCnt = count / 2u64 }
+          // Mark internal (count = 0). Push CLOSE marker first, then RIGHT, then LEFT (LIFO!).
+          nodes[myIdx * BVH_STRIDE + 7u64] = 0.0f32
+          stk.push(1u64); stk.push(myIdx); stk.push(0u64)
+          stk.push(0u64); stk.push(start + lCnt); stk.push(count - lCnt)
+          stk.push(0u64); stk.push(start); stk.push(lCnt)
+        }
+      }
+    }
+  }
+
+  // Reorder primitives into contiguous BVH leaf order
+  var pOut = Buf<F32>()
+  for (k in 0u64 until n) {
+    val rawB = realIdx[order[k]] * PSTRIDE
+    for (w in 0u64 until PSTRIDE) { pOut.push(pIn[rawB + w]) }
+  }
+  BvhBuilt(pOut, nodes)
+}
+
+// ------------------------------------------------------------------ door 7, look A
+
+fun srgbLin(c: U32): F32 {
+  val x = c.toF32() / 255.0f32
+  if (x <= 0.04045f32) { x / 12.92f32 } else { ((x + 0.055f32) / 1.055f32).pow(2.4f32) }
+}
+fun hex(r: U32, g: U32, b: U32): V3e = e3(srgbLin(r), srgbLin(g), srgbLin(b))
+fun desat(c: V3e, k: F32): V3e {
+  val l = lum3(c)
+  e3(c.x + (l - c.x) * k, c.y + (l - c.y) * k, c.z + (l - c.z) * k)
+}
+
+fun door7Cam(): Cam = Cam(e3(-5.7144f32, -9.472f32, 2.6304f32), e3(-0.62f32, 0.0f32, 1.12f32),
+  72.0f32, 2.2f32, e3(0.2f32, -0.9f32, 1.25f32), 0.0f32, 0.0f32, 1.0f32)
+
+fun door7(w: U32, h: U32, bounces: U32, rr: U32): Buf<F32> {
+  var p = Buf<F32>()
+  var l = Buf<F32>()
+  var m = Buf<F32>()
+  val cz = 1.25f32
+  val aa = 0.9f32
+  val c = e3(0.0f32, 0.0f32, cz)
+  val red = desat(hex(255u32, 26u32, 10u32), 0.3f32)
+  val green = hex(43u32, 212u32, 125u32)
+  val orange = hex(255u32, 122u32, 31u32)
+  val pink = desat(hex(255u32, 79u32, 160u32), 0.3f32)
+  val z3 = e3(0.0f32, 0.0f32, 0.0f32)
+
+  val mFloor = mat(m, M_PLASTIC, e3(0.036f32, 0.036f32, 0.038f32), 0.35f32, z3, 1.5f32, 0.0f32, 0.0f32)
+  val mDark = mat(m, M_METAL, e3(0.09f32, 0.09f32, 0.10f32), 0.34f32, z3, 1.5f32, 0.0f32, 0.0f32)
+  val mSteel = mat(m, M_METAL, e3(0.55f32, 0.55f32, 0.55f32), 0.26f32, z3, 1.5f32, 0.0f32, 0.0f32)
+  val mGlass = mat(m, M_GLASS, e3(0.95f32, 0.985f32, 0.97f32), 0.0f32, z3, 1.5f32, 0.0f32, 0.0f32)
+  val coreRad = eadd(escale(e3(1.0f32, 0.5f32, 0.16f32), 7.2f32), pointRad(42.5f32, 0.13f32, e3(1.0f32, 0.6f32, 0.3f32)))
+  val mCore = mat(m, M_EMIT, z3, 1.0f32, coreRad, 1.0f32, 0.0f32, 0.0f32)
+  val mRed = mat(m, M_EMIT, z3, 1.0f32, escale(red, 11.2f32), 1.0f32, 0.0f32, 0.0f32)
+  val mHot = mat(m, M_EMIT, z3, 1.0f32, escale(e3(1.0f32, 0.14f32, 0.04f32), 33.6f32), 1.0f32, 0.0f32, 0.0f32)
+  val mGreen = mat(m, M_EMIT, z3, 1.0f32, escale(green, 9.6f32), 1.0f32, 0.0f32, 0.0f32)
+  val mPin = mat(m, M_METAL, e3(0.8f32, 0.8f32, 0.8f32), 0.19f32, z3, 1.5f32, 0.0f32, 0.0f32)
+  val mBrand = mat(m, M_BRAND, z3, 1.0f32, e3(2.0f32, 2.0f32, 2.0f32), 1.0f32, 0.0f32, 0.0f32)
+  val redRad = pointRad(6.8f32, 0.02f32, red)
+  val mRedL = mat(m, M_EMIT, z3, 1.0f32, redRad, 1.0f32, 0.0f32, 0.0f32)
+  val greenRad = pointRad(5.1f32, 0.03f32, green)
+  val mGreenL = mat(m, M_EMIT, z3, 1.0f32, greenRad, 1.0f32, 0.0f32, 0.0f32)
+
+  box(p, e3(60.0f32, 60.0f32, 0.2f32), e3(0.0f32, 0.0f32, -0.1f32), mFloor)
+  cyl(p, e3(0.0f32, 0.0f32, 0.0f32), e3(0.0f32, 0.0f32, 0.16f32), 1.75f32, mDark)
+  rbox(p, e3(2.1f32, 2.1f32, 0.19f32), e3(0.0f32, 0.0f32, 0.245f32), 0.039f32, mSteel, 0u32)
+  rbox(p, e3(2.0f32 * aa, 2.0f32 * aa, 2.0f32 * aa), c, 0.052f32, mGlass, 0u32)
+  rbox(p, e3(2.0f32 * aa - 0.18f32, 2.0f32 * aa - 0.18f32, 2.0f32 * aa - 0.18f32), c, 0.052f32, mGlass, F_FLIP)
+  for (k in 0u32 until 8u32) {
+    val sx = if ((k & 1u32) == 0u32) -1.0f32 else 1.0f32
+    val sy = if ((k & 2u32) == 0u32) -1.0f32 else 1.0f32
+    val sz = if ((k & 4u32) == 0u32) -1.0f32 else 1.0f32
+    rbox(p, e3(0.16f32, 0.16f32, 0.07f32), e3(sx * (aa - 0.02f32), sy * (aa - 0.02f32), cz + sz * (aa - 0.02f32)), 0.026f32, mDark, 0u32)
+  }
+  sphereLight(p, l, c, 0.13f32, mCore, coreRad)
+  torus(p, c, 2u32, 0.2f32, 0.008f32, mSteel)
+  torus(p, c, 1u32, 0.2f32, 0.008f32, mSteel)
+  torus(p, c, 0u32, 0.2f32, 0.008f32, mSteel)
+  cyl(p, e3(0.0f32, 0.0f32, cz - 0.13f32 - (aa - 0.15f32)), e3(0.0f32, 0.0f32, cz - 0.13f32), 0.012f32, mSteel)
+  val dirs = [e3(-1.0f32, -0.25f32, 0.3f32), e3(-0.5f32, -1.0f32, 0.55f32), e3(0.2f32, -1.0f32, -0.35f32),
+              e3(-1.0f32, 0.5f32, -0.3f32), e3(-0.35f32, 0.3f32, 1.0f32), e3(0.45f32, -0.5f32, 1.0f32),
+              e3(-0.7f32, -1.0f32, -0.1f32), e3(0.1f32, 1.0f32, 0.4f32)]
+  for (k in 0u32 until 8u32) {
+    val d = dirs[k]
+    val n = enorm(d)
+    val e = eadd(c, escale(d, (aa - 0.1f32) / eabsmax(d)))
+    cyl(p, eadd(c, escale(n, 0.14f32)), e, 0.004f32, mRed)
+    sphere(p, e, 0.0088f32, mHot)
+    sphereLight(p, l, esub(e, escale(n, 0.04f32)), 0.02f32, mRedL, redRad)
+  }
+  torus(p, e3(aa + 0.014f32, 0.0f32, cz), 0u32, 0.04f32, 0.012f32, mPin)
+  sphereLight(p, l, e3(aa + 0.2f32, 0.0f32, cz), 0.03f32, mGreenL, greenRad)
+  cyl(p, e3(0.14f32, 0.0f32, cz), e3(14.0f32, 0.0f32, cz), 0.012f32, mGreen)
+  val ca = 0.81915204f32
+  val sa = -0.57357644f32
+  val bs = primHead(p, T_RECT, mBrand, 0u32, -1.0f32)
+  put3(p, e3(9.0f32 - 0.5f32 * sa, 9.0f32 + 0.5f32 * ca, 3.2f32))
+  put3(p, e3(3.675f32 * ca, 3.675f32 * sa, 0.0f32))
+  put3(p, e3(0.0f32, 0.0f32, 3.675f32))
+  primEnd(p, bs)
+  areaLight(p, l, m, e3(3.5f32, 3.0f32, 3.6f32), e3(0.0f32, 0.0f32, 1.2f32), 4.08f32, 0.68f32, 119.0f32, orange)
+  areaLight(p, l, m, e3(-2.5f32, 3.5f32, 2.5f32), e3(0.0f32, 0.0f32, 1.3f32), 2.55f32, 0.51f32, 23.8f32, pink)
+  areaLight(p, l, m, e3(1.0f32, -4.0f32, 4.0f32), e3(0.0f32, 0.0f32, 1.0f32), 5.1f32, 1.7f32, 76.5f32, e3(1.0f32, 0.9f32, 0.8f32))
+
+  assemble(p, l, m, door7Cam(), w, h, e3(0.05f32, 0.04f32, 0.036f32), e3(0.05f32, 0.04f32, 0.036f32), bounces, rr)
+}
+
+// Camera pose (8..23) and fixed shot optics (57..59). The legacy camera stream only updates pose.
+fun setCam(s: &mut Buf<F32>, cam: Cam, w: U32, h: U32) {
+  val fwd = enorm(esub(cam.target, cam.pos))
+  val right = enorm(ecross(fwd, e3(0.0f32, 0.0f32, 1.0f32)))
+  val up = ecross(right, fwd)
+  set3(s, 8u64, cam.pos)
+  set3(s, 11u64, right)
+  set3(s, 14u64, up)
+  set3(s, 17u64, fwd)
+  s[20u64] = if (cam.fstop > 0.0f32) cam.lensMm * 0.001f32 / (2.0f32 * cam.fstop) else 0.0f32
+  s[21u64] = edot(esub(cam.focus, cam.pos), fwd)
+  val tx = 18.0f32 / cam.lensMm
+  s[22u64] = tx
+  s[23u64] = tx * h.toF32() / w.toF32()
+  s[57u64] = cam.shiftX
+  s[58u64] = cam.shiftY
+  s[59u64] = cam.bokehAspect
+}
+
+fun setPrevCam(s: &mut Buf<F32>, cam: Cam, w: U32, h: U32) {
+  val fwd = enorm(esub(cam.target, cam.pos))
+  val right = enorm(ecross(fwd, e3(0.0f32, 0.0f32, 1.0f32)))
+  val up = ecross(right, fwd)
+  set3(s, 36u64, cam.pos)
+  set3(s, 39u64, right)
+  set3(s, 42u64, up)
+  set3(s, 45u64, fwd)
+  val tx = 18.0f32 / cam.lensMm
+  s[48u64] = tx
+  s[49u64] = tx * h.toF32() / w.toF32()
+}
+
+fun lerpCam(a: Cam, b: Cam, t: F32): Cam {
+  Cam(elerp(a.pos, b.pos, t), elerp(a.target, b.target, t), a.lensMm + (b.lensMm - a.lensMm) * t,
+    a.fstop, elerp(a.focus, b.focus, t), a.shiftX, a.shiftY, a.bokehAspect)
+}
+
+fun assemble(pIn: &Buf<F32>, l: &Buf<F32>, m: &Buf<F32>, cam: Cam, w: U32, h: U32, zenith: V3e, nadir: V3e, bounces: U32, rr: U32): Buf<F32> {
+  val bvh = buildBvh(pIn)
+  val p = bvh.prims.share()
+  val bnodes = bvh.nodes.share()
+  var s = Buf<F32>()
+  pad(s, HDR)
+  s[0u64] = (p.len / PSTRIDE).toF32()
+  s[1u64] = (l.len / LSTRIDE).toF32()
+  s[2u64] = (m.len / MSTRIDE).toF32()
+  s[3u64] = HDR.toF32()
+  s[4u64] = (HDR + p.len).toF32()
+  s[5u64] = (HDR + p.len + l.len).toF32()
+  s[6u64] = (HDR + p.len + l.len + m.len).toF32()
+  s[7u64] = (bnodes.len / BVH_STRIDE).toF32()
+  setCam(s, cam, w, h)
+  setPrevCam(s, cam, w, h)
+  set3(s, 24u64, zenith)
+  set3(s, 27u64, nadir)
+  s[30u64] = 3.0f32
+  s[31u64] = 4.0f32
+  s[32u64] = 8.0f32
+  s[33u64] = bounces.toF32()
+  s[34u64] = 8.0f32
+  s[35u64] = rr.toF32()
+  s[56u64] = 4.0f32   // default RIS M=4 direct light candidates
+  s[60u64] = R_HIDE_NOCAM_GLASS.toF32()
+  for (k in 0u64 until p.len) { s.push(p[k]) }
+  for (k in 0u64 until l.len) { s.push(l[k]) }
+  for (k in 0u64 until m.len) { s.push(m[k]) }
+  for (k in 0u64 until bnodes.len) { s.push(bnodes[k]) }
+  s
+}
+
+// ------------------------------------------------------------------ the kernel's form
+
+fun asBits(s: &mut Buf<F32>, k: U64) { s[k] = F32.fromBits(s[k].truncU32()) }
+fun encodeInts(s: &mut Buf<F32>) {
+  val nP = s[0u64].truncU64()
+  val nL = s[1u64].truncU64()
+  val nM = s[2u64].truncU64()
+  val lB = s[4u64].truncU64()
+  val mB = s[5u64].truncU64()
+  val bB = s[6u64].truncU64()
+  val nB = s[7u64].truncU64()
+  for (i in 0u64 until nP) {
+    val b = HDR + i * PSTRIDE
+    val ty = s[b].truncU32()
+    asBits(s, b)
+    asBits(s, b + 1u64)
+    asBits(s, b + 2u64)
+    s[b + 3u64] = if (s[b + 3u64] < 0.0f32) F32.fromBits(LNONE) else F32.fromBits(s[b + 3u64].truncU32())
+    if (ty == T_GROUP) { asBits(s, b + 10u64) }
+    if (ty == T_TORUS) { asBits(s, b + 7u64) }
+  }
+  for (i in 0u64 until nL) {
+    asBits(s, lB + i * LSTRIDE)
+    asBits(s, lB + i * LSTRIDE + 1u64)
+  }
+  for (i in 0u64 until nM) { asBits(s, mB + i * MSTRIDE) }
+  for (i in 0u64 until nB) {
+    val nb = bB + i * BVH_STRIDE
+    asBits(s, nb + 3u64)
+    asBits(s, nb + 7u64)
+  }
+  for (k in 0u64 until 8u64) { asBits(s, k) }
+  for (k in 30u64 until 34u64) { asBits(s, k) }
+  asBits(s, 35u64)
+  asBits(s, 56u64)
+  asBits(s, 60u64)
+}

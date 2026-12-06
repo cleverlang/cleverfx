@@ -1,0 +1,75 @@
+# written by tools/scene2pen.py from the built-in scene (penumbra --dump-scene)
+camera pos -5.7144 -9.472 2.6304 target -0.62 0 1.12 lens 72 fstop 2.2 focus 0.2 -0.9 1.25
+sky zenith 0.05 0.04 0.036 nadir 0.05 0.04 0.036
+bounces diffuse 3.0 glossy 4.0 transmission 8.0 total 8.0 clamp 8.0 rr 1.0
+
+material floor plastic col 0.036 0.036 0.038 rough 0.35 emit 0.0 0.0 0.0 ior 1.5 coat 0.0 coatrough 0.0
+material dark metal col 0.09 0.09 0.1 rough 0.34 emit 0.0 0.0 0.0 ior 1.5 coat 0.0 coatrough 0.0
+material steel metal col 0.55 0.55 0.55 rough 0.26 emit 0.0 0.0 0.0 ior 1.5 coat 0.0 coatrough 0.0
+material glass glass col 0.95 0.985 0.97 rough 0.0 emit 0.0 0.0 0.0 ior 1.5 coat 0.0 coatrough 0.0
+material core emit col 0.0 0.0 0.0 rough 1.0 emit 70.90045 41.820274 20.262138 ior 1.0 coat 0.0 coatrough 0.0
+material red emit col 0.0 0.0 0.0 rough 1.0 emit 8.579895 0.8208814 0.76369214 ior 1.0 coat 0.0 coatrough 0.0
+material hot emit col 0.0 0.0 0.0 rough 1.0 emit 33.6 4.704 1.3439999 ior 1.0 coat 0.0 coatrough 0.0
+material green emit col 0.0 0.0 0.0 rough 1.0 emit 0.23191325 6.320399 1.9687556 ior 1.0 coat 0.0 coatrough 0.0
+material pin metal col 0.8 0.8 0.8 rough 0.19 emit 0.0 0.0 0.0 ior 1.5 coat 0.0 coatrough 0.0
+material brand brand col 0.0 0.0 0.0 rough 1.0 emit 2.0 2.0 2.0 ior 1.0 coat 0.0 coatrough 0.0
+material redlight emit col 0.0 0.0 0.0 rough 1.0 emit 329.8779 31.561066 29.362263 ior 1.0 coat 0.0 coatrough 0.0
+material greenlight emit col 0.0 0.0 0.0 rough 1.0 emit 3.4675462 94.50204 29.436659 ior 1.0 coat 0.0 coatrough 0.0
+material area_orange emit col 0.0 0.0 0.0 rough 1.0 emit 13.652997 2.6571164 0.18707447 ior 1.0 coat 0.0 coatrough 0.0
+material area_pink emit col 0.0 0.0 0.0 rough 1.0 emit 4.591311 0.83243996 1.9470587 ior 1.0 coat 0.0 coatrough 0.0
+material area_warm emit col 0.0 0.0 0.0 rough 1.0 emit 2.8086164 2.5277548 2.2468932 ior 1.0 coat 0.0 coatrough 0.0
+
+box lo -30.0 -30.0 -0.2 hi 30.0 30.0 0.0 mat floor
+cyl a 0.0 0.0 0.0 b 0.0 0.0 0.16 r 1.75 mat dark
+rbox c 0.0 0.0 0.245 half 1.05 1.05 0.095 r 0.039 mat steel
+group lo -0.98 -0.98 0.3 hi 1.16 0.98 2.2
+  rbox c 0.0 0.0 1.25 half 0.9 0.9 0.9 r 0.052 mat glass
+  rbox c 0.0 0.0 1.25 half 0.80999994 0.80999994 0.80999994 r 0.052 mat glass flip
+  rbox c -0.88 -0.88 0.37 half 0.08 0.08 0.035 r 0.026 mat dark
+  rbox c 0.88 -0.88 0.37 half 0.08 0.08 0.035 r 0.026 mat dark
+  rbox c -0.88 0.88 0.37 half 0.08 0.08 0.035 r 0.026 mat dark
+  rbox c 0.88 0.88 0.37 half 0.08 0.08 0.035 r 0.026 mat dark
+  rbox c -0.88 -0.88 2.13 half 0.08 0.08 0.035 r 0.026 mat dark
+  rbox c 0.88 -0.88 2.13 half 0.08 0.08 0.035 r 0.026 mat dark
+  rbox c -0.88 0.88 2.13 half 0.08 0.08 0.035 r 0.026 mat dark
+  rbox c 0.88 0.88 2.13 half 0.08 0.08 0.035 r 0.026 mat dark
+  sphere c 0.0 0.0 1.25 r 0.13 mat core light rad 70.90045 41.820274 20.262138
+  torus c 0.0 0.0 1.25 axis z major 0.2 minor 0.008 mat steel
+  torus c 0.0 0.0 1.25 axis y major 0.2 minor 0.008 mat steel
+  torus c 0.0 0.0 1.25 axis x major 0.2 minor 0.008 mat steel
+  cyl a 0.0 0.0 0.37 b 0.0 0.0 1.12 r 0.012 mat steel
+  cyl a -0.13040899 -0.032602247 1.2891227 b -0.79999995 -0.19999999 1.49 r 0.004 mat red
+  sphere c -0.79999995 -0.19999999 1.49 r 0.0088 mat hot
+  sphere c -0.76274025 -0.19068506 1.4788221 r 0.02 mat redlight light rad 329.8779 31.561066 29.362263
+  cyl a -0.056180064 -0.11236013 1.3117981 b -0.39999998 -0.79999995 1.69 r 0.004 mat red
+  sphere c -0.39999998 -0.79999995 1.69 r 0.0088 mat hot
+  sphere c -0.38394853 -0.76789707 1.6723435 r 0.02 mat redlight light rad 329.8779 31.561066 29.362263
+  cyl a 0.025969382 -0.1298469 1.2045536 b 0.16 -0.79999995 0.97 r 0.004 mat red
+  sphere c 0.16 -0.79999995 0.97 r 0.0088 mat hot
+  sphere c 0.15258017 -0.7629008 0.9829847 r 0.02 mat redlight light rad 329.8779 31.561066 29.362263
+  cyl a -0.12094158 0.06047079 1.2137176 b -0.79999995 0.39999998 1.01 r 0.004 mat red
+  sphere c -0.79999995 0.39999998 1.01 r 0.0088 mat hot
+  sphere c -0.76544523 0.38272262 1.0203664 r 0.02 mat redlight light rad 329.8779 31.561066 29.362263
+  cyl a -0.04449951 0.038142435 1.3771415 b -0.27999997 0.24 2.05 r 0.004 mat red
+  sphere c -0.27999997 0.24 2.05 r 0.0088 mat hot
+  sphere c -0.26728582 0.22910215 2.0136738 r 0.02 mat redlight light rad 329.8779 31.561066 29.362263
+  cyl a 0.052273605 -0.058081787 1.3661636 b 0.35999995 -0.39999998 2.05 r 0.004 mat red
+  sphere c 0.35999995 -0.39999998 2.05 r 0.0088 mat hot
+  sphere c 0.34506464 -0.38340518 2.0168104 r 0.02 mat redlight light rad 329.8779 31.561066 29.362263
+  cyl a -0.08001666 -0.11430952 1.238569 b -0.55999994 -0.79999995 1.17 r 0.004 mat red
+  sphere c -0.55999994 -0.79999995 1.17 r 0.0088 mat hot
+  sphere c -0.53713804 -0.76734006 1.1732659 r 0.02 mat redlight light rad 329.8779 31.561066 29.362263
+  cyl a 0.012943004 0.12943004 1.301772 b 0.08 0.79999995 1.5699999 r 0.004 mat red
+  sphere c 0.08 0.79999995 1.5699999 r 0.0088 mat hot
+  sphere c 0.076302 0.7630199 1.555208 r 0.02 mat redlight light rad 329.8779 31.561066 29.362263
+  torus c 0.914 0.0 1.25 axis x major 0.04 minor 0.012 mat pin
+  sphere c 1.1 0.0 1.25 r 0.03 mat greenlight light rad 3.4675462 94.50204 29.436659
+end
+cyl a 0.14 0.0 1.25 b 14.0 0.0 1.25 r 0.012 mat green
+rect c 9.286788 9.409576 3.2 u 3.0103838 -2.1078935 0.0 v 0.0 0.0 3.675 mat brand
+rect c 3.5 3.0 3.6 u -1.3276143 1.5488833 0.0 v -0.11921102 -0.102180876 0.3015755 mat area_orange light rad 13.652997 2.6571164 0.18707447 nocam
+rect c -2.5 3.5 2.5 u -1.03751 -0.7410787 0.0 v 0.03983025 -0.05576234 0.24561982 mat area_pink light rad 4.591311 0.83243996 1.9470587 nocam
+rect c 1.0 -4.0 4.0 u 2.4738634 0.61846584 -0.0 v -0.12129113 0.48516452 0.6873164 mat area_warm light rad 2.8086164 2.5277548 2.2468932 nocam
+
+# the shot: ten seconds of a slow push-in toward the cube
+animate pos -4.4 -7.3 2.25 target -0.5 0 1.15

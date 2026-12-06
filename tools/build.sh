@@ -1,0 +1,86 @@
+#!/usr/bin/env bash
+# CleverFX build. Produces:
+#   out/cleverfx_core                         CleverLang scene parser + SAH BVH + blue-noise exporter (release)
+#   out/build/cleverfx_rt.metallib            CleverLang renderPass_k0 (software BVH, constant scene buffer)
+#   out/build/cleverfx_gbuf.metallib          CleverLang renderPrimaryGbuf_k2 (software BVH)
+#   out/build/cleverfx_rt_hwrt.metallib       renderPass_k0 on Apple Silicon hardware RT
+#   out/build/cleverfx_gbuf_hwrt.metallib     renderPrimaryGbuf_k2 on hardware RT
+#   out/build/cleverfx_fx_bridge.metallib     MetalFX/OIDN packing, adaptive sampler, tonemap & film grade
+#   out/cleverfx-rt                           Metal 4 + OIDN/MetalFX + VideoToolbox renderer
+set -euo pipefail
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT"
+
+CLEVER=${CLEVER_BIN:-/Users/betterclever/projects/clever/worktrees/gpu-reg-lean/.lake/build/bin/clever}
+[[ -x "$CLEVER" ]] || { echo "build.sh: CleverLang compiler not found at $CLEVER (set CLEVER_BIN)" >&2; exit 1; }
+
+B=out/build
+mkdir -p "$B"
+
+echo "[1/5] cleverfx_core (clever build --release)..."
+"$CLEVER" build engine --target exe --release --no-lock -o "$B/core" >/dev/null
+cp "$B/core/cleverfx_rt" out/cleverfx_core
+
+echo "[2/5] Emitting Metal kernels and moving the scene buffer to constant address space..."
+"$CLEVER" metal engine/src/main.clvr --msl -o "$B/all_kernels.metal"
+python3 - "$B" << 'EOF'
+import sys
+b = sys.argv[1]
+src = open(f"{b}/all_kernels.metal").read()
+marker = "// Clever kernel "
+parts = src.split(marker)
+# parts[1] = renderPass_k0, parts[2] = untileRgb_k1, parts[3] = renderPrimaryGbuf_k2
+assert len(parts) == 4, f"expected 3 kernels, found {len(parts) - 1}"
+assert "renderPass_k0" in parts[1] and "renderPrimaryGbuf_k2" in parts[3]
+
+def upgrade_constant_scene(code, entry_prefix):
+    # buffer(1) holds the read-only 256 KB scene + BVH + blue-noise words
+    code = code.replace("device uint* clv_b1 [[buffer(1)]]", "constant uint* clv_b1 [[buffer(1)]]")
+    out = []
+    for line in code.splitlines():
+        if entry_prefix in line:
+            # first device uint* is the output buffer, the second is the scene
+            i1 = line.find("device uint*")
+            if i1 != -1:
+                i2 = line.find("device uint*", i1 + 12)
+                if i2 != -1:
+                    line = line[:i2] + "constant uint*" + line[i2 + 12:]
+            out.append(line)
+        elif "kernel void " in line:
+            out.append(line)
+        else:
+            # every helper takes only the read-only scene buffer as device uint*
+            out.append(line.replace("device uint*", "constant uint*"))
+    return "\n".join(out) + "\n"
+
+open(f"{b}/cleverfx_rt.metal", "w").write(upgrade_constant_scene(marker + parts[1], "clv_f0_gpu_0_"))
+open(f"{b}/cleverfx_gbuf.metal", "w").write(upgrade_constant_scene(marker + parts[3], "clv_f0_gpu_2_"))
+print(f"  wrote {b}/cleverfx_rt.metal and {b}/cleverfx_gbuf.metal")
+EOF
+
+MFLAGS="-O3 -fno-fast-math -fmetal-math-mode=safe -ffp-contract=fast"
+metallib() { # src.metal name [flags...]
+  local src=$1 name=$2; shift 2
+  xcrun -sdk macosx metal "$@" -c "$src" -o "$B/$name.air"
+  xcrun -sdk macosx metallib "$B/$name.air" -o "$B/$name.metallib"
+}
+
+echo "[3/5] Compiling software-BVH and fx-bridge Metal libraries..."
+metallib "$B/cleverfx_rt.metal"   cleverfx_rt   $MFLAGS
+metallib "$B/cleverfx_gbuf.metal" cleverfx_gbuf $MFLAGS
+metallib runtime/fx_bridge.metal  cleverfx_fx_bridge -O3
+
+echo "[4/5] Hardware-RT transform + Metal libraries..."
+python3 runtime/hwrt_xform.py "$B/cleverfx_rt.metal"   "$B/cleverfx_rt_hwrt.metal"   rt
+python3 runtime/hwrt_xform.py "$B/cleverfx_gbuf.metal" "$B/cleverfx_gbuf_hwrt.metal" gbuf
+metallib "$B/cleverfx_rt_hwrt.metal"   cleverfx_rt_hwrt   $MFLAGS
+metallib "$B/cleverfx_gbuf_hwrt.metal" cleverfx_gbuf_hwrt $MFLAGS
+
+echo "[5/5] Linking out/cleverfx-rt (Metal 4 + MetalFX + VideoToolbox)..."
+clang -O2 -fobjc-arc -Wall -Wno-deprecated-declarations -Iruntime runtime/cleverfx_rt.m \
+  -framework Metal -framework MetalFX -framework CoreVideo -framework VideoToolbox \
+  -framework AVFoundation -framework CoreMedia -framework Foundation \
+  -o out/cleverfx-rt
+
+ls -l out/cleverfx_core out/cleverfx-rt "$B"/*.metallib | awk '{printf "  %8d  %s\n", $5, $NF}'
+echo "build.sh: done"

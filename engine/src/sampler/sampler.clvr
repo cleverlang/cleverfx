@@ -1,0 +1,81 @@
+package cleverfx_rt
+import self.math.*
+import self.geom.*
+public import self.sampler.bn32.*
+
+// Spatiotemporal Blue Noise (STBN) + Owen-Stratified 32-bit Fixed-Point R2 QMC sampler.
+// - Per-dimension Owen permutation (`owen16`) decorrelates all path dimensions (pixel, lens,
+//   light, BSDF, bounces) while strictly preserving power-of-2 stratification AND keeping the
+//   permutation identical across pixels so screen-space blue noise stays intact!
+// - 32x32 2D Void-and-Cluster Blue Noise + fixed-point R2 Kronecker increments (no loops,
+//   no float cancellation, 100% unbiased Cranley-Patterson rotation).
+
+fun hash32(x0: U32): U32 {
+  var x = x0
+  x = x ^ (x >> 16u32)
+  x = x *% 0x7feb352du32
+  x = x ^ (x >> 15u32)
+  x = x *% 0x846ca68bu32
+  x = x ^ (x >> 16u32)
+  x
+}
+
+fun hash2(a: U32, b: U32): U32 = hash32(a ^ hash32(b +% 0x9e3779b9u32))
+
+fun reverseBits(x: U32): U32 {
+  var v = x
+  v = ((v >> 1u32) & 0x55555555u32) | ((v & 0x55555555u32) << 1u32)
+  v = ((v >> 2u32) & 0x33333333u32) | ((v & 0x33333333u32) << 2u32)
+  v = ((v >> 4u32) & 0x0F0F0F0Fu32) | ((v & 0x0F0F0F0Fu32) << 4u32)
+  v = ((v >> 8u32) & 0x00FF00FFu32) | ((v & 0x00FF00FFu32) << 8u32)
+  rotl(v, 16u32)
+}
+
+fun laineKarras(x0: U32, seed: U32): U32 {
+  var x = x0 +% seed
+  x = x ^ (x *% 0x6c50b47cu32)
+  x = x ^ (x *% 0xb82f1e52u32)
+  x = x ^ (x *% 0xc7afe638u32)
+  x = x ^ (x *% 0x8d22f6e6u32)
+  x
+}
+
+// Owen-scrambled 16-bit sample index: 1-to-1 bijection on every dyadic stratum [0..2^k).
+fun owenIdx(si: U32, dseed: U32): U32 = reverseBits(laineKarras(reverseBits(si), dseed)) & 0xFFFFu32
+
+fun u01(x: U32): FastF32 = (x >> 8u32).toF32().fast() * 0.000000059604645
+
+// Read 2D blue-noise bytes (upper 8 bits of U32) for pixel (x, y) shifted per dimension pair.
+fun bn2u(sc: &Array<U32, 65568>, x: U32, y: U32, dim: U32): (U32, U32) {
+  val sx = (x +% dim *% 11u32) & 31u32
+  val sy = (y +% dim *% 17u32) & 31u32
+  val idx = (sy << 5u32) | sx
+  val w = sc[(BN_BASE +% (idx >> 1u32).toU64()) & SMASK]
+  val sh = (idx & 1u32) << 4u32
+  val bx = ((w >> sh) & 0xFFu32) << 24u32
+  val by = ((w >> (sh +% 8u32)) & 0xFFu32) << 24u32
+  (bx, by)
+}
+
+// Owen-stratified STBN + R2 2D sample.
+fun sample2(sc: &Array<U32, 65568>, x: U32, y: U32, fseed: U32, si: U32, dim: U32): (FastF32, FastF32) {
+  val (bx, by) = bn2u(sc, x, y, dim)
+  val sub = hash2(x ^ (y << 16u32), dim) & 0x00FFFFFFu32
+  val sub2 = hash32(sub ^ 0x68bc21ebu32) & 0x00FFFFFFu32
+  val dseed = hash2(fseed, dim)
+  val k = owenIdx(si, dseed)
+  val p1 = hash32(dseed ^ 0x68bc21ebu32)
+  val p2 = hash32(dseed ^ 0x02e5be93u32)
+  val u = (bx | sub) +% p1 +% k *% 0xC13FA9A9u32
+  val v = (by | sub2) +% p2 +% k *% 0x91E10DA5u32
+  (u01(u), u01(v))
+}
+
+// Owen-stratified STBN + golden-ratio 1D sample.
+fun rand1(sc: &Array<U32, 65568>, x: U32, y: U32, fseed: U32, si: U32, dim: U32): FastF32 {
+  val (bx, _) = bn2u(sc, x, y, dim +% 19u32)
+  val sub = hash2(x ^ (y << 16u32), dim +% 37u32) & 0x00FFFFFFu32
+  val dseed = hash2(fseed, dim +% 97u32)
+  val k = owenIdx(si, dseed)
+  u01((bx | sub) +% dseed +% k *% 0x9E3779B9u32)
+}

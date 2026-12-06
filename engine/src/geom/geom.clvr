@@ -1,0 +1,229 @@
+package cleverfx_rt
+import self.math.*
+
+// Shapes: exact ray intersections (sphere, box, capped cylinder, plane, rectangle) and
+// accelerated SDF tracing (rounded box with flat-face exact fast path, torus with local-space
+// bounding-sphere + hole rejection). Every routine returns hit distance in (tmin, tmax), or <0.
+
+const MISS: F32 = -1.0f32
+
+// Scene buffer: 65,536 U32 words (256 KB) + 32-word padding = 65,568 words.
+// Masked base + masked offset proves every load in bounds with zero GPU bounds checks.
+const SCAP: U64 = 65536u64
+const SMASK: U64 = 65535u64
+const SPAD: U64 = 65568u64
+const BN_BASE: U64 = 63488u64   // last 2048 words hold 64x64 2D blue-noise table (packed 2 px/word)
+
+fun ldf(sc: &Array<U32, 65568>, b: U64, o: U64): F32 = F32.fromBits(sc[(b & SMASK) + (o & 31u64)])
+fun ld(sc: &Array<U32, 65568>, b: U64, o: U64): FastF32 = ldf(sc, b, o).fast()
+fun ld3(sc: &Array<U32, 65568>, b: U64, o: U64): V3 = V3(ldf(sc, b, o).fast(), ldf(sc, b, o +% 1u64).fast(), ldf(sc, b, o +% 2u64).fast())
+
+fun hitSphere(o: V3, d: V3, c: V3, r: FastF32, tmin: FastF32, tmax: FastF32): FastF32 {
+  val oc = sub(o, c)
+  val b = dot(oc, d)
+  val cc = dot(oc, oc) - r * r
+  val h = b * b - cc
+  if (h < 0.0) { return MISS.fast() }
+  val s = h.sqrt()
+  val t0 = -b - s
+  if (t0 > tmin && t0 < tmax) { return t0 }
+  val t1 = -b + s
+  if (t1 > tmin && t1 < tmax) { return t1 }
+  MISS.fast()
+}
+
+// slab test of the box [lo, hi]: (entry, exit), entry > exit for a miss
+fun slab(o: V3, inv: V3, lo: V3, hi: V3): (FastF32, FastF32) {
+  val ax = (lo.x - o.x) * inv.x
+  val bx = (hi.x - o.x) * inv.x
+  val ay = (lo.y - o.y) * inv.y
+  val by = (hi.y - o.y) * inv.y
+  val az = (lo.z - o.z) * inv.z
+  val bz = (hi.z - o.z) * inv.z
+  val t0 = fmax(fmax(fmin(ax, bx), fmin(ay, by)), fmin(az, bz))
+  val t1 = fmin(fmin(fmax(ax, bx), fmax(ay, by)), fmax(az, bz))
+  (t0, t1)
+}
+
+fun hitBox(o: V3, inv: V3, lo: V3, hi: V3, tmin: FastF32, tmax: FastF32): FastF32 {
+  val (t0, t1) = slab(o, inv, lo, hi)
+  if (t0 > t1) { return MISS.fast() }
+  if (t0 > tmin && t0 < tmax) { return t0 }
+  if (t1 > tmin && t1 < tmax) { return t1 }
+  MISS.fast()
+}
+
+fun boxNormal(p: V3, lo: V3, hi: V3): V3 {
+  val c = scale(add(lo, hi), 0.5)
+  val h = scale(sub(hi, lo), 0.5)
+  val q = sub(p, c)
+  val ax = (q.x / h.x).abs()
+  val ay = (q.y / h.y).abs()
+  val az = (q.z / h.z).abs()
+  if (ax > ay && ax > az) { V3(sgn(q.x), 0.0, 0.0) }
+  else if (ay > az) { V3(0.0, sgn(q.y), 0.0) }
+  else { V3(0.0, 0.0, sgn(q.z)) }
+}
+
+// rounded box: centre c, half extents h, edge radius r
+fun sdRBox(p: V3, c: V3, h: V3, r: FastF32): FastF32 {
+  val q = sub(vabs(sub(p, c)), sub(h, vs(r)))
+  len(vmax0(q)) + fmin(fmax(q.x, fmax(q.y, q.z)), 0.0) - r
+}
+
+fun rboxNormal(p: V3, c: V3, h: V3, r: FastF32): V3 {
+  val l = sub(p, c)
+  val q = sub(vabs(l), sub(h, vs(r)))
+  val m = vmax0(q)
+  if (dot(m, m) > 0.0) { norm(V3(m.x * sgn(l.x), m.y * sgn(l.y), m.z * sgn(l.z))) }
+  else { boxNormal(p, sub(c, h), add(c, h)) }
+}
+
+fun onFlat(p: V3, c: V3, h: V3, r: FastF32): Bool {
+  val q = sub(vabs(sub(p, c)), sub(h, vs(r)))
+  var n = 0u32
+  if (q.x > 0.0) { n = n +% 1u32 }
+  if (q.y > 0.0) { n = n +% 1u32 }
+  if (q.z > 0.0) { n = n +% 1u32 }
+  n <= 1u32
+}
+
+fun hitRBox(o: V3, d: V3, inv: V3, c: V3, h: V3, r: FastF32, tmin: FastF32, tmax: FastF32): FastF32 {
+  val (t0, t1) = slab(o, inv, sub(c, h), add(c, h))
+  if (t0 > t1 || t1 < tmin || t0 > tmax) { return MISS.fast() }
+  val inside = sdRBox(o, c, h, r) < 0.0
+  // exact answer when entry (or exit) lies on a flat face (~95% of rays)
+  val te = if (inside) t1 else t0
+  if (te > tmin && onFlat(madd(o, d, te), c, h, r)) {
+    return if (te < tmax) te else MISS.fast()
+  }
+  // near a chamfer/corner: local-origin sphere trace (exact, no early-out clipping)
+  var t = if (inside) tmin else fmax(t0, tmin)
+  val tend = fmin(t1, tmax)
+  val hr = sub(h, vs(r))
+  val oc = sub(o, c)
+  for (k in 0u32 until 48u32) {
+    val lp = madd(oc, d, t)
+    val q = sub(vabs(lp), hr)
+    val s = (len(vmax0(q)) + fmin(fmax(q.x, fmax(q.y, q.z)), 0.0) - r).abs()
+    if (s < 0.00002) { return t }
+    t = t + s
+    if (t > tend) { return MISS.fast() }
+  }
+  MISS.fast()
+}
+
+// torus around axis `ax` (0 x, 1 y, 2 z) through c: major radius R, minor r
+fun torusLocal(p: V3, c: V3, ax: U32): V3 {
+  val l = sub(p, c)
+  if (ax == 0u32) { V3(l.y, l.z, l.x) } else if (ax == 1u32) { V3(l.z, l.x, l.y) } else { l }
+}
+fun torusDir(d: V3, ax: U32): V3 =
+  if (ax == 0u32) { V3(d.y, d.z, d.x) } else if (ax == 1u32) { V3(d.z, d.x, d.y) } else { d }
+fun torusWorld(l: V3, ax: U32): V3 =
+  if (ax == 0u32) { V3(l.z, l.x, l.y) } else if (ax == 1u32) { V3(l.y, l.z, l.x) } else { l }
+
+fun torusNormal(p: V3, c: V3, ax: U32, rr: FastF32): V3 {
+  val l = torusLocal(p, c, ax)
+  val k = 1.0 - rr / (l.x * l.x + l.y * l.y).sqrt()
+  norm(torusWorld(V3(l.x * k, l.y * k, l.z), ax))
+}
+
+fun hitTorus(o: V3, d: V3, inv: V3, c: V3, ax: U32, rr: FastF32, r: FastF32, tmin: FastF32, tmax: FastF32): FastF32 {
+  // Fast bounding-sphere rejection & interval tightening before local-space trace
+  val ro = rr + r
+  val ol = torusLocal(o, c, ax)
+  val dl = torusDir(d, ax)
+  val b = dot(ol, dl)
+  val cc = dot(ol, ol) - ro * ro
+  val h = b * b - cc
+  if (h < 0.0) { return MISS.fast() }
+  val sh = h.sqrt()
+  var t0 = fmax(-b - sh, tmin)
+  var t1 = fmin(-b + sh, tmax)
+  if (t0 > t1) { return MISS.fast() }
+  // Clip to thin Z-slab [-r, +r] (torus thickness!)
+  val adz = dl.z.abs()
+  if (adz > 0.000001) {
+    val invz = 1.0 / dl.z
+    val za = (-r - ol.z) * invz
+    val zb = (r - ol.z) * invz
+    t0 = fmax(t0, fmin(za, zb))
+    t1 = fmin(t1, fmax(za, zb))
+    if (t0 > t1) { return MISS.fast() }
+  } else if (ol.z.abs() > r) {
+    return MISS.fast()
+  }
+  // Reject rays passing cleanly through the empty center hole (radius < R - r)
+  val p0 = madd(ol, dl, t0)
+  val p1 = madd(ol, dl, t1)
+  val rin = fmax(rr - r, 0.0)
+  val rin2 = rin * rin
+  if (p0.x * p0.x + p0.y * p0.y < rin2 && p1.x * p1.x + p1.y * p1.y < rin2) {
+    return MISS.fast()
+  }
+  // Tight local-space sphere tracing (no torusLocal branching inside loop!)
+  var t = t0
+  for (k in 0u32 until 36u32) {
+    val lp = madd(ol, dl, t)
+    val q = (lp.x * lp.x + lp.y * lp.y).sqrt() - rr
+    val s = ((q * q + lp.z * lp.z).sqrt() - r).abs()
+    val eps = fmax(0.000015, t * 0.00005)
+    if (s < eps) { return t }
+    t = t + s
+    if (t > t1) { return MISS.fast() }
+  }
+  MISS.fast()
+}
+
+// capped cylinder from a to b, radius r (Quilez): front hits only
+fun hitCyl(o: V3, d: V3, a: V3, b: V3, r: FastF32, tmin: FastF32, tmax: FastF32): FastF32 {
+  val ba = sub(b, a)
+  val oc = sub(o, a)
+  val baba = dot(ba, ba)
+  val bard = dot(ba, d)
+  val baoc = dot(ba, oc)
+  val k2 = baba - bard * bard
+  val k1 = baba * dot(oc, d) - baoc * bard
+  val k0 = baba * dot(oc, oc) - baoc * baoc - r * r * baba
+  var h = k1 * k1 - k2 * k0
+  if (h < 0.0) { return MISS.fast() }
+  h = h.sqrt()
+  val t = (-k1 - h) / k2
+  val y = baoc + t * bard
+  if (y > 0.0 && y < baba) {
+    return if (t > tmin && t < tmax) t else MISS.fast()
+  }
+  val tc = ((if (y < 0.0) 0.0 else baba) - baoc) / bard
+  if ((k1 + k2 * tc).abs() < h && tc > tmin && tc < tmax) { return tc }
+  MISS.fast()
+}
+
+fun cylNormal(p: V3, a: V3, b: V3, r: FastF32): V3 {
+  val ba = sub(b, a)
+  val baba = dot(ba, ba)
+  val y = dot(sub(p, a), ba)
+  if (y < 0.0001 * baba) { return scale(ba, -1.0 / baba.sqrt()) }
+  if (y > 0.9999 * baba) { return scale(ba, 1.0 / baba.sqrt()) }
+  val q = sub(sub(p, a), scale(ba, y / baba))
+  scale(q, 1.0 / fmax(len(q), 0.000001))
+}
+
+fun hitPlane(o: V3, d: V3, n: V3, off: FastF32, tmin: FastF32, tmax: FastF32): FastF32 {
+  val dn = dot(d, n)
+  if (dn.abs() < 0.0000001) { return MISS.fast() }
+  val t = (off - dot(o, n)) / dn
+  if (t > tmin && t < tmax) t else MISS.fast()
+}
+
+// rectangle centre c, half-axis vectors u and v (orthogonal)
+fun hitRect(o: V3, d: V3, c: V3, u: V3, v: V3, tmin: FastF32, tmax: FastF32): FastF32 {
+  val n = cross(u, v)
+  val dn = dot(d, n)
+  if (dn.abs() < 0.0000000001) { return MISS.fast() }
+  val t = dot(sub(c, o), n) / dn
+  if (t <= tmin || t >= tmax) { return MISS.fast() }
+  val q = sub(madd(o, d, t), c)
+  if (dot(q, u).abs() > dot(u, u) || dot(q, v).abs() > dot(v, v)) { return MISS.fast() }
+  t
+}

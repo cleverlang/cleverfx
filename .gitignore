@@ -1,0 +1,9 @@
+out/
+.prompts/
+.v01_ready
+*.mp4
+*.png
+*.ppm
+*.air
+*.metallib
+.DS_Store

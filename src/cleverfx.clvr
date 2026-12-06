@@ -1,0 +1,6 @@
+package cleverfx
+
+public import self.math.*
+public import self.types.*
+public import self.scene.*
+public import self.presets.*
