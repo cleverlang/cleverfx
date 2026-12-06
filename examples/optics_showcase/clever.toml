@@ -1,0 +1,5 @@
+[package]
+name = "optics_showcase"
+
+[deps]
+cleverfx = { path = "../.." }

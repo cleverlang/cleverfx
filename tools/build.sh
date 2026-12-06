@@ -6,6 +6,7 @@
 #   out/build/cleverfx_rt_hwrt.metallib       renderPass_k0 on Apple Silicon hardware RT
 #   out/build/cleverfx_gbuf_hwrt.metallib     renderPrimaryGbuf_k2 on hardware RT
 #   out/build/cleverfx_wavefront.metallib     compact HW-RT wavefront backend
+#   out/build/cleverfx_optics.metallib        opt-in HW-RT megakernel and wavefront pipelines
 #   out/build/cleverfx_fx_bridge.metallib     MetalFX/OIDN packing, adaptive sampler, tonemap & film grade
 #   out/cleverfx-rt                           Metal 4 + OIDN/MetalFX + VideoToolbox renderer
 set -euo pipefail
@@ -78,6 +79,7 @@ metallib "$B/cleverfx_rt_hwrt.metal"   cleverfx_rt_hwrt   $MFLAGS
 metallib "$B/cleverfx_gbuf_hwrt.metal" cleverfx_gbuf_hwrt $MFLAGS
 
 metallib runtime/wavefront.metal cleverfx_wavefront $MFLAGS -I "$B"
+metallib runtime/wavefront.metal cleverfx_optics $MFLAGS -std=metal3.1 -DCFX_OPTICS=1 -I "$B"
 
 echo "[5/5] Linking out/cleverfx-rt (Metal 4 + MetalFX + VideoToolbox)..."
 clang -O2 -fobjc-arc -Wall -Wno-deprecated-declarations -Iruntime runtime/cleverfx_rt.m \

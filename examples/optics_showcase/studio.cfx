@@ -1,0 +1,12 @@
+# Isolated HDRI test with polished, rough and film-coated references.
+camera pos 0 -7 2 target 0 0 0.8 lens 35
+hdri path "../../assets/hdri/studio.hdr" rot 0.3 strength 0.62
+bounces diffuse 3 glossy 4 total 6 clamp 16
+material ground plastic col 0.29 0.31 0.33 rough 0.61
+material mirror metal col 0.95 0.95 0.95 rough 0.035
+material satin metal col 0.77 0.85 0.91 rough 0.25
+material coated metal col 0.88 0.69 0.43 rough 0.13 filmnm 295
+box lo -20 -18 -0.25 hi 20 18 0 mat ground
+sphere c -1.69 0 0.82 r 0.82 mat mirror
+sphere c 0 0.43 0.82 r 0.82 mat satin
+sphere c 1.69 0 0.82 r 0.82 mat coated

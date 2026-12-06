@@ -194,6 +194,10 @@ fun statement(t: &Bytes, toks: &Buf<U64>, p: &mut Buf<F32>, l: &mut Buf<F32>, m:
       pvec(t, toks, b"focus", st.cam.focus, false, err, ln), st.cam.shiftX, st.cam.shiftY, st.cam.bokehAspect,
       pnum(t, toks, b"roll", st.cam.roll, false, err, ln)), true)
   }
+  // Renderer-owned optics statements travel separately from the packed geometry.
+  if (tokIs(t, toks, 0u64, b"sunsky") || tokIs(t, toks, 0u64, b"hdri") || tokIs(t, toks, 0u64, b"haze")) {
+    return st
+  }
   if (tokIs(t, toks, 0u64, b"sky")) {
     return PenState(st.cam, pvec(t, toks, b"zenith", z3, false, err, ln), pvec(t, toks, b"nadir", z3, false, err, ln), ln, st.cam1, st.anim)
   }

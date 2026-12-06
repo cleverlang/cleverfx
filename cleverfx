@@ -110,6 +110,11 @@ EOF
   done
 
   local cmd=("$ROOT/out/cleverfx-rt" --scene "$cfx")
+  if [[ -n "$clvr" ]]; then
+    local assets; assets=$(dirname "$clvr")
+    if [[ $(basename "$assets") == src ]]; then assets=$(dirname "$assets"); fi
+    cmd+=(--asset-root "$assets")
+  fi
   if [[ -n "$ndj" && -s "$ndj" ]]; then
     # the renderer plays a stream to EOF and ignores --frames; honour it by truncating
     if [[ -n "$frames_limit" ]]; then

@@ -294,16 +294,18 @@ static id<MTLComputePipelineState> load_pso(id<MTLDevice> dev, NSString *libPath
   return pso;
 }
 
+#include "optics.h"
+#include "optics_motion.h"
 #include "wavefront.h"
 
 static void encode_trace_pass(id<MTLCommandBuffer> cb, id<MTLComputePipelineState> pso,
-                              const Wavefront *wf, const HwRtAccel *hw, int slot,
+                              const Wavefront *wf, const HwRtAccel *hw, const OpticsFrame *optics, int slot,
                               id<MTLBuffer> scene, id<MTLBuffer> acc, id<MTLBuffer> trap,
                               id<MTLBuffer> tiles, id<MTLBuffer> indirect, BOOL adaptive,
                               uint32_t w, uint32_t h, uint32_t first, uint32_t n, uint32_t seed,
                               NSUInteger tg) {
   if (wf) {
-    encode_wavefront(cb, wf, hw, slot, scene, acc, tiles, indirect, w, h, first, n, seed);
+    encode_wavefront(cb, wf, hw, optics, slot, scene, acc, tiles, indirect, w, h, first, n, seed);
     return;
   }
   id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
@@ -315,6 +317,7 @@ static void encode_trace_pass(id<MTLCommandBuffer> cb, id<MTLComputePipelineStat
   [enc setBuffer:trap offset:0 atIndex:3];
   if (hw) {
     bind_hwrt(enc, hw, slot);
+    if (optics) bind_optics(enc, optics, hw);
     [enc setBuffer:tiles offset:0 atIndex:7];
     [enc setBuffer:indirect offset:0 atIndex:8];
   }
@@ -409,6 +412,7 @@ static void usage(void) {
     "  --hwrt              use Apple Silicon Hardware RT cores (default)\n"
     "  --wavefront         use the compact hardware-RT wavefront backend (faster on raw glass-heavy scenes)\n"
     "  --megakernel        use the single-pass megakernel backend (default)\n"
+    "  --motion-blur       use a half-frame shutter when the scene does not specify one\n"
     "  --swrt              use software stackless SAH BVH instead of Hardware RT\n"
     "  --dump-frame N F    save frame N as PPM to F\n");
 }
@@ -418,7 +422,8 @@ int main(int argc, char **argv) {
     const char *scenePath = "benchmarks/door7_shot.cfx";
     const char *streamPath = NULL;
     const char *outPath = "out/cleverfx.mp4";
-    const char *dumpPpmPath = NULL;
+    const char *dumpPpmPath = NULL, *assetRoot = NULL;
+    BOOL motionBlur = NO;
     const char *codecName = "hevc";
     const char *denoiserName = "oidn";
     const char *oidnQName = "high";
@@ -439,6 +444,8 @@ int main(int argc, char **argv) {
       if (!strcmp(argv[i], "-h") || !strcmp(argv[i], "--help")) { usage(); return 0; }
       else if (!strcmp(argv[i], "--scene") && i + 1 < argc) scenePath = argv[++i];
       else if (!strcmp(argv[i], "--stream") && i + 1 < argc) streamPath = argv[++i];
+      else if (!strcmp(argv[i], "--asset-root") && i + 1 < argc) assetRoot = argv[++i];
+      else if (!strcmp(argv[i], "--motion-blur")) motionBlur = YES;
       else if (!strcmp(argv[i], "--out") && i + 1 < argc) outPath = argv[++i];
       else if (!strcmp(argv[i], "--denoiser") && i + 1 < argc) denoiserName = argv[++i];
       else if (!strcmp(argv[i], "--oidn-q") && i + 1 < argc) oidnQName = argv[++i];
@@ -508,9 +515,16 @@ int main(int argc, char **argv) {
     memcpy(&cam1, data + sizeof(sceneWords) + sizeof(cam0), sizeof(cam1));
     if (!glassSplit) sceneWords[60] |= 2u; // R_NO_GLASS_SPLIT
 
+    id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+    if (!dev) die("no Metal device");
+    Optics optics = parse_optics(scenePath, assetRoot, sceneWords, dev, streamPath || motionBlur);
+    if (!useHwRt && (optics.defaults.flags || optics.shutter > 0 || optics.endShutter > 0 || motionBlur))
+      die("scene optics require hardware ray tracing");
+
     PenStream stream = {0};
     PenStreamCam baseCam = {.base = cam0, .shift = {bits_f32(sceneWords[57]), bits_f32(sceneWords[58])},
-                            .bokeh = bits_f32(sceneWords[59]), .roll = bits_f32(sceneWords[62])};
+                            .bokeh = bits_f32(sceneWords[59]), .roll = bits_f32(sceneWords[62]),
+                            .shutter = optics.shutter, .shutterAuthored = optics.shutterAuthored};
     const float endRoll = bits_f32(sceneWords[63]);
     PenStreamCam streamCam = baseCam;
     size_t sceneBytes = sizeof(sceneWords);
@@ -526,9 +540,7 @@ int main(int argc, char **argv) {
       if (!stream_next(&stream, &streamCam)) die("--stream contains no frames");
     }
 
-    // 2. Metal device, queue, and pipelines
-    id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
-    if (!dev) die("no Metal device");
+    // 2. Metal queues and pipelines
     id<MTLCommandQueue> queue = [dev newCommandQueue];
     int pipelineOidn = modeOidn && (streamPath || frames > 1u);
     id<MTLCommandQueue> postQueue = pipelineOidn ? [dev newCommandQueue] : queue;
@@ -549,7 +561,13 @@ int main(int argc, char **argv) {
     }
     Wavefront wavefront = {0};
     if (useWavefront) wavefront = make_wavefront(dev);
-    const Wavefront *wf = useWavefront ? &wavefront : NULL;
+    Wavefront opticsWavefront = wavefront;
+    id<MTLComputePipelineState> psoOptics = nil;
+    if (optics.defaults.flags) {
+      if (useWavefront) load_wavefront_pipelines(&opticsWavefront, dev, YES);
+      else psoOptics = load_pso(dev, @"out/build/cleverfx_optics.metallib", @"cfx_optics_trace");
+    }
+    OpticsMotion motion = {0};
     const HwRtAccel *traceHw = useHwRt ? &hwrt : NULL;
     id<MTLComputePipelineState> psoPackMfx    = load_pso(dev, @"out/build/cleverfx_fx_bridge.metallib", @"cleverfx_pack_mfx");
     id<MTLComputePipelineState> psoUnpackOidn = load_pso(dev, @"out/build/cleverfx_fx_bridge.metallib", @"cleverfx_unpack_oidn");
@@ -772,7 +790,23 @@ int main(int argc, char **argv) {
       } else {
         curCam.base = lerp_cam(cam0, cam1, tf);
         curCam.roll += (endRoll - baseCam.roll) * tf;
+        curCam.shutter += (optics.endShutter - baseCam.shutter) * tf;
       }
+      float shutter = f ? (curCam.shutterAuthored ? curCam.shutter : motionBlur ? 0.5f : 0.0f) : 0.0f;
+      BOOL useOptics = optics.defaults.flags || shutter > 0.0f;
+      BOOL movingInstances = streamPath && shutter > 0.0f;
+      if (movingInstances && !motion.tlas) motion = make_optics_motion(dev, &hwrt);
+      if (useWavefront) {
+        Wavefront *active = useOptics ? &opticsWavefront : &wavefront;
+        if (!active->begin) load_wavefront_pipelines(active, dev, useOptics);
+      } else if (useOptics && !psoOptics) {
+        psoOptics = load_pso(dev, @"out/build/cleverfx_optics.metallib", @"cfx_optics_trace");
+      }
+      const Wavefront *wf = useWavefront ? (useOptics ? &opticsWavefront : &wavefront) : NULL;
+      id<MTLComputePipelineState> frameRT = useOptics ? psoOptics : psoRT;
+      OpticsFrame frameOptics = optics_frame(&optics, prevCam, shutter, inW, inH,
+                                             movingInstances ? motion.tlas : nil);
+      const OpticsFrame *opt = useOptics ? &frameOptics : NULL;
       const float fexp = (streamPath && stream.exposure > 0.0f) ? stream.exposure : exposure;
 
       uint32_t jIdx = (step % 16u) + 1u;
@@ -814,7 +848,11 @@ int main(int argc, char **argv) {
       cb1.label = @"CleverFX trace and guides";
       if (streamPath && !tlasCB) hwrt_encode_tlas(&hwrt, slot, cb1, YES);
       NSUInteger tg = tpg;
-      if (psoRT && tg > psoRT.maxTotalThreadsPerThreadgroup) tg = psoRT.maxTotalThreadsPerThreadgroup;
+      if (movingInstances) {
+        optics_disable_moving_light_nee(&hwrt, slot, sceneWords, frameScene);
+        encode_optics_motion(&motion, &hwrt, slot, cb1);
+      }
+      if (frameRT && tg > frameRT.maxTotalThreadsPerThreadgroup) tg = frameRT.maxTotalThreadsPerThreadgroup;
       float normInvSpp = 1.0f / (float)spp;
 
       if (useAdaptive) {
@@ -839,7 +877,7 @@ int main(int argc, char **argv) {
         // Pass 0 (even, all pixels -> bufAcc) & Pass 1 (odd, all pixels -> bufOdd)
         uint32_t done = 0u;
         for (int pIdx = 0; pIdx < 2; pIdx++) {
-          encode_trace_pass(cb1, psoRT, wf, traceHw, slot, bufScene[slot],
+          encode_trace_pass(cb1, frameRT, wf, traceHw, opt, slot, bufScene[slot],
                             pIdx == 0 ? bufAcc : bufOdd, bufTrap, bufAct, bufLinInd, NO,
                             inW, inH, done, initN, step + 1u, tg);
           done += initN;
@@ -892,7 +930,7 @@ int main(int argc, char **argv) {
             [enc dispatchThreads:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
             [enc endEncoding];
           }
-          encode_trace_pass(cb1, psoRT, wf, traceHw, slot, bufScene[slot],
+          encode_trace_pass(cb1, frameRT, wf, traceHw, opt, slot, bufScene[slot],
                             isEven ? bufAcc : bufOdd, bufTrap, bufAct, bufInd, YES,
                             inW, inH, done, m, step + 1u, tg);
           done += m;
@@ -917,7 +955,7 @@ int main(int argc, char **argv) {
         uint32_t done = 0;
         while (done < spp) {
           uint32_t m = (spp - done < perPass) ? (spp - done) : perPass;
-          encode_trace_pass(cb1, psoRT, wf, traceHw, slot, bufScene[slot],
+          encode_trace_pass(cb1, frameRT, wf, traceHw, opt, slot, bufScene[slot],
                             bufAcc, bufTrap, bufAct, bufLinInd, NO,
                             inW, inH, done, m, step + 1u, tg);
           done += m;

@@ -22,13 +22,38 @@ data Cam(
   val shiftX: F32 = 0.0f32,
   val shiftY: F32 = 0.0f32,
   val bokeh: F32 = 1.0f32,
-  val roll: F32 = 0.0f32 // radians about the viewing direction
+  val roll: F32 = 0.0f32, // radians about the viewing direction
+  val shutter: F32 = 0.0f32 // fraction of the preceding frame interval
 )
 
 data Sky(
   val zenith: Vec3? = null,
   val nadir: Vec3? = null
 )
+
+data SunSky(
+  val sunDir: Vec3? = null,
+  val sunColor: Vec3? = null,
+  val sunRadius: F32 = 0.015f32,
+  val turbidity: F32 = 2.5f32,
+  val clouds: F32 = 0.35f32,
+  val exposure: F32 = 1.0f32
+)
+
+data Hdri(val path: String, val rot: F32 = 0.0f32, val strength: F32 = 1.0f32)
+
+data Haze(
+  val density: F32 = 0.004f32,
+  val color: Vec3? = null,
+  val heightFalloff: F32 = 0.08f32,
+  val sunScatter: F32 = 0.6f32
+)
+
+const PAT_TILE: U32 = 1u32
+const PAT_CONCRETE: U32 = 2u32
+const PAT_WOOD: U32 = 3u32
+const PAT_CHECKER: U32 = 4u32
+const PAT_STRIPE: U32 = 5u32
 
 data Bounces(
   val diffuse: U32 = 3u32,
@@ -46,12 +71,22 @@ data Plastic(
   val rough: F32 = 0.35f32,
   val ior: F32 = 1.5f32,
   val coat: F32 = 0.0f32,
-  val coatRough: F32 = 0.05f32
+  val coatRough: F32 = 0.05f32,
+  val pattern: U32 = 0u32,
+  val patScale: F32 = 1.0f32,
+  val patCol2: Vec3? = null,
+  val wetness: F32 = 0.0f32,
+  val filmNm: F32 = 0.0f32
 )
 
 data Metal(
   val col: Vec3? = null,
-  val rough: F32 = 0.25f32
+  val rough: F32 = 0.25f32,
+  val pattern: U32 = 0u32,
+  val patScale: F32 = 1.0f32,
+  val patCol2: Vec3? = null,
+  val wetness: F32 = 0.0f32,
+  val filmNm: F32 = 0.0f32
 )
 
 data Glass(
@@ -81,7 +116,12 @@ data Clay(
   val sssCol: Vec3? = null,
   val sss: F32 = 0.35f32,
   val bump: F32 = 0.05f32,
-  val bumpScale: F32 = 18.0f32
+  val bumpScale: F32 = 18.0f32,
+  val pattern: U32 = 0u32,
+  val patScale: F32 = 1.0f32,
+  val patCol2: Vec3? = null,
+  val wetness: F32 = 0.0f32,
+  val filmNm: F32 = 0.0f32
 )
 
 // ── Primitives & Lights ────────────────────────────────────────────────────

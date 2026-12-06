@@ -387,6 +387,7 @@ if mode == "rt" and len(sys.argv) == 5:
             fn = find_fn(f"cleverfx_rt___{module}__{helper}")
             assert fn, f"Wavefront helper missing: {module}.{helper}"
             if helper in ("emission", "normalAt"):
+                aliases.append(f"#define clv_{helper}_rest {fn}")
                 fn += "_instance"
             aliases.append(f"#define clv_{helper} {fn}")
     # Elide the exported megakernel. The Metal compiler discards any unused
