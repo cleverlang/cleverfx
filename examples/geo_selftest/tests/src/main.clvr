@@ -1,0 +1,221 @@
+package geo_unit
+import std.*
+import cleverfx.*
+
+private fun expect(out: &mut Out, ok: Bool, name: &Bytes): U64 {
+  if (ok) { return 0u64 }
+  out.write(b"FAIL ")
+  out.println(name)
+  1u64
+}
+
+private fun near(a: F32, b: F32): Bool = (a - b).abs() < 0.0001f32
+private fun near3(a: Vec3, b: Vec3): Bool = (a - b).len() < 0.0001f32
+
+private fun tetra(): TriMesh {
+  var mesh = TriMesh()
+  mesh.addVertex(v3(0.0f32, 0.0f32, 0.0f32))
+  mesh.addVertex(v3(1.0f32, 0.0f32, 0.0f32))
+  mesh.addVertex(v3(0.0f32, 1.0f32, 0.0f32))
+  mesh.addVertex(v3(0.0f32, 0.0f32, 1.0f32))
+  mesh.addTriangle(0u32, 2u32, 1u32)
+  mesh.addTriangle(0u32, 1u32, 3u32)
+  mesh.addTriangle(0u32, 3u32, 2u32)
+  mesh.addTriangle(1u32, 2u32, 3u32)
+  mesh.recomputeSmoothNormals()
+  mesh
+}
+
+private fun meshTests(out: &mut Out): U64 {
+  var mesh = tetra()
+  var failed = expect(out, mesh.validate().watertight && near3(mesh.bounds().max, v3(1.0f32, 1.0f32, 1.0f32)), b"tetra bounds and topology")
+  var wedge = TriMesh()
+  wedge.addVertex(Vec3())
+  wedge.addVertex(v3(1.0f32, 0.0f32, 0.0f32))
+  wedge.addVertex(v3(0.0f32, 4.0f32, 0.0f32))
+  wedge.addVertex(v3(0.0f32, 0.0f32, 1.0f32))
+  wedge.addTriangle(0u32, 1u32, 2u32)
+  wedge.addTriangle(0u32, 3u32, 1u32)
+  wedge.recomputeSmoothNormals()
+  failed += expect(out, near3(wedge.normal(0u64), v3(0.0f32, 1.0f32, 4.0f32).norm()), b"area-weighted smooth normals")
+  val n = mesh.normal(0u64)
+  mesh.scale(v3(-2.0f32, 3.0f32, 0.5f32))
+  val scaled = mesh.normal(0u64)
+  failed += expect(out, near3(scaled, v3(-n.x * 0.5f32, n.y / 3.0f32, n.z * 2.0f32).norm()), b"inverse-transpose normal")
+  mesh.recomputeSmoothNormals()
+  failed += expect(out, near3(scaled, mesh.normal(0u64)) && mesh.validate().watertight, b"reflection winding")
+  mesh.rotateEuler(v3(0.0f32, 0.0f32, HALF_PI))
+  mesh.translate(v3(1.0f32, 2.0f32, 3.0f32))
+  failed += expect(out, near3(mesh.position(1u64), v3(1.0f32, 0.0f32, 3.0f32)), b"Euler rotation then translation")
+  mesh.merge(tetra())
+  failed += expect(out, mesh.vertexCount() == 8u64 && mesh.triangleCount() == 8u64 &&
+    mesh.ia[4u64] == 4u32 && mesh.validate().watertight, b"merge rebases faces")
+  var flat = tetra()
+  flat.recomputeFlatNormals()
+  failed += expect(out, flat.vertexCount() == 12u64 && near3(flat.normal(0u64), v3(0.0f32, 0.0f32, -1.0f32)) &&
+    flat.validate().boundaryEdges == 12u64 && flat.validate(weldPositions = true).watertight, b"flat normals and exact seam weld")
+  failed += expect(out, mesh.toObj().len > 100u64, b"OBJ serialization")
+  var broken = tetra()
+  broken.ia[0u64] = 20u32
+  broken.addTriangle(1u32, 1u32, 2u32)
+  val report = broken.validate()
+  failed += expect(out, !report.valid && report.badIndices == 1u64 && report.degenerateTriangles == 1u64, b"indices and area validation")
+  var shape = TriMesh()
+  shape.vx.push(0.0f32)
+  failed += expect(out, !shape.validate().valid, b"mismatched attribute buffers")
+  var duplicate = tetra()
+  duplicate.addTriangle(0u32, 1u32, 2u32)
+  val d = duplicate.validate()
+  failed += expect(out, d.duplicateTriangles == 1u64 && d.nonManifoldEdges == 3u64, b"duplicate and overused edges")
+  var bow = tetra()
+  bow.addVertex(v3(-1.0f32, 0.0f32, 0.0f32))
+  bow.addVertex(v3(0.0f32, -1.0f32, 0.0f32))
+  bow.addTriangle(0u32, 4u32, 5u32)
+  failed += expect(out, bow.validate().nonManifoldVertices == 1u64, b"bow-tie vertex fan")
+  val nan = F32.fromBits(0x7fc00000u32)
+  var nonfinite = tetra()
+  nonfinite.vx[0u64] = nan
+  failed += expect(out, nonfinite.validate().badVertices == 1u64, b"nonfinite attributes")
+  failed
+}
+
+private fun surfaceTests(out: &mut Out): U64 {
+  var points = Buf<Vec3>()
+  points.push(Vec3()); points.push(Vec3()); points.push(v3(0.0f32, 0.0f32, 2.0f32))
+  points.push(v3(0.6f32, 0.0f32, 3.0f32))
+  val profile = profileCircle(0.2f32, 16u32)
+  val open = sweep(points, Buf<F32>(), profile, true, false)
+  var failed = expect(out, open.vertexCount() == 48u64 && open.validate().boundaryEdges == 32u64, b"vertical sweep and repeated station")
+  var rolls = Buf<F32>()
+  rolls.push(HALF_PI); rolls.push(HALF_PI); rolls.push(HALF_PI); rolls.push(HALF_PI)
+  val rolled = sweep(points, rolls, profile, true, false, true)
+  failed += expect(out, rolled.validate().watertight && near3(rolled.position(0u64), v3(0.0f32, 0.2f32, 0.0f32)), b"bank and end caps")
+  val hollow = sweepRing(points, Buf<F32>(), profileRing(0.25f32, 0.17f32, 12u32), false)
+  failed += expect(out, hollow.validate().watertight && hollow.triangleCount() == 144u64, b"hollow annular sweep and rims")
+  val flume = sweep(points, Buf<F32>(), profileFlumeU(0.15f32, 0.07f32, 0.0f32, 12u32), false, false)
+  failed += expect(out, flume.validate().valid && !flume.validate().watertight, b"open zero-thickness flume")
+  var circle = Buf<Vec3>()
+  for (i in 0u32 until 49u32) {
+    val a = (i % 48u32).toF32() * TAU / 48.0f32
+    circle.push(v3(a.cos() * 3.0f32, a.sin() * 3.0f32, (2.0f32 * a).sin() * 0.65f32))
+  }
+  val looped = sweep(circle, Buf<F32>(), profile, true, true)
+  val seam = (looped.position(0u64) - looped.position(47u64 * 16u64)).len()
+  failed += expect(out, looped.vertexCount() == 48u64 * 16u64 && looped.validate().watertight &&
+    seam < 0.5f32, b"closed 3D sweep seam and holonomy")
+  val rounded = profileRoundedRect(2.0f32, 2.0f32, 1.0f32, 4u32)
+  failed += expect(out, rounded.len == 16u64 && sweep(points, Buf<F32>(), rounded, true, false).validate().valid, b"rounded profile at maximum radius")
+  var rings = Buf<Vec3>()
+  var closed = Buf<Bool>()
+  for (i in 0u32 until 3u32) {
+    closed.push(i > 0u32)
+    for (j in 0u64 until profile.len) {
+      val p = profile[j]
+      rings.push(v3(p.x, p.y, i.toF32()))
+    }
+  }
+  val loft = loftRings(rings, 3u32, 16u32, true)
+  val transition = loftSections(rings, 3u32, 16u32, closed)
+  failed += expect(out, loft.validate().watertight && transition.validate().valid &&
+    transition.triangleCount() == 62u64 && !transition.validate().watertight, b"loft caps and open-to-closed sections")
+  var meridian = Buf<Vec2>()
+  meridian.push(v2(0.0f32, 0.0f32)); meridian.push(v2(1.0f32, 0.3f32))
+  meridian.push(v2(1.15f32, 0.8f32)); meridian.push(v2(0.0f32, 1.2f32))
+  val turned = lathe(meridian, 24u32)
+  failed += expect(out, turned.vertexCount() == 50u64 && turned.triangleCount() == 96u64 &&
+    turned.validate().watertight && turned.normal(1u64).x > 0.0f32, b"lathe poles and outer winding")
+  val grid = heightfield(3u32, 4u32, 2.0f32, 4.0f32, { x, y -> 0.5f32 * x + y })
+  failed += expect(out, grid.vertexCount() == 12u64 && grid.triangleCount() == 12u64 &&
+    grid.validate().boundaryEdges == 10u64 && near3(grid.normal(0u64), v3(-0.5f32, -1.0f32, 1.0f32).norm()) &&
+    grid.u[0u64] == 0.0f32 && grid.v[11u64] == 1.0f32, b"heightfield footprint, winding and UVs")
+  failed
+}
+
+private fun solidTests(out: &mut Out): U64 {
+  var poly = Buf<Vec2>()
+  poly.push(v2(0.0f32, 0.0f32)); poly.push(v2(0.0f32, 3.0f32)); poly.push(v2(1.0f32, 3.0f32))
+  poly.push(v2(1.0f32, 1.0f32)); poly.push(v2(3.0f32, 1.0f32)); poly.push(v2(3.0f32, 0.0f32))
+  poly.push(poly[0u64])
+  val concave = extrude(poly, 0.8f32, 1.5f32, 5u32)
+  var failed = expect(out, concave.validate().watertight && near(concave.bounds().size().z, 0.8f32),
+    b"concave clockwise extrusion with oversized bevel")
+  var crossing = Buf<Vec2>()
+  crossing.push(v2(0.0f32, 0.0f32)); crossing.push(v2(1.0f32, 1.0f32))
+  crossing.push(v2(1.0f32, 0.0f32)); crossing.push(v2(0.0f32, 1.0f32))
+  failed += expect(out, extrude(crossing, 1.0f32).vertexCount() == 0u64, b"reject self-intersecting polygon")
+  val cage = tetra()
+  val sub = loopSubdiv(cage, 1u32)
+  failed += expect(out, sub.vertexCount() == 10u64 && sub.triangleCount() == 16u64 &&
+    sub.validate().watertight && near3(sub.position(0u64), v3(0.1875f32, 0.1875f32, 0.1875f32)), b"Loop interior weights")
+  var triangle = TriMesh()
+  triangle.addVertex(Vec3()); triangle.addVertex(v3(1.0f32, 0.0f32, 0.0f32)); triangle.addVertex(v3(0.0f32, 1.0f32, 0.0f32))
+  triangle.addTriangle(0u32, 1u32, 2u32)
+  val border = loopSubdiv(triangle, 1u32)
+  failed += expect(out, border.validate().boundaryEdges == 6u64 &&
+    near3(border.position(0u64), v3(0.125f32, 0.125f32, 0.0f32)) &&
+    near3(border.position(3u64), v3(0.5f32, 0.0f32, 0.0f32)), b"Loop boundary weights")
+  val alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-.!/"
+  for (i in 0u64 until alphabet.len) {
+    val letter = alphabet.sub(i, 1u64).toBuf()
+    val glyph = text3d(String.fromUtf8(letter.share()) ?: "")
+    failed += expect(out, glyph.validate().watertight && glyph.vertexCount() > 0u64, letter)
+  }
+  val multiline = text3d("A!\nb")
+  failed += expect(out, multiline.validate().watertight && multiline.bounds().min.y < -1.0f32, b"text spacing, lowercase and newline")
+  var liquid = Buf<Metaball>()
+  liquid.push(Metaball(v3(-0.43f32, 0.0f32, 0.0f32), 0.9f32))
+  liquid.push(Metaball(v3(0.46f32, 0.0f32, 0.0f32), 0.9f32))
+  val lo = v3(-2.0f32, -2.0f32, -2.0f32)
+  val hi = v3(2.0f32, 2.0f32, 2.0f32)
+  val blob = metaballMesh(liquid, lo, hi, 24u32, 24u32, 24u32)
+  val clipped = metaballMesh(liquid, Vec3(0.0f32, -2.0f32, -2.0f32), hi, 12u32, 24u32, 24u32)
+  failed += expect(out, blob.validate().watertight && blob.bounds().min.x < -1.25f32 &&
+    blob.bounds().max.x > 1.25f32 && clipped.validate().boundaryEdges > 0u64 && clipped.validate().valid,
+    b"fused metaballs and clipped bounds")
+  var sphere = Buf<Metaball>()
+  sphere.push(Metaball(Vec3(), 1.0f32))
+  val shell = metaballMesh(sphere, lo, hi, 16u32, 16u32, 16u32)
+  var aligned = true
+  for (i in 0u64 until shell.vertexCount()) {
+    if (shell.normal(i).dot(shell.position(i).norm()) < 0.9999f32) { aligned = false }
+  }
+  failed += expect(out, aligned && shell.validate().watertight, b"analytic normals and exact isovalue lattice samples")
+  failed
+}
+
+private fun spatialTests(out: &mut Out): U64 {
+  val base = Aabb(v3(-4.0f32, -2.0f32, -1.0f32), v3(4.0f32, 2.0f32, 2.0f32))
+  val child = Aabb(v3(0.0f32, 0.0f32, 1.0f32), v3(2.0f32, 2.0f32, 3.0f32))
+  val offset = placeOn(child, base, 0.25f32)
+  var failed = expect(out, near3(offset, v3(-1.0f32, -1.0f32, 1.25f32)) &&
+    near(aabbClearance(child.translated(offset), base), 0.25f32) &&
+    near(aabbClearance(child.translated(child.placeOn(base)), base), 0.0f32), b"flush placement and gap")
+  failed += expect(out, near3(alignTo(child, base, AXIS_X, ALIGN_MIN), v3(-4.0f32, 0.0f32, 0.0f32)) &&
+    near3(child.alignTo(base, AXIS_Z, ALIGN_MAX), v3(0.0f32, 0.0f32, -1.0f32)) &&
+    near3(child.alignTo(base, AXIS_Y, ALIGN_CENTER), v3(0.0f32, -1.0f32, 0.0f32)), b"AABB axis and alignment modes")
+  val box = Aabb(Vec3(), v3(1.0f32, 1.0f32, 1.0f32))
+  failed += expect(out, near(box.clearance(box.translated(v3(3.0f32, 2.0f32, 0.0f32))), 5.0f32.sqrt()) &&
+    near(box.clearance(box.translated(v3(0.7f32, 0.0f32, 0.0f32))), -0.3f32), b"diagonal gap and penetration")
+  var ctrl = Buf<Vec3>()
+  ctrl.push(Vec3()); ctrl.push(v3(1.0f32, 0.0f32, 0.0f32)); ctrl.push(v3(2.0f32, 1.0f32, 0.0f32))
+  failed += expect(out, near3(splineEvalCatmullRom(ctrl, -1.0f32), Vec3()) &&
+    near3(splineEvalCatmullRom(ctrl, 1.0f32), ctrl[1u64]) &&
+    near3(splineEvalCatmullRom(ctrl, 3.0f32), ctrl[2u64]) &&
+    near3(splineTangent(ctrl, 1.0f32), v3(2.0f32, 1.0f32, 0.0f32).norm()) &&
+    splineBankRoll(ctrl, 0.7f32) < 0.0f32, b"Catmull–Rom knots, clamping, tangent and bank")
+  var scene = newScene()
+  scene.placeOn(child, base, { sc -> sc.sphere(Sphere()); }, gap = 0.25f32)
+  scene.alignTo(child, base, AXIS_Y, ALIGN_CENTER, { sc -> sc.sphere(Sphere()); })
+  failed += expect(out, near3(scene.origin(), Vec3()) && scene.meta[1u64] == 2u32, b"scoped Scene placement")
+  failed
+}
+
+fun main(io: Io): U8 {
+  var failed = meshTests(io.out)
+  failed += surfaceTests(io.out)
+  failed += solidTests(io.out)
+  failed += spatialTests(io.out)
+  if (failed != 0u64) { return 1u8 }
+  io.out.println(b"Geometry unit tests passed")
+  0u8
+}

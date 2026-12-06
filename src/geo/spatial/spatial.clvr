@@ -1,0 +1,125 @@
+package cleverfx
+import std.*
+import self.math.*
+import self.scene.Scene
+
+data Aabb(val min: Vec3, val max: Vec3)
+
+impl Aabb {
+  fun center(&this): Vec3 = this.min.scale(0.5f32) + this.max.scale(0.5f32)
+  fun size(&this): Vec3 = this.max - this.min
+  fun translated(&this, offset: Vec3): Aabb = Aabb(this.min + offset, this.max + offset)
+
+  fun placeOn(&this, base: Aabb, gap: F32 = 0.0f32): Vec3 = placeOn(this, base, gap)
+  fun alignTo(&this, target: Aabb, ax: U8, mode: U8): Vec3 = alignTo(this, target, ax, mode)
+  fun clearance(&this, other: Aabb): F32 = aabbClearance(this, other)
+}
+
+fun Scene.placeOn(&mut this, child: Aabb, base: Aabb, body: (&mut Scene) -> Unit, gap: F32 = 0.0f32) {
+  this.at(child.placeOn(base, gap), body)
+}
+
+fun Scene.alignTo(&mut this, child: Aabb, target: Aabb, ax: U8, mode: U8, body: (&mut Scene) -> Unit) {
+  this.at(child.alignTo(target, ax, mode), body)
+}
+
+const AXIS_X: U8 = 0u8
+const AXIS_Y: U8 = 1u8
+const AXIS_Z: U8 = 2u8
+const ALIGN_MIN: U8 = 0u8
+const ALIGN_CENTER: U8 = 1u8
+const ALIGN_MAX: U8 = 2u8
+
+fun placeOn(child: Aabb, base: Aabb, gap: F32 = 0.0f32): Vec3 {
+  val offset = base.center() - child.center()
+  Vec3(offset.x, offset.y, base.max.z - child.min.z + gap)
+}
+
+fun alignTo(child: Aabb, target: Aabb, ax: U8, mode: U8): Vec3 {
+  if (mode > ALIGN_MAX) { return Vec3() }
+  val delta = if (mode == ALIGN_MIN) { target.min - child.min }
+    else if (mode == ALIGN_MAX) { target.max - child.max }
+    else { target.center() - child.center() }
+  when (ax) {
+    AXIS_X -> Vec3(delta.x, 0.0f32, 0.0f32)
+    AXIS_Y -> Vec3(0.0f32, delta.y, 0.0f32)
+    AXIS_Z -> Vec3(0.0f32, 0.0f32, delta.z)
+    else -> Vec3()
+  }
+}
+
+private fun axisClearance(al: F32, ah: F32, bl: F32, bh: F32): F32 {
+  val towardLo = bl - ah
+  val towardHi = al - bh
+  if (towardLo > towardHi) { towardLo } else { towardHi }
+}
+
+fun aabbClearance(a: Aabb, b: Aabb): F32 {
+  val x = axisClearance(a.min.x, a.max.x, b.min.x, b.max.x)
+  val y = axisClearance(a.min.y, a.max.y, b.min.y, b.max.y)
+  val z = axisClearance(a.min.z, a.max.z, b.min.z, b.max.z)
+  if (x > 0.0f32 || y > 0.0f32 || z > 0.0f32) {
+    val dx = if (x > 0.0f32) { x } else { 0.0f32 }
+    val dy = if (y > 0.0f32) { y } else { 0.0f32 }
+    val dz = if (z > 0.0f32) { z } else { 0.0f32 }
+    return Vec3(dx, dy, dz).len()
+  }
+  val xy = if (x > y) { x } else { y }
+  if (xy > z) { xy } else { z }
+}
+
+private data SplineSpan(val a: Vec3, val b: Vec3, val m: Vec3, val n: Vec3, val t: F32)
+
+private fun splineSpan(ctrl: &Buf<Vec3>, u: F32): SplineSpan {
+  val last = ctrl.len - 1u64
+  val x = clampf(u, 0.0f32, last.toF32())
+  val i = if (x >= last.toF32()) { last - 1u64 } else { x.truncU64() }
+  val a = ctrl[i]
+  val b = ctrl[i + 1u64]
+  val m = if (i == 0u64) { b - a } else { (b - ctrl[i - 1u64]).scale(0.5f32) }
+  val n = if (i + 1u64 == last) { b - a } else { (ctrl[i + 2u64] - a).scale(0.5f32) }
+  SplineSpan(a, b, m, n, x - i.toF32())
+}
+
+private fun splineVelocity(s: SplineSpan): Vec3 {
+  val t = s.t
+  (s.b - s.a).scale(6.0f32 * t * (1.0f32 - t)) +
+    s.m.scale(3.0f32 * t * t - 4.0f32 * t + 1.0f32) +
+    s.n.scale(3.0f32 * t * t - 2.0f32 * t)
+}
+
+// u is a station coordinate: integer values select control points.
+fun splineEvalCatmullRom(ctrl: &Buf<Vec3>, u: F32): Vec3 {
+  if (ctrl.len == 0u64) { return Vec3() }
+  if (ctrl.len == 1u64 || u != u) { return ctrl[0u64] }
+  val s = splineSpan(ctrl, u)
+  val t = s.t
+  val t2 = t * t
+  val t3 = t2 * t
+  s.a.lerp(s.b, 3.0f32 * t2 - 2.0f32 * t3) +
+    s.m.scale(t3 - 2.0f32 * t2 + t) + s.n.scale(t3 - t2)
+}
+
+fun splineTangent(ctrl: &Buf<Vec3>, u: F32): Vec3 {
+  if (ctrl.len < 2u64 || u != u) { return Vec3() }
+  val d = splineVelocity(splineSpan(ctrl, u))
+  val len = d.len()
+  if (len > 0.0f32) { d.scale(1.0f32 / len) } else { Vec3() }
+}
+
+// Right-hand roll about the tangent. The inside edge lowers on a horizontal turn.
+fun splineBankRoll(ctrl: &Buf<Vec3>, u: F32, strength: F32 = 1.0f32, maxRoll: F32 = 0.65f32): F32 {
+  if (ctrl.len < 3u64 || u != u) { return 0.0f32 }
+  val s = splineSpan(ctrl, u)
+  val d = splineVelocity(s)
+  val speedSq = d.x * d.x + d.y * d.y
+  if (speedSq <= 0.000000000001f32) { return 0.0f32 }
+  val dd = (s.b - s.a).scale(6.0f32 - 12.0f32 * s.t) +
+    s.m.scale(6.0f32 * s.t - 4.0f32) + s.n.scale(6.0f32 * s.t - 2.0f32)
+  val curvature = (d.x * dd.y - d.y * dd.x) / (speedSq * speedSq.sqrt())
+  clampf(-curvature * strength, -maxRoll.abs(), maxRoll.abs())
+}
+
+// Cross-section and UV coordinates.
+data Vec2(val x: F32 = 0.0f32, val y: F32 = 0.0f32)
+fun v2(x: F32, y: F32): Vec2 = Vec2(x, y)

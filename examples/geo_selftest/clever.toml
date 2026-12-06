@@ -1,0 +1,5 @@
+[package]
+name = "geo_selftest"
+
+[deps]
+cleverfx = { path = "../.." }

@@ -1,0 +1,349 @@
+package cleverfx
+import std.*
+import self.math.*
+import self.geo.spatial.*
+import self.geo.detail.*
+
+data TriMesh(
+  val vx: Buf<F32> = Buf<F32>(), val vy: Buf<F32> = Buf<F32>(), val vz: Buf<F32> = Buf<F32>(),
+  val nx: Buf<F32> = Buf<F32>(), val ny: Buf<F32> = Buf<F32>(), val nz: Buf<F32> = Buf<F32>(),
+  val u: Buf<F32> = Buf<F32>(), val v: Buf<F32> = Buf<F32>(),
+  val ia: Buf<U32> = Buf<U32>(), val ib: Buf<U32> = Buf<U32>(), val ic: Buf<U32> = Buf<U32>()
+)
+
+data MeshValidation(
+  val valid: Bool, val watertight: Bool, val manifold: Bool,
+  val badVertices: U64, val badIndices: U64, val degenerateTriangles: U64,
+  val boundaryEdges: U64, val nonManifoldEdges: U64, val nonManifoldVertices: U64,
+  val windingErrors: U64, val unusedVertices: U64, val duplicateTriangles: U64
+)
+
+impl TriMesh {
+  fun vertexCount(&this): U64 = this.vx.len
+  fun triangleCount(&this): U64 = this.ia.len
+
+  fun position(&this, i: U64): Vec3 = Vec3(this.vx[i], this.vy[i], this.vz[i])
+  fun normal(&this, i: U64): Vec3 = Vec3(this.nx[i], this.ny[i], this.nz[i])
+
+  fun addVertex(&mut this, p: Vec3, u: F32 = 0.0f32, v: F32 = 0.0f32): U32 {
+    val i = this.vertexCount().truncU32()
+    this.vx.push(p.x); this.vy.push(p.y); this.vz.push(p.z)
+    this.nx.push(0.0f32); this.ny.push(0.0f32); this.nz.push(1.0f32)
+    this.u.push(u); this.v.push(v)
+    i
+  }
+
+  fun addTriangle(&mut this, a: U32, b: U32, c: U32) {
+    this.ia.push(a); this.ib.push(b); this.ic.push(c)
+  }
+
+  fun setNormal(&mut this, i: U64, n: Vec3) {
+    this.nx[i] = n.x; this.ny[i] = n.y; this.nz[i] = n.z
+  }
+
+  fun recomputeSmoothNormals(&mut this) {
+    val nv = this.vertexCount()
+    var sums = Buf<GeoWide3>()
+    for (i in 0u64 until nv) { sums.push(GeoWide3(0.0f64, 0.0f64, 0.0f64)) }
+    for (i in 0u64 until this.triangleCount()) {
+      val a = this.ia[i].toU64()
+      val b = this.ib[i].toU64()
+      val c = this.ic[i].toU64()
+      val n = geoArea(this.position(a), this.position(b), this.position(c))
+      val ids = [a, b, c]
+      for (corner in 0u64 until 3u64) {
+        val j = ids[corner]
+        val prev = sums[j]
+        sums[j] = GeoWide3(prev.x + n.x, prev.y + n.y, prev.z + n.z)
+      }
+    }
+    for (i in 0u64 until nv) {
+      val s = sums[i]
+      this.setNormal(i, geoWideUnit(s.x, s.y, s.z))
+    }
+  }
+
+  fun recomputeFlatNormals(&mut this) {
+    if (this.triangleCount() > GEO_INDEX_LIMIT / 3u64) { return }
+    var flat = TriMesh()
+    for (i in 0u64 until this.triangleCount()) {
+      val a = this.ia[i].toU64()
+      val b = this.ib[i].toU64()
+      val c = this.ic[i].toU64()
+      val area = geoArea(this.position(a), this.position(b), this.position(c))
+      val n = geoWideUnit(area.x, area.y, area.z)
+      val start = flat.vertexCount().truncU32()
+      val ids = [a, b, c]
+      for (corner in 0u64 until 3u64) {
+        val j = ids[corner]
+        val k = flat.addVertex(this.position(j), this.u[j], this.v[j])
+        flat.setNormal(k.toU64(), n)
+      }
+      flat.addTriangle(start, start + 1u32, start + 2u32)
+    }
+    this = flat
+  }
+
+  fun translate(&mut this, offset: Vec3) {
+    for (i in 0u64 until this.vertexCount()) {
+      this.vx[i] += offset.x; this.vy[i] += offset.y; this.vz[i] += offset.z
+    }
+  }
+
+  fun scale(&mut this, factors: Vec3) {
+    for (i in 0u64 until this.vertexCount()) {
+      this.vx[i] *= factors.x; this.vy[i] *= factors.y; this.vz[i] *= factors.z
+    }
+    if (factors.x == 0.0f32 || factors.y == 0.0f32 || factors.z == 0.0f32) {
+      this.recomputeSmoothNormals()
+      return
+    }
+    for (i in 0u64 until this.vertexCount()) {
+      val n = this.normal(i)
+      this.setNormal(i, geoWideUnit(n.x.toF64() / factors.x.toF64(),
+        n.y.toF64() / factors.y.toF64(), n.z.toF64() / factors.z.toF64()))
+    }
+    val mirrorXY = (factors.x < 0.0f32) != (factors.y < 0.0f32)
+    if (mirrorXY != (factors.z < 0.0f32)) {
+      for (i in 0u64 until this.triangleCount()) {
+        val b = this.ib[i]
+        this.ib[i] = this.ic[i]
+        this.ic[i] = b
+      }
+    }
+  }
+
+  // Angles are radians. X is applied first, then Y, then Z.
+  fun rotateEuler(&mut this, angles: Vec3) {
+    val s = Vec3(angles.x.sin(), angles.y.sin(), angles.z.sin())
+    val c = Vec3(angles.x.cos(), angles.y.cos(), angles.z.cos())
+    for (i in 0u64 until this.vertexCount()) {
+      val p = rotateXYZ(this.position(i), s, c)
+      this.vx[i] = p.x; this.vy[i] = p.y; this.vz[i] = p.z
+      this.setNormal(i, geoUnit(rotateXYZ(this.normal(i), s, c)))
+    }
+  }
+
+  fun merge(&mut this, other: &TriMesh) {
+    val start = this.vertexCount()
+    if (other.vertexCount() > GEO_INDEX_LIMIT - start) { return }
+    for (i in 0u64 until other.vertexCount()) {
+      val j = this.addVertex(other.position(i), other.u[i], other.v[i])
+      this.setNormal(j.toU64(), other.normal(i))
+    }
+    val offset = start.truncU32()
+    for (i in 0u64 until other.triangleCount()) {
+      this.addTriangle(other.ia[i] + offset, other.ib[i] + offset, other.ic[i] + offset)
+    }
+  }
+
+  fun bounds(&this): Aabb {
+    if (this.vertexCount() == 0u64) { return Aabb(Vec3(), Vec3()) }
+    var lo = this.position(0u64)
+    var hi = lo
+    for (i in 1u64 until this.vertexCount()) {
+      val p = this.position(i)
+      lo = Vec3(geoMin(lo.x, p.x), geoMin(lo.y, p.y), geoMin(lo.z, p.z))
+      hi = Vec3(geoMax(hi.x, p.x), geoMax(hi.y, p.y), geoMax(hi.z, p.z))
+    }
+    Aabb(lo, hi)
+  }
+
+  fun validate(&this, weldPositions: Bool = false): MeshValidation = validateMesh(this, weldPositions)
+
+  fun toObj(&this): Buf<U8> {
+    var out = Bytes()
+    out.append(b"# CleverFX TriMesh\n")
+    for (i in 0u64 until this.vertexCount()) {
+      out.append(b"v ")
+      objVec3(out, this.position(i))
+    }
+    for (i in 0u64 until this.vertexCount()) {
+      out.append(b"vt ")
+      objText(out, this.u[i].toStr()); out.push(32u8)
+      objText(out, this.v[i].toStr()); out.push(10u8)
+    }
+    for (i in 0u64 until this.vertexCount()) {
+      out.append(b"vn ")
+      objVec3(out, this.normal(i))
+    }
+    for (i in 0u64 until this.triangleCount()) {
+      out.append(b"f ")
+      objCorner(out, this.ia[i]); out.push(32u8)
+      objCorner(out, this.ib[i]); out.push(32u8)
+      objCorner(out, this.ic[i]); out.push(10u8)
+    }
+    out
+  }
+
+  fun writeObj(&this, fs: &mut Fs, path: String): Bool {
+    val bytes = this.toObj()
+    val target = path.utf8
+    var parentLen = 0u64
+    for (i in 0u64 until target.len) {
+      if (target[i] == 47u8) { parentLen = i + 1u64 }
+    }
+    if (parentLen == target.len) { return false }
+    val parent = String.fromUtf8(target.sub(0u64, parentLen).toBuf()) ?: ""
+    // mkdir claims a private staging name even when several writers share a parent.
+    for (i in 0u64 until 64u64) {
+      val staging = "${parent}.cleverfx-obj-$i"
+      if (staging != path && fs.mkdir(staging.utf8) == 0u64) {
+        val file = "$staging/mesh.obj"
+        val handle = fs.open(file.utf8, 1u64)
+        var saved = false
+        if (handle != 0u64) {
+          val written = fs.write(handle, bytes)
+          val closed = fs.close(handle)
+          if (written == bytes.len && closed == 0u64) { saved = fs.rename(file.utf8, target) == 0u64 }
+          if (!saved) { fs.remove(file.utf8) }
+        }
+        fs.remove(staging.utf8)
+        return saved
+      }
+    }
+    false
+  }
+}
+
+private fun rotateXYZ(p: Vec3, s: Vec3, c: Vec3): Vec3 {
+  val y = c.x * p.y - s.x * p.z
+  val z = s.x * p.y + c.x * p.z
+  val x = c.y * p.x + s.y * z
+  Vec3(c.z * x - s.z * y, s.z * x + c.z * y, -s.y * p.x + c.y * z)
+}
+
+private fun objText(out: &mut Buf<U8>, s: &String) { out.append(s.utf8) }
+
+private fun objVec3(out: &mut Buf<U8>, p: Vec3) {
+  objText(out, p.x.toStr()); out.push(32u8)
+  objText(out, p.y.toStr()); out.push(32u8)
+  objText(out, p.z.toStr()); out.push(10u8)
+}
+
+private fun objCorner(out: &mut Buf<U8>, i: U32) {
+  val index = i.toU64() + 1u64
+  val s = "$index"
+  objText(out, s); out.push(47u8)
+  objText(out, s); out.push(47u8)
+  objText(out, s)
+}
+
+private data ValidationEdge(val start: U64, val end: U64, val count: U64, val direction: Bool)
+
+private fun checkEdge(edges: &mut HashMap<U64, U64>, uses: &mut Buf<ValidationEdge>,
+  parents: &mut Buf<U64>, a: U32, b: U32, ca: U64, cb: U64): U64 {
+  val key = geoEdgeKey(a, b)
+  val k = edges.get(key) ?: GEO_NONE
+  val forward = a < b
+  if (k == GEO_NONE) {
+    edges.set(key, uses.len)
+    uses.push(ValidationEdge(ca, cb, 1u64, forward))
+    return 0u64
+  }
+  val e = uses[k]
+  val same = forward == e.direction
+  geoUnion(parents, e.start, if (same) { ca } else { cb })
+  geoUnion(parents, e.end, if (same) { cb } else { ca })
+  uses[k] = ValidationEdge(e.start, e.end, e.count + 1u64, e.direction)
+  if (e.count == 1u64 && same) { 1u64 } else { 0u64 }
+}
+
+private fun positionBits(x: F32): U128 =
+  if (x == 0.0f32) { 0u128 } else { x.toBits().toU128() }
+
+private fun vertexKey(p: Vec3): U128 =
+  (positionBits(p.x) << 64) | (positionBits(p.y) << 32) | positionBits(p.z)
+
+private fun faceKey(a: U32, b: U32, c: U32): U128 {
+  val lo = if (a < b) { a } else { b }
+  val hi = if (a < b) { b } else { a }
+  if (c < lo) { return (c.toU128() << 64) | (lo.toU128() << 32) | hi.toU128() }
+  if (c > hi) { return (lo.toU128() << 64) | (hi.toU128() << 32) | c.toU128() }
+  (lo.toU128() << 64) | (c.toU128() << 32) | hi.toU128()
+}
+
+private fun validateMesh(mesh: &TriMesh, weldPositions: Bool): MeshValidation {
+  val nv = mesh.vertexCount()
+  val nt = mesh.triangleCount()
+  if (mesh.vy.len != nv || mesh.vz.len != nv || mesh.nx.len != nv || mesh.ny.len != nv ||
+      mesh.nz.len != nv || mesh.u.len != nv || mesh.v.len != nv || nv > GEO_INDEX_LIMIT ||
+      mesh.ib.len != nt || mesh.ic.len != nt) {
+    return MeshValidation(false, false, false, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+  }
+  var badVertices = 0u64
+  var first = Buf<U64>()
+  var split = Buf<Bool>()
+  var used = Buf<Bool>()
+  var mapping = Buf<U32>()
+  var weld = hashMapOf<U128, U32>()
+  if (weldPositions) { weld.reserve(nv) }
+  for (i in 0u64 until nv) {
+    val n = mesh.normal(i)
+    val p = mesh.position(i)
+    if (!geoFinite3(p) || !geoFinite3(n) || !geoFinite(mesh.u[i]) ||
+        !geoFinite(mesh.v[i]) || (n.dot(n) - 1.0f32).abs() > 0.001f32) { badVertices += 1u64 }
+    if (weldPositions) { mapping.push(weld.getOrInsert(vertexKey(p), i.truncU32())) }
+    first.push(GEO_NONE); split.push(false); used.push(false)
+  }
+  var edges = hashMapOf<U64, U64>()
+  edges.reserve(nt + nt / 2u64)
+  var uses = Buf<ValidationEdge>()
+  var parents = Buf<U64>()
+  var cornerVertices = Buf<U32>()
+  var faces = hashMapOf<U128, Bool>()
+  faces.reserve(nt)
+  var duplicates = 0u64
+  var badIndices = 0u64
+  var degenerate = 0u64
+  var winding = 0u64
+  for (i in 0u64 until nt) {
+    val a = mesh.ia[i]
+    val b = mesh.ib[i]
+    val c = mesh.ic[i]
+    if (a.toU64() >= nv || b.toU64() >= nv || c.toU64() >= nv) {
+      badIndices += 1u64
+    } else {
+      val n = geoArea(mesh.position(a.toU64()), mesh.position(b.toU64()), mesh.position(c.toU64()))
+      if (n.x == 0.0f64 && n.y == 0.0f64 && n.z == 0.0f64) {
+        degenerate += 1u64
+      } else {
+        used[a.toU64()] = true; used[b.toU64()] = true; used[c.toU64()] = true
+        val ta = if (weldPositions) { mapping[a.toU64()] } else { a }
+        val tb = if (weldPositions) { mapping[b.toU64()] } else { b }
+        val tc = if (weldPositions) { mapping[c.toU64()] } else { c }
+        if (faces.insert(faceKey(ta, tb, tc), true) == true) { duplicates += 1u64 }
+        val k = parents.len
+        parents.push(k); parents.push(k + 1u64); parents.push(k + 2u64)
+        cornerVertices.push(ta); cornerVertices.push(tb); cornerVertices.push(tc)
+        winding += checkEdge(edges, uses, parents, ta, tb, k, k + 1u64)
+        winding += checkEdge(edges, uses, parents, tb, tc, k + 1u64, k + 2u64)
+        winding += checkEdge(edges, uses, parents, tc, ta, k + 2u64, k)
+      }
+    }
+  }
+  var boundary = 0u64
+  var nonManifoldEdges = 0u64
+  for (i in 0u64 until uses.len) {
+    val count = uses[i].count
+    if (count == 1u64) { boundary += 1u64 }
+    else if (count > 2u64) { nonManifoldEdges += 1u64 }
+  }
+  for (i in 0u64 until parents.len) {
+    val v = cornerVertices[i].toU64()
+    val root = geoRoot(parents, i)
+    if (first[v] == GEO_NONE) { first[v] = root }
+    else if (first[v] != root) { split[v] = true }
+  }
+  var nonManifoldVertices = 0u64
+  var unused = 0u64
+  for (i in 0u64 until nv) {
+    if (split[i]) { nonManifoldVertices += 1u64 }
+    if (!used[i]) { unused += 1u64 }
+  }
+  val manifold = nt > 0u64 && badIndices == 0u64 && degenerate == 0u64 && duplicates == 0u64 &&
+    nonManifoldEdges == 0u64 && nonManifoldVertices == 0u64 && unused == 0u64
+  val valid = manifold && badVertices == 0u64 && winding == 0u64
+  MeshValidation(valid, valid && boundary == 0u64, manifold, badVertices, badIndices, degenerate,
+    boundary, nonManifoldEdges, nonManifoldVertices, winding, unused, duplicates)
+}

@@ -1,0 +1,112 @@
+package cleverfx
+import std.*
+import self.math.*
+import self.geo.detail.*
+import self.geo.mesh.*
+import self.geo.ops.*
+import self.geo.spatial.*
+
+// Original geometric outlines on a 14-unit cap-height grid. Each pair is hex XY.
+// A slash opens a counter. A pipe starts a detached solid.
+private fun glyphOutline(c: U8): Bytes = when (c) {
+  65u8 -> b"00 20 34 84 90 b0 7e 4e / 46 5b 6b 76" // A
+  66u8 -> b"00 80 a2 a5 87 a9 ac 8e 0e / 22 72 83 85 76 26 / 28 78 89 8b 7c 2c"
+  67u8 -> b"a2 80 30 03 0b 3e 8e ac ab 8b 7c 4c 2a 24 42 72 83 a3"
+  68u8 -> b"00 70 a3 ab 7e 0e / 22 62 84 8a 6c 2c"
+  69u8 -> b"00 a0 a2 22 26 86 88 28 2c ac ae 0e"
+  70u8 -> b"00 20 26 86 88 28 2c ac ae 0e"
+  71u8 -> b"a2 80 30 03 0b 3e 8e ac ab 8b 7c 4c 2a 24 42 72 83 86 66 68 a8"
+  72u8 -> b"00 20 26 86 80 a0 ae 8e 88 28 2e 0e"
+  73u8 -> b"00 20 2e 0e"
+  74u8 -> b"01 10 60 83 8e 6e 64 42 22 13 03"
+  75u8 -> b"00 20 25 47 80 b0 58 ae 7e 29 2e 0e"
+  76u8 -> b"00 a0 a2 22 2e 0e"
+  77u8 -> b"00 20 2a 65 aa a0 c0 ce ae 69 2e 0e"
+  78u8 -> b"00 20 2a 80 a0 ae 8e 84 2e 0e"
+  79u8 -> b"03 30 80 b3 bb 8e 3e 0b / 24 42 72 94 9a 7c 4c 2a"
+  80u8 -> b"00 20 25 85 a7 ac 8e 0e / 27 77 88 8b 7c 2c"
+  81u8 -> b"04 31 81 a0 c0 a3 b4 bb 8e 3e 0b / 25 43 73 95 9a 7c 4c 2a"
+  82u8 -> b"00 20 25 55 80 b0 75 87 a9 ac 8e 0e / 27 77 89 8b 7c 2c"
+  83u8 -> b"02 20 80 a2 a6 88 38 29 2b 3c 7c 8b ab ac 8e 2e 0c 08 26 76 85 83 72 32 23 03"
+  84u8 -> b"40 60 6c ac ae 0e 0c 4c"
+  85u8 -> b"03 30 70 a3 ae 8e 84 62 42 24 2e 0e"
+  86u8 -> b"40 60 be 9e 55 1e 0e"
+  87u8 -> b"30 50 77 90 b0 ee ce a5 88 68 45 2e 0e"
+  88u8 -> b"00 30 56 80 b0 77 be 8e 58 3e 0e 37"
+  89u8 -> b"40 60 66 be 8e 58 3e 0e 46"
+  90u8 -> b"00 a0 a2 32 ac ae 0e 0c 7c 02"
+  48u8 -> b"03 30 70 a3 ab 7e 3e 0b / 24 42 62 84 8a 6c 4c 2a"
+  49u8 -> b"00 80 82 52 5e 3e 0b 09 3b 32 02"
+  50u8 -> b"00 a0 a2 32 a9 ac 8e 2e 0c 0a 2a 2b 3c 7c 8b 8a 03"
+  51u8 -> b"02 20 80 a2 a6 97 a8 ac 8e 2e 0c 0b 2b 3c 7c 8b 89 78 48 46 76 85 83 72 32 23 03"
+  52u8 -> b"60 80 83 a3 a5 85 8e 6e 06 03 63 / 25 65 6a"
+  53u8 -> b"02 20 80 a2 a7 88 28 2c ac ae 0e 06 76 85 83 72 32 23 03"
+  54u8 -> b"03 30 80 a2 a7 89 49 28 2a 4c 8c 8e 3e 0b / 24 42 72 83 86 77 47 25"
+  55u8 -> b"20 50 ac ae 0e 0c 7c"
+  56u8 -> b"02 20 80 a2 a6 97 a8 ac 8e 2e 0c 08 17 06 / 23 32 72 83 85 76 36 25 / 29 38 78 89 8b 7c 3c 2b"
+  57u8 -> b"20 70 a3 ab 7e 2e 0c 07 25 65 86 84 62 22 / 28 37 67 89 8a 6c 3c 2b"
+  45u8 -> b"05 65 67 07"
+  46u8 -> b"00 20 22 02"
+  33u8 -> b"00 20 22 02 | 04 24 2e 0e"
+  47u8 -> b"00 20 8e 6e"
+  else -> b""
+}
+
+private fun glyphHex(c: U8): F32 =
+  if (c <= 57u8) { (c - 48u8).toF32() } else { (c - 87u8).toF32() }
+
+private fun glyphMesh(outline: &Bytes, size: F32, depth: F32, bevel: F32,
+  offset: Vec3, mesh: &mut TriMesh): F32 {
+  var points = Buf<Vec2>()
+  var ends = Buf<U32>()
+  var width = 0.0f32
+  var x = 0.0f32
+  var isX = true
+  val cell = size / 14.0f32
+  for (i in 0u64 until outline.len) {
+    val c = outline[i]
+    if (c == 47u8) {
+      ends.push(points.len.truncU32())
+    } else if (c == 124u8) {
+      ends.push(points.len.truncU32())
+      var part = extrudeContours(points, ends, depth, bevel)
+      part.translate(offset)
+      mesh.merge(part)
+      points = Buf<Vec2>(); ends = Buf<U32>()
+    } else if (c != 32u8) {
+      val coordinate = glyphHex(c) * cell
+      if (isX) { x = coordinate; width = geoMax(width, x) }
+      else { points.push(Vec2(x, coordinate)) }
+      isX = !isX
+    }
+  }
+  ends.push(points.len.truncU32())
+  var part = extrudeContours(points, ends, depth, bevel)
+  part.translate(offset)
+  mesh.merge(part)
+  width
+}
+
+fun text3d(text: String, size: F32 = 1.0f32, depth: F32 = 0.2f32, bevel: F32 = 0.03f32): TriMesh {
+  var mesh = TriMesh()
+  if (size <= 0.0f32 || depth <= 0.0f32 || bevel < 0.0f32 ||
+      !geoFinite(size) || !geoFinite(depth) || !geoFinite(bevel)) { return mesh }
+  val source = text.utf8
+  var x = 0.0f32
+  var y = 0.0f32
+  for (i in 0u64 until source.len) {
+    val raw = source[i]
+    if (raw == 10u8) {
+      x = 0.0f32
+      y -= size * 1.35f32
+    } else if (raw == 9u8) { x += size * 1.6f32 }
+    else if (raw != 13u8 && (raw & 0xc0u8) != 0x80u8) {
+      val c = if (raw >= 97u8 && raw <= 122u8) { raw - 32u8 } else { raw }
+      val glyph = glyphOutline(c)
+      if (glyph.len > 0u64) {
+        x += glyphMesh(glyph, size, depth, bevel, Vec3(x, y, 0.0f32), mesh) + size / 7.0f32
+      } else { x += size * 0.4f32 }
+    }
+  }
+  mesh
+}

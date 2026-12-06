@@ -1,0 +1,200 @@
+package cleverfx
+import std.*
+import self.math.*
+import self.geo.detail.*
+import self.geo.mesh.*
+
+data Metaball(val c: Vec3, val r: F32, val weight: F32 = 1.0f32)
+
+private data FieldBall(val c: Vec3, val invSupport: F64, val amplitude: F64)
+private data FieldGrid(val min: Vec3, val max: Vec3, val dx: F64, val dy: F64, val dz: F64,
+  val nx: U64, val ny: U64, val nz: U64, val samples: Buf<F64>)
+
+private fun fieldCoord(start: F32, end: F32, step: F64, i: U64, n: U64): F32 =
+  if (i + 1u64 == n) { end } else { (start.toF64() + i.toF64() * step).toF32() }
+
+private fun fieldPoint(g: &FieldGrid, index: U32): Vec3 {
+  val i = index.toU64()
+  val x = i % g.nx
+  val y = (i / g.nx) % g.ny
+  val z = i / (g.nx * g.ny)
+  Vec3(fieldCoord(g.min.x, g.max.x, g.dx, x, g.nx),
+    fieldCoord(g.min.y, g.max.y, g.dy, y, g.ny),
+    fieldCoord(g.min.z, g.max.z, g.dz, z, g.nz))
+}
+
+private fun gridIndex(x: F64, start: F32, step: F64, n: U64): U64 {
+  val k = (x - start.toF64()) / step
+  if (k <= 0.0f64) { return 0u64 }
+  if (k >= (n - 1u64).toF64()) { return n - 1u64 }
+  k.truncU64()
+}
+
+private fun rasterBall(g: &mut FieldGrid, b: FieldBall, radius: F64) {
+  val cx = b.c.x.toF64()
+  val cy = b.c.y.toF64()
+  val cz = b.c.z.toF64()
+  val x0 = gridIndex(cx - radius, g.min.x, g.dx, g.nx)
+  val y0 = gridIndex(cy - radius, g.min.y, g.dy, g.ny)
+  val z0 = gridIndex(cz - radius, g.min.z, g.dz, g.nz)
+  val x1 = gridIndex(cx + radius, g.min.x, g.dx, g.nx) + 1u64
+  val y1 = gridIndex(cy + radius, g.min.y, g.dy, g.ny) + 1u64
+  val z1 = gridIndex(cz + radius, g.min.z, g.dz, g.nz) + 1u64
+  for (z in z0 until z1) {
+    val dz = (fieldCoord(g.min.z, g.max.z, g.dz, z, g.nz).toF64() - cz) * b.invSupport
+    val slice = 1.0f64 - dz * dz
+    if (slice > 0.0f64) {
+      for (y in y0 until y1) {
+        val dy = (fieldCoord(g.min.y, g.max.y, g.dy, y, g.ny).toF64() - cy) * b.invSupport
+        val row = slice - dy * dy
+        if (row > 0.0f64) {
+          for (x in x0 until x1) {
+            val dx = (fieldCoord(g.min.x, g.max.x, g.dx, x, g.nx).toF64() - cx) * b.invSupport
+            val t = row - dx * dx
+            if (t > 0.0f64) {
+              val i = (z * g.ny + y) * g.nx + x
+              g.samples[i] += b.amplitude * t * t * t
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+private fun fieldNormal(p: Vec3, balls: &Buf<FieldBall>, fallback: Vec3): Vec3 {
+  var nx = 0.0f64
+  var ny = 0.0f64
+  var nz = 0.0f64
+  for (i in 0u64 until balls.len) {
+    val b = balls[i]
+    val x = (p.x.toF64() - b.c.x.toF64()) * b.invSupport
+    val y = (p.y.toF64() - b.c.y.toF64()) * b.invSupport
+    val z = (p.z.toF64() - b.c.z.toF64()) * b.invSupport
+    val t = 1.0f64 - x * x - y * y - z * z
+    if (t > 0.0f64) {
+      // Negative gradient of amplitude * (1 - squared normalized distance)^3.
+      val k = b.amplitude * t * t * b.invSupport
+      nx += k * x; ny += k * y; nz += k * z
+    }
+  }
+  if (nx == 0.0f64 && ny == 0.0f64 && nz == 0.0f64) { return geoUnit(fallback) }
+  geoWideUnit(nx, ny, nz)
+}
+
+private fun crossFieldEdge(mesh: &mut TriMesh, cache: &mut HashMap<U64, U32>, g: &FieldGrid,
+  balls: &Buf<FieldBall>, inside: U32, outside: U32): U32 {
+  val key = geoEdgeKey(inside, outside)
+  val found = cache.get(key) ?: 0xffffffffu32
+  if (found != 0xffffffffu32) { return found }
+  val a = fieldPoint(g, inside)
+  val b = fieldPoint(g, outside)
+  val s = g.samples[inside.toU64()]
+  val t = g.samples[outside.toU64()]
+  // Keep crossings inside their edges even when a lattice sample equals the level.
+  val f = clampf((s / (s - t)).toF32(), 0.0001f32, 0.9999f32)
+  val p = a.lerp(b, f)
+  val u = ((p.x.toF64() - g.min.x.toF64()) / (g.max.x.toF64() - g.min.x.toF64())).toF32()
+  val v = ((p.y.toF64() - g.min.y.toF64()) / (g.max.y.toF64() - g.min.y.toF64())).toF32()
+  val i = mesh.addVertex(p, u, v)
+  mesh.setNormal(i.toU64(), fieldNormal(p, balls, b - a))
+  cache.set(key, i)
+  i
+}
+
+private fun orientFieldFace(mesh: &mut TriMesh, a: U32, b: U32, c: U32, toward: Vec3) {
+  val n = geoArea(mesh.position(a.toU64()), mesh.position(b.toU64()), mesh.position(c.toU64()))
+  val dot = n.x * toward.x.toF64() + n.y * toward.y.toF64() + n.z * toward.z.toF64()
+  if (dot >= 0.0f64) { mesh.addTriangle(a, b, c) } else { mesh.addTriangle(a, c, b) }
+}
+
+private fun tetrahedron(mesh: &mut TriMesh, cache: &mut HashMap<U64, U32>, g: &FieldGrid,
+  balls: &Buf<FieldBall>, corners: Array<U32, 4>) {
+  var inside = [0u32, 0u32, 0u32, 0u32]
+  var outside = [0u32, 0u32, 0u32, 0u32]
+  var ni = 0u64
+  var no = 0u64
+  for (j in 0u64 until 4u64) {
+    val i = corners[j]
+    if (g.samples[i.toU64()] >= 0.0f64) { inside[ni] = i; ni += 1u64 }
+    else { outside[no] = i; no += 1u64 }
+  }
+  if (ni == 0u64 || no == 0u64) { return }
+  val outward = fieldPoint(g, outside[0u64]) - fieldPoint(g, inside[0u64])
+  val a = crossFieldEdge(mesh, cache, g, balls, inside[0u64], outside[0u64])
+  if (ni == 1u64) {
+    val b = crossFieldEdge(mesh, cache, g, balls, inside[0u64], outside[1u64])
+    val c = crossFieldEdge(mesh, cache, g, balls, inside[0u64], outside[2u64])
+    orientFieldFace(mesh, a, b, c, outward)
+  } else if (no == 1u64) {
+    val b = crossFieldEdge(mesh, cache, g, balls, inside[1u64], outside[0u64])
+    val c = crossFieldEdge(mesh, cache, g, balls, inside[2u64], outside[0u64])
+    orientFieldFace(mesh, a, b, c, outward)
+  } else {
+    val b = crossFieldEdge(mesh, cache, g, balls, inside[1u64], outside[0u64])
+    val c = crossFieldEdge(mesh, cache, g, balls, inside[1u64], outside[1u64])
+    val d = crossFieldEdge(mesh, cache, g, balls, inside[0u64], outside[1u64])
+    orientFieldFace(mesh, a, b, c, outward)
+    orientFieldFace(mesh, a, c, d, outward)
+  }
+}
+
+fun metaballMesh(balls: &Buf<Metaball>, boundsMin: Vec3, boundsMax: Vec3,
+  resX: U32, resY: U32, resZ: U32, iso: F32 = 1.0f32): TriMesh {
+  var mesh = TriMesh()
+  if (balls.len == 0u64 || !geoFinite3(boundsMin) || !geoFinite3(boundsMax) || !geoFinite(iso) ||
+      boundsMin.x >= boundsMax.x || boundsMin.y >= boundsMax.y || boundsMin.z >= boundsMax.z ||
+      resX == 0u32 || resY == 0u32 || resZ == 0u32 || iso <= 0.0f32) { return mesh }
+  val nx = resX.toU64() + 1u64
+  val ny = resY.toU64() + 1u64
+  val nz = resZ.toU64() + 1u64
+  // A lattice point participates in at most seven unique undirected edge families.
+  val maxSamples = GEO_INDEX_LIMIT / 7u64
+  if (nx > maxSamples / ny || nx * ny > maxSamples / nz) { return mesh }
+  val xy = nx * ny
+  val dx = (boundsMax.x.toF64() - boundsMin.x.toF64()) / resX.toF64()
+  val dy = (boundsMax.y.toF64() - boundsMin.y.toF64()) / resY.toF64()
+  val dz = (boundsMax.z.toF64() - boundsMin.z.toF64()) / resZ.toF64()
+  var kernels = Buf<FieldBall>()
+  for (i in 0u64 until balls.len) {
+    val b = balls[i]
+    if (!geoFinite3(b.c) || !geoFinite(b.r) || !geoFinite(b.weight) || b.r <= 0.0f32) { return mesh }
+    kernels.push(FieldBall(b.c, 0.5f64 / b.r.toF64(), b.weight.toF64() / 0.421875f64))
+  }
+  var samples = Buf<F64>()
+  for (i in 0u64 until xy * nz) { samples.push(-iso.toF64()) }
+  var grid = FieldGrid(boundsMin, boundsMax, dx, dy, dz, nx, ny, nz, samples)
+  for (i in 0u64 until kernels.len) { rasterBall(grid, kernels[i], 2.0f64 * balls[i].r.toF64()) }
+  var edges = hashMapOf<U64, U32>()
+  for (z in 0u64 until nz - 1u64) {
+    for (y in 0u64 until ny - 1u64) {
+      for (x in 0u64 until nx - 1u64) {
+        val lo = z * xy + y * nx + x
+        val a = lo.truncU32()
+        val b = (lo + 1u64).truncU32()
+        val c = (lo + nx).truncU32()
+        val d = (lo + nx + 1u64).truncU32()
+        val e = (lo + xy).truncU32()
+        val f = (lo + xy + 1u64).truncU32()
+        val g = (lo + xy + nx).truncU32()
+        val h = (lo + xy + nx + 1u64).truncU32()
+        var count = 0u64
+        val corners = [a, b, c, d, e, f, g, h]
+        for (k in 0u64 until 8u64) {
+          val i = corners[k]
+          if (grid.samples[i.toU64()] >= 0.0f64) { count += 1u64 }
+        }
+        if (count > 0u64 && count < 8u64) {
+          // Six conforming tetrahedra meet at a-h. Adjacent cells share the same face diagonals.
+          tetrahedron(mesh, edges, grid, kernels, [a, b, d, h])
+          tetrahedron(mesh, edges, grid, kernels, [a, d, c, h])
+          tetrahedron(mesh, edges, grid, kernels, [a, c, g, h])
+          tetrahedron(mesh, edges, grid, kernels, [a, g, e, h])
+          tetrahedron(mesh, edges, grid, kernels, [a, e, f, h])
+          tetrahedron(mesh, edges, grid, kernels, [a, f, b, h])
+        }
+      }
+    }
+  }
+  mesh
+}
