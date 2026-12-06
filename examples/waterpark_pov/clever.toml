@@ -1,0 +1,5 @@
+[package]
+name = "waterpark_pov"
+
+[deps]
+cleverfx = { path = "../.." }
