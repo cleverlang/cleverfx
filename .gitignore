@@ -7,6 +7,7 @@ out/
 *.air
 *.metallib
 .DS_Store
+__pycache__/
 
 .worktrees/
 .overnight/
