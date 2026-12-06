@@ -1,0 +1,5 @@
+[package]
+name = "cleverfx_studio"
+
+[deps]
+cleverfx = { path = "../.." }

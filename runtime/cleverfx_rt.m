@@ -382,6 +382,14 @@ static void finish_frame(id<MTLCommandBuffer> render, id<MTLCommandBuffer> rt,
   CVPixelBufferRelease(pb);
 }
 
+static BOOL scene_has_water_waves(const uint32_t *scene) {
+  for (uint32_t i = 0; i < scene[2]; i++) {
+    const uint32_t *mat = scene + scene[5] + i * PEN_MAT_WORDS;
+    if (mat[0] == 2u && bits_f32(mat[9]) > 0.0f) return YES;
+  }
+  return NO;
+}
+
 static void usage(void) {
   fprintf(stderr,
     "cleverfx-rt: zero-copy Metal 4 + (OIDN Metal | MetalFX-TD) + VideoToolbox renderer\n\n"
@@ -565,10 +573,13 @@ int main(int argc, char **argv) {
     queue.label = @"CleverFX RT";
     if (pipelineOidn) postQueue.label = @"CleverFX OIDN and grade";
 
+    BOOL plainGlass = useHwRt && !hasMeshes && !scene_has_water_waves(sceneWords);
     NSString *rtLibrary = hasMeshes ? @"out/build/cleverfx_rt_mesh.metallib" :
-        (useHwRt ? @"out/build/cleverfx_rt_hwrt.metallib" : @"out/build/cleverfx_rt.metallib");
+        (plainGlass ? @"out/build/cleverfx_rt_plain.metallib" :
+         useHwRt ? @"out/build/cleverfx_rt_hwrt.metallib" : @"out/build/cleverfx_rt.metallib");
     NSString *gbufLibrary = hasMeshes ? @"out/build/cleverfx_gbuf_mesh.metallib" :
-        (useHwRt ? @"out/build/cleverfx_gbuf_hwrt.metallib" : @"out/build/cleverfx_gbuf.metallib");
+        (plainGlass ? @"out/build/cleverfx_gbuf_plain.metallib" :
+         useHwRt ? @"out/build/cleverfx_gbuf_hwrt.metallib" : @"out/build/cleverfx_gbuf.metallib");
     id<MTLComputePipelineState> psoRT = useWavefront ? nil : load_pso(dev, rtLibrary, @"clever_metal_cleverfx_rt___rt__renderPass_k0");
     id<MTLComputePipelineState> psoGbuf = load_pso(dev, gbufLibrary, @"clever_metal_cleverfx_rt___rt__renderPrimaryGbuf_k2");
     HwRtAccel hwrt = {0};

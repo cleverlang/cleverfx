@@ -398,6 +398,13 @@ if mesh:
     s = s.replace("  HwRtCtx clv_hw = { clv_tlas, clv_instances };",
                   "  HwRtCtx clv_hw = {clv_tlas, clv_instances, meshVerts, meshTris, meshInstances, &meshArgs};", 1)
 
+if not mesh:
+    # In the generated waterNormal ABI, l0 is the result and l4 is the input normal.
+    water_normal = find_fn("cleverfx_rt___rt__waterNormal")
+    definition = rf'(static void {water_normal}\([^)]*\)\s*\{{)'
+    s, count = re.subn(definition, r'\1\n#if CFX_PLAIN_GLASS\n  hwrt_write3(l0, hwrt_read3(l4));\n  return;\n#endif', s)
+    assert count == 1, "Expected the generated water normal function"
+
 open(dst_path, "w").write(s)
 print(f"Wrote Hardware RT Metal shader: {dst_path} (threaded {len(threaded_fns)} functions: {threaded_fns})")
 

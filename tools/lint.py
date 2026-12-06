@@ -392,9 +392,11 @@ def stream_frames(stream, instances, camera):
                 for key in ("pos", "target", "focus", "shift"):
                     if key in cam:
                         camera[key] = vector(cam[key], 2 if key == "shift" else 3, json_number=True)
-                for key in ("lens", "fstop", "bokeh", "roll"):
+                for key in ("lens", "fstop", "bokeh", "roll", "shutter"):
                     if key in cam:
                         camera[key] = number(cam[key], json_number=True)
+                if not 0 <= camera.get("shutter", 0) <= 1:
+                    raise ValueError("cam.shutter must be between 0 and 1")
             if "time" in frame:
                 number(frame["time"], json_number=True)
             if "exposure" in frame and number(frame["exposure"], json_number=True) <= 0:

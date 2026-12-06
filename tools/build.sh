@@ -5,6 +5,7 @@
 #   out/build/cleverfx_gbuf.metallib          CleverLang renderPrimaryGbuf_k2 (software BVH)
 #   out/build/cleverfx_rt_hwrt.metallib       renderPass_k0 on Apple Silicon hardware RT
 #   out/build/cleverfx_gbuf_hwrt.metallib     renderPrimaryGbuf_k2 on hardware RT
+#   out/build/cleverfx_{rt,gbuf}_plain.metallib  hardware kernels for scenes without water waves
 #   out/build/cleverfx_wavefront.metallib     compact HW-RT wavefront backend
 #   out/build/cleverfx_{rt,gbuf,wavefront}_mesh.metallib  corresponding HW-RT mesh variants
 #   out/build/cleverfx_optics{,_mesh}.metallib optical megakernel and wavefront pipelines
@@ -78,6 +79,8 @@ python3 runtime/hwrt_xform.py "$B/cleverfx_rt.metal"   "$B/cleverfx_rt_hwrt.meta
 python3 runtime/hwrt_xform.py "$B/cleverfx_gbuf.metal" "$B/cleverfx_gbuf_hwrt.metal" gbuf
 metallib "$B/cleverfx_rt_hwrt.metal"   cleverfx_rt_hwrt   $MFLAGS
 metallib "$B/cleverfx_gbuf_hwrt.metal" cleverfx_gbuf_hwrt $MFLAGS
+metallib "$B/cleverfx_rt_hwrt.metal"   cleverfx_rt_plain   $MFLAGS -DCFX_PLAIN_GLASS=1
+metallib "$B/cleverfx_gbuf_hwrt.metal" cleverfx_gbuf_plain $MFLAGS -DCFX_PLAIN_GLASS=1
 
 metallib runtime/wavefront.metal cleverfx_wavefront $MFLAGS -I "$B"
 python3 runtime/hwrt_xform.py "$B/mesh_cleverfx_rt.metal" "$B/cleverfx_rt_mesh.metal" rt "$B/wavefront_mesh_helpers.h" --mesh

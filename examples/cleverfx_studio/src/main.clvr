@@ -1,0 +1,137 @@
+package cleverfx_studio
+import std.*
+import cleverfx.*
+
+const DECK: F32 = 0.48f32
+
+fun studioCamera(t: F32): Cam {
+  val phase = t / 3.0f32
+  val angle = lerpf(-0.22f32, 0.22f32, easeInOut(phase))
+  val target = v3(0.0f32, 0.12f32, 1.29f32)
+  Cam(pos = orbit(target, 7.05f32 - 0.18f32 * phase, angle, 2.60f32 - 0.23f32 * phase),
+    target = target, focus = v3(0.0f32, -0.57f32, 1.02f32), lens = 41.0f32,
+    fstop = 2.2f32, shutter = 0.45f32)
+}
+
+fun ceramicProfile(): Buf<Vec2> {
+  var p = Buf<Vec2>()
+  p.push(Vec2(0.0f32, 0.00f32)); p.push(Vec2(0.33f32, 0.00f32))
+  p.push(Vec2(0.41f32, 0.04f32)); p.push(Vec2(0.46f32, 0.15f32))
+  p.push(Vec2(0.52f32, 0.40f32)); p.push(Vec2(0.54f32, 0.60f32))
+  p.push(Vec2(0.49f32, 0.82f32)); p.push(Vec2(0.35f32, 0.99f32))
+  p.push(Vec2(0.23f32, 1.12f32)); p.push(Vec2(0.21f32, 1.20f32))
+  p.push(Vec2(0.22f32, 1.34f32)); p.push(Vec2(0.20f32, 1.38f32))
+  p.push(Vec2(0.17f32, 1.38f32)); p.push(Vec2(0.16f32, 1.34f32))
+  p.push(Vec2(0.16f32, 1.14f32)); p.push(Vec2(0.19f32, 1.05f32))
+  p.push(Vec2(0.44f32, 0.75f32)); p.push(Vec2(0.46f32, 0.43f32))
+  p.push(Vec2(0.35f32, 0.10f32)); p.push(Vec2(0.0f32, 0.10f32))
+  p
+}
+
+fun amberProfile(): Buf<Vec2> {
+  var p = Buf<Vec2>()
+  p.push(Vec2(0.0f32, 0.00f32)); p.push(Vec2(0.30f32, 0.00f32))
+  p.push(Vec2(0.33f32, 0.03f32)); p.push(Vec2(0.36f32, 0.12f32))
+  p.push(Vec2(0.42f32, 0.38f32)); p.push(Vec2(0.48f32, 0.60f32))
+  p.push(Vec2(0.50f32, 0.70f32)); p.push(Vec2(0.49f32, 0.74f32))
+  p.push(Vec2(0.44f32, 0.74f32)); p.push(Vec2(0.43f32, 0.70f32))
+  p.push(Vec2(0.41f32, 0.61f32)); p.push(Vec2(0.36f32, 0.37f32))
+  p.push(Vec2(0.29f32, 0.14f32)); p.push(Vec2(0.24f32, 0.10f32))
+  p.push(Vec2(0.0f32, 0.10f32))
+  p
+}
+
+fun glassRibbon(): TriMesh {
+  var points = Buf<Vec3>()
+  var rolls = Buf<F32>()
+  for (i in 0u32 until 109u32) {
+    val u = i.toF32() / 108.0f32
+    val a = lerpf(-1.28f32, 2.30f32, u)
+    points.push(v3(1.92f32 * a.sin(), 0.71f32 * a.cos() + 0.65f32,
+      DECK + 0.30f32 + 1.43f32 * (PI * u).sin() + 0.73f32 * u))
+    rolls.push(0.15f32 + 2.7f32 * u)
+  }
+  val face = profileRoundedRect(0.46f32, 0.080f32, 0.037f32, 7u32)
+  sweep(points, rolls, face, true, false, capEnds = true)
+}
+
+fun organicForm(): TriMesh {
+  var p = Buf<Vec2>()
+  p.push(Vec2(0.0f32, 0.0f32)); p.push(Vec2(0.38f32, 0.0f32))
+  p.push(Vec2(0.54f32, 0.19f32)); p.push(Vec2(0.60f32, 0.48f32))
+  p.push(Vec2(0.55f32, 0.76f32)); p.push(Vec2(0.34f32, 1.12f32))
+  p.push(Vec2(0.13f32, 1.34f32)); p.push(Vec2(0.0f32, 1.39f32))
+  var cage = lathe(p, 10u32)
+  for (i in 0u64 until cage.vx.len) {
+    val z = cage.vz[i]
+    cage.vx[i] = cage.vx[i] * (1.0f32 + 0.32f32 * (z * 3.9f32).sin()) + 0.53f32 * z * z / 1.9f32
+    cage.vy[i] = cage.vy[i] * 0.74f32 + 0.28f32 * (z * 2.9f32).sin()
+  }
+  loopSubdiv(cage, 3u32)
+}
+
+fun onDeck(x: F32, y: F32): Aabb = Aabb(v3(x, y, DECK), v3(x, y, DECK))
+
+fun gallery(sc: &mut Scene, stone: Mat, brass: Mat) {
+  val plaster = sc.clay(Clay(col = rgb(0.19f32, 0.168f32, 0.144f32), rough = 0.89f32,
+    sss = 0.04f32, pattern = PAT_CONCRETE, patScale = 2.2f32, patCol2 = rgb(0.12f32, 0.101f32, 0.086f32)))
+  val obsidian = sc.plastic(Plastic(col = rgb(0.017f32, 0.022f32, 0.025f32), rough = 0.27f32))
+  sc.box(Box(c = v3(0.0f32, 0.0f32, -0.21f32), half = v3(22.0f32, 22.0f32, 0.18f32), mat = plaster))
+  sc.box(Box(c = v3(0.0f32, 4.9f32, 3.15f32), half = v3(9.0f32, 0.22f32, 3.18f32), mat = plaster))
+  for (i in 0u32 until 7u32) {
+    val x = -4.28f32 + 1.42f32 * i.toF32()
+    sc.rbox(RBox(c = v3(x, 4.52f32, 2.62f32), half = v3(0.67f32, 0.091f32, 2.66f32), r = 0.065f32, mat = plaster))
+  }
+  sc.rbox(RBox(c = v3(0.0f32, 0.0f32, 0.046f32), half = v3(2.57f32, 1.32f32, 0.060f32),
+    r = 0.055f32, mat = obsidian))
+  sc.rbox(RBox(c = v3(0.0f32, 0.0f32, 0.124f32), half = v3(2.60f32, 1.35f32, 0.018f32),
+    r = 0.014f32, mat = brass))
+  sc.rbox(RBox(c = v3(0.0f32, 0.0f32, 0.311f32), half = v3(2.62f32, 1.37f32, 0.169f32),
+    r = 0.067f32, mat = stone))
+}
+
+@limits(heap = 256 MiB)
+fun main(io: Io): U8 {
+  val (sout, _, _, _, _, _, _, _) = io
+  var out = sout
+  runScene(out) {
+    it.hdri(Hdri(path = "../../assets/hdri/studio.hdr", rot = 0.26f32, strength = 0.23f32))
+    it.bounces(Bounces(diffuse = 3u32, glossy = 5u32, trans = 8u32, total = 10u32, clamp = 10.0f32))
+    it.camera(studioCamera(0.0f32))
+    val brass = it.metal(Metal(col = rgb(0.84f32, 0.57f32, 0.25f32), rough = 0.25f32))
+    val stone = it.plastic(Plastic(col = rgb(0.42f32, 0.333f32, 0.238f32), rough = 0.37f32,
+      coat = 0.26f32, coatRough = 0.19f32, wetness = 0.48f32, pattern = PAT_CONCRETE, patScale = 8.0f32,
+      patCol2 = rgb(0.30f32, 0.22f32, 0.15f32)))
+    val porcelain = it.plastic(Plastic(col = rgb(0.43f32, 0.56f32, 0.48f32), rough = 0.29f32,
+      coat = 0.81f32, coatRough = 0.16f32))
+    val amber = it.glass(Glass(col = rgb(0.97f32, 0.66f32, 0.35f32), rough = 0.13f32,
+      absorb = rgb(0.18f32, 0.74f32, 2.1f32)))
+    val crystal = it.glass(Glass(col = rgb(0.94f32, 0.99f32, 0.98f32), ior = 1.51f32,
+      rough = 0.018f32, absorb = rgb(0.51f32, 0.12f32, 0.076f32)))
+    val jade = it.clay(Clay(col = rgb(0.057f32, 0.24f32, 0.185f32), rough = 0.37f32,
+      sss = 0.27f32, sssCol = rgb(0.19f32, 0.46f32, 0.30f32), bump = 0.024f32, bumpScale = 29.0f32))
+    gallery(it, stone, brass)
+
+    var logotype = text3d("CLEVERFX", size = 0.55f32, depth = 0.16f32, bevel = 0.018f32)
+    logotype.rotateEuler(v3(HALF_PI, 0.0f32, 0.0f32))
+    it.triMesh(logotype, brass, pos = placeOn(logotype.bounds(), onDeck(0.0f32, -0.93f32)))
+
+    val ceramic = lathe(ceramicProfile(), 128u32)
+    it.triMesh(ceramic, porcelain, pos = placeOn(ceramic.bounds(), onDeck(-1.46f32, 0.53f32)))
+    val cup = lathe(amberProfile(), 128u32)
+    it.triMesh(cup, amber, pos = placeOn(cup.bounds(), onDeck(1.58f32, 0.32f32)))
+    val carving = organicForm()
+    it.triMesh(carving, jade, pos = placeOn(carving.bounds(), onDeck(-0.15f32, 0.17f32)))
+    it.triMesh(glassRibbon(), crystal)
+
+    it.softbox(Softbox(pos = v3(-2.8f32, -3.3f32, 4.5f32), aim = v3(-0.4f32, 0.1f32, 0.62f32),
+      size = 2.5f32, rad = rgb(4.0f32, 3.4f32, 2.8f32)))
+    it.softbox(Softbox(pos = v3(2.8f32, 1.6f32, 3.55f32), aim = v3(0.7f32, 0.16f32, 1.0f32),
+      size = 1.32f32, rad = rgb(1.15f32, 1.47f32, 2.11f32)))
+    it.softbox(Softbox(pos = v3(-2.6f32, 2.1f32, 3.65f32), aim = v3(0.0f32, 4.5f32, 2.8f32),
+      size = 1.65f32, rad = rgb(1.50f32, 1.19f32, 0.88f32)))
+    it.animate(72u32, 24u32) { sc, _, t ->
+      sc.camera(studioCamera(t))
+    }
+  }
+}

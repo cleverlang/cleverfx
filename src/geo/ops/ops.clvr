@@ -276,6 +276,9 @@ fun loftRings(rings: &Buf<Vec3>, ringCount: U32, segs: U32, capEnds: Bool,
   closedProfile: Bool = true): TriMesh =
   loftSurface(rings, ringCount, segs, capEnds, closedProfile, Buf<Bool>())
 
+fun loft(rings: &Buf<Vec3>, ringCount: U32, segs: U32, capEnds: Bool = false): TriMesh =
+  loftRings(rings, ringCount, segs, capEnds)
+
 // The closing strip starts and ends on explicit closed sections. On an open section,
 // the first and last samples remain the two free edges of the surface.
 fun loftSections(rings: &Buf<Vec3>, ringCount: U32, segs: U32, closed: &Buf<Bool>,

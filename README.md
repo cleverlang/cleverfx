@@ -1,78 +1,86 @@
 # CleverFX
 
-A GPU path tracer and a declarative 3D scene DSL, written in [CleverLang](../cleverlang). Scenes are
-CleverLang programs. The engine runs a CleverLang megakernel or a compact Metal wavefront pipeline
-on Apple Silicon hardware ray tracing. Output is denoised with OIDN or MetalFX and encoded to HEVC/H.264 with VideoToolbox.
+CleverFX is a code-first path tracer for Apple Silicon. A CleverLang scene can build indexed geometry, animate a camera and objects, light the set, and render a graded film from the command line.
 
+## Quickstart
+
+Requires macOS with Apple Silicon hardware ray tracing, Xcode's Metal toolchain, Python 3, a compatible CleverLang compiler, and Open Image Denoise for `oidn` output. Install FFmpeg to use the strict video oracle.
+
+```bash
+export CLEVER_BIN=/path/to/clever
+export OIDN_LIB=/Applications/Blender.app/Contents/Resources/lib/libOpenImageDenoise.dylib
+./cleverfx check
+./cleverfx build
+./cleverfx spec
+./cleverfx lint examples/cleverfx_studio
+./cleverfx preview examples/cleverfx_studio --frames 1 --strict --out out/studio-preview.mp4
 ```
-./cleverfx build                                   # out/cleverfx_core, Metal libraries, out/cleverfx-rt
-./cleverfx check                                   # type-check DSL, engine and examples
-./cleverfx preview examples/kinetic_vault          # 1280x720, 16 spp, fast OIDN, film grade
-./cleverfx render  examples/kinetic_vault --spp 64 --out out/kinetic_vault.mp4
-./cleverfx render  benchmarks/door7_shot.cfx --spp 128 --frames 1 --grade film --out out/door7.mp4
+
+`render` accepts a scene package, a `.clvr` program, or `.cfx` IR. Use `--spp`, `--fps`, `--frames`, `--w` and `--h` for delivery settings. Repeat `--dump-frame N FILE.png` to capture pre-encode stills. `--adaptive 0` traces the full requested sample count. `--wavefront` selects the compact hardware ray-tracing backend. `out/cleverfx-rt --help` lists runtime options.
+
+## Two flagship scenes
+
+| Scene | What to look for | Delivery |
+| --- | --- | --- |
+| [Waterpark POV v2](examples/waterpark_pov_v2/src/main.clvr) | A banked, swept flume under moving clouds, an acrylic tunnel, a rippling ocean, and connected water crowns at splashdown | 120 frames · 5 seconds |
+| [CleverFX Studio](examples/cleverfx_studio/src/main.clvr) | Beveled brass type on wet stone, a glass ribbon, jade subdivision geometry, and lathed vessels under HDRI and softboxes | 72 frames · 3 seconds |
+
+```bash
+./cleverfx render examples/waterpark_pov_v2 --wavefront --w 1920 --h 1080 --frames 120 --fps 24 \
+  --spp 48 --adaptive 0 --denoiser oidn --oidn-q high --grade film --temporal 0.34 --strict \
+  --out out/waterpark_pov_v2.mp4
+./cleverfx render examples/cleverfx_studio --wavefront --w 1920 --h 1080 --frames 72 --fps 24 \
+  --spp 48 --adaptive 0 --denoiser oidn --oidn-q high --grade film --temporal 0.34 --strict \
+  --out out/cleverfx_studio.mp4
 ```
 
-`render` accepts a scene package directory, a `.clvr` file, or a raw `.cfx` scene. It forwards renderer
-options to `out/cleverfx-rt`: `--out`, `--spp`, `--fps`, `--frames`, `--w`/`--h`, `--grade none|film`,
-`--denoiser oidn|metalfx|none`, `--oidn-q`, `--dump-frame N FILE` (`.ppm`, or `.png`/`.jpg` converted
-with `sips`), `--wavefront`, `--swrt`, and the rest. Run `out/cleverfx-rt --help` for the full list.
+## Scene architecture
 
-`--wavefront` enables the compact hardware RT backend. It uses the same scene, glass splitting,
-adaptive sampler, and finishing passes. See [BENCH_WAVEFRONT.md](BENCH_WAVEFRONT.md) for measurements.
+| Layer | Responsibility |
+| --- | --- |
+| `src/` | CleverLang scene DSL, materials, spatial constraints, procedural mesh operators, animation, and scene presets |
+| `engine/` | Scene IR parser, packed scene export, software SAH BVH, blue-noise sampling, and CleverLang tracing kernels |
+| `runtime/` | Objective-C Metal host, indexed mesh BLAS and animated TLAS, shading and optics, megakernel and wavefront dispatch, OIDN and MetalFX, film grade, VideoToolbox HEVC/H.264 |
+| `tools/` | Compiler and Metal build, scene evaluation and lint, render oracle, and stdio MCP |
 
-Run `./cleverfx spec` for the compact DSL reference, or load [SKILL.md](SKILL.md) in an agent.
-`./cleverfx inspect <scene> --json` reports the scene budget, assembly contacts, and camera clearance
-across the entire animation. `./cleverfx lint <scene> --strict` exits nonzero on warnings. For
-finished pixels, add `--strict` to `preview` or `render` to check the encoded frames with FFmpeg
-and emit a JSON verdict. Register `./cleverfx mcp` as a local stdio server for all four agent tools.
+`runScene(out)` emits a static scene plus an optional NDJSON animation stream. Render evaluates the program, resolves assets, packs the scene and builds acceleration structures. Hardware rays use the mesh hit's triangle ID and barycentrics to interpolate normals and UVs. The default hardware megakernel selects a specialized plain-glass shader when the scene uses neither mesh geometry nor water waves. Ray tracing and the denoise/grade pipeline can overlap while the encoder preserves frame order.
 
-The compiler defaults to `/Users/betterclever/projects/clever/worktrees/gpu-reg-lean/.lake/build/bin/clever`.
-Set `CLEVER_BIN` to override it.
+- **Modeling** · Indexed OBJ and GLB assets, PNG base-color, normal and roughness maps, and `TriMesh` procedural geometry. `sweep`, `loft`, `lathe`, `extrude`, `heightfield`, `metaballMesh`, `text3d` and `loopSubdiv` generate meshes. `placeOn` and `alignTo` use bounds for relative placement.
+- **Lighting and materials** · Physical `sunSky` with clouds, Radiance `hdri`, analytic `haze`, softboxes, procedural tile, concrete, wood, checker and stripe patterns, and animated dielectric `water`.
+- **Camera and delivery** · Thin-lens depth of field, banked camera `roll`, `shutter` motion blur, OIDN or MetalFX, and the film grade. `inspect` and `lint` report scene and animation geometry. `--strict` runs the pixel oracle after rendering.
 
-## Layout
+See [SPEC.md](SPEC.md) for signatures and [SKILL.md](SKILL.md) for the agent workflow.
 
-| path | what |
-|------|------|
-| `src/` | `cleverfx` package: the scene DSL (`math`, `types`, `scene`, `presets`) |
-| `engine/` | `cleverfx_rt` package: scene IR parser, SAH BVH, STBN blue-noise sampler, path-tracing kernels |
-| `runtime/` | Objective-C/Metal host: `cleverfx_rt.m`, HW-RT acceleration (`hwrt_accel.h`, `hwrt_xform.py`), frame streaming (`stream.h`), fx bridge kernels |
-| `tools/build.sh` | full build (called by `./cleverfx build`) |
-| `examples/` | scene packages, including `kinetic_vault` (the flagship) |
-| `benchmarks/` | fixed scenes (`door7_shot.cfx`) and `BASELINE.md` timings |
+## MCP
 
-## How a scene renders
+Add the following to a client's stdio MCP configuration, with the absolute path to this checkout. The four tools are `spec`, `inspect`, `preview`, and `render`.
 
-1. The scene package (`examples/<name>`, which depends on `cleverfx = { path = "../.." }`) is compiled
-   with `clever c --exe` and run. It writes the static scene IR to stdout. If it animates, it then writes
-   `===CLEVERFX_STREAM===` and one NDJSON record per frame with camera and object poses.
-2. `./cleverfx` splits that output into `scene.cfx` and `stream.jsonl` in a per-render working
-   directory under `out/scenes/`.
-3. `out/cleverfx-rt` calls `out/cleverfx_core --dump-gpu-scene` to parse the `.cfx`, build the SAH BVH,
-   and pack the blue-noise tables. It then builds per-primitive Metal acceleration structures, renders
-   with the selected hardware RT backend, runs the adaptive sampler, denoises, grades, and encodes.
-
-## Writing a scene
-
-```clvr
-package my_scene
-import std.*
-import cleverfx.*
-
-fun main(io: Io): U8 {
-  val (sout, _, _, _, _, _, _, _) = io
-  var out = sout
-  runScene(out) {
-    val center = v3(0.0f32, 0.0f32, 1.2f32)
-    it.camera(Cam(pos = v3(0.0f32, -6.0f32, 2.0f32), target = center, lens = 55.0f32))
-    it.threePointRig(center)
-    it.darkStudioFloor()
-    val gold = it.metal(Metal(col = rgb(0.9f32, 0.7f32, 0.35f32), rough = 0.2f32))
-    val ball = it.sphere(Sphere(c = center, r = 0.6f32, mat = gold))
-    it.animate(48u32, 24u32) { sc, f, t ->
-      sc.set(ball, Pose(pos = v3(0.0f32, 0.0f32, 1.2f32 + 0.2f32 * (t * TAU).sin())))
+```json
+{
+  "mcpServers": {
+    "cleverfx": {
+      "command": "/absolute/path/to/cleverfx/cleverfx",
+      "args": ["mcp"],
+      "env": {
+        "CLEVER_BIN": "/path/to/clever",
+        "OIDN_LIB": "/Applications/Blender.app/Contents/Resources/lib/libOpenImageDenoise.dylib"
+      }
     }
   }
 }
 ```
 
-See `examples/kinetic_vault/src/main.clvr` for the full set of materials, presets and animation.
+Run `python3 tools/test_mcp.py` to check the stdio workflow after building.
+
+## Benchmarks
+
+See [MORNING_REPORT.md](MORNING_REPORT.md) for the 1080p M5 Max release measurements, and [the v0.2 comparison](benchmarks/V02_BENCHMARK.md) for the original Door 7 Cycles figures and timing context.
+
+On a shared 524,288-triangle OBJ at 1080p and 32 spp on the M5 Max, native timings were **112.5 ms** for CleverFX megakernel, **127.8 ms** for CleverFX wavefront, **1,142.8 ms** for Blender Cycles Metal, and **146.2 ms** for Jolteon Metal. The report gives process wall times and the timing boundaries for each engine. A separate 96-segment vase took 5.56 ms to generate and export to OBJ with compiled CleverLang and 7.15 ms through Forma's strict OBJ export CLI. [Shared benchmark generator](benchmarks/mesh_compare.py)
+
+| Project-reported workload | Project time | Blender time |
+| --- | ---: | ---: |
+| Forma eight-model cold evaluation and GLB export | 15.3 ms | 1,306.8 ms |
+| Jolteon Metal Studio path trace, Apple M1, 512² at 32 spp | 725 ms | 5,116 ms |
+
+Forma measures geometry evaluation and export. Jolteon measures a smaller studio scene on an Apple M1. CleverFX measures path-traced 1080p film delivery on an M5 Max. Each row describes its own workload. [Forma benchmarks](https://github.com/wrong-nebula/forma#forma), [Jolteon benchmarks](https://github.com/wrong-nebula/jolteon#benchmarks).
