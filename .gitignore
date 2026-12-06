@@ -7,3 +7,6 @@ out/
 *.air
 *.metallib
 .DS_Store
+
+.worktrees/
+.overnight/
