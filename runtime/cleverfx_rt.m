@@ -397,7 +397,8 @@ static void usage(void) {
     "  --tpg N             threads/threadgroup for RT kernel (default 64)\n"
     "  --adaptive F        GPU adaptive noise threshold (default 0.015 for hwrt spp>=32; 0=off)\n"
     "  --hwrt              use Apple Silicon Hardware RT cores (default)\n"
-    "  --wavefront        use the compact hardware-RT wavefront backend\n"
+    "  --wavefront         use the compact hardware-RT wavefront backend (faster on raw glass-heavy scenes)\n"
+    "  --megakernel        use the single-pass megakernel backend (default)\n"
     "  --swrt              use software stackless SAH BVH instead of Hardware RT\n"
     "  --dump-frame N F    save frame N as PPM to F\n");
 }
@@ -422,7 +423,7 @@ int main(int argc, char **argv) {
     float temporalAlpha = 0.72f;
     float adaptiveThresh = -1.0f; // -1 = auto (0.015 when hwrt && spp >= 32)
     int useHwRt = 1;
-    BOOL useWavefront = NO;
+    int useWavefrontOpt = 0; // default off: megakernel+stack-free RIS+async OIDN wins on adaptive/film; --wavefront wins on raw glass-heavy scenes
 
     for (int i = 1; i < argc; i++) {
       if (!strcmp(argv[i], "-h") || !strcmp(argv[i], "--help")) { usage(); return 0; }
@@ -450,7 +451,8 @@ int main(int argc, char **argv) {
       else if (!strcmp(argv[i], "--grade") && i + 1 < argc) gradeName = argv[++i];
       else if (!strcmp(argv[i], "--glass-split") && i + 1 < argc) glassSplit = strcmp(argv[++i], "off") != 0;
       else if (!strcmp(argv[i], "--hwrt")) useHwRt = 1;
-      else if (!strcmp(argv[i], "--wavefront")) useWavefront = YES;
+      else if (!strcmp(argv[i], "--wavefront")) useWavefrontOpt = 1;
+      else if (!strcmp(argv[i], "--megakernel")) useWavefrontOpt = 0;
       else if (!strcmp(argv[i], "--swrt")) useHwRt = 0;
       else if (!strcmp(argv[i], "--no-fx")) denoiserName = "none";
       else if (!strcmp(argv[i], "--dump-frame") && i + 2 < argc) {
@@ -463,6 +465,7 @@ int main(int argc, char **argv) {
       }
     }
 
+    BOOL useWavefront = useWavefrontOpt ? YES : NO;
     if (useWavefront && !useHwRt) die("--wavefront requires hardware ray tracing");
     if (streamPath && !useHwRt) die("--stream requires hardware ray tracing");
     if (strcmp(gradeName, "none") && strcmp(gradeName, "film")) die("--grade must be none or film");
