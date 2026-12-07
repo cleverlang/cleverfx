@@ -18,9 +18,9 @@ fun main(io: Io): U8 {
   val (sout, _, _, _, _, _, _, _) = io
   var out = sout
   runScene(out) {
-    val m = it.metal(Metal())
-    it.sphere(Sphere(mat = m))
-    it.threePointRig(v3(0.0f32, 0.0f32, 0.0f32))
+    val m = metal(Metal())
+    sphere(Sphere(mat = m))
+    threePointRig(v3(0.0f32, 0.0f32, 0.0f32))
   }
 }
 """

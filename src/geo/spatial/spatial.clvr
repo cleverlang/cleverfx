@@ -15,11 +15,11 @@ impl Aabb {
   fun clearance(&this, other: Aabb): F32 = aabbClearance(this, other)
 }
 
-fun Scene.placeOn(&mut this, child: Aabb, base: Aabb, body: (&mut Scene) -> Unit, gap: F32 = 0.0f32) {
+fun Scene.placeOn(&mut this, child: Aabb, base: Aabb, body: (&mut Scene).() -> Unit, gap: F32 = 0.0f32) {
   this.at(child.placeOn(base, gap), body)
 }
 
-fun Scene.alignTo(&mut this, child: Aabb, target: Aabb, ax: U8, mode: U8, body: (&mut Scene) -> Unit) {
+fun Scene.alignTo(&mut this, child: Aabb, target: Aabb, ax: U8, mode: U8, body: (&mut Scene).() -> Unit) {
   this.at(child.alignTo(target, ax, mode), body)
 }
 

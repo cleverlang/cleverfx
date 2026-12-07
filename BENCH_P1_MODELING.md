@@ -56,7 +56,7 @@ Sweep, loft, and lathe use shared geometry and normals at closed seams. Their si
 - `placeOn(child: Aabb, base: Aabb, gap: F32 = 0): Vec3` and `child.placeOn(base, gap)` give the offset to center the child in XY and place its lower Z at the base's upper Z plus gap.
 - `alignTo(child: Aabb, target: Aabb, ax: U8, mode: U8): Vec3` and `child.alignTo(target, ax, mode)` return a one-axis offset. Axes `AXIS_X/Y/Z` are 0/1/2 and modes `ALIGN_MIN/CENTER/MAX` are 0/1/2.
 - `aabbClearance(a: Aabb, b: Aabb): F32` and `a.clearance(b)` return Euclidean separation when disjoint, zero at contact, or the negative minimum translation distance when penetrating.
-- `Scene.placeOn(child: Aabb, base: Aabb, body: (&mut Scene) -> Unit, gap: F32 = 0)` and `Scene.alignTo(child: Aabb, target: Aabb, ax: U8, mode: U8, body: (&mut Scene) -> Unit)` apply the computed offset inside a scoped `Scene.at` block.
+- `Scene.placeOn(child: Aabb, base: Aabb, body: (&mut Scene).() -> Unit, gap: F32 = 0)` and `Scene.alignTo(child: Aabb, target: Aabb, ax: U8, mode: U8, body: (&mut Scene).() -> Unit)` apply the computed offset inside a scoped `Scene.at` block.
 - `splineEvalCatmullRom(ctrl: &Buf<Vec3>, u: F32): Vec3` evaluates a clamped uniform Catmull–Rom spline. Each integer `u` selects one control station. `splineTangent(ctrl: &Buf<Vec3>, u: F32): Vec3` returns the normalized derivative, or zero at a stationary point. `splineBankRoll(ctrl: &Buf<Vec3>, u: F32, strength: F32 = 1.0f32, maxRoll: F32 = 0.65f32): F32` maps horizontal curvature to a clamped roll in radians that lowers the inside edge of a turn.
 
 ## Native benchmarks

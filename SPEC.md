@@ -10,13 +10,30 @@ fun main(io: Io): U8 {
   val (sout, _, _, _, _, _, _, _) = io
   var out = sout
   runScene(out) {
-    val c = v3(0.0f32, 0.0f32, 1.2f32)
-    it.camera(Cam(pos = v3(0.0f32, -5.0f32, 2.2f32), target = c))
-    it.threePointRig(c)
-    it.sphere(Sphere(c = c, mat = it.metal(Metal())))
+    val c = v3(0.0f32, 0.0f32, 1.0f32)
+    sunSky(SunSky(clouds = 0.35f32))
+    darkStudioFloor()
+    camera(Cam(pos = v3(0.0f32, -6.0f32, 2.0f32), target = c))
+    val gold = metal(Metal(col = rgb(0.95f32, 0.78f32, 0.35f32), rough = 0.16f32))
+    at(c) {
+      triMesh(text3d("CLEVERFX", size = 0.6f32), gold)
+    }
+    var orbs = Buf<Obj>()
+    withMat(gold) {
+      repeat(6u32) { _ -> orbs.push(sphere(Sphere(r = 0.12f32))) }
+    }
+    animate(48u32, 24u32) { _, t ->
+      for (k in 0u64 until orbs.len) {
+        val a = k.toF32() * TAU / 6.0f32 + t
+        set(orbs[k], Pose(pos = c + v3(a.cos() * 1.8f32, a.sin() * 1.8f32, 0.0f32)))
+      }
+    }
   }
 }
 ```
+
+Scene blocks take receiver lambdas: `runScene(out)`, `at(offset)` and `withMat(mat)` take `(&mut Scene).() -> Unit`, `repeat(n)` takes `(&mut Scene).(U32) -> Unit` (`{ i -> .. }`), and `animate(frames, fps)` takes `(&mut Scene).(U32, F32) -> Unit` (`{ f, t -> .. }`). The scene is `this`, so builder calls are unqualified. Write scene helpers as `fun Scene.name(&mut this, ..)` and call them the same way. A local or free function with the same name wins over a `Scene` method. Use `triMesh(text3d(..), mat)` or `this.text3d(..)`, and `this.sweep(..)`, to reach the `Scene` versions. Do not name locals after builder methods such as `floor` or `water`.
+
 
 `Cam` fields include `pos,target,lens,fstop,focus,shiftX,shiftY,bokeh,roll,shutter`. Shutter in `[0,1]` samples the prior-to-current pose interval. `--motion-blur` sets 0.5 when unauthored. Use `sky(Sky(zenith,nadir))`, `sunSky(SunSky(sunDir,sunColor,sunRadius,turbidity,clouds,exposure))`, `hdri(Hdri(path,rot,strength))`, `haze(Haze(density,color,heightFalloff,sunScatter))`, or `bounces(Bounces(...))`.
 
@@ -26,7 +43,7 @@ Geometry returns `Obj`. Use `box(Box(c,half,mat))`, `rbox(RBox(c,half,r,mat))`, 
 
 `triMesh(mesh,mat,pos,rot,scale)` registers a procedural mesh. Builders include `sweep(points,rolls,profile,closedProfile,closedPath,capEnds,guideUp)`, `loft` (`loftRings` / `loftSections`), `lathe`, `extrude`, `heightfield`, `metaballMesh`, `text3d`, and `loopSubdiv`. `Scene.sweep`, `Scene.metaballs`, and `Scene.text3d` register directly. Use `placeOn(child.bounds(),base.bounds())` and `alignTo` for placement. [Geometry signatures](BENCH_P1_MODELING.md)
 
-`animate(frames,fps) { sc,f,t -> ... }` uses seconds. Update with `camera`, `exposure`, `set(obj,Pose(pos,rot,scale,col,em,rough))` or `setHollow`. Positions offset the original pivot. Omitted fields persist.
+`animate(frames,fps) { f,t -> ... }` passes the frame index and time in seconds. Update with `camera`, `exposure`, `set(obj,Pose(pos,rot,scale,col,em,rough))` or `setHollow`. Positions offset the original pivot. Omitted fields persist.
 
 `./cleverfx inspect|lint SCENE [--json] [--stream NDJSON] [--strict]` checks scene and primitive clearance without a GPU. `render|preview SCENE --out FILE.mp4 --frames N --spp N --fps N --grade film` supports `--wavefront`, repeatable `--dump-frame N FILE.png`, and the `--strict` pixel oracle. Preview is 720p/16 spp. Render defaults to 1080p. SCENE accepts a package, `.clvr`, or `.cfx`.
 

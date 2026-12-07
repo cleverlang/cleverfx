@@ -1,10 +1,10 @@
 # Triangle meshes on Metal HW-RT
 
 ```clvr
-val tile = it.mesh(Mesh(path = "assets/tile plaque.glb",
+val tile = mesh(Mesh(path = "assets/tile plaque.glb",
   pos = Vec3(1.38f32, 0.0f32, 0.99f32), smooth = true))
-it.animate(48u32, 30u32) { sc, _, t ->
-  sc.set(tile, Pose(rot = Vec3(0.99f32, 0.0f32, t)))
+animate(48u32, 30u32) { _, t ->
+  set(tile, Pose(rot = Vec3(0.99f32, 0.0f32, t)))
 }
 ```
 

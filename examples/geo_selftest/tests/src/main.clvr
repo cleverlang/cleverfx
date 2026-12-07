@@ -204,8 +204,8 @@ private fun spatialTests(out: &mut Out): U64 {
     near3(splineTangent(ctrl, 1.0f32), v3(2.0f32, 1.0f32, 0.0f32).norm()) &&
     splineBankRoll(ctrl, 0.7f32) < 0.0f32, b"Catmull–Rom knots, clamping, tangent and bank")
   var scene = newScene()
-  scene.placeOn(child, base, { sc -> sc.sphere(Sphere()); }, gap = 0.25f32)
-  scene.alignTo(child, base, AXIS_Y, ALIGN_CENTER, { sc -> sc.sphere(Sphere()); })
+  scene.placeOn(child, base, { sphere(Sphere()); }, gap = 0.25f32)
+  scene.alignTo(child, base, AXIS_Y, ALIGN_CENTER, { sphere(Sphere()); })
   failed += expect(out, near3(scene.origin(), Vec3()) && scene.meta[1u64] == 2u32, b"scoped Scene placement")
   failed
 }

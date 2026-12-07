@@ -129,18 +129,18 @@ fun writeVec(bytes: &mut Buf<U8>, v: Vec3) {
   bytes.append(z.utf8)
 }
 
-fun rect(sc: &mut Scene, c: Vec3, u: Vec3, v: Vec3, mat: Mat): Obj {
-  val obj = sc.nextPrim()
-  sc.ir.append(b"rect c "); writeVec(sc.ir, c)
-  sc.ir.append(b" u "); writeVec(sc.ir, u)
-  sc.ir.append(b" v "); writeVec(sc.ir, v)
+fun Scene.rect(&mut this, c: Vec3, u: Vec3, v: Vec3, mat: Mat): Obj {
+  val obj = nextPrim()
+  this.ir.append(b"rect c "); writeVec(this.ir, c)
+  this.ir.append(b" u "); writeVec(this.ir, u)
+  this.ir.append(b" v "); writeVec(this.ir, v)
   val name = mat.id.toF32().toFixed(0u32)
-  sc.ir.append(b" mat m"); sc.ir.append(name.utf8)
-  sc.ir.push(10u8)
+  this.ir.append(b" mat m"); this.ir.append(name.utf8)
+  this.ir.push(10u8)
   obj
 }
 
-fun panel(sc: &mut Scene, a: Vec3, b: Vec3, c: Vec3, d: Vec3, mat: Mat, lap: F32): Obj {
+fun Scene.panel(&mut this, a: Vec3, b: Vec3, c: Vec3, d: Vec3, mat: Mat, lap: F32): Obj {
   val mid = (a + b + c + d).scale(0.25f32)
   val along = (c + d - a - b).norm()
   val across = b + d - a - c
@@ -155,21 +155,21 @@ fun panel(sc: &mut Scene, a: Vec3, b: Vec3, c: Vec3, d: Vec3, mat: Mat, lap: F32
     if (x > width) { width = x }
     if (y > length) { length = y }
   }
-  rect(sc, mid, u.scale(width + lap), along.scale(length + lap), mat)
+  rect(mid, u.scale(width + lap), along.scale(length + lap), mat)
 }
 
-fun shellPanel(sc: &mut Scene, a: TrackFrame, b: TrackFrame, ra: F32, rb: F32,
+fun Scene.shellPanel(&mut this, a: TrackFrame, b: TrackFrame, ra: F32, rb: F32,
     low: F32, high: F32, mat: Mat) {
-  panel(sc, shellPoint(a, low, ra), shellPoint(a, high, ra),
+  panel(shellPoint(a, low, ra), shellPoint(a, high, ra),
     shellPoint(b, low, rb), shellPoint(b, high, rb), mat, 0.024f32)
 }
 
-fun surfacing(sc: &mut Scene, col: Vec3, rough: F32, coat: F32 = 0.45f32): Mat {
-  sc.plastic(Plastic(col = col, rough = rough, coat = coat, coatRough = 0.071f32))
+fun Scene.surfacing(&mut this, col: Vec3, rough: F32, coat: F32 = 0.45f32): Mat {
+  plastic(Plastic(col = col, rough = rough, coat = coat, coatRough = 0.071f32))
 }
 
-fun beam(sc: &mut Scene, a: Vec3, b: Vec3, r: F32, material: Mat): Obj {
-  sc.cyl(Cyl(a = a, b = b, r = r, mat = material))
+fun Scene.beam(&mut this, a: Vec3, b: Vec3, r: F32, material: Mat): Obj {
+  cyl(Cyl(a = a, b = b, r = r, mat = material))
 }
 
 fun rimAngle(u: F32): F32 {
@@ -190,14 +190,14 @@ fun ledTint(i: U32): Vec3 {
   colors[(i % 4u32).toU64()]
 }
 
-fun slide(sc: &mut Scene, rings: &mut Buf<Obj>, coral: Mat, ivory: Mat, steel: Mat) {
-  val navy = surfacing(sc, rgb(0.012f32, 0.026f32, 0.095f32), 0.13f32, 0.82f32)
-  val blue = surfacing(sc, rgb(0.025f32, 0.13f32, 0.24f32), 0.16f32, 0.78f32)
-  val scarlet = surfacing(sc, rgb(0.80f32, 0.055f32, 0.044f32), 0.20f32)
-  val acrylic = sc.glass(Glass(col = rgb(0.91f32, 0.98f32, 1.0f32), rough = 0.015f32, ior = 1.46f32))
-  val flume = sc.water(Water(col = rgb(0.93f32, 0.993f32, 1.0f32), waveAmp = 0.16f32,
+fun Scene.slide(&mut this, rings: &mut Buf<Obj>, coral: Mat, ivory: Mat, steel: Mat) {
+  val navy = surfacing(rgb(0.012f32, 0.026f32, 0.095f32), 0.13f32, 0.82f32)
+  val blue = surfacing(rgb(0.025f32, 0.13f32, 0.24f32), 0.16f32, 0.78f32)
+  val scarlet = surfacing(rgb(0.80f32, 0.055f32, 0.044f32), 0.20f32)
+  val acrylic = glass(Glass(col = rgb(0.91f32, 0.98f32, 1.0f32), rough = 0.015f32, ior = 1.46f32))
+  val flume = water(Water(col = rgb(0.93f32, 0.993f32, 1.0f32), waveAmp = 0.16f32,
     waveScale = 11.0f32, flowSpeed = 1.6f32, rough = 0.008f32))
-  val openFlume = sc.water(Water(col = rgb(0.71f32, 0.95f32, 0.99f32), waveAmp = 0.195f32,
+  val openFlume = water(Water(col = rgb(0.71f32, 0.95f32, 0.99f32), waveAmp = 0.195f32,
     waveScale = 7.5f32, flowSpeed = 2.10f32, rough = 0.006f32))
   val angles = [-HALF_PI, -1.07f32, -0.55f32, 0.55f32, 1.07f32, HALF_PI]
   for (i in 0u32 until 58u32) {
@@ -218,27 +218,27 @@ fun slide(sc: &mut Scene, rings: &mut Buf<Obj>, coral: Mat, ivory: Mat, steel: M
       val a1 = if (j == 4u64) rimA else angles[j + 1u64]
       val b0 = if (j == 0u64) -rimB else angles[j]
       val b1 = if (j == 4u64) rimB else angles[j + 1u64]
-      panel(sc, shellPoint(a, a0, ra), shellPoint(a, a1, ra),
+      panel(shellPoint(a, a0, ra), shellPoint(a, a1, ra),
         shellPoint(b, b0, rb), shellPoint(b, b1, rb), color, 0.019f32)
     }
     if (tube) {
       for (j in 0u32 until 6u32) {
         val alpha = HALF_PI + j.toF32() * PI / 6.0f32
         val pane = if (j == 2u32 && i % 5u32 <= 1u32) acrylic else navy
-        shellPanel(sc, a, b, ra, rb, alpha, alpha + PI / 6.0f32, pane)
+        shellPanel(a, b, ra, rb, alpha, alpha + PI / 6.0f32, pane)
       }
     } else {
       val rim = if (i % 9u32 < 6u32) ivory else coral
-      beam(sc, shellPoint(a, -rimA, ra), shellPoint(b, -rimB, rb), 0.070f32, rim)
-      beam(sc, shellPoint(a, rimA, ra), shellPoint(b, rimB, rb), 0.070f32, rim)
+      beam(shellPoint(a, -rimA, ra), shellPoint(b, -rimB, rb), 0.070f32, rim)
+      beam(shellPoint(a, rimA, ra), shellPoint(b, rimB, rb), 0.070f32, rim)
     }
     val ca = a.c - a.up.scale(ra * 0.815f32)
     val cb = b.c - b.up.scale(rb * 0.815f32)
-    panel(sc, ca - a.right.scale(ra * 0.52f32), ca + a.right.scale(ra * 0.52f32),
+    panel(ca - a.right.scale(ra * 0.52f32), ca + a.right.scale(ra * 0.52f32),
       cb - b.right.scale(rb * 0.52f32), cb + b.right.scale(rb * 0.52f32),
       if (tube) flume else openFlume, 0.023f32)
   }
-  val diode = sc.emit(Emit(rad = ledTint(0u32).scale(11.0f32)))
+  val diode = emit(Emit(rad = ledTint(0u32).scale(11.0f32)))
   for (i in 0u32 until LED_RINGS) {
     val u = lerpf(INLET + 0.015f32, OUTLET - 0.025f32, i.toF32() / (LED_RINGS - 1u32).toF32())
     val at = trackFrame(u)
@@ -246,7 +246,7 @@ fun slide(sc: &mut Scene, rings: &mut Buf<Obj>, coral: Mat, ivory: Mat, steel: M
       val k = j.toF32() * TAU / RING_SIDES.toF32()
       val end = (j + 1u32).toF32() * TAU / RING_SIDES.toF32()
       val r = if (i == 0u32 || i == LED_RINGS - 1u32) 0.053f32 else 0.034f32
-      rings.push(beam(sc, shellPoint(at, k, 1.355f32), shellPoint(at, end, 1.355f32), r, diode))
+      rings.push(beam(shellPoint(at, k, 1.355f32), shellPoint(at, end, 1.355f32), r, diode))
     }
   }
   val supports = [1.7f32, 3.15f32, 5.15f32, 6.8f32, 8.1f32, 9.5f32, 11.1f32]
@@ -254,36 +254,36 @@ fun slide(sc: &mut Scene, rings: &mut Buf<Obj>, coral: Mat, ivory: Mat, steel: M
     val f = trackFrame(supports[i])
     val head = f.c - f.up.scale(RADIUS + 0.16f32)
     val p = v3(head.x, head.y, 0.52f32)
-    beam(sc, p, head, 0.19f32, steel)
-    beam(sc, head - f.right.scale(1.12f32), head + f.right.scale(1.12f32), 0.12f32, steel)
-    beam(sc, head - v3(0.0f32, 0.0f32, 1.10f32), head + f.right.scale(1.02f32), 0.062f32, steel)
+    beam(p, head, 0.19f32, steel)
+    beam(head - f.right.scale(1.12f32), head + f.right.scale(1.12f32), 0.12f32, steel)
+    beam(head - v3(0.0f32, 0.0f32, 1.10f32), head + f.right.scale(1.02f32), 0.062f32, steel)
   }
   val blueFill = trackFrame(4.0f32)
   val pinkFill = trackFrame(5.3f32)
-  sc.softbox(Softbox(pos = blueFill.c + blueFill.up.scale(1.24f32), aim = blueFill.c, size = 0.47f32,
+  softbox(Softbox(pos = blueFill.c + blueFill.up.scale(1.24f32), aim = blueFill.c, size = 0.47f32,
     rad = rgb(0.42f32, 2.3f32, 5.1f32), oneside = false))
-  sc.softbox(Softbox(pos = pinkFill.c + pinkFill.up.scale(1.24f32), aim = pinkFill.c, size = 0.47f32,
+  softbox(Softbox(pos = pinkFill.c + pinkFill.up.scale(1.24f32), aim = pinkFill.c, size = 0.47f32,
     rad = rgb(3.2f32, 0.42f32, 1.85f32), oneside = false))
 }
 
-fun slab(sc: &mut Scene, x: F32, y: F32, z: F32, hx: F32, hy: F32, hz: F32, mat: Mat) {
-  sc.box(Box(c = v3(x, y, z), half = v3(hx, hy, hz), mat = mat))
+fun Scene.slab(&mut this, x: F32, y: F32, z: F32, hx: F32, hy: F32, hz: F32, mat: Mat) {
+  box(Box(c = v3(x, y, z), half = v3(hx, hy, hz), mat = mat))
 }
 
-fun shapedSphere(sc: &mut Scene, fixed: &mut Buf<Obj>, shapes: &mut Buf<Pose>,
+fun Scene.shapedSphere(&mut this, fixed: &mut Buf<Obj>, shapes: &mut Buf<Pose>,
     point: Vec3, scale: Vec3, rot: Vec3, mat: Mat) {
-  fixed.push(sc.sphere(Sphere(c = point, r = 1.0f32, mat = mat)))
+  fixed.push(sphere(Sphere(c = point, r = 1.0f32, mat = mat)))
   shapes.push(Pose(scale = scale, rot = rot))
 }
 
-fun palm(sc: &mut Scene, fixed: &mut Buf<Obj>, shapes: &mut Buf<Pose>,
+fun Scene.palm(&mut this, fixed: &mut Buf<Obj>, shapes: &mut Buf<Pose>,
     base: Vec3, height: F32, phase: F32, bark: Mat, shade: Mat, sunlit: Mat) {
   val lean = v3(phase.cos(), phase.sin(), 0.0f32).scale(height * 0.15f32)
   val elbow = base + lean.scale(0.38f32) + v3(0.0f32, 0.0f32, height * 0.61f32)
   val crown = base + lean + v3(0.0f32, 0.0f32, height)
-  beam(sc, base, elbow, height * 0.035f32, bark)
-  beam(sc, elbow, crown, height * 0.025f32, bark)
-  sc.sphere(Sphere(c = crown, r = height * 0.054f32, mat = shade))
+  beam(base, elbow, height * 0.035f32, bark)
+  beam(elbow, crown, height * 0.025f32, bark)
+  sphere(Sphere(c = crown, r = height * 0.054f32, mat = shade))
   for (i in 0u32 until 7u32) {
     val angle = phase + i.toF32() * TAU / 7.0f32
     val outward = v3(angle.cos(), angle.sin(), 0.0f32)
@@ -294,41 +294,41 @@ fun palm(sc: &mut Scene, fixed: &mut Buf<Obj>, shapes: &mut Buf<Pose>,
     val inner = middle - crown
     val outer = tip - middle
     val yaw = angle - HALF_PI
-    shapedSphere(sc, fixed, shapes, crown.lerp(middle, 0.61f32),
+    shapedSphere(fixed, shapes, crown.lerp(middle, 0.61f32),
       v3(length * 0.112f32, inner.len() * 0.69f32, length * 0.019f32),
       v3(HALF_PI - arcCos(inner.z / inner.len()), 0.0f32, yaw),
       if (i % 2u32 == 0u32) sunlit else shade)
-    shapedSphere(sc, fixed, shapes, middle.lerp(tip, 0.40f32),
+    shapedSphere(fixed, shapes, middle.lerp(tip, 0.40f32),
       v3(length * 0.084f32, outer.len() * 0.64f32, length * 0.014f32),
       v3(HALF_PI - arcCos(outer.z / outer.len()), 0.0f32, yaw), shade)
   }
 }
 
-fun duckMarquee(sc: &mut Scene, fixed: &mut Buf<Obj>, shapes: &mut Buf<Pose>, gold: Mat, coral: Mat, ink: Mat) {
+fun Scene.duckMarquee(&mut this, fixed: &mut Buf<Obj>, shapes: &mut Buf<Pose>, gold: Mat, coral: Mat, ink: Mat) {
   val inlet = trackFrame(INLET)
   val base = inlet.c + inlet.up.scale(1.54f32) - inlet.tangent.scale(0.10f32)
   val head = base + inlet.up.scale(0.84f32) - inlet.tangent.scale(0.29f32)
   val upright = v3(0.0f32, 0.0f32, -0.33f32)
-  shapedSphere(sc, fixed, shapes, base + inlet.up.scale(0.29f32),
+  shapedSphere(fixed, shapes, base + inlet.up.scale(0.29f32),
     v3(0.52f32, 0.69f32, 0.34f32), upright, gold)
-  sc.sphere(Sphere(c = head, r = 0.36f32, mat = gold))
-  shapedSphere(sc, fixed, shapes, head - inlet.tangent.scale(0.34f32) - inlet.up.scale(0.07f32),
+  sphere(Sphere(c = head, r = 0.36f32, mat = gold))
+  shapedSphere(fixed, shapes, head - inlet.tangent.scale(0.34f32) - inlet.up.scale(0.07f32),
     v3(0.24f32, 0.27f32, 0.115f32), upright, coral)
   for (i in 0u32 until 2u32) {
     val side = i.toF32() * 2.0f32 - 1.0f32
-    sc.sphere(Sphere(c = head + inlet.right.scale(side * 0.22f32) - inlet.tangent.scale(0.26f32) +
+    sphere(Sphere(c = head + inlet.right.scale(side * 0.22f32) - inlet.tangent.scale(0.26f32) +
       inlet.up.scale(0.075f32), r = 0.055f32, mat = ink))
   }
 }
 
-fun cabana(sc: &mut Scene, x: F32, y: F32, linen: Mat, stripe: Mat, wood: Mat, dark: Mat) {
-  slab(sc, x, y, 0.52f32, 1.83f32, 1.42f32, 0.13f32, wood)
+fun Scene.cabana(&mut this, x: F32, y: F32, linen: Mat, stripe: Mat, wood: Mat, dark: Mat) {
+  slab(x, y, 0.52f32, 1.83f32, 1.42f32, 0.13f32, wood)
   for (side in 0u32 until 2u32) {
     val s = side.toF32() * 2.0f32 - 1.0f32
     for (end in 0u32 until 2u32) {
       val r = end.toF32() * 2.0f32 - 1.0f32
       val foot = v3(x + 1.58f32 * s, y + 1.16f32 * r, 0.60f32)
-      beam(sc, foot, foot + v3(0.0f32, 0.0f32, 2.11f32), 0.063f32, wood)
+      beam(foot, foot + v3(0.0f32, 0.0f32, 2.11f32), 0.063f32, wood)
     }
     val ridge = v3(x, y, 3.09f32)
     val eave = v3(x, y + s * 1.34f32, 2.62f32)
@@ -336,32 +336,32 @@ fun cabana(sc: &mut Scene, x: F32, y: F32, linen: Mat, stripe: Mat, wood: Mat, d
     for (i in 0u32 until 5u32) {
       val off = -1.68f32 + (i.toF32() + 0.5f32) * 0.672f32
       val color = if (i % 2u32 == 0u32) stripe else linen
-      rect(sc, ridge + edge + v3(off, 0.0f32, 0.0f32), v3(0.337f32, 0.0f32, 0.0f32), edge, color)
+      rect(ridge + edge + v3(off, 0.0f32, 0.0f32), v3(0.337f32, 0.0f32, 0.0f32), edge, color)
     }
   }
-  slab(sc, x, y + 0.52f32, 0.83f32, 1.08f32, 0.48f32, 0.19f32, dark)
-  slab(sc, x, y + 0.53f32, 1.05f32, 1.09f32, 0.46f32, 0.055f32, linen)
+  slab(x, y + 0.52f32, 0.83f32, 1.08f32, 0.48f32, 0.19f32, dark)
+  slab(x, y + 0.53f32, 1.05f32, 1.09f32, 0.46f32, 0.055f32, linen)
 }
 
-fun launchTower(sc: &mut Scene, ivory: Mat, steel: Mat, teal: Mat) {
+fun Scene.launchTower(&mut this, ivory: Mat, steel: Mat, teal: Mat) {
   for (side in 0u32 until 2u32) {
     val x = -15.5f32 + side.toF32() * 6.0f32
     for (end in 0u32 until 2u32) {
       val y = -29.6f32 + end.toF32() * 4.2f32
-      beam(sc, v3(x, y, 0.4f32), v3(x, y, 17.8f32), 0.21f32, steel)
+      beam(v3(x, y, 0.4f32), v3(x, y, 17.8f32), 0.21f32, steel)
     }
-    beam(sc, v3(x, -29.6f32, 8.4f32), v3(x, -25.4f32, 16.4f32), 0.10f32, steel)
-    beam(sc, v3(x, -25.4f32, 8.4f32), v3(x, -29.6f32, 16.4f32), 0.10f32, steel)
+    beam(v3(x, -29.6f32, 8.4f32), v3(x, -25.4f32, 16.4f32), 0.10f32, steel)
+    beam(v3(x, -25.4f32, 8.4f32), v3(x, -29.6f32, 16.4f32), 0.10f32, steel)
     for (k in 0u32 until 3u32) {
       val y = -29.1f32 + 1.7f32 * k.toF32()
-      beam(sc, v3(x, y, 17.75f32), v3(x, y, 19.25f32), 0.046f32, ivory)
+      beam(v3(x, y, 17.75f32), v3(x, y, 19.25f32), 0.046f32, ivory)
     }
-    beam(sc, v3(x, -29.3f32, 19.18f32), v3(x, -25.5f32, 19.18f32), 0.064f32, teal)
+    beam(v3(x, -29.3f32, 19.18f32), v3(x, -25.5f32, 19.18f32), 0.064f32, teal)
   }
-  slab(sc, -12.5f32, -28.0f32, 16.78f32, 3.18f32, 2.31f32, 0.24f32, steel)
+  slab(-12.5f32, -28.0f32, 16.78f32, 3.18f32, 2.31f32, 0.24f32, steel)
 }
 
-fun sideFlume(sc: &mut Scene, start: Vec3, width: F32, run: F32, twist: F32, mat: Mat, trim: Mat) {
+fun Scene.sideFlume(&mut this, start: Vec3, width: F32, run: F32, twist: F32, mat: Mat, trim: Mat) {
   for (i in 0u32 until 10u32) {
     val a = i.toF32() / 10.0f32
     val b = (i + 1u32).toF32() / 10.0f32
@@ -369,48 +369,48 @@ fun sideFlume(sc: &mut Scene, start: Vec3, width: F32, run: F32, twist: F32, mat
     val cb = start + v3(twist * (b * PI).sin(), b * run, -start.z * b * (1.25f32 - 0.30f32 * b))
     val side = (cb - ca).cross(v3(0.0f32, 0.0f32, 1.0f32)).norm().scale(width)
     val up = v3(0.0f32, 0.0f32, width * 0.71f32)
-    panel(sc, ca - side, ca + side, cb - side, cb + side, mat, 0.035f32)
-    panel(sc, ca - side - side.scale(0.4f32) + up, ca - side,
+    panel(ca - side, ca + side, cb - side, cb + side, mat, 0.035f32)
+    panel(ca - side - side.scale(0.4f32) + up, ca - side,
       cb - side - side.scale(0.4f32) + up, cb - side, trim, 0.035f32)
-    panel(sc, ca + side, ca + side + side.scale(0.4f32) + up,
+    panel(ca + side, ca + side + side.scale(0.4f32) + up,
       cb + side, cb + side + side.scale(0.4f32) + up, trim, 0.035f32)
-    if (i % 4u32 == 1u32) { beam(sc, v3(ca.x, ca.y, 0.0f32), ca, 0.14f32, trim) }
+    if (i % 4u32 == 1u32) { beam(v3(ca.x, ca.y, 0.0f32), ca, 0.14f32, trim) }
   }
 }
 
-fun pool(sc: &mut Scene, ivory: Mat, teal: Mat, coral: Mat, gold: Mat, stone: Mat, sand: Mat) {
-  val mosaic = surfacing(sc, rgb(0.32f32, 0.78f32, 0.75f32), 0.28f32)
-  val grout = surfacing(sc, rgb(0.095f32, 0.47f32, 0.55f32), 0.51f32)
-  val ink = surfacing(sc, rgb(0.017f32, 0.21f32, 0.43f32), 0.27f32)
-  val water = sc.water(Water(col = rgb(0.94f32, 0.993f32, 0.995f32), absorb = rgb(0.40f32, 0.067f32, 0.087f32),
+fun Scene.pool(&mut this, ivory: Mat, teal: Mat, coral: Mat, gold: Mat, stone: Mat, sand: Mat) {
+  val mosaic = surfacing(rgb(0.32f32, 0.78f32, 0.75f32), 0.28f32)
+  val grout = surfacing(rgb(0.095f32, 0.47f32, 0.55f32), 0.51f32)
+  val ink = surfacing(rgb(0.017f32, 0.21f32, 0.43f32), 0.27f32)
+  val water = water(Water(col = rgb(0.94f32, 0.993f32, 0.995f32), absorb = rgb(0.40f32, 0.067f32, 0.087f32),
     waveAmp = 0.178f32, waveScale = 4.45f32, rough = 0.011f32))
-  slab(sc, -2.0f32, 11.5f32, -0.245f32, 12.0f32, 11.5f32, 0.705f32, water)
-  slab(sc, -2.0f32, 11.5f32, -1.05f32, 12.0f32, 11.5f32, 0.082f32, mosaic)
+  slab(-2.0f32, 11.5f32, -0.245f32, 12.0f32, 11.5f32, 0.705f32, water)
+  slab(-2.0f32, 11.5f32, -1.05f32, 12.0f32, 11.5f32, 0.082f32, mosaic)
   for (i in 0u32 until 22u32) {
     val p = i.toF32() * 1.05f32
-    rect(sc, v3(-13.5f32 + p, 11.5f32, -0.958f32), v3(0.013f32, 0.0f32, 0.0f32), v3(0.0f32, 11.5f32, 0.0f32), grout)
-    rect(sc, v3(-2.0f32, 0.43f32 + p, -0.957f32), v3(12.0f32, 0.0f32, 0.0f32), v3(0.0f32, 0.013f32, 0.0f32), grout)
+    rect(v3(-13.5f32 + p, 11.5f32, -0.958f32), v3(0.013f32, 0.0f32, 0.0f32), v3(0.0f32, 11.5f32, 0.0f32), grout)
+    rect(v3(-2.0f32, 0.43f32 + p, -0.957f32), v3(12.0f32, 0.0f32, 0.0f32), v3(0.0f32, 0.013f32, 0.0f32), grout)
   }
   for (i in 0u32 until 5u32) {
     val x = -11.55f32 + i.toF32() * 4.62f32
-    rect(sc, v3(x, 11.5f32, -0.959f32), v3(0.29f32, 0.0f32, 0.0f32), v3(0.0f32, 10.94f32, 0.0f32), ivory)
-    rect(sc, v3(x, 11.5f32, -0.958f32), v3(0.09f32, 0.0f32, 0.0f32), v3(0.0f32, 10.93f32, 0.0f32), ink)
+    rect(v3(x, 11.5f32, -0.959f32), v3(0.29f32, 0.0f32, 0.0f32), v3(0.0f32, 10.94f32, 0.0f32), ivory)
+    rect(v3(x, 11.5f32, -0.958f32), v3(0.09f32, 0.0f32, 0.0f32), v3(0.0f32, 10.93f32, 0.0f32), ink)
   }
-  slab(sc, -29.15f32, 11.5f32, 0.20f32, 14.85f32, 11.5f32, 0.32f32, stone)
-  slab(sc, 27.15f32, 11.5f32, 0.20f32, 16.85f32, 11.5f32, 0.32f32, stone)
-  slab(sc, 0.0f32, -22.0f32, 0.20f32, 44.0f32, 22.0f32, 0.32f32, sand)
-  slab(sc, 0.0f32, 35.0f32, 0.20f32, 44.0f32, 12.0f32, 0.32f32, sand)
-  slab(sc, -14.05f32, 11.5f32, 0.41f32, 0.29f32, 11.5f32, 0.16f32, ivory)
-  slab(sc, 10.05f32, 11.5f32, 0.41f32, 0.29f32, 11.5f32, 0.16f32, ivory)
-  slab(sc, -2.0f32, 23.15f32, 0.41f32, 12.34f32, 0.31f32, 0.16f32, ivory)
-  slab(sc, -2.0f32, -0.13f32, 0.37f32, 12.34f32, 0.14f32, 0.16f32, ivory)
+  slab(-29.15f32, 11.5f32, 0.20f32, 14.85f32, 11.5f32, 0.32f32, stone)
+  slab(27.15f32, 11.5f32, 0.20f32, 16.85f32, 11.5f32, 0.32f32, stone)
+  slab(0.0f32, -22.0f32, 0.20f32, 44.0f32, 22.0f32, 0.32f32, sand)
+  slab(0.0f32, 35.0f32, 0.20f32, 44.0f32, 12.0f32, 0.32f32, sand)
+  slab(-14.05f32, 11.5f32, 0.41f32, 0.29f32, 11.5f32, 0.16f32, ivory)
+  slab(10.05f32, 11.5f32, 0.41f32, 0.29f32, 11.5f32, 0.16f32, ivory)
+  slab(-2.0f32, 23.15f32, 0.41f32, 12.34f32, 0.31f32, 0.16f32, ivory)
+  slab(-2.0f32, -0.13f32, 0.37f32, 12.34f32, 0.14f32, 0.16f32, ivory)
 
   val glow = rgb(0.15f32, 3.5f32, 5.8f32)
-  val lamp = sc.emit(Emit(rad = glow))
+  val lamp = emit(Emit(rad = glow))
   for (i in 0u32 until 4u32) {
     val x = -10.25f32 + i.toF32() * 5.15f32
     val y = if (i % 2u32 == 0u32) 6.86f32 else 14.77f32
-    sc.sphere(Sphere(c = v3(x, y, -0.86f32), r = 0.14f32, mat = lamp, lightRad = glow))
+    sphere(Sphere(c = v3(x, y, -0.86f32), r = 0.14f32, mat = lamp, lightRad = glow))
   }
 
   for (i in 0u32 until 8u32) {
@@ -420,59 +420,59 @@ fun pool(sc: &mut Scene, ivory: Mat, teal: Mat, coral: Mat, gold: Mat, stone: Ma
     val c = v3(x, y, 0.54f32)
     val m = if (i % 3u32 == 0u32) gold else if (i % 3u32 == 1u32) coral else teal
     val r = 0.56f32 + (0.5f32 + a.sin() * 0.5f32) * 0.31f32
-    sc.torus(Torus(c = c, major = r, minor = 0.17f32, mat = m))
+    torus(Torus(c = c, major = r, minor = 0.17f32, mat = m))
     for (side in 0u32 until 2u32) {
       val s = side.toF32() * 2.0f32 - 1.0f32
       val handle = c + v3(r * a.cos() * s, r * a.sin() * s, 0.16f32)
-      beam(sc, handle - v3(0.10f32, 0.06f32, 0.0f32), handle + v3(0.10f32, 0.06f32, 0.0f32), 0.028f32, ivory)
+      beam(handle - v3(0.10f32, 0.06f32, 0.0f32), handle + v3(0.10f32, 0.06f32, 0.0f32), 0.028f32, ivory)
     }
   }
 
 }
 
-fun lazyRiver(sc: &mut Scene, fixed: &mut Buf<Obj>, shapes: &mut Buf<Pose>, ivory: Mat, gold: Mat, coral: Mat) {
+fun Scene.lazyRiver(&mut this, fixed: &mut Buf<Obj>, shapes: &mut Buf<Pose>, ivory: Mat, gold: Mat, coral: Mat) {
   // The lazy river loops around the east deck and its central planted island.
-  val riverBed = surfacing(sc, rgb(0.018f32, 0.52f32, 0.57f32), 0.20f32)
-  val riverWater = sc.water(Water(waveAmp = 0.12f32, waveScale = 3.0f32, rough = 0.024f32, flowSpeed = 0.20f32))
+  val riverBed = surfacing(rgb(0.018f32, 0.52f32, 0.57f32), 0.20f32)
+  val riverWater = water(Water(waveAmp = 0.12f32, waveScale = 3.0f32, rough = 0.024f32, flowSpeed = 0.20f32))
   val c = v3(8.8f32, -11.7f32, 0.50f32)
-  fixed.push(sc.torus(Torus(c = c, major = 5.7f32, minor = 1.38f32, mat = riverBed)))
+  fixed.push(torus(Torus(c = c, major = 5.7f32, minor = 1.38f32, mat = riverBed)))
   shapes.push(Pose(scale = v3(1.0f32, 1.0f32, 0.09f32)))
-  fixed.push(sc.torus(Torus(c = c + v3(0.0f32, 0.0f32, 0.12f32), major = 5.7f32, minor = 1.32f32, mat = riverWater)))
+  fixed.push(torus(Torus(c = c + v3(0.0f32, 0.0f32, 0.12f32), major = 5.7f32, minor = 1.32f32, mat = riverWater)))
   shapes.push(Pose(scale = v3(1.0f32, 1.0f32, 0.07f32)))
-  sc.torus(Torus(c = c, major = 7.06f32, minor = 0.17f32, mat = ivory))
-  sc.torus(Torus(c = c, major = 4.34f32, minor = 0.17f32, mat = ivory))
+  torus(Torus(c = c, major = 7.06f32, minor = 0.17f32, mat = ivory))
+  torus(Torus(c = c, major = 4.34f32, minor = 0.17f32, mat = ivory))
   for (i in 0u32 until 5u32) {
     val theta = 1.3f32 + i.toF32() * 1.07f32
     val ring = c + v3(theta.cos() * 5.7f32, theta.sin() * 5.7f32, 0.28f32)
-    sc.torus(Torus(c = ring, major = 0.53f32, minor = 0.14f32, mat = if (i % 2u32 == 0u32) gold else coral))
+    torus(Torus(c = ring, major = 0.53f32, minor = 0.14f32, mat = if (i % 2u32 == 0u32) gold else coral))
   }
 }
 
-fun resort(sc: &mut Scene, fixed: &mut Buf<Obj>, shapes: &mut Buf<Pose>,
+fun Scene.resort(&mut this, fixed: &mut Buf<Obj>, shapes: &mut Buf<Pose>,
     ivory: Mat, steel: Mat, teal: Mat, coral: Mat, gold: Mat) {
-  val sand = surfacing(sc, rgb(0.67f32, 0.47f32, 0.32f32), 0.65f32)
-  val stone = surfacing(sc, rgb(0.62f32, 0.68f32, 0.65f32), 0.54f32)
-  val wood = surfacing(sc, rgb(0.39f32, 0.19f32, 0.079f32), 0.56f32, 0.10f32)
-  val bark = surfacing(sc, rgb(0.24f32, 0.14f32, 0.073f32), 0.71f32)
-  val leaf = surfacing(sc, rgb(0.075f32, 0.27f32, 0.034f32), 0.40f32)
-  val lime = surfacing(sc, rgb(0.22f32, 0.48f32, 0.072f32), 0.49f32)
-  val hedge = sc.clay(Clay(col = rgb(0.045f32, 0.23f32, 0.075f32), rough = 0.86f32,
+  val sand = surfacing(rgb(0.67f32, 0.47f32, 0.32f32), 0.65f32)
+  val stone = surfacing(rgb(0.62f32, 0.68f32, 0.65f32), 0.54f32)
+  val wood = surfacing(rgb(0.39f32, 0.19f32, 0.079f32), 0.56f32, 0.10f32)
+  val bark = surfacing(rgb(0.24f32, 0.14f32, 0.073f32), 0.71f32)
+  val leaf = surfacing(rgb(0.075f32, 0.27f32, 0.034f32), 0.40f32)
+  val lime = surfacing(rgb(0.22f32, 0.48f32, 0.072f32), 0.49f32)
+  val hedge = clay(Clay(col = rgb(0.045f32, 0.23f32, 0.075f32), rough = 0.86f32,
     sss = 0.20f32, bump = 0.18f32, bumpScale = 14.0f32))
-  val lagoon = surfacing(sc, rgb(0.027f32, 0.30f32, 0.48f32), 0.28f32, 0.65f32)
-  launchTower(sc, ivory, steel, teal)
-  pool(sc, ivory, teal, coral, gold, stone, sand)
-  lazyRiver(sc, fixed, shapes, ivory, gold, coral)
-  sideFlume(sc, v3(-17.3f32, -28.6f32, 16.6f32), 0.61f32, 30.2f32, -9.5f32, gold, ivory)
-  sideFlume(sc, v3(-7.2f32, -27.1f32, 15.6f32), 0.57f32, 25.2f32, 8.7f32, teal, steel)
-  slab(sc, 0.0f32, 0.0f32, -1.67f32, 580.0f32, 580.0f32, 0.22f32, lagoon)
-  fixed.push(sc.cyl(Cyl(a = v3(0.0f32, 47.0f32, -1.4f32), b = v3(0.0f32, 47.0f32, 0.15f32),
+  val lagoon = surfacing(rgb(0.027f32, 0.30f32, 0.48f32), 0.28f32, 0.65f32)
+  launchTower(ivory, steel, teal)
+  pool(ivory, teal, coral, gold, stone, sand)
+  lazyRiver(fixed, shapes, ivory, gold, coral)
+  sideFlume(v3(-17.3f32, -28.6f32, 16.6f32), 0.61f32, 30.2f32, -9.5f32, gold, ivory)
+  sideFlume(v3(-7.2f32, -27.1f32, 15.6f32), 0.57f32, 25.2f32, 8.7f32, teal, steel)
+  slab(0.0f32, 0.0f32, -1.67f32, 580.0f32, 580.0f32, 0.22f32, lagoon)
+  fixed.push(cyl(Cyl(a = v3(0.0f32, 47.0f32, -1.4f32), b = v3(0.0f32, 47.0f32, 0.15f32),
     r = 20.0f32, mat = sand)))
   shapes.push(Pose(scale = v3(3.14f32, 0.85f32, 1.0f32)))
-  slab(sc, -2.2f32, 26.8f32, 0.42f32, 13.1f32, 1.68f32, 0.03f32, stone)
+  slab(-2.2f32, 26.8f32, 0.42f32, 13.1f32, 1.68f32, 0.03f32, stone)
   for (i in 0u32 until 4u32) {
     val x = -11.0f32 + i.toF32() * 6.35f32
     val color = if (i % 2u32 == 0u32) coral else teal
-    cabana(sc, x, 26.7f32, ivory, color, wood, steel)
+    cabana(x, 26.7f32, ivory, color, wood, steel)
   }
   val palms = [
     v3(17.2f32, -11.1f32, 5.8f32),
@@ -483,14 +483,14 @@ fun resort(sc: &mut Scene, fixed: &mut Buf<Obj>, shapes: &mut Buf<Pose>,
   ]
   for (i in 0u64 until 8u64) {
     val p = palms[i]
-    sc.cyl(Cyl(a = v3(p.x, p.y, 0.48f32), b = v3(p.x, p.y, 0.75f32), r = 0.79f32, mat = ivory))
-    sc.sphere(Sphere(c = v3(p.x, p.y, 0.64f32), r = 0.70f32, mat = hedge))
-    palm(sc, fixed, shapes, v3(p.x, p.y, 0.69f32), p.z, i.toF32() * 2.39996f32, bark, leaf, lime)
+    cyl(Cyl(a = v3(p.x, p.y, 0.48f32), b = v3(p.x, p.y, 0.75f32), r = 0.79f32, mat = ivory))
+    sphere(Sphere(c = v3(p.x, p.y, 0.64f32), r = 0.70f32, mat = hedge))
+    palm(fixed, shapes, v3(p.x, p.y, 0.69f32), p.z, i.toF32() * 2.39996f32, bark, leaf, lime)
   }
   for (i in 0u32 until 7u32) {
     val x = -22.0f32 + i.toF32() * 7.3f32
     val a = i.toF32() * 1.8f32
-    fixed.push(sc.sphere(Sphere(c = v3(x, 37.0f32 + a.sin() * 2.0f32, 0.15f32), r = 3.7f32, mat = hedge)))
+    fixed.push(sphere(Sphere(c = v3(x, 37.0f32 + a.sin() * 2.0f32, 0.15f32), r = 3.7f32, mat = hedge)))
     shapes.push(Pose(scale = v3(1.40f32, 0.82f32, 0.49f32 + 0.16f32 * a.cos())))
   }
 }
@@ -503,14 +503,14 @@ fun random(i: U64, seed: U32): F32 {
   (x >> 8u32).toF32() * (1.0f32 / 16777216.0f32)
 }
 
-fun particles(sc: &mut Scene, spray: &mut Buf<Obj>, droplets: Mat, bubbles: Mat) {
+fun Scene.particles(&mut this, spray: &mut Buf<Obj>, droplets: Mat, bubbles: Mat) {
   for (i in 0u64 until DROPLETS + STREAKS + FOAM) {
     val foam = i >= DROPLETS + STREAKS
     val streak = i >= DROPLETS && !foam
     val size = random(i, 2u32)
     val r = if (foam) 0.019f32 + 0.043f32 * size * size else if (streak) 0.009f32 + 0.020f32 * size
       else 0.013f32 + 0.059f32 * size * size
-    spray.push(sc.sphere(Sphere(r = r, mat = if (foam) bubbles else droplets, noshadow = !foam)))
+    spray.push(sphere(Sphere(r = r, mat = if (foam) bubbles else droplets, noshadow = !foam)))
   }
 }
 
@@ -558,44 +558,44 @@ fun main(io: Io): U8 {
   val (sout, _, _, _, _, _, _, _) = io
   var out = sout
   runScene(out) {
-    it.sky(Sky(zenith = rgb(0.058f32, 0.31f32, 0.77f32), nadir = rgb(0.14f32, 0.44f32, 0.64f32)))
-    it.bounces(Bounces(diffuse = 2u32, glossy = 5u32, trans = 7u32, total = 8u32, clamp = 9.0f32))
-    it.camera(rideCamera(0.0f32))
-    val ivory = surfacing(it, rgb(0.91f32, 0.88f32, 0.78f32), 0.24f32)
-    val coral = surfacing(it, rgb(0.87f32, 0.12f32, 0.085f32), 0.18f32, 0.68f32)
-    val teal = surfacing(it, rgb(0.022f32, 0.51f32, 0.55f32), 0.19f32)
-    val gold = surfacing(it, rgb(0.96f32, 0.43f32, 0.035f32), 0.20f32)
-    val steel = it.metal(Metal(col = rgb(0.26f32, 0.29f32, 0.34f32), rough = 0.19f32))
-    val drops = it.water(Water(col = rgb(0.992f32, 0.998f32, 1.0f32), absorb = rgb(0.14f32, 0.035f32, 0.012f32),
+    sky(Sky(zenith = rgb(0.058f32, 0.31f32, 0.77f32), nadir = rgb(0.14f32, 0.44f32, 0.64f32)))
+    bounces(Bounces(diffuse = 2u32, glossy = 5u32, trans = 7u32, total = 8u32, clamp = 9.0f32))
+    camera(rideCamera(0.0f32))
+    val ivory = surfacing(rgb(0.91f32, 0.88f32, 0.78f32), 0.24f32)
+    val coral = surfacing(rgb(0.87f32, 0.12f32, 0.085f32), 0.18f32, 0.68f32)
+    val teal = surfacing(rgb(0.022f32, 0.51f32, 0.55f32), 0.19f32)
+    val gold = surfacing(rgb(0.96f32, 0.43f32, 0.035f32), 0.20f32)
+    val steel = metal(Metal(col = rgb(0.26f32, 0.29f32, 0.34f32), rough = 0.19f32))
+    val drops = water(Water(col = rgb(0.992f32, 0.998f32, 1.0f32), absorb = rgb(0.14f32, 0.035f32, 0.012f32),
       waveAmp = 0.0f32, rough = 0.0f32))
-    val bubbles = surfacing(it, rgb(0.83f32, 0.97f32, 0.95f32), 0.26f32, 0.78f32)
+    val bubbles = surfacing(rgb(0.83f32, 0.97f32, 0.95f32), 0.26f32, 0.78f32)
 
     val solar = rgb(57.0f32, 36.0f32, 17.0f32)
-    val disc = it.emit(Emit(rad = solar))
-    it.sphere(Sphere(c = v3(30.0f32, 171.0f32, 53.0f32), r = 2.8f32, mat = disc, lightRad = solar))
-    it.softbox(Softbox(pos = v3(-18.0f32, 35.0f32, 56.0f32), aim = v3(0.0f32, 0.0f32, 3.0f32),
+    val disc = emit(Emit(rad = solar))
+    sphere(Sphere(c = v3(30.0f32, 171.0f32, 53.0f32), r = 2.8f32, mat = disc, lightRad = solar))
+    softbox(Softbox(pos = v3(-18.0f32, 35.0f32, 56.0f32), aim = v3(0.0f32, 0.0f32, 3.0f32),
       size = 10.5f32, rad = rgb(17.0f32, 13.0f32, 8.7f32), oneside = false))
     var fixed = Buf<Obj>()
     var shapes = Buf<Pose>()
     var rings = Buf<Obj>()
     var spray = Buf<Obj>()
-    slide(it, rings, coral, ivory, steel)
-    resort(it, fixed, shapes, ivory, steel, teal, coral, gold)
-    duckMarquee(it, fixed, shapes, gold, coral, steel)
-    particles(it, spray, drops, bubbles)
-    it.animate(120u32, 24u32) { sc, _, t ->
-      sc.camera(rideCamera(t))
+    slide(rings, coral, ivory, steel)
+    resort(fixed, shapes, ivory, steel, teal, coral, gold)
+    duckMarquee(fixed, shapes, gold, coral, steel)
+    particles(spray, drops, bubbles)
+    animate(120u32, 24u32) { _, t ->
+      camera(rideCamera(t))
       // Repeat these poses so any single stream record can be rendered as a still.
-      for (i in 0u64 until fixed.len) { sc.set(fixed[i], shapes[i]) }
+      for (i in 0u64 until fixed.len) { set(fixed[i], shapes[i]) }
       for (i in 0u32 until LED_RINGS) {
         val phase = t * 4.2f32 - i.toF32() * 0.83f32
         val surge = 10.5f32 + 4.4f32 * phase.sin() + 2.2f32 * (phase * 2.04f32).sin()
         val em = ledTint(i).scale(surge)
         for (j in 0u32 until RING_SIDES) {
-          sc.set(rings[(i * RING_SIDES + j).toU64()], Pose(em = em))
+          set(rings[(i * RING_SIDES + j).toU64()], Pose(em = em))
         }
       }
-      for (i in 0u64 until spray.len) { sc.set(spray[i], sprayPose(i, t)) }
+      for (i in 0u64 until spray.len) { set(spray[i], sprayPose(i, t)) }
     }
   }
 }

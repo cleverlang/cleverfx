@@ -54,10 +54,10 @@ impl Scene {
     val coolOrb = this.emit(Emit(rad = rgb(2.4f32, 6.5f32, 13.5f32)))
     val accentBar = this.emit(Emit(rad = rgb(14.0f32, 4.5f32, 2.5f32)))
     this.at(v3(0.0f32, y, z)) {
-      it.reededWall(ReededWall(width = width, height = height, depth = 0.08f32, rib = 0.16f32, mat = glass))
-      it.sphere(Sphere(c = v3(-2.0f32, 1.8f32, 0.45f32), r = 1.05f32, mat = warmOrb, noshadow = true))
-      it.sphere(Sphere(c = v3(2.1f32, 1.8f32, -0.25f32), r = 0.95f32, mat = coolOrb, noshadow = true))
-      it.cyl(Cyl(a = v3(0.0f32, 2.1f32, -1.6f32), b = v3(0.0f32, 2.1f32, 1.8f32), r = 0.14f32, mat = accentBar, noshadow = true))
+      reededWall(ReededWall(width = width, height = height, depth = 0.08f32, rib = 0.16f32, mat = glass))
+      sphere(Sphere(c = v3(-2.0f32, 1.8f32, 0.45f32), r = 1.05f32, mat = warmOrb, noshadow = true))
+      sphere(Sphere(c = v3(2.1f32, 1.8f32, -0.25f32), r = 0.95f32, mat = coolOrb, noshadow = true))
+      cyl(Cyl(a = v3(0.0f32, 2.1f32, -1.6f32), b = v3(0.0f32, 2.1f32, 1.8f32), r = 0.14f32, mat = accentBar, noshadow = true))
     }
   }
 

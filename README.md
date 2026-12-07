@@ -16,6 +16,20 @@ export OIDN_LIB=/Applications/Blender.app/Contents/Resources/lib/libOpenImageDen
 ./cleverfx preview examples/cleverfx_studio --frames 1 --strict --out out/studio-preview.mp4
 ```
 
+A scene is a CleverLang program. Block bodies are receiver lambdas, so builder calls need no qualifier:
+
+```clvr
+runScene(out) {
+  sunSky(SunSky(clouds = 0.35f32))
+  darkStudioFloor()
+  camera(Cam(pos = v3(0.0f32, -6.0f32, 2.0f32), target = v3(0.0f32, 0.0f32, 1.0f32)))
+  val gold = metal(Metal(col = rgb(0.95f32, 0.78f32, 0.35f32), rough = 0.16f32))
+  at(v3(0.0f32, 0.0f32, 1.0f32)) {
+    triMesh(text3d("CLEVERFX", size = 0.6f32), gold)
+  }
+}
+```
+
 `render` accepts a scene package, a `.clvr` program, or `.cfx` IR. Use `--spp`, `--fps`, `--frames`, `--w` and `--h` for delivery settings. Repeat `--dump-frame N FILE.png` to capture pre-encode stills. `--adaptive 0` traces the full requested sample count. `--wavefront` selects the compact hardware ray-tracing backend. `out/cleverfx-rt --help` lists runtime options.
 
 ## Two flagship scenes
