@@ -15,7 +15,7 @@
 
 constant uint MISS = 0xffffffffu;
 constant uint NO_LIGHT = 0xffffffu;
-constant uint GLASS = 2, EMIT = 4, BRAND = 5, METAL = 1, PLASTIC = 3, CLAY = 6;
+constant uint GLASS = 2, EMIT = 4, BRAND = 5, METAL = 1, PLASTIC = 3, CLAY = 6, LEAF = 8;
 constant uint NOREFL = 8, CAUSTIC = 32;
 constant float RAY_OFFSET = 0.0001f;
 constant float SMOOTH_MAX = 0.001f;
@@ -405,6 +405,23 @@ static void texture_material(thread uint* mat, MeshSurface surface) {
         mat[0] = metal == 0.0f ? PLASTIC : metal >= 1.0f ? METAL : 7u; // M_MESH_PBR
         if (mat[0] == 7u) mat[13] = bits(metal);
     }
+    // Per-leaf variation; mirrors leafVary in engine/src/rt/rt.clvr (same hash, same constants).
+    float vary = as_type<float>(mat[12]);
+    if (mat[0] == LEAF && vary > 0.0f && surface.leaf >= 0.0f) {
+        uint h = clv_hash32(uint(surface.leaf * 65536.0f) + 0x51ed270bu);
+        float a = float(h >> 8) * 5.9604645e-8f;
+        float b = float(clv_hash32(h ^ 0x9e3779b9u) >> 8) * 5.9604645e-8f;
+        float c = float(clv_hash32(h + 0x7f4a7c15u) >> 8) * 5.9604645e-8f;
+        float value = 1.0f + vary * 0.24f * (a - 0.5f);
+        float shift = vary * (2.0f * b - 1.0f);
+        float3 col = hwrt_read3(mat + 1) * float3(1.0f + 0.30f * shift, 1.0f + 0.08f * shift, 1.0f - 0.35f * shift) * value;
+        if (c < 0.02f * vary) {
+            float3 dry = float3(1.55f, 1.2f, 0.55f) * dot(col, float3(0.2126f, 0.7152f, 0.0722f));
+            col = col * 0.45f + dry * 0.55f;
+            mat[10] = bits(as_type<float>(mat[10]) * 0.5f);
+        }
+        hwrt_write3(mat + 1, saturate(col));
+    }
 }
 #endif
 
@@ -711,15 +728,18 @@ static float3 sample_bsdf(thread uint* mat, thread uint* wi, Sampler rng,
     uint wo[3];
     clv_bsdfSampleDir(wo, mat, wi, bits(rng.one(choose)), bits(v.x), bits(v.y));
     float3 out = hwrt_read3(wo);
-    if (out.z > 0.0f) f = eval_bsdf(mat, wi, wo, pdf);
+    // Thin-sheet leaves also sample the opposite hemisphere (diffuse transmission).
+    if (out.z > 0.0f || (mat[0] == LEAF && out.z < 0.0f)) f = eval_bsdf(mat, wi, wo, pdf);
     return out;
 }
 
 static float light_weights(constant uint* sc, uint count, thread uint* p, thread uint* n,
-                           thread float* weights) {
+                           thread float* weights, bool twoSided = false) {
     float sum = 0.0f;
+    uint back[3] = {bits(-as_type<float>(n[0])), bits(-as_type<float>(n[1])), bits(-as_type<float>(n[2]))};
     for (uint k = 0; k < count; ++k) {
         float w = as_type<float>(clv_lightWeight(sc, k, p, n));
+        if (twoSided) w = max(w, as_type<float>(clv_lightWeight(sc, k, p, back)));
         weights[k] = w;
         sum += w;
     }
@@ -753,10 +773,12 @@ static ShadowRay sample_lights(constant uint* sc, Sampler rng, uint nLights,
         clv_lightSample(ls, sc, l, p, bits(u.x), bits(u.y));
         float3 dir = hwrt_read3(ls);
         float lpdf = as_type<float>(ls[4]), cosl = dot3(dir, n);
+        bool leaf = mat[0] == LEAF;
 #if HWRT_MESH
-        if (lpdf <= 0.0f || cosl <= 0.0f || ((isMesh || mat[0] == CLAY) && dot3(dir, geomN) <= 0.0f)) continue;
+        if (lpdf <= 0.0f || (leaf ? cosl == 0.0f :
+            (cosl <= 0.0f || ((isMesh || mat[0] == CLAY) && dot3(dir, geomN) <= 0.0f)))) continue;
 #else
-        if (lpdf <= 0.0f || cosl <= 0.0f || (mat[0] == CLAY && dot3(dir, geomN) <= 0.0f)) continue;
+        if (lpdf <= 0.0f || (leaf ? cosl == 0.0f : (cosl <= 0.0f || (mat[0] == CLAY && dot3(dir, geomN) <= 0.0f)))) continue;
 #endif
         uint wo[3] = {bits(dot3(dir, tb)), bits(dot3(dir, bb)), bits(cosl)};
         float bpdf;
@@ -780,7 +802,7 @@ static ShadowRay sample_lights(constant uint* sc, Sampler rng, uint nLights,
         }
     }
     if (rPhat > 0.0f && rWsum > 0.0f) {
-        shadow.origin = fma(geomN, RAY_OFFSET, hwrt_read3(p));
+        shadow.origin = fma(geomN, dot3(shadow.dir, geomN) < 0.0f ? -RAY_OFFSET : RAY_OFFSET, hwrt_read3(p));
         shadow.contribution = (thr * shadow.contribution) * fast::divide(fast::divide(rWsum, float(nCandidates)), rPhat);
     } else shadow.tMax = 0.0f;
     return shadow;
@@ -846,7 +868,7 @@ static bool shade_opaque(device Paths& paths, Roots roots, constant uint* sc, ui
 
     uint nLights = min(sc[1], 16u);
     float weights[16];
-    float sum = light_weights(sc, nLights, pBits, nBits, weights);
+    float sum = light_weights(sc, nLights, pBits, nBits, weights, mat[0] == LEAF);
     uint dim = 2 + depth * 4;
     uint candidates = !probe && depth <= 1 ? clamp(sc[56], 1u, 8u) : 1;
     shadow = sample_lights(sc, rng, nLights, weights, sum, probe ? 64 + depth * 4 : dim,
@@ -871,11 +893,13 @@ static bool shade_opaque(device Paths& paths, Roots roots, constant uint* sc, ui
     if (pdf <= 0.0f) return false;
     thr *= f * (fast::divide(1.0f, pdf));
     d = (tb * wo.x + bb * wo.y) + n * wo.z;
+    bool transmitted = mat[0] == LEAF && wo.z < 0.0f;
 #if HWRT_MESH
-    if ((isMesh || mat[0] == CLAY) && dot3(d, geomN) <= 0.0f) return false;
+    if ((isMesh || mat[0] == CLAY) && !transmitted && dot3(d, geomN) <= 0.0f) return false;
 #else
     if (mat[0] == CLAY && dot3(d, geomN) <= 0.0f) return false;
 #endif
+    if (transmitted && dot3(d, geomN) >= 0.0f) return false;
     if (!probe) {
         bool glossy = mat[0] == METAL || (mat[0] == PLASTIC && as_type<float>(mat[5]) < 0.5f);
         flags = (flags & ~(STRAIGHT | SPECULAR)) | ROUGH;
@@ -887,7 +911,7 @@ static bool shade_opaque(device Paths& paths, Roots roots, constant uint* sc, ui
         roots.prevPdf[path] = pdf;
         roots.prevWeight[path] = sum;
     }
-    store_ray(paths, path, fma(geomN, RAY_OFFSET, point), d, thr, flags + DEPTH);
+    store_ray(paths, path, fma(geomN, transmitted ? -RAY_OFFSET : RAY_OFFSET, point), d, thr, flags + DEPTH);
     return true;
 }
 

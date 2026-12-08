@@ -1,0 +1,222 @@
+package botanical_hero
+import std.*
+import cleverfx.*
+
+// Golden-hour close-up of a leafy branch, lit from behind by a low sun just outside the frame,
+// with a defocused shrub behind it. Every blade is curved 3D geometry (elliptic outline, midrib
+// fold, droop, twist) and a separate connected component, so the Foliage material's per-leaf
+// variation is per blade. Twigs and petioles are swept bark.
+
+fun hashf(i: U32): F32 {
+  var x = i *% 0x9E3779B1u32
+  x = x ^ (x >> 15u32)
+  x = x *% 0x85EBCA77u32
+  x = x ^ (x >> 13u32)
+  x = x *% 0xC2B2AE35u32
+  x = x ^ (x >> 16u32)
+  (x >> 8u32).toF32() * 0.000000059604645f32
+}
+
+fun jitter(i: U32, amount: F32): F32 = (hashf(i) * 2.0f32 - 1.0f32) * amount
+
+// One blade: `dir` from petiole to tip, `up` the adaxial (sun-side) normal.
+fun addLeaf(m: &mut TriMesh, ribs: &mut TriMesh, base: Vec3, dir0: Vec3, up0: Vec3, len: F32, width: F32,
+    fold: F32, droop: F32, twist: F32) {
+  var rib = Buf<Vec3>()
+  val nl = 14u32
+  val nw = 8u32
+  val dir = dir0.norm()
+  val side = dir.cross(up0).norm()
+  val up = side.cross(dir).norm()
+  val start = m.vertexCount().truncU32()
+  for (i in 0u32 until nl + 1u32) {
+    val t = i.toF32() / nl.toF32()
+    // Elliptic-lanceolate outline: widest a little below the middle, pointed tip.
+    val w = width * (PI * t).sin() * (1.0f32 - 0.3f32 * t) + 0.0006f32
+    val ang = twist * t
+    val sd = side.scale(ang.cos()) + up.scale(ang.sin())
+    val ud = up.scale(ang.cos()) - side.scale(ang.sin())
+    val axis = base + dir.scale(len * t) - ud.scale(droop * len * t * t)
+    // The midrib runs just under the blade and stops short of the tip; in transmitted light it
+    // reads as a darker line, as a real vein does.
+    if (t <= 0.86f32) { rib.push(axis - ud.scale(0.0009f32)) }
+    for (j in 0u32 until nw + 1u32) {
+      val s = j.toF32() / nw.toF32() * 2.0f32 - 1.0f32
+      // V-fold about the midrib and a slight downward roll of the margins.
+      val lift = fold * s.abs() * w - 0.18f32 * w * s * s * s * s
+      val p = axis + sd.scale(s * w) + ud.scale(lift)
+      m.addVertex(p, (s + 1.0f32) * 0.5f32, t)
+    }
+  }
+  val ribPiece = sweep(rib, Buf<F32>(), profileCircle(0.00075f32, 6u32), true, false, capEnds = true)
+  ribs.merge(ribPiece)
+  val row = nw + 1u32
+  for (i in 0u32 until nl) {
+    for (j in 0u32 until nw) {
+      val a = start + i * row + j
+      val b = a + 1u32
+      val c = a + row
+      val d = c + 1u32
+      m.addTriangle(a, b, d)
+      m.addTriangle(a, d, c)
+    }
+  }
+}
+
+fun addTwig(bark: &mut TriMesh, pts: &Buf<Vec3>, r: F32) {
+  val rolls = Buf<F32>()
+  val piece = sweep(pts, rolls, profileCircle(r, 10u32), true, false, capEnds = true)
+  bark.merge(piece)
+}
+
+fun lerp3(a: Vec3, b: Vec3, t: F32): Vec3 = a + (b - a).scale(t)
+
+// Toward the low sun (matches the sunSky direction): leaves turn their faces to the light.
+fun sunward(): Vec3 = v3(-0.45f32, 0.85f32, 0.30f32).norm()
+
+// A smoothly tapered tube along `pts`: one ring per point, radius easing from r0 to r1,
+// framed by parallel transport so the rings never twist. The far end closes to a point.
+fun addTaper(bark: &mut TriMesh, pts: &Buf<Vec3>, r0: F32, r1: F32) {
+  val segs = 10u32
+  val n = pts.len
+  val start = bark.vertexCount().truncU32()
+  var tan = (pts[1u64] - pts[0u64]).norm()
+  var nrm = tan.cross(if (tan.z.abs() < 0.9f32) v3(0.0f32, 0.0f32, 1.0f32) else v3(1.0f32, 0.0f32, 0.0f32)).norm()
+  for (i in 0u64 until n) {
+    val ahead = if (i + 1u64 < n) pts[i + 1u64] else pts[i]
+    val behind = if (i > 0u64) pts[i - 1u64] else pts[i]
+    val t1 = (ahead - behind).norm()
+    // Parallel transport: remove the new tangent's component from the carried normal.
+    nrm = (nrm - t1.scale(nrm.dot(t1))).norm()
+    tan = t1
+    val bin = tan.cross(nrm)
+    val f = i.toF32() / (n - 1u64).toF32()
+    val r = r0 + (r1 - r0) * f
+    for (j in 0u32 until segs) {
+      val a = TAU * j.toF32() / segs.toF32()
+      bark.addVertex(pts[i] + nrm.scale(r * a.cos()) + bin.scale(r * a.sin()), j.toF32() / segs.toF32(), f)
+    }
+  }
+  for (i in 0u32 until (n - 1u64).truncU32()) {
+    for (j in 0u32 until segs) {
+      val a = start + i * segs + j
+      val b = start + i * segs + (j + 1u32) % segs
+      bark.addTriangle(a, b, b + segs)
+      bark.addTriangle(a, b + segs, a + segs)
+    }
+  }
+  val tip = bark.addVertex(pts[n - 1u64] + tan.scale(r1), 0.5f32, 1.0f32)
+  val last = start + (n - 1u64).truncU32() * segs
+  for (j in 0u32 until segs) { bark.addTriangle(last + j, last + (j + 1u32) % segs, tip) }
+}
+
+// A side twig from `root` along `heading`, carrying alternate leaves and a terminal leaf.
+fun addShoot(bark: &mut TriMesh, leaves: &mut TriMesh, ribs: &mut TriMesh, root: Vec3, heading: Vec3, len: F32,
+    count: U32, size: F32, seed: U32) {
+  val h = heading.norm()
+  val bend = v3(0.0f32, 0.0f32, 1.0f32)
+  var pts = Buf<Vec3>()
+  for (k in 0u32 until 13u32) {
+    val t = k.toF32() / 12.0f32
+    pts.push(root + h.scale(len * t) + bend.scale(0.10f32 * len * t * t) +
+      v3(0.0f32, 0.04f32 * len * (PI * t).sin(), 0.0f32))
+  }
+  addTaper(bark, pts, 0.0040f32, 0.0018f32)
+  for (k in 0u32 until count) {
+    val s = seed *% 31u32 + k
+    val t = 0.18f32 + 0.78f32 * k.toF32() / count.toF32()
+    val at = root + h.scale(len * t) + bend.scale(0.10f32 * len * t * t)
+    val sideSign = if ((k & 1u32) == 0u32) 1.0f32 else -1.0f32
+    val lateral = h.cross(bend).norm().scale(sideSign)
+    // Leaves angle forward and out, then up toward the light, each a little different.
+    val ldir = (h.scale(0.55f32) + lateral.scale(0.85f32) + bend.scale(0.25f32 + jitter(s, 0.25f32))).norm()
+    val lup = (bend.scale(0.55f32) + sunward().scale(0.75f32) + lateral.scale(-0.25f32) +
+      v3(jitter(s + 7u32, 0.45f32), jitter(s + 11u32, 0.45f32), jitter(s + 19u32, 0.3f32))).norm()
+    val petEnd = at + ldir.scale(0.018f32)
+    var pet = Buf<Vec3>()
+    pet.push(at)
+    pet.push(lerp3(at, petEnd, 0.5f32) + bend.scale(0.004f32))
+    pet.push(petEnd)
+    addTwig(bark, pet, 0.0016f32)
+    val scaleK = size * (0.75f32 + 0.45f32 * hashf(s + 3u32)) * (0.8f32 + 0.3f32 * t)
+    addLeaf(leaves, ribs, petEnd, ldir, lup, 0.115f32 * scaleK, 0.026f32 * scaleK,
+      0.22f32 + jitter(s + 5u32, 0.10f32), 0.22f32 + jitter(s + 13u32, 0.12f32), jitter(s + 17u32, 0.5f32))
+  }
+  val tip = pts[12u64]
+  addLeaf(leaves, ribs, tip, h + bend.scale(0.3f32), bend, 0.12f32 * size, 0.028f32 * size, 0.2f32, 0.25f32, 0.15f32)
+}
+
+// The hero branch: a curved woody limb entering from the right with side shoots up and down.
+fun heroBranch(bark: &mut TriMesh, leaves: &mut TriMesh, ribs: &mut TriMesh) {
+  var limb = Buf<Vec3>()
+  for (k in 0u32 until 41u32) {
+    val t = k.toF32() / 40.0f32
+    limb.push(v3(0.95f32 - 1.75f32 * t, 0.12f32 * (PI * t).sin(),
+      0.86f32 + 0.30f32 * (PI * t * 0.85f32).sin() + 0.012f32 * (TAU * 3.0f32 * t).sin()))
+  }
+  addTaper(bark, limb, 0.0075f32, 0.0035f32)
+  for (k in 0u32 until 14u32) {
+    val t = 0.06f32 + 0.90f32 * k.toF32() / 14.0f32
+    val i = (t * 40.0f32).truncU32()
+    val f = t * 40.0f32 - i.toF32()
+    val root = lerp3(limb[i.toU64()], limb[(i + 1u32).toU64()], f)
+    val along = (limb[(i + 1u32).toU64()] - limb[i.toU64()]).norm()
+    val upSide = if ((k & 1u32) == 0u32) 1.0f32 else -0.55f32
+    val out = v3(jitter(k + 101u32, 0.35f32), -0.35f32 + jitter(k + 103u32, 0.5f32), upSide)
+    val heading = (along.scale(0.75f32) + out).norm()
+    addShoot(bark, leaves, ribs, root, heading, 0.24f32 + 0.14f32 * hashf(k + 107u32), 8u32 + (k % 4u32),
+      1.35f32, k + 1u32)
+  }
+}
+
+// A defocused shrub behind the branch: loose shoots scattered through a volume.
+fun backShrub(bark: &mut TriMesh, leaves: &mut TriMesh, ribs: &mut TriMesh) {
+  for (k in 0u32 until 110u32) {
+    val s = k + 500u32
+    val root = v3(jitter(s, 2.4f32), 2.2f32 + 2.2f32 * hashf(s + 1u32), 0.1f32 + 2.3f32 * hashf(s + 2u32))
+    val heading = v3(jitter(s + 3u32, 1.0f32), jitter(s + 4u32, 0.6f32), 0.4f32 + 0.6f32 * hashf(s + 5u32))
+    addShoot(bark, leaves, ribs, root, heading, 0.35f32, 7u32, 1.25f32, s)
+  }
+}
+
+@limits(heap = 256 MiB)
+fun main(io: Io): U8 {
+  val (sout, _, _, _, _, _, _, _) = io
+  var out = sout
+  runScene(out) {
+    sunSky(SunSky(sunDir = v3(-0.45f32, 0.85f32, 0.30f32).norm(), sunColor = rgb(1.0f32, 0.80f32, 0.58f32),
+      sunRadius = 0.012f32, turbidity = 3.2f32, clouds = 0.08f32, exposure = 1.0f32))
+    bounces(Bounces(diffuse = 5u32, glossy = 3u32, trans = 8u32, total = 10u32, clamp = 12.0f32))
+    camera(Cam(pos = v3(0.06f32, -1.32f32, 0.98f32), target = v3(-0.04f32, 0.0f32, 1.08f32), lens = 55.0f32,
+      fstop = 2.8f32, focus = v3(-0.05f32, -0.02f32, 1.08f32)))
+    // Measured green-leaf reflectance (~0.12 at 550 nm); T/R ~0.9 with blue absorbed (yellow-green glow).
+    val leaf = foliage(Foliage(col = rgb(0.055f32, 0.125f32, 0.030f32), rough = 0.30f32, ior = 1.48f32,
+      translucency = 0.9f32, transTint = rgb(0.95f32, 1.0f32, 0.45f32), leafVar = 1.0f32))
+    val bark = plastic(Plastic(col = rgb(0.15f32, 0.105f32, 0.07f32), rough = 0.78f32))
+    val soil = plastic(Plastic(col = rgb(0.045f32, 0.06f32, 0.025f32), rough = 0.9f32))
+    val hedge = plastic(Plastic(col = rgb(0.035f32, 0.06f32, 0.03f32), rough = 0.85f32))
+
+    // Midribs are paler and thicker-walled than the lamina: they transmit less and read as a
+    // light-olive line in backlight rather than a black one.
+    val vein = foliage(Foliage(col = rgb(0.10f32, 0.13f32, 0.05f32), rough = 0.4f32, translucency = 0.45f32,
+      transTint = rgb(1.0f32, 0.95f32, 0.5f32), leafVar = 0.0f32))
+    var twigs = TriMesh()
+    var blades = TriMesh()
+    var ribs = TriMesh()
+    heroBranch(twigs, blades, ribs)
+    backShrub(twigs, blades, ribs)
+    blades.recomputeSmoothNormals()
+    triMesh(twigs, bark)
+    triMesh(blades, leaf)
+    triMesh(ribs, vein)
+
+    box(Box(c = v3(0.0f32, 30.0f32, -0.05f32), half = v3(60.0f32, 35.0f32, 0.05f32), mat = soil))
+    // An irregular, defocused skyline of distant crowns instead of a straight hedge.
+    for (k in 0u32 until 15u32) {
+      val x = -11.0f32 + 22.0f32 * k.toF32() / 14.0f32 + jitter(k + 900u32, 0.7f32)
+      sphere(Sphere(c = v3(x * 1.4f32, 17.0f32 + 4.0f32 * hashf(k + 901u32), -0.6f32 + 1.0f32 * hashf(k + 902u32)),
+        r = 1.8f32 + 1.4f32 * hashf(k + 903u32), mat = hedge))
+    }
+  }
+  0u8
+}

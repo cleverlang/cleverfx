@@ -37,6 +37,8 @@ const M_PLASTIC: U32 = 3u32
 const M_EMIT: U32 = 4u32
 const M_BRAND: U32 = 5u32
 const M_CLAY: U32 = 6u32
+// 7 is M_MESH_PBR in the mesh variant.
+const M_LEAF: U32 = 8u32       // two-sided thin sheet: chlorophyll diffuse + waxy cuticle + diffuse transmission
 
 const F_FLIP: U32 = 1u32
 const F_NOCAM: U32 = 2u32
@@ -509,7 +511,94 @@ fun plasticLobes(m: &Mat, c: FastF32): (FastF32, FastF32) {
   (pc, ps)
 }
 
+// ---------------------------------------------------------------- thin-sheet leaf
+// Mat fields for M_LEAF: col = diffuse reflectance rho (both faces), rough = cuticle roughness,
+// aux = transmission tint, strength = translucency, ior = cuticle IOR, bumpAmp = per-leaf variation.
+// Translucency is the transmittance/reflectance ratio: tau = translucency * tint * rho, so veins
+// and texture show through, and measured visible-range leaves sit near 0.8-1.0 (T ~ R in green,
+// with blue absorbed more: the tint). tau is limited to 1 - rho per channel, so rho + tau <= 1;
+// with the cuticle's Fresnel split ((1 - F) for the sheet, F for the specular lobe) the sheet never
+// scatters more than it receives.
+
+fun leafF0(m: &Mat): FastF32 {
+  val r = (m.ior - 1.0) / (m.ior + 1.0)
+  r * r
+}
+
+fun leafTau(m: &Mat): V3 {
+  val t = scale(mul(m.aux, m.col), m.strength)
+  V3(fmax(fmin(t.x, 1.0 - m.col.x), 0.0), fmax(fmin(t.y, 1.0 - m.col.y), 0.0), fmax(fmin(t.z, 1.0 - m.col.z), 0.0))
+}
+
+// Lobe selection probabilities (specular, diffuse reflection, diffuse transmission).
+fun leafLobes(m: &Mat, ci: FastF32): (FastF32, FastF32, FastF32) {
+  val fi = schlick(vs(leafF0(m)), ci).x
+  val ps = fmin(fmax(2.0 * fi, 0.08), 0.5)
+  val dr = lum(m.col)
+  val dt = lum(leafTau(m))
+  val rest = 1.0 - ps
+  val pr = if (dr + dt > 0.0001) rest * dr / (dr + dt) else rest
+  (ps, pr, rest - pr)
+}
+
+fun leafEval(m: &Mat, wi: V3, wo: V3): (V3, FastF32) {
+  if (wi.z <= 0.0 || wo.z == 0.0) { return (vzero(), 0.0) }
+  val f0 = leafF0(m)
+  val fi = schlick(vs(f0), wi.z).x
+  val (ps, pr, pt) = leafLobes(m, wi.z)
+  if (wo.z < 0.0) {
+    val c = -wo.z
+    return (scale(leafTau(m), (1.0 - fi) * c / PI.fast()), pt * c / PI.fast())
+  }
+  val h = norm(add(wi, wo))
+  val (g, gpdf) = ggxEval(m.a, wi, wo)
+  val fs = schlick(vs(f0), dot(wi, h)).x
+  (add(scale(m.col, (1.0 - fi) * wo.z / PI.fast()), vs(g * fs)), pr * wo.z / PI.fast() + ps * gpdf)
+}
+
+fun leafSample(m: &Mat, wi: V3, u0: FastF32, u1: FastF32, u2: FastF32): V3 {
+  val (ps, pr, _) = leafLobes(m, wi.z)
+  if (u0 < ps) {
+    val r = ggxSample(m.a, wi, u1, u2)
+    return if (r.z > 0.0) r else vzero()
+  }
+  val rr = u1.sqrt()
+  val (c, s) = cosSin2Pi(u2)
+  val z = sqrt0(1.0 - u1)
+  V3(rr * c, rr * s, if (u0 < ps + pr) z else -z)
+}
+
+// Per-leaf biological variation from a key that is constant over one leaf: value +-12%, a hue
+// shift between young lime and mature emerald, and a few dry olive-tan leaves (2% at full variation).
+fun leafVary(m: &Mat, key: FastF32): Mat {
+  val v = m.bumpAmp
+  if (m.ty != M_LEAF || v <= 0.0 || key < 0.0) {
+    return Mat(m.ty, m.col, m.rough, m.a, m.aux, m.ior, m.strength, m.coatA, m.bumpAmp, m.bumpScale)
+  }
+  val h = hash32((key * 65536.0).exact().truncI32().truncU32() +% 0x51ed270bu32)
+  val a = u01(h)
+  val b = u01(hash32(h ^ 0x9e3779b9u32))
+  val c = u01(hash32(h +% 0x7f4a7c15u32))
+  val value = 1.0 + v * 0.24 * (a - 0.5)
+  val shift = v * (2.0 * b - 1.0)
+  var col = scale(mul(m.col, V3(1.0 + 0.30 * shift, 1.0 + 0.08 * shift, 1.0 - 0.35 * shift)), value)
+  var trans = m.strength
+  if (c < 0.02 * v) {
+    val dry = scale(V3(1.55, 1.2, 0.55), lum(col))
+    col = add(scale(col, 0.45), scale(dry, 0.55))
+    trans = trans * 0.5
+  }
+  Mat(m.ty, clamp3(col), m.rough, m.a, m.aux, m.ior, trans, m.coatA, m.bumpAmp, m.bumpScale)
+}
+
+// Lights behind a two-sided sheet still illuminate it (through transmission).
+fun lightWeight2(sc: &Array<U32, 65568>, l: U32, p: V3, n: V3, twoSided: Bool): FastF32 {
+  if (!twoSided) { return lightWeight(sc, l, p, n) }
+  fmax(lightWeight(sc, l, p, n), lightWeight(sc, l, p, neg(n)))
+}
+
 fun bsdfEval(m: &Mat, wi: V3, wo: V3): (V3, FastF32) {
+  if (m.ty == M_LEAF) { return leafEval(m, wi, wo) }
   if (wo.z <= 0.0 || wi.z <= 0.0) { return (vzero(), 0.0) }
   if (m.ty == M_LAMBERT) { return (scale(m.col, wo.z / PI.fast()), wo.z / PI.fast()) }
   val h = norm(add(wi, wo))
@@ -547,6 +636,7 @@ fun bsdfEval(m: &Mat, wi: V3, wo: V3): (V3, FastF32) {
 }
 
 fun bsdfSampleDir(m: &Mat, wi: V3, u0: FastF32, u1: FastF32, u2: FastF32): V3 {
+  if (m.ty == M_LEAF) { return leafSample(m, wi, u0, u1, u2) }
   if (m.ty == M_METAL || (m.ty == M_CLAY && u0 < 0.15)) { return ggxSample(m.a, wi, u1, u2) }
   if (m.ty == M_PLASTIC) {
     val (pc, ps) = plasticLobes(m, wi.z)
@@ -736,6 +826,7 @@ fun tracePath(sc: &Array<U32, 65568>, x: U32, y: U32, w: U32, h: U32, fseed: U32
   var straight = true
   var hadRough = false
   var hadGlassAfterRough = false
+  var prevLeaf = false
 
   for (depth in 0u32 until 32u32) {
     val hit = intersect(sc, o, d, 0.0, 1.0e30, false, depth == 0u32 || (straight && hideThroughGlass))
@@ -752,7 +843,7 @@ fun tracePath(sc: &Array<U32, 65568>, x: U32, y: U32, w: U32, h: U32, fseed: U32
       if (!(hadGlassAfterRough && l != LNONE && !caustic) && !behindOneSided(sc, l, d)) {
         var le = mul(thr, emission(sc, m, hit.prim, p))
         if (!specular && l != LNONE) {
-          val sel = lightWeight(sc, l, prevP, prevN) / fmax(prevWsum, 0.0000000001)
+          val sel = lightWeight2(sc, l, prevP, prevN, prevLeaf) / fmax(prevWsum, 0.0000000001)
           le = scale(le, power2(prevPdf, sel * lightPdf(sc, l, prevP, d, hit.t)))
         }
         acc = add(acc, clampSum(le, if (depth >= 2u32) climit else 0.0))
@@ -830,7 +921,7 @@ fun tracePath(sc: &Array<U32, 65568>, x: U32, y: U32, w: U32, h: U32, fseed: U32
       var w8: FastF32 = 0.0
       var w12: FastF32 = 0.0
       for (k in 0u32 until nLights) {
-        wsum = wsum + lightWeight(sc, k, p, n)
+        wsum = wsum + lightWeight2(sc, k, p, n, m.ty == M_LEAF)
         if (k == 3u32) { w4 = wsum }
         if (k == 7u32) { w8 = wsum }
         if (k == 11u32) { w12 = wsum }
@@ -866,14 +957,14 @@ fun tracePath(sc: &Array<U32, 65568>, x: U32, y: U32, w: U32, h: U32, fseed: U32
             }
             for (k in l until nLights) {
               l = k
-              wl = lightWeight(sc, l, p, n)
+              wl = lightWeight2(sc, l, p, n, m.ty == M_LEAF)
               cdf = cdf + wl
               if (target < cdf) { break }
             }
           }
           val ls = lightSample(sc, l, p, u1, u2)
           val cosl = dot(ls.dir, n)
-          if (ls.pdf > 0.0 && cosl > 0.0 && (m.ty != M_CLAY || dot(ls.dir, geomN) > 0.0)) {
+          if (ls.pdf > 0.0 && (m.ty == M_LEAF || (cosl > 0.0 && (m.ty != M_CLAY || dot(ls.dir, geomN) > 0.0)))) {
             val wo = V3(dot(ls.dir, tb), dot(ls.dir, bb), cosl)
             val (f, bpdf) = bsdfEval(m, wi, wo)
             if (maxc(f) > 0.0) {
@@ -895,7 +986,7 @@ fun tracePath(sc: &Array<U32, 65568>, x: U32, y: U32, w: U32, h: U32, fseed: U32
         }
 
         if (rPhat > 0.0 && rWsum > 0.0) {
-          val o2 = madd(p, geomN, 0.0001)
+          val o2 = madd(p, geomN, if (dot(rDir, geomN) < 0.0) -0.0001 else 0.0001)
           val tr = intersectShadow(sc, o2, rDir, rDist * 0.999)
           if (maxc(tr) > 0.0) {
             val bigW = (rWsum / mCand.toF32().fast()) / rPhat
@@ -908,7 +999,7 @@ fun tracePath(sc: &Array<U32, 65568>, x: U32, y: U32, w: U32, h: U32, fseed: U32
       val u0 = rand1(sc, x, y, fseed, si, dim +% 3u32)
       val (v1, v2) = sample2(sc, x, y, fseed, si, dim +% 2u32)
       val wo = bsdfSampleDir(m, wi, u0, v1, v2)
-      if (wo.z <= 0.0) { break }
+      if (wo.z == 0.0 || (wo.z < 0.0 && m.ty != M_LEAF)) { break }
       val (f, pdf) = bsdfEval(m, wi, wo)
       if (pdf <= 0.0) { break }
       thr = mul(thr, scale(f, 1.0 / pdf))
@@ -917,13 +1008,15 @@ fun tracePath(sc: &Array<U32, 65568>, x: U32, y: U32, w: U32, h: U32, fseed: U32
       if (nd > maxDiff || ng > maxGloss || ng +% nt +% nd > maxTotal) { last = true }
       d = toWorld(wo, tb, bb, n)
       if (m.ty == M_CLAY && dot(d, geomN) <= 0.0) { break }
-      o = madd(p, geomN, 0.0001)
+      // A leaf's transmitted ray leaves from the back of the sheet.
+      o = madd(p, geomN, if (dot(d, geomN) < 0.0) -0.0001 else 0.0001)
       specular = false
       hadRough = true
       prevPdf = pdf
       prevP = p
       prevN = n
       prevWsum = wsum
+      prevLeaf = m.ty == M_LEAF
     }
     if (depth >= rrStart) {
       val q = fmin(maxc(thr).sqrt(), 1.0)
@@ -1115,6 +1208,9 @@ export fun renderPrimaryGbuf(gbuf: &mut Slice<F32>, sc: &Array<U32, 65568>, w: U
             } else if (m.ty == M_PLASTIC) {
               diffAlb = mul(tint, clamp3(m.col))
               specAlb = vs(0.04)
+            } else if (m.ty == M_LEAF) {
+              diffAlb = mul(tint, clamp3(add(m.col, leafTau(m))))
+              specAlb = vs(leafF0(m))
             } else {
               diffAlb = mul(tint, clamp3(m.col))
               specAlb = vzero()

@@ -48,9 +48,77 @@ static void mesh_error(NSString *path, NSString *reason) {
     exit(1);
 }
 
+// A geometry path may end in `#PART`: only triangles whose glTF material name contains PART are
+// kept (`#!PART` keeps the others; a leading `*`, as in `#*-leaf`, matches only the end of the name). This lets one asset carry two scene materials, e.g. bark and
+// thin-sheet leaves. The fragment stays part of the resolved path, so each part is its own BLAS.
 static NSString *mesh_path(NSString *base, NSString *path) {
-    NSString *absolute = path.isAbsolutePath ? path : [base stringByAppendingPathComponent:path];
-    return absolute.stringByStandardizingPath.stringByResolvingSymlinksInPath;
+    NSRange hash = [path rangeOfString:@"#" options:NSBackwardsSearch];
+    NSString *fragment = hash.location == NSNotFound ? @"" : [path substringFromIndex:hash.location];
+    NSString *file = hash.location == NSNotFound ? path : [path substringToIndex:hash.location];
+    NSString *absolute = file.isAbsolutePath ? file : [base stringByAppendingPathComponent:file];
+    return [absolute.stringByStandardizingPath.stringByResolvingSymlinksInPath stringByAppendingString:fragment];
+}
+
+// Keep the triangles of one material part (see mesh_path). Vertices are left as they are.
+static void mesh_select_part(PenMesh *mesh, NSDictionary *json, NSString *path, NSString *part) {
+    BOOL invert = [part hasPrefix:@"!"];
+    NSString *needle = (invert ? [part substringFromIndex:1] : part).lowercaseString;
+    BOOL anchored = [needle hasPrefix:@"*"]; // `#*-leaf`: the name must end with "-leaf"
+    if (anchored) needle = [needle substringFromIndex:1];
+    if (!needle.length) mesh_error(path, @"empty mesh part after '#'");
+    NSArray *materials = pen_glb_array(json[@"materials"]);
+    size_t kept = 0;
+    for (size_t i = 0; i < mesh->nTris; ++i) {
+        uint32_t material = mesh->triMaterial ? mesh->triMaterial[i] : UINT32_MAX;
+        NSString *name = material < materials.count ? pen_glb_dict(materials[material])[@"name"] : nil;
+        BOOL match = [name isKindOfClass:[NSString class]] &&
+            (anchored ? [name.lowercaseString hasSuffix:needle] : [name.lowercaseString containsString:needle]);
+        if (match == invert) continue;
+        memmove(mesh->idx + kept * 3, mesh->idx + i * 3, 3 * sizeof(uint32_t));
+        if (mesh->triMaterial) mesh->triMaterial[kept] = material;
+        kept++;
+    }
+    if (!kept) {
+        // Some LODs carry only one of the parts (e.g. leaves without bark). Keep one zero-area
+        // triangle, which ray tracing never hits, so the scene's instance list is unchanged.
+        static NSMutableSet *warned;
+        if (!warned) warned = [NSMutableSet set];
+        if (![warned containsObject:path]) {
+            [warned addObject:path];
+            fprintf(stderr, "cleverfx-rt: %s: no triangles match mesh part '%s' (empty part)\n",
+                    path.fileSystemRepresentation, part.UTF8String);
+        }
+        mesh->idx[0] = mesh->idx[1] = mesh->idx[2] = 0;
+        kept = 1;
+    }
+    mesh->nTris = kept;
+}
+
+// A 16-bit key per connected component (triangles sharing vertices). Separately modelled leaves
+// are separate components, so a leaf's key is constant across its surface and differs from its
+// neighbours' keys: shading uses it for per-leaf variation without seams.
+static uint16_t *mesh_component_keys(const PenMesh *mesh) {
+    uint32_t *parent = malloc(mesh->nVerts * sizeof(uint32_t));
+    uint16_t *keys = malloc(mesh->nTris * sizeof(uint16_t));
+    if (!parent || !keys) die("could not allocate mesh component keys");
+    for (size_t v = 0; v < mesh->nVerts; ++v) parent[v] = (uint32_t)v;
+    #define MESH_FIND(x) ({ uint32_t r_ = (x); while (parent[r_] != r_) { parent[r_] = parent[parent[r_]]; r_ = parent[r_]; } r_; })
+    for (size_t i = 0; i < mesh->nTris; ++i) {
+        const uint32_t *t = mesh->idx + i * 3;
+        uint32_t a = MESH_FIND(t[0]);
+        for (int k = 1; k < 3; ++k) {
+            uint32_t b = MESH_FIND(t[k]);
+            if (a != b) { if (a < b) parent[b] = a; else { parent[a] = b; a = b; } }
+        }
+    }
+    for (size_t i = 0; i < mesh->nTris; ++i) {
+        uint32_t h = MESH_FIND(mesh->idx[i * 3]) * 0x9E3779B1u;
+        h ^= h >> 15; h *= 0x85EBCA77u; h ^= h >> 13;
+        keys[i] = (uint16_t)(h >> 16);
+    }
+    #undef MESH_FIND
+    free(parent);
+    return keys;
 }
 
 // Four paths per mesh in source order: geometry, albedo, normal, roughness.
@@ -198,13 +266,22 @@ static void mesh_tangents(const PenMesh *mesh, MeshVert *verts) {
 static MTLAccelerationStructureTriangleGeometryDescriptor *mesh_geometry(
     MeshUpload *upload, NSString *path, MeshInfo *info) {
     NSString *ext = path.pathExtension.lowercaseString;
+    NSRange hash = [path rangeOfString:@"#" options:NSBackwardsSearch];
+    NSString *part = hash.location == NSNotFound ? nil : [path substringFromIndex:hash.location + 1];
+    NSString *file = hash.location == NSNotFound ? path : [path substringToIndex:hash.location];
+    ext = file.pathExtension.lowercaseString;
     BOOL gltf = [ext isEqualToString:@"glb"];
     PenMesh mesh = {0};
     NSDictionary *json = nil;
     NSData *bin = nil;
-    BOOL loaded = gltf ? pen_load_glb_assets(path.fileSystemRepresentation, &mesh, &json, &bin)
-        : [ext isEqualToString:@"obj"] && pen_load_obj(path.fileSystemRepresentation, &mesh);
+    BOOL loaded = gltf ? pen_load_glb_assets(file.fileSystemRepresentation, &mesh, &json, &bin)
+        : [ext isEqualToString:@"obj"] && pen_load_obj(file.fileSystemRepresentation, &mesh);
     if (!loaded || !mesh.nTris) mesh_error(path, @"could not load mesh geometry (.obj or .glb)");
+    if (part) {
+        if (!gltf) mesh_error(path, @"a '#part' selector needs a .glb with named materials");
+        mesh_select_part(&mesh, json, path, part);
+    }
+    uint16_t *componentKeys = mesh_component_keys(&mesh);
 
     size_t vertOffset = upload->vertices.length / sizeof(MeshVert);
     size_t triOffset = upload->triangles.length / sizeof(simd_uint4);
@@ -244,14 +321,17 @@ static MTLAccelerationStructureTriangleGeometryDescriptor *mesh_geometry(
         uint32_t material = mesh.triMaterial ? mesh.triMaterial[i] : UINT32_MAX;
         if (i == 0 || material != previous) {
             NSUInteger slot = material == UINT32_MAX ? materialCount : material;
-            if (surfaces[slot] == UINT32_MAX) surfaces[slot] = mesh_surface(upload, path, json, bin, material);
+            if (surfaces[slot] == UINT32_MAX) surfaces[slot] = mesh_surface(upload, file, json, bin, material);
             surface = surfaces[slot];
+            if (surface > 0xFFFFu) mesh_error(path, @"more than 65536 mesh surfaces in one scene");
             previous = material;
         }
         const uint32_t *idx = mesh.idx + i * 3;
-        triangles[i] = simd_make_uint4(idx[0], idx[1], idx[2], surface);
+        // w: surface index (low 16 bits) | connected-component key (high 16 bits).
+        triangles[i] = simd_make_uint4(idx[0], idx[1], idx[2], surface | ((uint32_t)componentKeys[i] << 16));
     }
     free(surfaces);
+    free(componentKeys);
 
     MTLAccelerationStructureTriangleGeometryDescriptor *geo = [MTLAccelerationStructureTriangleGeometryDescriptor descriptor];
     geo.vertexBuffer = [upload->device newBufferWithBytes:mesh.pos length:(size_t)mesh.nVerts * 3 * sizeof(float)

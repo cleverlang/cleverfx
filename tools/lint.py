@@ -22,19 +22,19 @@ WORLD_LIMIT = 10000.0
 CONTACT = 0.001
 ZERO = (0.0, 0.0, 0.0)
 ONE = (1.0, 1.0, 1.0)
-MATERIALS = {"lambert", "metal", "glass", "plastic", "emit", "brand", "clay", "water"}
+MATERIALS = {"lambert", "metal", "glass", "plastic", "emit", "brand", "clay", "water", "leaf"}
 PRIMITIVES = {"box", "rbox", "sphere", "cyl", "torus", "rect", "arealight", "mesh"}
 OVERLAY_KINDS = {"text", "badge", "bar", "panel"}
 TAKE_KEYS = {"path", "geometry", "fallback", "fallbackgeometry", "prim", "start", "speed", "up"}
 PROCEDURAL_GEOMETRY = {"domino_box", "box"}  # take bodies built by the renderer, not files
 ASSET_ARGS = {"path", "tex", "norm"}
 OPTIONS = {
-    **dict.fromkeys("pos target focus zenith nadir col emit absorb sss_col c lo hi half a b u v loc rad "
+    **dict.fromkeys("pos target focus zenith nadir col emit absorb sss_col transtint c lo hi half a b u v loc rad "
                     "scale sundir suncolor color patcol2".split(), 3),
     **dict.fromkeys("lens fstop bokeh roll diffuse glossy transmission total clamp rr rough ior coat coatrough "
                     "waveamp wavescale flowspeed sss bump bumpscale r rib major minor power mat axis "
                     "shutter path tex norm strength sunradius turbidity clouds exposure density heightfalloff "
-                    "sunscatter pattern patscale wetness filmnm abbe filmior filmvar".split(), 1),
+                    "sunscatter pattern patscale wetness filmnm abbe filmior filmvar trans leafvar".split(), 1),
     "shift": 2,
     **dict.fromkeys("light flip norefl noshadow caustics nocam oneside nosmooth".split(), 0),
 }
@@ -47,7 +47,7 @@ ALLOWED = {
     "haze": "density color heightfalloff sunscatter",
     "bounces": "diffuse glossy transmission total clamp rr",
     "material": "col rough emit ior coat coatrough absorb waveamp wavescale flowspeed sss sss_col bump bumpscale "
-                "pattern patscale patcol2 wetness filmnm abbe filmior filmvar",
+                "pattern patscale patcol2 wetness filmnm abbe filmior filmvar trans transtint leafvar",
     "group": "lo hi",
     "end": "",
     "arealight": "loc target size power col",
@@ -320,6 +320,8 @@ def parse_scene(ir, assets, asset_root):
                         inline = re.fullmatch(r"@cleverfx-obj/([0-9]+)\.obj", path) if name == "path" else None
                         if name == "path" and path in PROCEDURAL_GEOMETRY:
                             continue
+                        if name == "path" and "#" in path:  # `file.glb#part` selects triangles by material name
+                            path = path.rsplit("#", 1)[0]
                         if not (inline[1] in assets if inline else (asset_root / path).is_file()):
                             raise ValueError(f"mesh asset does not exist: {path!r}")
                     if "mat" not in f:

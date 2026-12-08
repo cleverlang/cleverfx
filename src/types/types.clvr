@@ -134,6 +134,21 @@ data Clay(
   val filmVar: F32 = 0.0f32
 )
 
+// Two-sided thin-sheet foliage. `col` is the chlorophyll reflectance (it multiplies a mesh's
+// albedo texture, so it also calibrates dark textures to measured leaves: ~0.10-0.15 green),
+// `rough`/`ior` the waxy cuticle's GGX coat (`rough` multiplies a mesh's roughness),
+// `translucency` the transmittance/reflectance ratio (0..2; real leaves ~0.8-1.0) tinted by
+// `transTint`, limited so reflectance + transmittance <= 1, and `leafVar` the per-leaf
+// hue/value variation (0..1).
+data Foliage(
+  val col: Vec3? = null,
+  val rough: F32 = 0.3f32,
+  val ior: F32 = 1.48f32,
+  val translucency: F32 = 0.8f32,
+  val transTint: Vec3? = null,
+  val leafVar: F32 = 0.6f32
+)
+
 // ── Primitives & Lights ────────────────────────────────────────────────────
 
 data Mesh(
@@ -145,7 +160,11 @@ data Mesh(
   val smooth: Bool = true,
   val tex: String? = null,
   val normalMap: String? = null,
-  val roughMap: String? = null
+  val roughMap: String? = null,
+  // Keep only triangles whose glTF material name contains `part` ("!x" keeps the others; a
+  // leading "*", as in "*-leaf", matches only the end of the name), so one asset can take two
+  // scene materials (e.g. bark and Foliage leaves).
+  val part: String? = null
 )
 
 data Box(

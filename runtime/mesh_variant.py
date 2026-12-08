@@ -21,8 +21,9 @@ def change(old, new, count=1):
 
 # These payload words are written by hwrt_xform.py and match mesh_write_hit.
 change("data Hit(val t: FastF32, val prim: U32)", """data Hit(val t: FastF32, val prim: U32,
-    val geom: V3, val shading: V3, val tint: V3, val meshRough: FastF32, val meshMetal: FastF32)""")
-change("Hit(best, bi)", "Hit(best, bi, vzero(), vzero(), vzero(), -1.0, -1.0)", 2)
+    val geom: V3, val shading: V3, val tint: V3, val meshRough: FastF32, val meshMetal: FastF32,
+    val leaf: FastF32)""")
+change("Hit(best, bi)", "Hit(best, bi, vzero(), vzero(), vzero(), -1.0, -1.0, -1.0)", 2)
 
 change("fun lerpFast(", """const M_MESH_PBR: U32 = 7u32
 
@@ -36,8 +37,8 @@ fun meshMat(m: &Mat, hit: &Hit): Mat {
     else if (hit.meshMetal <= 0.0) M_PLASTIC
     else if (hit.meshMetal >= 1.0) M_METAL
     else M_MESH_PBR
-  Mat(ty, mul(m.col, hit.tint), r, fmax(r * r, if (ty == M_GLASS) 0.000001 else 0.001),
-    m.aux, m.ior, m.strength, m.coatA, m.bumpAmp, if (ty == M_MESH_PBR) hit.meshMetal else m.bumpScale)
+  leafVary(Mat(ty, mul(m.col, hit.tint), r, fmax(r * r, if (ty == M_GLASS) 0.000001 else 0.001),
+    m.aux, m.ior, m.strength, m.coatA, m.bumpAmp, if (ty == M_MESH_PBR) hit.meshMetal else m.bumpScale), hit.leaf)
 }
 
 fun meshFace(hit: &Hit, geom: V3, ray: V3): V3 {
@@ -63,8 +64,12 @@ change("shadingNormal(m, n, p, d)",
        "shadingNormal(m, if (hit.meshRough >= 0.0) meshFace(hit, n, d) else n, p, d)")
 change("(m.ty != M_CLAY || dot(ls.dir, geomN) > 0.0)",
        "((m.ty != M_CLAY && hit.meshRough < 0.0) || dot(ls.dir, geomN) > 0.0)", 2)
+# Thin-sheet leaves scatter into both hemispheres of a mesh face: only reflection-side samples
+# that dip below the face (shading-normal leaks) are terminated.
 change("if (m.ty == M_CLAY && dot(d, geomN) <= 0.0)",
        "if ((m.ty == M_CLAY || hit.meshRough >= 0.0) && dot(d, geomN) <= 0.0)", 2)
+change("if ((m.ty == M_CLAY || hit.meshRough >= 0.0) && dot(d, geomN) <= 0.0) { break }\n      // A leaf's transmitted",
+       "if ((m.ty == M_CLAY || hit.meshRough >= 0.0) && dot(d, geomN) <= 0.0 && !(m.ty == M_LEAF && wo.z < 0.0)) { break }\n      // A leaf's transmitted")
 change("m.ty == M_METAL && m.a < 0.005", "m.ty == M_METAL && m.a < 0.005 && hit.meshRough < 0.0")
 change("if (m.ty == M_METAL) {\n              diffAlb", """if (m.ty == M_MESH_PBR) {
               diffAlb = scale(mul(tint, clamp3(m.col)), 1.0 - m.bumpScale)

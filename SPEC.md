@@ -43,7 +43,16 @@ Materials return `Mat`. Use `plastic`, `metal`, `glass`, `clay`, `emit`, and `wa
 
 `overlay { ... }` composites native CoreText typography over the tonemapped frame before encoding. Items: `title`, `subtitle`, `label`, `badge` (rounded pill), `bar` (progress; `progress < 0` follows the shot) and `panel` (rounded plate). x and y are frame fractions with y up; sizes are pixels at 1080p. Timing keys `start`, `end`, `fadeIn`, `fadeOut`, `slide` and `typeOn` are seconds. A block outside `animate` applies to every frame; one inside applies to that frame (for example `bar(progress = t / 3.0)`). `--no-overlay` skips the layer.
 
-Geometry returns `Obj`. Use `box(Box(c,half,mat))`, `rbox(RBox(c,half,r,mat))`, `sphere(Sphere(c,r,mat,lightRad))`, `cyl(Cyl(a,b,r,mat))`, `torus(Torus(c,axis,major,minor,mat))`, `softbox(Softbox(pos,aim,size,rad))`, `floor`, `reededWall`, `hollowBox`, and `mesh(Mesh(path,pos,rot,scale,mat,smooth,tex,normalMap,roughMap))`. Mesh assets accept OBJ/GLB and PNG maps. Relative assets resolve from the package or `.cfx` directory. `at`, `withMat`, and `repeat` scope construction.
+`foliage(Foliage(col,rough,ior,translucency,transTint,leafVar))` is a two-sided thin sheet for leaves. It combines a chlorophyll diffuse `col`, a waxy GGX cuticle (`rough` 0.24–0.35, `ior` 1.48), and diffuse transmission τ = `translucency` × `transTint` × `col`. `translucency` is the transmittance/reflectance ratio: real leaves sit around 0.8–1.0, and `transTint` absorbs blue for the yellow-green glow. τ is limited to 1 − `col` per channel, so the sheet never scatters more than it receives.
+
+Lights behind a leaf illuminate it, with shadow rays leaving from the back face, and indirect rays pass through it. On meshes, `col` and `rough` multiply the texture and roughness, and `leafVar` in [0, 1] varies hue and value per connected component (one modelled leaf or spray) and adds about 2% dry leaves.
+
+Geometry returns `Obj`. Use `box(Box(c,half,mat))`, `rbox(RBox(c,half,r,mat))`, `sphere(Sphere(c,r,mat,lightRad))`, `cyl(Cyl(a,b,r,mat))`, `torus(Torus(c,axis,major,minor,mat))`, `softbox(Softbox(pos,aim,size,rad))`, `floor`, `reededWall`, `hollowBox`, and `mesh(Mesh(path,pos,rot,scale,mat,smooth,tex,normalMap,roughMap,part))`. Mesh assets accept OBJ/GLB and PNG maps. `part` keeps only the GLB triangles whose material name contains it:
+
+- `"!x"` keeps the other triangles.
+- A leading `*` matches only the end of the name.
+
+For example, `part = "*-leaf"` with `foliage` and `part = "!*-leaf"` with bark split one tree asset into two materials. An empty part warns and renders nothing. Relative assets resolve from the package or `.cfx` directory. `at`, `withMat`, and `repeat` scope construction.
 
 `triMesh(mesh,mat,pos,rot,scale)` registers a procedural mesh. Builders include `sweep(points,rolls,profile,closedProfile,closedPath,capEnds,guideUp)`, `loft` (`loftRings` / `loftSections`), `lathe`, `extrude`, `heightfield`, `metaballMesh`, `text3d`, and `loopSubdiv`. `Scene.sweep`, `Scene.metaballs`, and `Scene.text3d` register directly. Use `placeOn(child.bounds(),base.bounds())` and `alignTo` for placement. [Geometry signatures](BENCH_P1_MODELING.md)
 
