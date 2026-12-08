@@ -1,0 +1,18 @@
+// Benchmark scene: see BENCH_TAKE_HWRT.md.
+package take_bench_domino10k
+import std.*
+import cleverfx.*
+
+fun main(io: Io): U8 {
+  val (sout, _, _, _, _, _, _, _) = io
+  var out = sout
+  runScene(out) {
+    sunSky(SunSky(sunDir = v3(0.55f32, -0.45f32, 0.42f32), clouds = 0.0f32))
+    val ground = plastic(Plastic(col = rgb(0.55f32, 0.53f32, 0.5f32), rough = 0.8f32))
+    floor(z = 0.0f32, half = 60.0f32, mat = ground)
+    val white = plastic(Plastic(col = rgb(0.9f32, 0.9f32, 0.9f32), rough = 0.35f32))
+    take("../../../clever-world/packages/clever-sim/takes/domino_cascade_10k.cfxtake",
+      geometry = "domino_box", material = white, upAxis = "y")
+    camera(Cam(pos = v3(2.0f32, 16.0f32, 9.0f32), target = v3(3.0f32, -4.0f32, 0.0f32), lens = 28.0f32))
+  }
+}

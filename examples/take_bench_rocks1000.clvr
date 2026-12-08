@@ -1,0 +1,18 @@
+// Benchmark scene: see BENCH_TAKE_HWRT.md.
+package take_bench_rocks1000
+import std.*
+import cleverfx.*
+
+fun main(io: Io): U8 {
+  val (sout, _, _, _, _, _, _, _) = io
+  var out = sout
+  runScene(out) {
+    sunSky(SunSky(sunDir = v3(0.55f32, -0.45f32, 0.42f32), clouds = 0.0f32))
+    val ground = plastic(Plastic(col = rgb(0.55f32, 0.53f32, 0.5f32), rough = 0.8f32))
+    floor(z = 0.0f32, half = 60.0f32, mat = ground)
+    val rock = plastic(Plastic(col = rgb(1.0f32, 1.0f32, 1.0f32), rough = 0.7f32))
+    take("../out/takes/rockfall_test.cfxtake",
+      geometry = "../out/takes/boulders_test.cgeo", material = rock, upAxis = "y")
+    camera(Cam(pos = v3(9.0f32, -12.0f32, 5.0f32), target = v3(1.0f32, 0.0f32, 0.3f32), lens = 30.0f32, shutter = 0.5f32))
+  }
+}

@@ -349,7 +349,8 @@ static void session_accel(const uint32_t *sc, NSArray<NSArray<NSString *> *> *as
   id<MTLCommandBuffer> cb = [S.queue commandBuffer];
   id<MTLBuffer> scratch = nil;
   NSMutableData *infos = [NSMutableData dataWithLength:n * sizeof(MeshInfo)];
-  NSMutableData *inst = [NSMutableData dataWithLength:n * sizeof(MTLAccelerationStructureInstanceDescriptor)];
+  // UserID descriptors: shading reads user_instance_id (the primitive), as in the film renderer.
+  NSMutableData *inst = [NSMutableData dataWithLength:n * sizeof(MTLAccelerationStructureUserIDInstanceDescriptor)];
   NSMutableData *shader = [NSMutableData dataWithLength:n * sizeof(HwRtInstance)];
   uint32_t *blasIdx = calloc(n, sizeof(uint32_t));
   S.hw.totalTris = 0;
@@ -387,14 +388,16 @@ static void session_accel(const uint32_t *sc, NSArray<NSArray<NSString *> *> *as
   MTLInstanceAccelerationStructureDescriptor *desc = [MTLInstanceAccelerationStructureDescriptor descriptor];
   desc.instancedAccelerationStructures = [S.blases copy];
   desc.instanceCount = n;
+  desc.instanceDescriptorType = MTLAccelerationStructureInstanceDescriptorTypeUserID;
   desc.instanceDescriptorBuffer = [S.dev newBufferWithLength:inst.length options:MTLResourceStorageModeShared];
   desc.usage = MTLAccelerationStructureUsagePreferFastBuild;
   id<MTLBuffer> xform = [S.dev newBufferWithLength:shader.length options:MTLResourceStorageModeShared];
   if (!desc.instanceDescriptorBuffer || !xform) die("could not allocate TLAS instance buffers");
   HwRtAccel tmp = S.hw;
+  tmp.hidden = NULL; // sessions do not play .cfxtake bodies: every primitive is its own instance
   tmp.desc[0] = desc;
   tmp.bufInstInvXform[0] = xform;
-  MTLAccelerationStructureInstanceDescriptor *d = desc.instanceDescriptorBuffer.contents;
+  MTLAccelerationStructureUserIDInstanceDescriptor *d = desc.instanceDescriptorBuffer.contents;
   for (uint32_t pi = 0; pi < n; pi++) {
     uint32_t pb = 64u + pi * PEN_PRIM_WORDS;
     BOOL real = pi < sc[0];
@@ -416,6 +419,7 @@ static void session_accel(const uint32_t *sc, NSArray<NSArray<NSString *> *> *as
     else S.hw.mesh.instances = instances;
     S.uploadDirty = NO;
   }
+  S.hw.primInstances = n;
   if (*tlasChanged) {
     S.hw.desc[0] = desc;
     S.hw.bufInstInvXform[0] = xform;
@@ -465,6 +469,11 @@ static int session_load(NSString *scene, NSString *assetDir, NSMutableDictionary
   memcpy(&cam0, (const char *)exported.bytes + sceneBytes, sizeof(cam0));
   BOOL hasMeshes = exported.length > sceneBytes + camBytes;
   NSArray *assets = hasMeshes ? mesh_paths(exported, sceneBytes + camBytes, assetDir) : @[];
+  // Take playback (.cfxtake bodies) is a film-renderer feature; a session would trace the template only.
+  NSError *takeErr = nil;
+  NSRegularExpression *takeLine = [NSRegularExpression regularExpressionWithPattern:@"^\\s*take\\s" options:NSRegularExpressionAnchorsMatchLines error:&takeErr];
+  if ([takeLine firstMatchInString:ir options:0 range:NSMakeRange(0, ir.length)])
+    @throw [NSException exceptionWithName:@"cfx" reason:@"scenes with take(...) render with ./cleverfx render, not the session daemon" userInfo:nil];
   // Optics first: dispersive glass sets PEN_DISPERSIVE, which the instance masks below read.
   Optics optics = parse_optics(scene.fileSystemRepresentation, assetDir.fileSystemRepresentation, words, S.dev, NO);
   if (optics.defaults.flags & OPT_GLASSFX) {

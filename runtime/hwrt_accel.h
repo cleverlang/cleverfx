@@ -204,6 +204,8 @@ typedef struct {
   MTLAccelerationStructurePassDescriptor *timedPass[2];
   uint64_t totalTris, uniqueMeshTris;
   uint32_t meshBlases, meshInstances;
+  uint32_t primInstances;  // scene primitives; .cfxtake bodies follow them in the TLAS
+  uint8_t *hidden;         // per primitive: a take template, never traced itself
   MeshGpu mesh;
 } HwRtAccel;
 
@@ -252,7 +254,8 @@ static simd_float4x3 pose_matrix(simd_float3 origin, HwRtPose pose, simd_float3x
 
 static void hwrt_set_instance(const HwRtAccel *hw, int slot, uint32_t pi, simd_float3 origin,
                               uint32_t mask, HwRtPose pose, simd_float4x3 previous) {
-  MTLAccelerationStructureInstanceDescriptor *inst = hw->desc[slot].instanceDescriptorBuffer.contents;
+  MTLAccelerationStructureUserIDInstanceDescriptor *inst = hw->desc[slot].instanceDescriptorBuffer.contents;
+  if (hw->hidden && hw->hidden[pi]) mask = 0u;
   HwRtInstance *shader = hw->bufInstInvXform[slot].contents;
   simd_float3x3 rotation = pose_rotation(pose);
   simd_float4x3 world = pose_matrix(origin, pose, rotation);
@@ -265,6 +268,7 @@ static void hwrt_set_instance(const HwRtAccel *hw, int slot, uint32_t pi, simd_f
   }
   inst[pi].options = MTLAccelerationStructureInstanceOptionOpaque;
   inst[pi].mask = pose.visible ? mask : 0u;
+  inst[pi].userID = pi; // the shading primitive; take bodies carry their template's index
 
   shader[pi].inverse = (simd_float4x3){{inv.columns[0], inv.columns[1], inv.columns[2],
                                         -simd_mul(inv, world.columns[3])}};
@@ -327,10 +331,18 @@ static double hwrt_update_ms(const HwRtAccel *hw, int slot, id<MTLCommandBuffer>
   return (double)(samples[1].timestamp - samples[0].timestamp) * 1e-6;
 }
 
+#include "cfxtake_rt.h"
+
 static HwRtAccel build_hwrt_accel(id<MTLDevice> dev, id<MTLCommandQueue> queue, const uint32_t *sc,
-                                  BOOL streaming, NSArray<NSArray<NSString *> *> *assets) {
+                                  BOOL streaming, NSArray<NSArray<NSString *> *> *assets, CfxTakeSet *takes) {
   uint32_t nPrims = sc[0], count = nPrims ? nPrims : 1;
   HwRtAccel out = {0};
+  out.primInstances = count;
+  if (takes && takes->count) {
+    out.hidden = calloc(count, 1);
+    for (uint32_t i = 0; i < takes->count; ++i)
+      if (takes->items[i].prim < nPrims) out.hidden[takes->items[i].prim] = 1;
+  }
   NSMutableArray<id<MTLAccelerationStructure>> *blases = [NSMutableArray arrayWithCapacity:count];
   NSMutableArray<MTLPrimitiveAccelerationStructureDescriptor *> *descs = [NSMutableArray arrayWithCapacity:count];
   id<MTLCommandBuffer> cb = [queue commandBuffer];
@@ -352,6 +364,32 @@ static HwRtAccel build_hwrt_accel(id<MTLDevice> dev, id<MTLCommandQueue> queue, 
   for (uint32_t pi = 0; pi < count; pi++) {
     uint32_t p = 64u + pi * 20u + 4u;
     uint32_t ty = pi < nPrims ? sc[p - 4u] : UINT32_MAX;
+    if (ty == HWRT_MESH_TYPE && out.hidden && out.hidden[pi]) {
+      // A take template only lends its material: one degenerate triangle, masked out.
+      blasIndex[pi] = (uint32_t)blases.count;
+      MeshInfo *info = &infos[pi];
+      info->vertOffset = (uint32_t)(meshes.vertices.length / sizeof(MeshVert));
+      info->triOffset = (uint32_t)(meshes.triangles.length / sizeof(simd_uint4));
+      info->albedoTex = info->normalTex = info->roughTex = -1;
+      [meshes.vertices increaseLengthBy:3 * sizeof(MeshVert)];
+      simd_uint4 tri = simd_make_uint4(0, 1, 2, mesh_surface(&meshes, @"take template", nil, nil, UINT32_MAX));
+      [meshes.triangles appendBytes:&tri length:sizeof(tri)];
+      float dummy[9] = {0};
+      MTLAccelerationStructureTriangleGeometryDescriptor *geo = [MTLAccelerationStructureTriangleGeometryDescriptor descriptor];
+      geo.vertexBuffer = [dev newBufferWithBytes:dummy length:sizeof(dummy) options:MTLResourceStorageModeShared];
+      geo.vertexStride = 12;
+      geo.triangleCount = 1;
+      geo.opaque = YES;
+      MTLPrimitiveAccelerationStructureDescriptor *desc = [MTLPrimitiveAccelerationStructureDescriptor descriptor];
+      desc.geometryDescriptors = @[geo];
+      MTLAccelerationStructureSizes size = [dev accelerationStructureSizesWithDescriptor:desc];
+      id<MTLAccelerationStructure> blas = [dev newAccelerationStructureWithSize:size.accelerationStructureSize];
+      if (!geo.vertexBuffer || !blas) die("could not allocate take template BLAS");
+      [blases addObject:blas];
+      [descs addObject:desc];
+      scratchSize = MAX(scratchSize, size.buildScratchBufferSize);
+      continue;
+    }
     if (ty == HWRT_MESH_TYPE) {
       uint32_t asset = (uint32_t)bits_f32(sc[p + 9u]);
       if (asset >= assets.count) die("missing mesh asset in scene export");
@@ -438,6 +476,15 @@ static HwRtAccel build_hwrt_accel(id<MTLDevice> dev, id<MTLCommandQueue> queue, 
     scratchSize = MAX(scratchSize, size.buildScratchBufferSize);
   }
   free(triangles.verts);
+  uint32_t total = count;
+  if (takes && takes->count) {
+    if (!assets.count) die("takes need a template mesh primitive");
+    cfx_takes_build(takes, dev, &meshes, sc, blases, descs, &scratchSize, meshInfos, count,
+                    &out.uniqueMeshTris, &out.meshBlases);
+    total += takes->bodies;
+    for (uint32_t i = 0; i < takes->count; ++i) out.totalTris += takes->items[i].tris;
+    out.meshInstances += takes->bodies;
+  }
   if (assets.count) out.mesh = mesh_upload(&meshes, mesh_buffer(dev, meshInfos));
 
   id<MTLBuffer> scratch = [dev newBufferWithLength:MAX(scratchSize, 1u) options:MTLResourceStorageModePrivate];
@@ -450,14 +497,15 @@ static HwRtAccel build_hwrt_accel(id<MTLDevice> dev, id<MTLCommandQueue> queue, 
   for (int slot = 0; slot < 2; slot++) {
     MTLInstanceAccelerationStructureDescriptor *desc = [MTLInstanceAccelerationStructureDescriptor descriptor];
     desc.instancedAccelerationStructures = blases;
-    desc.instanceCount = count;
-    desc.instanceDescriptorBuffer = [dev newBufferWithLength:count * sizeof(MTLAccelerationStructureInstanceDescriptor)
+    desc.instanceCount = total;
+    desc.instanceDescriptorType = MTLAccelerationStructureInstanceDescriptorTypeUserID;
+    desc.instanceDescriptorBuffer = [dev newBufferWithLength:total * sizeof(MTLAccelerationStructureUserIDInstanceDescriptor)
                                                      options:MTLResourceStorageModeShared];
     desc.usage = MTLAccelerationStructureUsagePreferFastBuild;
     out.desc[slot] = desc;
-    out.bufInstInvXform[slot] = [dev newBufferWithLength:count * sizeof(HwRtInstance) options:MTLResourceStorageModeShared];
+    out.bufInstInvXform[slot] = [dev newBufferWithLength:total * sizeof(HwRtInstance) options:MTLResourceStorageModeShared];
     if (!desc.instanceDescriptorBuffer || !out.bufInstInvXform[slot]) die("could not allocate TLAS instance buffers");
-    MTLAccelerationStructureInstanceDescriptor *inst = desc.instanceDescriptorBuffer.contents;
+    MTLAccelerationStructureUserIDInstanceDescriptor *inst = desc.instanceDescriptorBuffer.contents;
     for (uint32_t pi = 0; pi < count; pi++) {
       uint32_t pb = 64u + pi * 20u;
       simd_float3 origin = pi < nPrims && (streaming || sc[pb] == HWRT_MESH_TYPE)
@@ -474,11 +522,15 @@ static HwRtAccel build_hwrt_accel(id<MTLDevice> dev, id<MTLCommandQueue> queue, 
   out.tlas = [dev newAccelerationStructureWithSize:size.accelerationStructureSize];
   out.scratch = [dev newBufferWithLength:MAX(size.buildScratchBufferSize, 1u) options:MTLResourceStorageModePrivate];
   if (!out.tlas || !out.scratch) die("could not allocate TLAS");
+  if (takes && takes->count)
+    for (int slot = 0; slot < 2; slot++)
+      cfx_takes_encode(takes, cb, out.desc[slot].instanceDescriptorBuffer, out.bufInstInvXform[slot],
+                       0.0, 0.0, nil, nil);
   hwrt_encode_tlas(&out, 0, cb, NO);
   [cb commit];
   [cb waitUntilCompleted];
   if (cb.status != MTLCommandBufferStatusCompleted) die(cb.error.localizedDescription.UTF8String ?: "HW-RT build failed");
-  if (streaming) hwrt_setup_timing(&out, dev);
+  if (streaming || (takes && takes->count)) hwrt_setup_timing(&out, dev);
   return out;
 }
 

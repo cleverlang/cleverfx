@@ -1,0 +1,89 @@
+package rockfall_avalanche
+import std.*
+import cleverfx.*
+
+// Rock-Fall Fracture Avalanche: 14 Voronoi-fractured boulders (756 CGEO0001 shard bodies,
+// one BLAS per shard) streamed from clever-sim's CFXT0001 take into the dynamic TLAS, with
+// two-key hardware shutter blur, under 16-degree golden-hour Nishita sun and dusty haze.
+//
+// clever-sim writes +Y-up takes. The terrain below is its scene-1 collider (physics.h
+// `terrain`), extruded across the canyon, so every shard rests on the surface it hit.
+// Without clever-sim's take, `python3 tools/gen_test_takes.py` writes a stand-in to out/takes.
+
+const FILM_FRAMES: U32 = 168u32
+const FPS: U32 = 24u32
+const TAKE_SPEED: F32 = 0.3f32 // the first 2.1 s of simulation (fall, shatter, settle) over 7 s of film
+
+// clever-sim scene 1 profile: height over x for the slope, two stepped ledges and the floor.
+private fun simTerrain(x: F32): F32 {
+  if (x < 0.0f32) { return 2.9f32 - 0.72f32 * x }
+  if (x < 1.25f32) { return 2.9f32 - 0.72f32 * x }
+  if (x < 1.55f32) { return 2.0f32 - 0.2f32 * (x - 1.25f32) }
+  if (x < 2.95f32) { return 1.94f32 - (1.0f32 / 1.4f32) * (x - 1.55f32) }
+  if (x < 3.25f32) { return 0.94f32 - 0.2f32 * (x - 2.95f32) }
+  if (x < 4.75f32) { return 0.88f32 - (0.88f32 / 1.5f32) * (x - 3.25f32) }
+  0.0f32
+}
+
+// Untouched by the simulation, the cliff above the slope gets stepped strata benches with a
+// wandering bedding plane and a little erosion; the contact surface stays exact.
+private fun canyonHeight(x: F32, y: F32): F32 {
+  val base = simTerrain(x)
+  val w = smoothstep(-0.7f32, -2.2f32, x)
+  if (w <= 0.0f32) { return base }
+  val bed = 0.38f32 * (0.29f32 * y).sin() + 0.21f32 * (0.83f32 * y + 1.7f32).sin()
+  val phase = (base + bed) / 1.35f32
+  val k = phase.floor()
+  val riser = smoothstep(0.52f32, 0.9f32, phase - k)
+  val benches = (k + riser) * 1.35f32 - bed
+  val erosion = 0.07f32 * (7.3f32 * x + 2.1f32 * y).sin() + 0.045f32 * (13.1f32 * y - 4.7f32 * x).sin() +
+    0.03f32 * (23.0f32 * x - 17.0f32 * y).cos()
+  lerpf(base, benches, w * 0.85f32) + w * erosion
+}
+
+// The camera pushes in low across the debris fan as the boulders shatter on the ledges.
+private fun shot(t: F32): Cam {
+  val u = smoothstep(0.0f32, 7.0f32, t)
+  Cam(pos = v3(lerpf(13.6f32, 9.4f32, u), lerpf(8.2f32, 4.6f32, u), lerpf(2.7f32, 1.55f32, u)),
+    target = v3(lerpf(2.4f32, 4.1f32, u), lerpf(-0.6f32, 0.2f32, u), lerpf(1.9f32, 0.75f32, u)),
+    lens = lerpf(30.0f32, 36.0f32, u), shutter = 0.5f32)
+}
+
+@limits(heap = 1024 MiB)
+fun main(io: Io): U8 {
+  val (sout, _, _, _, _, _, _, _) = io
+  var out = sout
+  runScene(out) {
+    // Golden hour: the sun 16 degrees up, raking across the slope from the south-east.
+    val elev = 16.0f32 * TAU / 360.0f32
+    sunSky(SunSky(sunDir = v3(0.38f32 * elev.cos(), -0.925f32 * elev.cos(), elev.sin()),
+      sunColor = rgb(1.0f32, 0.88f32, 0.72f32), turbidity = 3.2f32, clouds = 0.18f32, exposure = 1.0f32))
+    haze(Haze(density = 0.011f32, heightFalloff = 0.11f32, sunScatter = 0.95f32))
+
+    val sandstone = clay(Clay(col = rgb(0.46f32, 0.32f32, 0.22f32), rough = 0.92f32, sss = 0.0f32,
+      bump = 0.03f32, bumpScale = 7.0f32, pattern = PAT_CONCRETE, patScale = 0.55f32,
+      patCol2 = rgb(0.30f32, 0.20f32, 0.14f32)))
+    val basalt = clay(Clay(col = rgb(0.92f32, 0.9f32, 0.88f32), rough = 0.86f32, sss = 0.0f32,
+      bump = 0.04f32, bumpScale = 26.0f32, pattern = PAT_CONCRETE, patScale = 3.2f32,
+      patCol2 = rgb(0.36f32, 0.32f32, 0.28f32)))
+    val valley = plastic(Plastic(col = rgb(0.36f32, 0.27f32, 0.19f32), rough = 0.95f32,
+      pattern = PAT_CONCRETE, patScale = 0.35f32, patCol2 = rgb(0.27f32, 0.2f32, 0.15f32)))
+
+    // Canyon floor beyond the simulated set, just below it so the exact terrain wins.
+    floor(z = -0.03f32, half = 160.0f32, mat = valley)
+    // 36 m x 32 m at 5 cm along the fall line: every profile kink lands on a grid vertex.
+    var canyon = heightfield(721u32, 129u32, 36.0f32, 32.0f32, { x, y -> canyonHeight(x + 4.0f32, y) })
+    canyon.translate(v3(4.0f32, 0.0f32, 0.0f32))
+    triMesh(canyon, sandstone)
+
+    take("../../../clever-world/packages/clever-sim/takes/rockfall_avalanche.cfxtake",
+      geometry = "../../../clever-world/packages/clever-sim/takes/boulder.cgeo", material = basalt,
+      speed = TAKE_SPEED, upAxis = "y",
+      fallback = "../out/takes/rockfall_test.cfxtake", fallbackGeometry = "../out/takes/boulders_test.cgeo")
+
+    camera(shot(0.0f32))
+    animate(FILM_FRAMES, FPS) { _, t ->
+      camera(shot(t))
+    }
+  }
+}

@@ -1,0 +1,92 @@
+package domino_sunrise_10k
+import std.*
+import cleverfx.*
+
+// 10K Domino Sunrise: clever-sim's 10,000-domino take (spiral, ramp block and an 80 x 100
+// pixel-art sunrise) streamed into one dynamic TLAS. All 10,000 bodies instance ONE BLAS
+// (the procedural rounded "domino_box"); each body's packed metadata colour paints the
+// picture through a per-instance albedo, with zero extra meshes.
+//
+// clever-sim writes +Y-up takes. Its scene-2 collider is the floor plus the incline
+// y = -0.055 x for x < 0 (physics.h `terrain`), built here as a wooden ramp so the ramp
+// block rests on exactly the surface it was simulated on.
+
+const FILM_FRAMES: U32 = 192u32
+const FPS: U32 = 24u32
+const TAKE_SPEED: F32 = 0.35f32
+const RAMP_SLOPE: F32 = 0.055f32
+
+private fun mixv(a: Vec3, b: Vec3, t: F32): Vec3 = a + (b - a).scale(t)
+
+// Low and close on the spiral as the cascade starts, a crane over the wooden ramp, then
+// high above the grid as the sunrise reveals itself.
+private fun shot(t: F32): Cam {
+  val a = smoothstep(0.6f32, 4.2f32, t)
+  val b = smoothstep(3.4f32, 7.6f32, t)
+  val pos = mixv(mixv(v3(13.4f32, 12.6f32, 1.15f32), v3(3.6f32, 10.6f32, 4.6f32), a),
+    v3(4.2f32, 5.2f32, 15.5f32), b)
+  val target = mixv(mixv(v3(8.0f32, 7.0f32, 0.15f32), v3(-2.5f32, 0.6f32, 0.2f32), a),
+    v3(4.1f32, -9.2f32, 0.0f32), b)
+  Cam(pos = pos, target = target, lens = lerpf(32.0f32, 24.0f32, b), shutter = 0.3f32)
+}
+
+// A tall studio wall with a band of slatted windows; the low sun throws their gobo across
+// the concrete.
+fun Scene.windowWall(&mut this, x: F32, y0: F32, y1: F32, wall: Mat) {
+  val mid = (y0 + y1) * 0.5f32
+  val half = (y1 - y0) * 0.5f32
+  box(Box(c = v3(x, mid, 0.3f32), half = v3(0.25f32, half, 0.3f32), mat = wall))
+  box(Box(c = v3(x, mid, 9.0f32), half = v3(0.25f32, half, 1.0f32), mat = wall))
+  box(Box(c = v3(x, mid, 4.3f32), half = v3(0.25f32, half, 0.11f32), mat = wall))
+  val n = ((y1 - y0) / 0.95f32).truncU32()
+  repeat(n + 1u32) { i ->
+    val y = y0 + i.toF32() * 0.95f32
+    box(Box(c = v3(x, y, 4.5f32), half = v3(0.25f32, 0.17f32, 4.0f32), mat = wall))
+  }
+}
+
+@limits(heap = 512 MiB)
+fun main(io: Io): U8 {
+  val (sout, _, _, _, _, _, _, _) = io
+  var out = sout
+  runScene(out) {
+    val elev = 19.0f32 * TAU / 360.0f32
+    sunSky(SunSky(sunDir = v3(0.9f32 * elev.cos(), 0.42f32 * elev.cos(), elev.sin()),
+      sunColor = rgb(1.0f32, 0.84f32, 0.64f32), turbidity = 3.0f32, clouds = 0.12f32))
+    haze(Haze(density = 0.004f32, heightFalloff = 0.2f32, sunScatter = 0.7f32))
+
+    val concrete = plastic(Plastic(col = rgb(0.58f32, 0.53f32, 0.47f32), rough = 0.62f32,
+      pattern = PAT_CONCRETE, patScale = 0.7f32, patCol2 = rgb(0.45f32, 0.41f32, 0.36f32)))
+    val plaster = plastic(Plastic(col = rgb(0.72f32, 0.66f32, 0.58f32), rough = 0.8f32,
+      pattern = PAT_CONCRETE, patScale = 0.4f32, patCol2 = rgb(0.62f32, 0.56f32, 0.5f32)))
+    val oak = plastic(Plastic(col = rgb(0.56f32, 0.36f32, 0.19f32), rough = 0.42f32, coat = 0.25f32,
+      pattern = PAT_WOOD, patScale = 1.6f32, patCol2 = rgb(0.34f32, 0.2f32, 0.1f32)))
+    val lacquer = plastic(Plastic(col = rgb(0.92f32, 0.92f32, 0.92f32), rough = 0.3f32, coat = 0.35f32,
+      coatRough = 0.12f32))
+
+    floor(z = 0.0f32, half = 80.0f32, mat = concrete)
+    windowWall(16.0f32, -26.0f32, 16.0f32, plaster)
+    box(Box(c = v3(-1.0f32, -26.0f32, 4.5f32), half = v3(17.0f32, 0.25f32, 4.5f32), mat = plaster))
+    box(Box(c = v3(-13.0f32, -5.0f32, 4.5f32), half = v3(0.25f32, 21.0f32, 4.5f32), mat = plaster))
+
+    // The incline under the ramp block: z = -0.055 x for x < 0, as an oak wedge.
+    var wedge = Buf<Vec2>()
+    wedge.push(v2(0.0f32, 0.0f32))
+    wedge.push(v2(-8.7f32, 0.0f32))
+    wedge.push(v2(-8.7f32, 8.7f32 * RAMP_SLOPE))
+    var ramp = extrude(wedge, 5.9f32)
+    ramp.rotateEuler(v3(HALF_PI, 0.0f32, 0.0f32))
+    val rb = ramp.bounds()
+    ramp.translate(v3(0.0f32, 4.6f32 - rb.max.y, -rb.min.z))
+    triMesh(ramp, oak)
+
+    take("../../../clever-world/packages/clever-sim/takes/domino_cascade_10k.cfxtake",
+      geometry = "domino_box", material = lacquer, speed = TAKE_SPEED, upAxis = "y",
+      fallback = "../out/takes/domino_test_10k.cfxtake")
+
+    camera(shot(0.0f32))
+    animate(FILM_FRAMES, FPS) { _, t ->
+      camera(shot(t))
+    }
+  }
+}

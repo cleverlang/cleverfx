@@ -25,6 +25,8 @@ ONE = (1.0, 1.0, 1.0)
 MATERIALS = {"lambert", "metal", "glass", "plastic", "emit", "brand", "clay", "water"}
 PRIMITIVES = {"box", "rbox", "sphere", "cyl", "torus", "rect", "arealight", "mesh"}
 OVERLAY_KINDS = {"text", "badge", "bar", "panel"}
+TAKE_KEYS = {"path", "geometry", "fallback", "fallbackgeometry", "prim", "start", "speed", "up"}
+PROCEDURAL_GEOMETRY = {"domino_box", "box"}  # take bodies built by the renderer, not files
 ASSET_ARGS = {"path", "tex", "norm"}
 OPTIONS = {
     **dict.fromkeys("pos target focus zenith nadir col emit absorb sss_col c lo hi half a b u v loc rad "
@@ -258,6 +260,18 @@ def parse_scene(ir, assets, asset_root):
                 if not args or args[0] not in OVERLAY_KINDS:
                     raise ValueError("overlay needs text, badge, bar or panel")
                 continue
+            if kind == "take":
+                if len(args) % 2:
+                    raise ValueError("take expects KEY VALUE pairs")
+                f = dict(zip(args[::2], args[1::2]))
+                unknown = set(f) - TAKE_KEYS
+                if unknown:
+                    raise ValueError(f"unknown take option {sorted(unknown)[0]!r}")
+                if not {"path", "geometry", "prim"} <= set(f) or float(f.get("speed", 1)) <= 0:
+                    raise ValueError("take needs path, geometry, prim and speed > 0")
+                if not any((asset_root / f[k]).is_file() for k in ("path", "fallback") if k in f):
+                    raise ValueError(f"take file does not exist: {f['path']!r}")
+                continue
             if kind not in ALLOWED:
                 raise ValueError(f"unknown statement '{kind}'")
             if kind == "material":
@@ -304,6 +318,8 @@ def parse_scene(ir, assets, asset_root):
                             continue
                         path = f[name]
                         inline = re.fullmatch(r"@cleverfx-obj/([0-9]+)\.obj", path) if name == "path" else None
+                        if name == "path" and path in PROCEDURAL_GEOMETRY:
+                            continue
                         if not (inline[1] in assets if inline else (asset_root / path).is_file()):
                             raise ValueError(f"mesh asset does not exist: {path!r}")
                     if "mat" not in f:

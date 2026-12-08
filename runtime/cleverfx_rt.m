@@ -297,6 +297,7 @@ static id<MTLComputePipelineState> load_pso(id<MTLDevice> dev, NSString *libPath
 #include "optics.h"
 #include "optics_motion.h"
 #include "overlay2d.h"
+#include "cfxtake_bench.h"
 #include "wavefront.h"
 #include "profile.h"
 
@@ -437,7 +438,8 @@ static void usage(void) {
     "  --energy-audit      print the image energy before and after the a-trous exchange\n"
     "  --session           serve NDJSON render/pick requests on stdin with a warm GPU (see session.h)\n"
     "  --oidn-space S      auto (default: xyz for dispersion or thin films) | rgb | xyz\n"
-    "  --no-overlay        skip the scene's 2D overlay layer\n");
+    "  --no-overlay        skip the scene's 2D overlay layer\n"
+    "  --bench-tlas N      time N dynamic TLAS updates (take kernel, rebuild, refit, motion) and exit\n");
 }
 
 int main(int argc, char **argv) {
@@ -468,6 +470,7 @@ int main(int argc, char **argv) {
     int capSet = 0;
     const char *oidnSpaceName = "auto";
     BOOL overlayEnabled = YES;
+    uint32_t benchTlas = 0;
     int useWavefrontOpt = 0; // default off: megakernel+stack-free RIS+async OIDN wins on adaptive/film; --wavefront wins on raw glass-heavy scenes
 
     for (int i = 1; i < argc; i++) {
@@ -510,6 +513,7 @@ int main(int argc, char **argv) {
       else if (!strcmp(argv[i], "--no-fx")) denoiserName = "none";
       else if (!strcmp(argv[i], "--oidn-space") && i + 1 < argc) oidnSpaceName = argv[++i];
       else if (!strcmp(argv[i], "--no-overlay")) overlayEnabled = NO;
+      else if (!strcmp(argv[i], "--bench-tlas") && i + 1 < argc) benchTlas = (uint32_t)atoi(argv[++i]);
       else if (!strcmp(argv[i], "--dump-frame") && i + 2 < argc) {
         const char *index = argv[++i];
         char *end;
@@ -575,7 +579,15 @@ int main(int argc, char **argv) {
 
     id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
     if (!dev) die("no Metal device");
-    Optics optics = parse_optics(scenePath, assetDir, sceneWords, dev, streamPath || motionBlur);
+    NSString *assetBase = assetDir ? @(assetDir) : [NSURL fileURLWithPath:@(scenePath)].URLByDeletingLastPathComponent.path;
+    CfxTakeSet takes = cfx_parse_takes(scenePath, assetBase);
+    if (takes.count) {
+      if (!hasMeshes || !useHwRt) die("takes need hardware ray tracing and a template mesh primitive");
+      if (useWavefrontOpt) die("takes render with the megakernel backend; drop --wavefront");
+      takes.pso = load_pso(dev, @"out/build/cleverfx_take.metallib", @"cfx_take_instances");
+    }
+    BOOL dynamicTlas = streamPath || takes.count;
+    Optics optics = parse_optics(scenePath, assetDir, sceneWords, dev, dynamicTlas || motionBlur);
     if (!useHwRt && (optics.defaults.flags || optics.shutter > 0 || optics.endShutter > 0 || motionBlur))
       die("scene optics require hardware ray tracing");
     BOOL oidnXyz = !strcmp(oidnSpaceName, "xyz") || (!strcmp(oidnSpaceName, "auto") && optics.spectral);
@@ -629,12 +641,16 @@ int main(int argc, char **argv) {
     if (useHwRt) {
       if (!dev.supportsRaytracing) die("Hardware ray tracing not supported on this GPU");
       double b0 = now_s();
-      hwrt = build_hwrt_accel(dev, queue, sceneWords, streamPath != NULL, meshAssets);
+      hwrt = build_hwrt_accel(dev, queue, sceneWords, streamPath != NULL, meshAssets, &takes);
       hwrtBuildMs = (now_s() - b0) * 1000.0;
     }
     int useAtrous = profile == PROFILE_FINAL && atrousLevels > 0 && useHwRt && !modeMfx;
     HybridFx hybrid = {0};
     if (useAtrous) hybrid = hybrid_make(dev, inW, inH, atrousLevels);
+    if (benchTlas) {
+      bench_tlas(dev, queue, &hwrt, &takes, benchTlas, fps);
+      return 0;
+    }
     Wavefront wavefront = {0};
     if (useWavefront) wavefront = make_wavefront(dev, hasMeshes);
     NSString *opticsLibrary = wavefront_library(hasMeshes, YES);
@@ -892,7 +908,7 @@ int main(int argc, char **argv) {
       }
       float shutter = f ? (curCam.shutterAuthored ? curCam.shutter : motionBlur ? 0.5f : 0.0f) : 0.0f;
       BOOL useOptics = optics.defaults.flags || shutter > 0.0f;
-      BOOL movingInstances = streamPath && shutter > 0.0f;
+      BOOL movingInstances = dynamicTlas && shutter > 0.0f;
       if (movingInstances && !motion.tlas) motion = make_optics_motion(dev, &hwrt);
       if (useWavefront) {
         Wavefront *active = useOptics ? &opticsWavefront : &wavefront;
@@ -916,16 +932,21 @@ int main(int argc, char **argv) {
       simd_float4x4 w2v, v2c;
       uint32_t *frameScene = bufScene[slot].contents;
       id<MTLCommandBuffer> tlasCB = nil;
-      if (streamPath) {
-        stream_apply(&stream, &hwrt, slot, sceneWords, frameScene, step == 0);
+      const float filmTime = streamPath && stream.hasTime ? stream.time : (float)f / (float)fps;
+      id<MTLBuffer> takeMotion = movingInstances ? motion.desc[slot].instanceDescriptorBuffer : nil;
+      id<MTLBuffer> takeKeys = movingInstances ? motion.desc[slot].motionTransformBuffer : nil;
+      if (dynamicTlas) {
+        if (streamPath) stream_apply(&stream, &hwrt, slot, sceneWords, frameScene, step == 0);
         if (!hwrt.timedPass[slot]) {
           tlasCB = [queue commandBuffer];
           tlasCB.label = @"CleverFX TLAS update";
+          cfx_takes_encode(&takes, tlasCB, hwrt.desc[slot].instanceDescriptorBuffer, hwrt.bufInstInvXform[slot],
+                           filmTime, 1.0 / fps, takeMotion, takeKeys);
           hwrt_encode_tlas(&hwrt, slot, tlasCB, NO);
           [tlasCB commit];
         }
       }
-      frameScene[61] = f32_bits(streamPath && stream.hasTime ? stream.time : (float)f / (float)fps);
+      frameScene[61] = f32_bits(filmTime);
       write_cam_to_scene(frameScene, curCam, prevCam,
                          inW, inH, jx, jy, modeMfx ? 1 : 0, nearPlane, &w2v, &v2c);
 
@@ -949,11 +970,15 @@ int main(int argc, char **argv) {
       // (1) CleverLang RT + G-buffer + Unpack command buffer
       id<MTLCommandBuffer> cb1 = [queue commandBuffer];
       cb1.label = @"CleverFX trace and guides";
-      if (streamPath && !tlasCB) hwrt_encode_tlas(&hwrt, slot, cb1, YES);
+      if (dynamicTlas && !tlasCB) {
+        cfx_takes_encode(&takes, cb1, hwrt.desc[slot].instanceDescriptorBuffer, hwrt.bufInstInvXform[slot],
+                         filmTime, 1.0 / fps, takeMotion, takeKeys);
+        hwrt_encode_tlas(&hwrt, slot, cb1, YES);
+      }
       NSUInteger tg = tpg;
       if (movingInstances) {
         optics_disable_moving_light_nee(&hwrt, slot, sceneWords, frameScene);
-        encode_optics_motion(&motion, &hwrt, slot, cb1);
+        encode_optics_motion(&motion, &hwrt, slot, cb1, nil);
       }
       if (frameRT && tg > frameRT.maxTotalThreadsPerThreadgroup) tg = frameRT.maxTotalThreadsPerThreadgroup;
       float normInvSpp = 1.0f / (float)spp;
@@ -1242,7 +1267,7 @@ int main(int argc, char **argv) {
       if (pendingCB) {
         finish_frame(pendingCB, pendingRTCB, pendingTlasCB, pendingPost, pendingFrame, pendingPB, pendingCvTex,
                      writer, vInput, adaptor, fps, frameDumps ? frameDumps[@(pendingFrame)] : nil, &encWaitS);
-        if (streamPath && pendingFrame >= 0) tlasUpdateMs += hwrt_update_ms(&hwrt, pendingSlot, pendingTlasCB);
+        if (dynamicTlas && pendingFrame >= 0) tlasUpdateMs += hwrt_update_ms(&hwrt, pendingSlot, pendingTlasCB);
         if (useAdaptive && pendingFrame >= 0) {
           totalSamplesTraced += *(const uint32_t *)bufSumSpp[pendingSlot].contents;
           countedFrames++;
@@ -1268,7 +1293,7 @@ int main(int argc, char **argv) {
     if (pendingCB) {
       finish_frame(pendingCB, pendingRTCB, pendingTlasCB, pendingPost, pendingFrame, pendingPB, pendingCvTex,
                    writer, vInput, adaptor, fps, frameDumps ? frameDumps[@(pendingFrame)] : nil, &encWaitS);
-      if (streamPath && pendingFrame >= 0) tlasUpdateMs += hwrt_update_ms(&hwrt, pendingSlot, pendingTlasCB);
+      if (dynamicTlas && pendingFrame >= 0) tlasUpdateMs += hwrt_update_ms(&hwrt, pendingSlot, pendingTlasCB);
       if (useAdaptive && pendingFrame >= 0) {
         totalSamplesTraced += *(const uint32_t *)bufSumSpp[pendingSlot].contents;
         countedFrames++;
@@ -1306,7 +1331,10 @@ int main(int argc, char **argv) {
       (tSetupEnd - tStart) * 1000.0, hwrtBuildMs, (unsigned long long)hwrt.totalTris, encWaitS * 1000.0, (tAllEnd - tRenderEnd) * 1000.0,
       renderWallS, (renderWallS * 1000.0) / (double)frames, (double)frames / renderWallS,
       wallS, (wallS * 1000.0) / (double)frames);
-    if (streamPath) fprintf(stderr, "  tlas_update_ms: %.3f (GPU average per frame)\n", tlasUpdateMs / frames);
+    if (dynamicTlas) fprintf(stderr, "  tlas_update_ms: %.3f (GPU average per frame, %u TLAS instances)\n",
+                             tlasUpdateMs / frames, (unsigned)hwrt.desc[0].instanceCount);
+    if (takes.count) fprintf(stderr, "  takes: %u, %u bodies, %llu instanced triangles\n", takes.count, takes.bodies,
+                             (unsigned long long)(hwrt.totalTris));
     if (modeOidn) fprintf(stderr, "  oidn_space: %s\n", oidnXyz ? "CIE XYZ (white-normalized)" : "linear Rec.709");
     if (overlay.pso) {
       // Time the composite pass alone: a scratch frame, the last layer, one command buffer each.

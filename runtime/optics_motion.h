@@ -34,16 +34,17 @@ static OpticsMotion make_optics_motion(id<MTLDevice> dev, const HwRtAccel *hw) {
 }
 
 static void encode_optics_motion(const OpticsMotion *motion, const HwRtAccel *hw, int slot,
-                                  id<MTLCommandBuffer> cb) {
+                                  id<MTLCommandBuffer> cb, MTLAccelerationStructurePassDescriptor *timed) {
   MTLInstanceAccelerationStructureDescriptor *desc = motion->desc[slot];
   MTLAccelerationStructureMotionInstanceDescriptor *instances = desc.instanceDescriptorBuffer.contents;
   MTLPackedFloat4x3 *keys = desc.motionTransformBuffer.contents;
-  const MTLAccelerationStructureInstanceDescriptor *current = hw->desc[slot].instanceDescriptorBuffer.contents;
+  const MTLAccelerationStructureUserIDInstanceDescriptor *current = hw->desc[slot].instanceDescriptorBuffer.contents;
   const HwRtInstance *previous = hw->bufInstInvXform[slot].contents;
-  for (uint32_t pi = 0; pi < desc.instanceCount; ++pi) {
+  // Scene primitives only: the cfx_take_instances kernel writes the take bodies' entries.
+  for (uint32_t pi = 0; pi < hw->primInstances; ++pi) {
     instances[pi] = (MTLAccelerationStructureMotionInstanceDescriptor){
       .options = current[pi].options, .mask = current[pi].mask,
-      .accelerationStructureIndex = current[pi].accelerationStructureIndex, .userID = pi,
+      .accelerationStructureIndex = current[pi].accelerationStructureIndex, .userID = current[pi].userID,
       .motionTransformsStartIndex = pi * 2, .motionTransformsCount = 2,
       .motionStartBorderMode = MTLMotionBorderModeClamp, .motionEndBorderMode = MTLMotionBorderModeClamp,
       .motionStartTime = 0, .motionEndTime = 1
@@ -54,7 +55,8 @@ static void encode_optics_motion(const OpticsMotion *motion, const HwRtAccel *hw
       keys[pi * 2].columns[c] = MTLPackedFloat3Make(v.x, v.y, v.z);
     }
   }
-  id<MTLAccelerationStructureCommandEncoder> enc = [cb accelerationStructureCommandEncoder];
+  id<MTLAccelerationStructureCommandEncoder> enc = timed ? [cb accelerationStructureCommandEncoderWithDescriptor:timed]
+                                                         : [cb accelerationStructureCommandEncoder];
   [enc buildAccelerationStructure:motion->tlas descriptor:desc scratchBuffer:motion->scratch scratchBufferOffset:0];
   [enc endEncoding];
 }

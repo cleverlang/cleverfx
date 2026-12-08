@@ -359,6 +359,33 @@ impl Scene {
     id
   }
 
+  // Plays a clever-world CFXT0001 rigid-body take (BodyPose48 frames) on hardware ray
+  // tracing. Each body is one TLAS instance of a static BLAS: a part of a CGEO0001 `.cgeo`
+  // (Per-Body Metadata mesh_id picks the part), or the procedural "domino_box" / "box"
+  // sized by the body's half extents. `material` shades every body; a body's packed
+  // 0xRRGGBBAA metadata colour multiplies it. `start` is the film time (s) of take frame 0,
+  // `speed` plays it slower (< 1) or faster, and `upAxis = "y"` reads a +Y-up take, as
+  // clever-sim writes them. `fallback` / `fallbackGeometry` are used when `path` is missing.
+  // Returns the hidden template primitive that carries the material.
+  fun take(&mut this, path: String, geometry: String = "domino_box", material: Mat? = null,
+      start: F32 = 0.0f32, speed: F32 = 1.0f32, upAxis: String = "z", smooth: Bool = false,
+      fallback: String? = null, fallbackGeometry: String? = null): Obj {
+    val tmpl = this.mesh(Mesh(path = geometry.share(), pos = Vec3(0.0f32, 0.0f32, 0.0f32) - this.origin(),
+      mat = material, smooth = smooth))
+    putBytes(this.ir, b"take path "); putPath(this.ir, path)
+    putBytes(this.ir, b" geometry "); putPath(this.ir, geometry)
+    putBytes(this.ir, b" prim "); putU32(this.ir, tmpl.id)
+    putBytes(this.ir, b" start "); putF32(this.ir, start)
+    putBytes(this.ir, b" speed "); putF32(this.ir, speed)
+    putBytes(this.ir, b" up "); putStr(this.ir, upAxis)
+    val fb = fallback.share()
+    val fg = fallbackGeometry.share()
+    if (fb != null) { putBytes(this.ir, b" fallback "); putPath(this.ir, fb) }
+    if (fg != null) { putBytes(this.ir, b" fallbackgeometry "); putPath(this.ir, fg) }
+    this.ir.push(10u8)
+    tmpl
+  }
+
   fun floor(&mut this, z: F32 = 0.0f32, half: F32 = 40.0f32, mat: Mat? = null): Obj {
     val mi = this.resolveMat(mat)
     val id = this.nextPrim()

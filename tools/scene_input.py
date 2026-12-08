@@ -34,11 +34,6 @@ def write_package(directory, source):
     return entry
 
 
-def manifest_package(manifest):
-    match = re.search(r'^\s*name\s*=\s*"([^"]*)"', manifest.read_text(encoding="utf-8"), re.MULTILINE)
-    return match[1] if match else None
-
-
 def compile_scene(path, work):
     compiler = os.environ.get("CLEVER_BIN") or DEFAULT_CLEVER
     package = path.parent.parent
@@ -72,13 +67,14 @@ def read_scene(path):
     else:
         with tempfile.TemporaryDirectory(prefix="cleverfx-") as scratch:
             work = Path(scratch)
-            manifest = next((parent / "clever.toml" for parent in path.parents
-                             if (parent / "clever.toml").is_file()), None)
-            source = path.read_text(encoding="utf-8")
-            declared = PACKAGE.search(source)
-            # A single-file scene stands alone unless it belongs to the enclosing package.
-            if declared and (manifest is None or manifest_package(manifest) != declared[1]):
-                path = write_package(work / "package", source)
+            is_package_main = (path.name == "main.clvr" and path.parent.name == "src" and
+                               (path.parent.parent / "clever.toml").is_file())
+            if not is_package_main:
+                # A standalone scene file (for example examples/shot.clvr inside this
+                # repository) compiles as its own package that depends on CleverFX.
+                source = path.read_text(encoding="utf-8")
+                if PACKAGE.search(source):
+                    path = write_package(work / "package", source)
             executable = compile_scene(path, work)
             raw = subprocess.run(
                 [executable], stdout=subprocess.PIPE, check=True, timeout=60,
