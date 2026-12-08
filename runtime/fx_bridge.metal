@@ -470,3 +470,219 @@ kernel void cleverfx_grade_film(
   float3 s = clamp(aces_srgb(c) + n, 0.0f, 1.0f);
   outBgra.write(half4(half3(s), 1.0h), gid);
 }
+
+// ---------------------------------------------------------------------------------------------
+// CleverFX v2 hybrid "final" profile: object-ID pick buffer + symmetric energy-conserving à-trous.
+// ---------------------------------------------------------------------------------------------
+#include <metal_raytracing>
+using namespace metal::raytracing;
+
+struct PickParams {
+  float4 pos, right, up, fwd;   // camera frame (xyz)
+  float tx, ty, shiftX, shiftY; // tan half-angles and lens shift, as in cameraDirection
+  uint w, h, mask, pad;
+};
+
+// One pinhole ray through every pixel center against the live TLAS. The instance index is the
+// packed primitive index; 0xFFFF marks the sky. Feeds pick(x, y) and the à-trous ID gate.
+kernel void cleverfx_pick_ids(
+    instance_acceleration_structure accel [[buffer(0)]],
+    constant PickParams& p                [[buffer(1)]],
+    device ushort* ids                    [[buffer(2)]],
+    device float* hitT                    [[buffer(3)]],
+    uint2 gid [[thread_position_in_grid]]) {
+  if (gid.x >= p.w || gid.y >= p.h) return;
+  float ndx = (((float)gid.x + 0.5f) / (float)p.w) * 2.0f - 1.0f;
+  float ndy = 1.0f - (((float)gid.y + 0.5f) / (float)p.h) * 2.0f;
+  float3 d = p.fwd.xyz + p.right.xyz * ((ndx + p.shiftX) * p.tx) + p.up.xyz * ((ndy + p.shiftY) * p.ty);
+  ray r(p.pos.xyz, normalize(d), 0.0f, INFINITY);
+  intersector<instancing, triangle_data> isect;
+  isect.assume_geometry_type(geometry_type::triangle);
+  isect.force_opacity(forced_opacity::opaque);
+  auto hit = isect.intersect(r, accel, p.mask);
+  uint pix = gid.y * p.w + gid.x;
+  bool found = hit.type != intersection_type::none;
+  ids[pix] = found ? (ushort)min(hit.instance_id, 0xFFFEu) : (ushort)0xFFFFu;
+  hitT[pix] = found ? hit.distance : -1.0f;
+}
+
+struct AtrousParams {
+  float4 pos, right, up, fwd;
+  float tx, ty, shiftX, shiftY;
+  uint w, h, step, pad0;
+  float sigmaNormal;   // exponent on dot(n, n_tap) (32)
+  float roughTol;      // hard gate on |rough_p - rough_q|
+  float sigmaPlane;    // plane distance, in pixel footprints
+  float sigmaAlbedo;   // L1 albedo difference
+  float sigmaLum;      // relative luminance difference
+  float specLo, specHi; // roughness ramp: mirror-like surfaces exchange nothing
+  float outlierRatio;   // firefly bound: this ratio x the second-brightest neighbor
+};
+
+struct Guide {
+  float3 n, alb, P;
+  float rough, lum, z, react;
+  uint id;
+  bool hit;
+};
+
+static inline Guide load_guide(device const float* gbuf, device const ushort* ids, device const float* hitT,
+                               device const float* col, constant AtrousParams& p, uint x, uint y) {
+  uint pix = y * p.w + x;
+  uint gi = pix * 16u;
+  Guide g;
+  float3 n = float3(gbuf[gi + 6u], gbuf[gi + 7u], gbuf[gi + 8u]);
+  float nl = length(n);
+  g.n = nl > 1e-6f ? n / nl : float3(0.0f);
+  g.alb = float3(gbuf[gi + 0u] + gbuf[gi + 3u], gbuf[gi + 1u] + gbuf[gi + 4u], gbuf[gi + 2u] + gbuf[gi + 5u]);
+  g.rough = gbuf[gi + 9u];
+  g.react = gbuf[gi + 14u];
+  g.id = ids[pix];
+  float t = hitT[pix];
+  g.hit = t > 0.0f;
+  float ndx = (((float)x + 0.5f) / (float)p.w) * 2.0f - 1.0f;
+  float ndy = 1.0f - (((float)y + 0.5f) / (float)p.h) * 2.0f;
+  float3 d = normalize(p.fwd.xyz + p.right.xyz * ((ndx + p.shiftX) * p.tx) + p.up.xyz * ((ndy + p.shiftY) * p.ty));
+  g.P = p.pos.xyz + d * max(t, 0.0f);
+  g.z = max(dot(g.P - p.pos.xyz, p.fwd.xyz), 1e-4f);
+  uint o = pix * 3u;
+  g.lum = dot(float3(col[o], col[o + 1u], col[o + 2u]), float3(0.2126f, 0.7152f, 0.0722f));
+  return g;
+}
+
+// Symmetric pair weight: every term is invariant under swapping p and q, written so both
+// threads of a pair evaluate bit-identical floating-point expressions.
+static inline float pair_gate(thread const Guide& a, thread const Guide& b, bool outlier, constant AtrousParams& p) {
+  // Only pairs that touch a firefly exchange energy: ordinary Monte Carlo noise is left exactly
+  // as traced, so the downstream OIDN sees the statistics it was trained on.
+  if (!outlier) return 0.0f;
+  if (a.id != b.id || a.hit != b.hit) return 0.0f;
+  if (!a.hit) return 0.0f; // sky: exact environment radiance, nothing to fix
+  // Refractive first hits (reactive mask) show radiance from behind the surface, which its
+  // own geometry cannot gate: never exchange there.
+  if (a.react > 0.0f || b.react > 0.0f) return 0.0f;
+  if (fabs(a.rough - b.rough) > p.roughTol) return 0.0f;
+  float spec = smoothstep(p.specLo, p.specHi, a.rough) * smoothstep(p.specLo, p.specHi, b.rough);
+  if (spec <= 0.0f) return 0.0f;
+  float w = spec * pow(saturate(dot(a.n, b.n)), p.sigmaNormal);
+  float3 dP = b.P - a.P;
+  float plane = fabs(dot(a.n, dP)) + fabs(dot(b.n, dP));
+  float footprint = (a.z + b.z) * p.tx / (float)p.w * (float)p.step;
+  w *= exp(-plane / (p.sigmaPlane * footprint + 1e-6f));
+  float3 da = fabs(a.alb - b.alb);
+  w *= exp(-(da.x + da.y + da.z) / p.sigmaAlbedo);
+  if (p.sigmaLum > 0.0f) w *= exp(-fabs(a.lum - b.lum) / (p.sigmaLum * (a.lum + b.lum) + 1e-4f));
+  return w;
+}
+
+// One à-trous level of a spatial exchange: out_p = c_p + sum_q k(q - p) g(p, q) (c_q - c_p),
+// where g is nonzero only for pairs that include a flagged firefly.
+// k is the separable B3 spline without its center (sum 55/64 < 1) and g is symmetric in [0, 1],
+// so each pixel's result is a convex combination and every transfer p->q is matched by q->p:
+// the image total is preserved exactly (no energy created, none lost), highlights cannot darken
+// on average, and the ID/roughness/normal/plane gates keep energy on its own surface.
+// Firefly excess for one level. A pixel's bound is outlierRatio x the second-brightest of its
+// eight neighbors at this level's step (so two-pixel spikes still count, while real highlights,
+// which cover several pixels, have bright neighbors and no excess). The excess is the part of
+// the pixel's color above that bound, with its hue kept.
+kernel void cleverfx_firefly_excess(
+    device const float* src    [[buffer(0)]],
+    device float*       excess [[buffer(1)]],
+    constant AtrousParams& p   [[buffer(2)]],
+    uint2 gid [[thread_position_in_grid]]) {
+  if (gid.x >= p.w || gid.y >= p.h) return;
+  const float3 Y = float3(0.2126f, 0.7152f, 0.0722f);
+  uint o = (gid.y * p.w + gid.x) * 3u;
+  float3 c = float3(src[o], src[o + 1u], src[o + 2u]);
+  float lp = dot(c, Y);
+  float first = 0.0f, second = 0.0f;
+  uint seen = 0u;
+  for (int dy = -1; dy <= 1; dy++) {
+    for (int dx = -1; dx <= 1; dx++) {
+      if (dx == 0 && dy == 0) continue;
+      int qx = (int)gid.x + dx * (int)p.step, qy = (int)gid.y + dy * (int)p.step;
+      if (qx < 0 || qy < 0 || qx >= (int)p.w || qy >= (int)p.h) continue;
+      uint oq = ((uint)qy * p.w + (uint)qx) * 3u;
+      float lq = dot(float3(src[oq], src[oq + 1u], src[oq + 2u]), Y);
+      seen++;
+      if (lq > first) { second = first; first = lq; }
+      else if (lq > second) second = lq;
+    }
+  }
+  float bound = max(p.outlierRatio * second, 0.02f);
+  float3 e = (seen >= 3u && lp > bound) ? c * (1.0f - bound / lp) : float3(0.0f);
+  excess[o] = e.x;
+  excess[o + 1u] = e.y;
+  excess[o + 2u] = e.z;
+}
+
+// One à-trous level of a symmetric spatial exchange of firefly excess:
+//   out_p = c_p + sum_q k(q - p) g(p, q) (e_q - e_p)
+// k is the separable B3 spline without its center (sum 55/64 < 1) and g is symmetric in
+// [0, 1], so every transfer p->q is matched by q->p: the image total is preserved exactly
+// (no energy created, none lost) and out_p >= c_p - e_p >= 0. Only the excess above a local
+// bound moves; ordinary Monte Carlo noise is left exactly as traced, so OIDN still sees the
+// statistics it was trained on, and the ID/roughness/normal/plane/albedo gates keep a
+// highlight's energy on its own surface. Dilated levels (1, 2, 4, 8) thin the excess out
+// until it sits far below the noise floor.
+kernel void cleverfx_atrous_exchange(
+    device const float* src    [[buffer(0)]],
+    device float*       dst    [[buffer(1)]],
+    device const float* gbuf   [[buffer(2)]],
+    device const ushort* ids   [[buffer(3)]],
+    device const float* hitT   [[buffer(4)]],
+    constant AtrousParams& p   [[buffer(5)]],
+    device const float* excess [[buffer(6)]],
+    uint2 gid [[thread_position_in_grid]]) {
+  if (gid.x >= p.w || gid.y >= p.h) return;
+  const float h[3] = { 0.375f, 0.25f, 0.0625f };
+  uint o = (gid.y * p.w + gid.x) * 3u;
+  float3 cp = float3(src[o], src[o + 1u], src[o + 2u]);
+  float3 ep = float3(excess[o], excess[o + 1u], excess[o + 2u]);
+  bool hasP = any(ep > 0.0f);
+  Guide gp;
+  bool loaded = false;
+  float3 flow = float3(0.0f);
+  for (int dy = -2; dy <= 2; dy++) {
+    for (int dx = -2; dx <= 2; dx++) {
+      if (dx == 0 && dy == 0) continue;
+      int qx = (int)gid.x + dx * (int)p.step;
+      int qy = (int)gid.y + dy * (int)p.step;
+      if (qx < 0 || qy < 0 || qx >= (int)p.w || qy >= (int)p.h) continue; // zero weight both ways
+      uint oq = ((uint)qy * p.w + (uint)qx) * 3u;
+      float3 eq = float3(excess[oq], excess[oq + 1u], excess[oq + 2u]);
+      if (!hasP && !any(eq > 0.0f)) continue;
+      if (!loaded) { gp = load_guide(gbuf, ids, hitT, src, p, gid.x, gid.y); loaded = true; }
+      Guide gq = load_guide(gbuf, ids, hitT, src, p, (uint)qx, (uint)qy);
+      // Evaluate the gate in a canonical pair order so both sides compute identical bits.
+      bool pFirst = (gid.y < (uint)qy) || (gid.y == (uint)qy && gid.x < (uint)qx);
+      float g = pFirst ? pair_gate(gp, gq, true, p) : pair_gate(gq, gp, true, p);
+      float k = h[abs(dx)] * h[abs(dy)];
+      flow += (k * g) * (eq - ep);
+    }
+  }
+  float3 r = cp + flow;
+  dst[o] = r.x;
+  dst[o + 1u] = r.y;
+  dst[o + 2u] = r.z;
+}
+
+// Energy audit: per-threadgroup partial sums of a linear RGB buffer (sum of channels).
+kernel void cleverfx_sum_rgb(
+    device const float* src  [[buffer(0)]],
+    device float* partial    [[buffer(1)]],
+    constant uint& count     [[buffer(2)]],
+    uint gid [[thread_position_in_grid]],
+    uint lid [[thread_position_in_threadgroup]],
+    uint tgid [[threadgroup_position_in_grid]]) {
+  threadgroup float scratch[256];
+  float s = 0.0f;
+  if (gid < count) s = src[gid * 3u] + src[gid * 3u + 1u] + src[gid * 3u + 2u];
+  scratch[lid] = s;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+    if (lid < stride) scratch[lid] += scratch[lid + stride];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+  if (lid == 0u) partial[tgid] = scratch[0];
+}

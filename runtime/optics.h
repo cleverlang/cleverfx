@@ -13,6 +13,9 @@ typedef struct {
   id<MTLTexture> hdri;
 } Optics;
 
+// Session mode keeps decoded HDRIs (texture + sampling CDF) warm across scene edits.
+static NSMutableDictionary<NSString *, NSArray *> *g_hdri_cache;
+
 static void optics_error(const char *path, NSUInteger line, NSString *message) {
   fprintf(stderr, "cleverfx-rt: %s:%lu: %s\n", path, (unsigned long)line, message.UTF8String);
   exit(1);
@@ -225,10 +228,26 @@ static Optics parse_optics(const char *path, const char *assetRoot, const uint32
   if (!opt.surface) die("could not allocate optical surface table");
 
   HdriImage im = {0};
+  NSString *hdriKey = nil;
   if (u->flags & OPT_HDRI) {
     if (!hdriPath.isAbsolutePath) {
       NSString *dir = assetRoot ? @(assetRoot) : [@(path) stringByDeletingLastPathComponent];
       hdriPath = [dir stringByAppendingPathComponent:hdriPath];
+    }
+    if (g_hdri_cache) {
+      NSDictionary *attrs = [NSFileManager.defaultManager attributesOfItemAtPath:hdriPath error:NULL];
+      hdriKey = [NSString stringWithFormat:@"%@|%@|%@", hdriPath.stringByStandardizingPath, attrs[NSFileSize],
+                 @([attrs[NSFileModificationDate] timeIntervalSince1970])];
+      NSArray *hit = g_hdri_cache[hdriKey];
+      if (hit) {
+        opt.hdri = hit[0];
+        opt.cdf = hit[1];
+        const float *mean = [hit[2] bytes];
+        for (unsigned c = 0; c < 3; ++c) u->hazeEnv[c] = mean[c] * u->air[3];
+        u->width = [hit[3] unsignedIntValue];
+        u->height = [hit[4] unsignedIntValue];
+        return opt;
+      }
     }
     FILE *file = fopen(hdriPath.fileSystemRepresentation, "rb");
     BOOL ok = file && hdri_read(file, &im);
@@ -252,6 +271,8 @@ static Optics parse_optics(const char *path, const char *assetRoot, const uint32
     memcpy(cdf, im.marginal, (h + 1) * sizeof(float));
     memcpy(cdf + h + 1, im.conditional, (size_t)h * (w + 1) * sizeof(float));
   }
+  if (hdriKey && im.rgba)
+    g_hdri_cache[hdriKey] = @[opt.hdri, opt.cdf, [NSData dataWithBytes:im.mean length:sizeof(im.mean)], @(w), @(h)];
   hdri_free(&im);
   return opt;
 }

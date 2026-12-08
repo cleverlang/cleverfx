@@ -62,12 +62,14 @@ def check_tools(client):
     client.send("notifications/initialized")
 
     listing = client.request("tools/list")
-    assert [tool["name"] for tool in listing["tools"]] == ["spec", "inspect", "preview", "render"]
+    assert [tool["name"] for tool in listing["tools"]] == [
+        "spec", "inspect", "preview", "render", "render_view", "pick", "ask"]
     # Each byte-level BPE token consumes at least one byte. This upper bound
-    # requires no tokenizer package and guarantees fewer than 900 tokens.
+    # requires no tokenizer package and guarantees fewer than 1800 tokens
+    # (v1 had four tools under 900; v2 adds render_view, pick and ask).
     size = len(json.dumps(listing, separators=(",", ":")).encode("utf-8"))
-    assert size < 900, f"tool schema exceeds the byte-level token bound: {size}"
-    print(f"tools/list PASS ({size} bytes, <900 tokens)")
+    assert size < 1800, f"tool schema exceeds the byte-level token bound: {size}"
+    print(f"tools/list PASS ({size} bytes, <1800 tokens)")
 
     spec = client.call("spec")
     assert not spec["isError"] and spec["content"][0]["text"] == (ROOT / "SPEC.md").read_text(), spec
@@ -99,6 +101,29 @@ def check_tools(client):
         path.unlink(missing_ok=True)
         path.parent.rmdir()
     print(f"preview PASS ({shot['ms']} ms, oracle {json.dumps(shot['oracle'], separators=(',', ':'))})")
+
+    # v2: warm session tools
+    first = client.call("render_view", {**VAULT, "profile": "fast"})
+    assert not first["isError"], first
+    view = {"pos": [-3.6, -6.3, 2.3], "target": [0.0, 0.0, 1.32], "lens": 62.0}
+    start = time.perf_counter()
+    tweak = client.call("render_view", {**VAULT, "profile": "fast", "view": view})
+    wall = (time.perf_counter() - start) * 1000
+    shot = tweak["structuredContent"]
+    assert not tweak["isError"] and shot["tier"] == "reused" and Path(shot["out"]).read_bytes()[:4] == b"\x89PNG", tweak
+    print(f"render_view PASS (warm camera tweak {wall:.0f} ms over MCP, daemon {shot['ms']['total']} ms)")
+    more = client.call("render_view", {**VAULT, "profile": "fast", "view": view, "continue": True})
+    assert not more["isError"] and more["structuredContent"]["spp_total"] == 2, more
+    picked = client.call("pick", {"x": 960, "y": 540})
+    assert not picked["isError"] and "hit" in picked["structuredContent"], picked
+    print(f"pick PASS ({json.dumps(picked['structuredContent'].get('object'), separators=(',', ':'))})")
+    asked = client.call("ask", {**VAULT, "queries": [{"op": "bounds", "object": "all"},
+                                                     {"op": "auto_frame", "object": "0", "fill": 0.5}]})
+    answers = asked["structuredContent"]["answers"]
+    assert not asked["isError"] and answers[0]["ok"] and answers[1]["view"]["lens"] == 62.0, asked
+    bad = client.call("pick", {"x": 99999, "y": 0})
+    assert bad["isError"], bad
+    print("ask PASS")
 
 
 def main():

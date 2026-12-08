@@ -1,6 +1,7 @@
-"""CleverFX's four-tool local stdio MCP server."""
+"""CleverFX's local stdio MCP server: four batch tools plus three backed by a warm session daemon."""
 
 from contextlib import contextmanager
+import hashlib
 import json
 from pathlib import Path
 import subprocess
@@ -9,12 +10,17 @@ import tempfile
 import time
 
 from scene_input import ROOT, write_package
+from session import Session
 
 
 VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 STRING = {"type": "string"}
 INTEGER = {"type": "integer"}
 BOOLEAN = {"type": "boolean"}
+NUMBER = {"type": "number"}
+VEC3 = {"type": "array", "items": NUMBER}
+OBJECT = {"type": "object"}
+QUERIES = {"type": "array", "items": OBJECT}
 SCENE = {"path": STRING, "source": STRING}
 
 
@@ -33,8 +39,25 @@ TOOLS = [
         **SCENE, "frames": INTEGER, "fps": INTEGER, "spp": INTEGER, "grade": {"enum": ["none", "film"]},
         "wavefront": BOOLEAN, "strict": BOOLEAN, "out": STRING,
     }),
+    tool("render_view", "Warm-session still; view overrides the camera", {
+        **SCENE, "view": OBJECT, "profile": {"enum": ["fast", "final", "path"]}, "spp": INTEGER,
+        "w": INTEGER, "h": INTEGER, "out": STRING, "continue": BOOLEAN,
+    }),
+    tool("pick", "Object at pixel x,y of the last render_view", {"x": INTEGER, "y": INTEGER}),
+    tool("ask", "Geometry oracle: bounds|screen|ray|contact|auto_frame", {**SCENE, "queries": QUERIES, "view": OBJECT}),
 ]
 BY_NAME = {item["name"]: item for item in TOOLS}
+
+
+SESSION = None
+LAST_RENDER_ID = None
+
+
+def session():
+    global SESSION
+    if SESSION is None:
+        SESSION = Session()
+    return SESSION
 
 
 def compact(value):
@@ -110,12 +133,38 @@ def validate(name, args):
         schema = properties[key]
         if schema == STRING and (not isinstance(value, str) or not value.strip() or "\0" in value):
             raise ValueError(f"{key} must be a nonempty string")
-        if schema == INTEGER and (type(value) is not int or not 1 <= value <= 2147483647):
+        if schema == INTEGER and (type(value) is not int or not (0 if key in "xy" else 1) <= value <= 2147483647):
             raise ValueError(f"{key} must be a positive 32-bit signed integer")
+        if schema in (OBJECT, QUERIES) and not isinstance(value, dict if schema == OBJECT else list):
+            raise ValueError(f"{key} must be a JSON {schema['type']}")
         if schema == BOOLEAN and type(value) is not bool:
             raise ValueError(f"{key} must be a boolean")
         if "enum" in schema and value not in schema["enum"]:
             raise ValueError(f"{key} must be one of {', '.join(schema['enum'])}")
+
+
+def session_tool(name, args, path=None):
+    """render_view / pick / ask through the warm session daemon."""
+    global LAST_RENDER_ID
+    s = session()
+    if name == "pick":
+        if LAST_RENDER_ID is None:
+            raise ValueError("pick needs a previous render_view")
+        reply = s.call({"op": "pick", "x": args["x"], "y": args["y"]})
+    elif name == "ask":
+        reply = s.call({"op": "ask", "scene": str(path), "queries": args.get("queries", []),
+                        **({"view": args["view"]} if "view" in args else {})})
+    else:
+        s.counter += 1
+        request = {"op": "render", "id": s.counter, "scene": str(path),
+                   **{k: args[k] for k in ("view", "profile", "spp", "w", "h", "out") if k in args}}
+        if args.get("continue") and LAST_RENDER_ID is not None:
+            request["continue_from"] = LAST_RENDER_ID
+        reply = s.call(request)
+        if reply.get("ok"):
+            LAST_RENDER_ID = request["id"]
+    reply.pop("id", None)
+    return result(reply, not reply.get("ok", False))
 
 
 def call_tool(name, args):
@@ -123,6 +172,22 @@ def call_tool(name, args):
         validate(name, args)
         if name == "spec":
             return result((ROOT / "SPEC.md").read_text(encoding="utf-8"))
+        if name == "pick":
+            return session_tool(name, args)
+        if name in ("render_view", "ask"):
+            if ("source" in args) == ("path" in args):
+                raise ValueError("provide exactly one of path or source")
+            if "source" in args:
+                # Inline sources get a stable package so the session's scene cache can hit.
+                digest = hashlib.sha1(args["source"].encode("utf-8")).hexdigest()[:12]
+                package = ROOT / "out" / "session" / "inline" / digest
+                path = package / "src" / "main.clvr"
+                if not path.is_file():
+                    package.mkdir(parents=True, exist_ok=True)
+                    write_package(package, args["source"])
+            else:
+                path = (ROOT / args["path"]).resolve()
+            return session_tool(name, args, path)
         with scene_path(args) as path:
             if name == "inspect":
                 flags = []
@@ -133,7 +198,7 @@ def call_tool(name, args):
                     return result(completed.stderr.strip()[-1800:] or "inspect failed", True)
                 return result(json.loads(completed.stdout))
             return render(name, path, args)
-    except (OSError, ValueError, subprocess.SubprocessError) as error:
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
         return result(str(error), True)
 
 
@@ -159,7 +224,7 @@ def dispatch(msg):
             return error(request_id, -32602, "protocolVersion must be a string")
         payload = {
             "protocolVersion": version if version in VERSIONS else VERSIONS[0],
-            "serverInfo": {"name": "cleverfx", "version": "1.0.0"},
+            "serverInfo": {"name": "cleverfx", "version": "2.0.0"},
             "capabilities": {"tools": {}},
         }
     elif method == "ping":
@@ -190,6 +255,8 @@ def main():
             response = dispatch(request)
         if response is not None:
             print(compact(response), flush=True)
+    if SESSION is not None:
+        SESSION.close()
 
 
 if __name__ == "__main__":
