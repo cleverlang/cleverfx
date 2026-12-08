@@ -42,6 +42,7 @@ struct HwRtCtx {
 struct MeshSurface {
     float3 geom, normal, color;
     float roughness, metallic;
+    float leaf; // per-component key in [0, 1): constant over one modelled leaf
 };
 
 static float3 mesh_unit(float3 v, float3 fallback) {
@@ -59,7 +60,8 @@ static MeshSurface mesh_surface(thread const HwRtCtx& hw, uint instance, uint tr
     device const MeshVert& a = verts[ids.x];
     device const MeshVert& b = verts[ids.y];
     device const MeshVert& c = verts[ids.z];
-    device const MeshSurfaceInfo& surface = hw.meshArgs->surfaces[ids.w];
+    device const MeshSurfaceInfo& surface = hw.meshArgs->surfaces[ids.w & 0xFFFFu];
+    float leafKey = float(ids.w >> 16) * (1.0f / 65536.0f);
     float w = 1.0f - bary.x - bary.y;
     float3 geom = mesh_unit(cross(float3(b.pos) - float3(a.pos), float3(c.pos) - float3(a.pos)), float3(a.nrm));
     float3 n = geom;
@@ -95,7 +97,7 @@ static MeshSurface mesh_surface(thread const HwRtCtx& hw, uint instance, uint tr
     // The complete local normal frame follows the inverse transpose, including
     // nonuniform scales and reflected instances.
     geom = mesh_unit(normalMatrix * geom, float3(0, 0, 1));
-    return {geom, mesh_unit(normalMatrix * n, geom), color, rough, metal};
+    return {geom, mesh_unit(normalMatrix * n, geom), color, rough, metal, leafKey};
 }
 
 static MeshSurface mesh_surface(thread const HwRtCtx& hw, uint instance, uint triangle, float2 bary) {
@@ -108,6 +110,7 @@ static void mesh_write_hit(thread uint* hit, MeshSurface surface) {
     hwrt_write3(hit + 8, surface.color);
     hit[11] = as_type<uint>(surface.roughness);
     hit[12] = as_type<uint>(surface.metallic);
+    hit[13] = as_type<uint>(surface.leaf);
 }
 
 static float3 mesh_face_normal(MeshSurface surface, float3 orientedGeom, float3 ray) {

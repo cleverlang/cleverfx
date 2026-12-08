@@ -7,6 +7,7 @@ static float3 trace_optics(constant OpticsUniforms& optics, constant uint* sc,
     float3 throughput = 1.0f, radiance = 0.0f;
     float3 prevPoint = 0.0f, prevNormal = 0.0f;
     float prevPdf = 0.0f, prevWeight = 0.0f;
+    bool prevLeaf = false;
     uint flags = STRAIGHT | SPECULAR;
     uint nLights = min(sc[1], 16u);
 
@@ -35,7 +36,12 @@ static float3 trace_optics(constant OpticsUniforms& optics, constant uint* sc,
                 hwrt_write3(dBits, d);
                 hwrt_write3(pBits, prevPoint);
                 hwrt_write3(nBits, prevNormal);
-                float selection = as_type<float>(clv_lightWeight(sc, light, pBits, nBits)) / max(prevWeight, 1e-10f);
+                float lw = as_type<float>(clv_lightWeight(sc, light, pBits, nBits));
+                if (prevLeaf) {
+                    uint back[3] = {bits(-prevNormal.x), bits(-prevNormal.y), bits(-prevNormal.z)};
+                    lw = max(lw, as_type<float>(clv_lightWeight(sc, light, pBits, back)));
+                }
+                float selection = lw / max(prevWeight, 1e-10f);
                 float pdf = as_type<float>(clv_lightPdf(sc, light, pBits, dBits, bits(t)));
                 weight = mis(prevPdf, selection * pdf);
             }
@@ -77,7 +83,8 @@ static float3 trace_optics(constant OpticsUniforms& optics, constant uint* sc,
             uint wi[3] = {bits(-dot3(d, tb)), bits(-dot3(d, bb)), bits(-dot3(d, n))};
 
             float weights[16];
-            float sum = light_weights(sc, nLights, pBits, nBits, weights);
+            bool leaf = mat[0] == LEAF;
+            float sum = light_weights(sc, nLights, pBits, nBits, weights, leaf);
             uint candidates = depth <= 1 ? clamp(sc[56], 1u, 8u) : 1u;
             ShadowRay shadow = sample_lights(sc, rng, nLights, weights, sum, dim, candidates,
                                              mat, wi, pBits, n, geom, tb, bb, throughput, false
@@ -87,7 +94,7 @@ static float3 trace_optics(constant OpticsUniforms& optics, constant uint* sc,
                                              );
             float3 shadowOrigin = optics_shadow_origin(sc, prim, point, geom, rt);
             if (shadow.tMax > 0.0f) {
-                shadow.origin = shadowOrigin;
+                shadow.origin = leaf && dot3(shadow.dir, geom) < 0.0f ? fma(geom, -RAY_OFFSET, point) : shadowOrigin;
                 float3 tr = optics_visibility(sc, shadow.origin, shadow.dir, shadow.tMax, rt);
                 tr *= exp(-haze_depth(optics, shadow.origin, shadow.dir, shadow.tMax));
                 radiance += limit_sum(shadow.contribution * tr, depth > 0 ? sf(sc, 34) : 0.0f);
@@ -101,18 +108,21 @@ static float3 trace_optics(constant OpticsUniforms& optics, constant uint* sc,
             if (pdf <= 0.0f) break;
             throughput *= f / pdf;
             d = (tb * wo.x + bb * wo.y) + n * wo.z;
+            bool transmitted = leaf && wo.z < 0.0f;
 #if HWRT_MESH
-            if ((isMesh || mat[0] == CLAY) && dot3(d, geom) <= 0.0f) break;
+            if ((isMesh || mat[0] == CLAY) && !transmitted && dot3(d, geom) <= 0.0f) break;
 #else
             if (mat[0] == CLAY && dot3(d, geom) <= 0.0f) break;
 #endif
-            o = fma(geom, RAY_OFFSET, point);
+            if (transmitted && dot3(d, geom) >= 0.0f) break; // shading-normal leak through the sheet
+            o = fma(geom, transmitted ? -RAY_OFFSET : RAY_OFFSET, point);
             flags = (flags & ~(STRAIGHT | SPECULAR)) | ROUGH;
             flags += mat[0] == METAL || (mat[0] == PLASTIC && as_type<float>(mat[5]) < 0.5f) ? GLOSSY : DIFFUSE;
             prevPoint = point;
             prevNormal = n;
             prevPdf = pdf;
             prevWeight = sum;
+            prevLeaf = leaf;
         }
         if (main_limit(sc, flags)) flags |= LAST;
         if (!roulette(sc, rng, depth, throughput)) break;

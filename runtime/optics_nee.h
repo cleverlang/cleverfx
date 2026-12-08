@@ -11,14 +11,17 @@ static float3 environment_nee(constant OpticsUniforms& u, constant uint* sc, dev
         EnvironmentSample light = kind == OPT_SUN ? sun_sample(u, xi, sf(sc, 61)) :
                                                     hdri_sample(u, cdf, image, xi);
         float cosl = dot3(light.dir, n);
-        if (light.pdf <= 0.0f || cosl <= 0.0f || max3(light.rad) <= 0.0f ||
+        bool leaf = mat[0] == LEAF; // thin sheet: a light behind the leaf shines through it
+        if (light.pdf <= 0.0f || (leaf ? cosl == 0.0f : cosl <= 0.0f) || max3(light.rad) <= 0.0f ||
             (mat[0] == CLAY && dot3(light.dir, geomN) <= 0.0f)) continue;
         uint wo[3] = {bits(dot3(light.dir, tb)), bits(dot3(light.dir, bb)), bits(cosl)};
         float bpdf;
         float3 f = eval_bsdf(mat, wi, wo, bpdf);
         if (max3(f) <= 0.0f) continue;
-        float3 visibility = optics_visibility(sc, origin, light.dir, 1e30f, rt);
-        float fog = exp(-haze_depth(u, origin, light.dir, OPT_HAZE_LIMIT));
+        // Back-lit: start the shadow ray just behind the sheet (origin sits RAY_OFFSET in front).
+        float3 from = leaf && dot3(light.dir, geomN) < 0.0f ? fma(geomN, -2.0f * RAY_OFFSET, origin) : origin;
+        float3 visibility = optics_visibility(sc, from, light.dir, 1e30f, rt);
+        float fog = exp(-haze_depth(u, from, light.dir, OPT_HAZE_LIMIT));
         float3 value = throughput * visibility * f * (light.rad / light.pdf) *
                        (optics_mis(light.pdf, bpdf) * fog);
         radiance += limit_sum(value, depth > 0 ? sf(sc, 34) : 0.0f);

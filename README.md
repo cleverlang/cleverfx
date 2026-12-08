@@ -48,6 +48,16 @@ runScene(out) {
   --out out/cleverfx_studio.mp4
 ```
 
+## Thin-sheet foliage
+
+`foliage(Foliage(...))` shades leaves as a two-sided thin sheet, with three components:
+
+- chlorophyll diffuse reflectance;
+- a waxy GGX cuticle;
+- energy-limited diffuse transmission.
+
+Backlit leaves glow yellow-green, sun glints catch on the cuticle, and per-leaf variation keeps neighbouring leaves from looking cloned. `Mesh(part = "*-leaf")` applies it to the leaf triangles of a GLB tree while its bark keeps another material. See [examples/botanical_hero](examples/botanical_hero/src/main.clvr) and [BENCH_FOLIAGE_OPTICS.md](BENCH_FOLIAGE_OPTICS.md). Run `python3 tools/test_foliage.py` for the furnace and mesh-part tests.
+
 ## Scene architecture
 
 | Layer | Responsibility |
