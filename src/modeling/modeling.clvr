@@ -42,3 +42,41 @@ fun Scene.metaballs(&mut this, balls: &Buf<Metaball>, boundsMin: Vec3, boundsMax
 fun Scene.text3d(&mut this, text: String, size: F32 = 1.0f32, depth: F32 = 0.2f32,
     bevel: F32 = 0.03f32, mat: Mat? = null): Obj =
   this.triMesh(text3d(text, size, depth, bevel), mat)
+
+// A collimated strip light (see `StripLight`). Returns the emitter.
+fun Scene.stripLight(&mut this, s: StripLight): Obj {
+  val p = s.pos ?: v3(-2.0f32, 0.0f32, 0.01f32)
+  val target = s.aim ?: v3(0.0f32, 0.0f32, 0.0f32)
+  val dx0 = target.x - p.x
+  val dy0 = target.y - p.y
+  val len = (dx0 * dx0 + dy0 * dy0).sqrt()
+  val dx = dx0 / len
+  val dy = dy0 / len
+  val hw = s.width * 0.5f32
+  val t = 0.025f32
+  val black = this.clay(Clay(col = rgb(0.01f32, 0.01f32, 0.012f32), rough = 0.95f32, sss = 0.0f32, bump = 0.0f32))
+  // Plan rectangles in the beam frame: along d from a0 to a1, across s from b0 to b1.
+  var spans = Buf<F32>()
+  spans.push(-hw - t); spans.push(-hw)
+  spans.push(hw); spans.push(hw + t)
+  for (k in 0u64 until 2u64) {
+    val b0 = spans[k * 2u64]
+    val b1 = spans[k * 2u64 + 1u64]
+    var quad = Buf<Vec2>()
+    quad.push(Vec2(p.x + dx * -t - dy * b0, p.y + dy * -t + dx * b0))
+    quad.push(Vec2(p.x + dx * s.length - dy * b0, p.y + dy * s.length + dx * b0))
+    quad.push(Vec2(p.x + dx * s.length - dy * b1, p.y + dy * s.length + dx * b1))
+    quad.push(Vec2(p.x + dx * -t - dy * b1, p.y + dy * -t + dx * b1))
+    triMesh(extrude(quad, s.height + 2.0f32 * t), black, pos = v3(0.0f32, 0.0f32, p.z - t), smooth = false)
+  }
+  var lid = Buf<Vec2>()
+  lid.push(Vec2(p.x + dx * -t - dy * (-hw - t), p.y + dy * -t + dx * (-hw - t)))
+  lid.push(Vec2(p.x + dx * s.length - dy * (-hw - t), p.y + dy * s.length + dx * (-hw - t)))
+  lid.push(Vec2(p.x + dx * s.length - dy * (hw + t), p.y + dy * s.length + dx * (hw + t)))
+  lid.push(Vec2(p.x + dx * -t - dy * (hw + t), p.y + dy * -t + dx * (hw + t)))
+  triMesh(extrude(lid, t), black, pos = v3(0.0f32, 0.0f32, p.z + s.height), smooth = false)
+  // u x v = d: the emitter faces down the channel.
+  rectLight(v3(p.x + dx * 0.002f32, p.y + dy * 0.002f32, p.z + s.height * 0.5f32),
+    v3(-dy * hw, dx * hw, 0.0f32), v3(0.0f32, 0.0f32, s.height * 0.5f32),
+    s.rad ?: rgb(400.0f32, 392.0f32, 380.0f32), true, true, true)
+}

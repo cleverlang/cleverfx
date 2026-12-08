@@ -25,6 +25,7 @@ typedef struct {
   BOOL hasTime;
   float time;
   float exposure; // per-frame exposure multiplier ("exposure" key); 0 = the --exposure flag
+  NSArray *overlay; // this frame's 2D overlay items ("overlay" key)
 } PenStream;
 
 enum { PEN_SCENE_WORDS = 65568, PEN_PRIM_WORDS = 20, PEN_MAT_WORDS = 12 };
@@ -193,6 +194,10 @@ static BOOL stream_next(PenStream *stream, PenStreamCam *camera) {
       if (!isfinite(simd_length_squared(view)) || simd_length_squared(view) == 0.0f)
         stream_error(stream, @"cam.pos and cam.target must define a finite view direction");
     }
+
+    id overlay = record[@"overlay"];
+    if (overlay && ![overlay isKindOfClass:NSArray.class]) stream_error(stream, @"overlay must be an array");
+    stream->overlay = overlay;
 
     id time = record[@"time"];
     stream->hasTime = time != nil;

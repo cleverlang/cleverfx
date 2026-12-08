@@ -1,7 +1,7 @@
 #pragma once
 
 enum {
-  OPT_SUN = 1u, OPT_HDRI = 2u, OPT_HAZE = 4u, OPT_SURFACE = 8u, OPT_MOTION = 16u,
+  OPT_SUN = 1u, OPT_HDRI = 2u, OPT_HAZE = 4u, OPT_SURFACE = 8u, OPT_MOTION = 16u, OPT_GLASSFX = 32u,
   OPT_UNIFORMS_SLOT = 14, OPT_SURFACE_SLOT = 15, OPT_CDF_SLOT = 16, OPT_MOTION_SLOT = 17,
   OPT_HDRI_TEXTURE = 4
 };
@@ -23,4 +23,8 @@ typedef struct {
   float color[4];               // secondary color, whether it was specified
   float scale, wetness, filmNm;
   unsigned pattern;
+  float abbe;                   // Abbe number V_d of a dispersive dielectric, 0 = non-dispersive
+  float filmIor;                // thin-film index (Airy interference), 0 = the 1.38 default
+  float filmVar;                // relative film thickness variation, 0..1
+  unsigned glassFx;             // glass entry uses dispersion or a thin film
 } OpticsSurface;

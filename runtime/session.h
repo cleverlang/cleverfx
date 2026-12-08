@@ -64,6 +64,9 @@ typedef struct {
   NSString *accKey;
   uint32_t accSpp;
   BOOL haveFrame;
+  // 2D overlay for the loaded scene, rebuilt when the scene or the frame size changes
+  Overlay2D overlay;
+  uint64_t overlayVersion;
 } Session;
 
 static Session S;
@@ -156,8 +159,10 @@ static void session_frame_buffers(uint32_t w, uint32_t h) {
   S.nrm = [S.dev newBufferWithLength:rgb options:MTLResourceStorageModeShared];
   S.den = [S.dev newBufferWithLength:rgb options:MTLResourceStorageModeShared];
   if (!S.acc || !S.gbuf || !S.col || !S.alb || !S.nrm || !S.den) die("could not allocate session frame buffers");
-  S.bgra = make_tex(S.dev, MTLPixelFormatBGRA8Unorm, w, h, MTLTextureUsageShaderWrite | MTLTextureUsageShaderRead,
+  S.bgra = make_tex(S.dev, MTLPixelFormatBGRA8Unorm, w, h,
+                    MTLTextureUsageShaderWrite | MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget,
                     MTLStorageModeShared);
+  overlay_release(&S.overlay); // its layer is sized to the frame
   S.hybrid = hybrid_make(S.dev, w, h, 2);
   S.w = w;
   S.h = h;
@@ -460,6 +465,13 @@ static int session_load(NSString *scene, NSString *assetDir, NSMutableDictionary
   memcpy(&cam0, (const char *)exported.bytes + sceneBytes, sizeof(cam0));
   BOOL hasMeshes = exported.length > sceneBytes + camBytes;
   NSArray *assets = hasMeshes ? mesh_paths(exported, sceneBytes + camBytes, assetDir) : @[];
+  // Optics first: dispersive glass sets PEN_DISPERSIVE, which the instance masks below read.
+  Optics optics = parse_optics(scene.fileSystemRepresentation, assetDir.fileSystemRepresentation, words, S.dev, NO);
+  if (optics.defaults.flags & OPT_GLASSFX) {
+    const OpticsSurface *table = optics.surface.contents;
+    for (uint32_t pi = 0; pi < words[0]; pi++)
+      if (table[pi].abbe > 0.0f) words[64u + pi * PEN_PRIM_WORDS + 2u] |= PEN_DISPERSIVE;
+  }
 
   int tier = 0;
   // Header words 8..23 and 36..59 are per-frame camera state; anything else changing is an update.
@@ -490,7 +502,8 @@ static int session_load(NSString *scene, NSString *assetDir, NSMutableDictionary
   S.assetDir = assetDir;
   S.baseCam = (PenStreamCam){.base = cam0, .shift = {bits_f32(words[57]), bits_f32(words[58])},
                              .bokeh = bits_f32(words[59]), .roll = bits_f32(words[62])};
-  S.optics = parse_optics(scene.fileSystemRepresentation, assetDir.fileSystemRepresentation, words, S.dev, NO);
+  S.optics = optics;
+  overlay_release(&S.overlay); // re-read from the new IR on the next render
   S.order = nil;
   S.sceneVersion++;
   S.accKey = nil;
@@ -612,6 +625,12 @@ static NSDictionary *session_render(NSDictionary *r) {
   BOOL denoise = ![r[@"denoiser"] isEqual:@"none"];
   float exposure = jnum(r, @"exposure", 1.0f);
   uint32_t levels = (uint32_t)jnum(r, @"atrous", 0);
+  NSString *space = r[@"oidn_space"] ?: @"auto";
+  if (![@[@"auto", @"rgb", @"xyz"] containsObject:space])
+    @throw [NSException exceptionWithName:@"cfx" reason:@"oidn_space must be auto, rgb or xyz" userInfo:nil];
+  BOOL oidnXyz = denoise && ([space isEqualToString:@"xyz"] || ([space isEqualToString:@"auto"] && S.optics.spectral));
+  BOOL wantOverlay = ![r[@"overlay"] isEqual:@NO];
+  double overlayT = jnum(r, @"t", 0.0f);
   NSString *out = r[@"out"];
   if (![out isKindOfClass:NSString.class]) @throw [NSException exceptionWithName:@"cfx" reason:@"render needs an out path" userInfo:nil];
 
@@ -694,7 +713,8 @@ static NSDictionary *session_render(NSDictionary *r) {
   {
     PackParams pp = { w, h, 1.0f / (float)(first + spp), 0.05f, exposure };
     id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-    [enc setComputePipelineState:session_pso(@"out/build/cleverfx_fx_bridge.metallib", @"cleverfx_unpack_oidn")];
+    [enc setComputePipelineState:session_pso(@"out/build/cleverfx_fx_bridge.metallib",
+                                             oidnXyz ? @"cleverfx_unpack_oidn_xyz" : @"cleverfx_unpack_oidn")];
     [enc setBuffer:S.acc offset:0 atIndex:0];
     [enc setBuffer:S.gbuf offset:0 atIndex:1];
     [enc setBuffer:S.col offset:0 atIndex:2];
@@ -730,6 +750,15 @@ static NSDictionary *session_render(NSDictionary *r) {
   }
   double tDenoise = now_s();
   id<MTLCommandBuffer> cb2 = [S.queue commandBuffer];
+  if (oidnXyz) { // OIDN ran in white-normalized XYZ: back to linear Rec.709 before the tonemap
+    uint32_t size[2] = { w, h };
+    id<MTLComputeCommandEncoder> enc = [cb2 computeCommandEncoder];
+    [enc setComputePipelineState:session_pso(@"out/build/cleverfx_fx_bridge.metallib", @"cleverfx_xyz_to_rec709")];
+    [enc setBuffer:S.den offset:0 atIndex:0];
+    [enc setBytes:size length:sizeof(size) atIndex:1];
+    [enc dispatchThreads:MTLSizeMake(w, h, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+    [enc endEncoding];
+  }
   {
     PackParams tp = { w, h, 1.0f, 0.05f, exposure };
     id<MTLComputeCommandEncoder> enc = [cb2 computeCommandEncoder];
@@ -739,6 +768,17 @@ static NSDictionary *session_render(NSDictionary *r) {
     [enc setBytes:&tp length:sizeof(tp) atIndex:1];
     [enc dispatchThreads:MTLSizeMake(w, h, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
     [enc endEncoding];
+  }
+  double tOverlay0 = now_s(), overlayMs = -1.0;
+  if (wantOverlay) {
+    if (S.overlayVersion != S.sceneVersion || S.overlay.width != w || S.overlay.height != h) {
+      overlay_release(&S.overlay);
+      S.overlay = overlay_create(S.dev, S.scenePath.fileSystemRepresentation, w, h, (float)jnum(r, @"duration", 0.0f));
+      S.overlayVersion = S.sceneVersion;
+    }
+    S.overlay.duration = (float)jnum(r, @"duration", 0.0f);
+    if (overlay_raster(&S.overlay, S.dev, 0, nil, overlayT)) overlay_encode(&S.overlay, cb2, S.bgra, 0);
+    if (S.overlay.items.count) overlayMs = (now_s() - tOverlay0) * 1000.0;
   }
   [cb2 commit];
   [cb2 waitUntilCompleted];
@@ -755,11 +795,13 @@ static NSDictionary *session_render(NSDictionary *r) {
     @"guides": @(round((tGuides - tTrace) * 1e4) / 10), @"denoise": @(round((tDenoise - tGuides) * 1e4) / 10),
     @"tonemap": @(round((tTone - tDenoise) * 1e4) / 10), @"encode": @(round((tEnd - tTone) * 1e4) / 10),
   } mutableCopy];
+  if (overlayMs >= 0) ms[@"overlay_raster"] = @(round(overlayMs * 1e4) / 1e4);
   for (NSString *k in @[@"scene_ms", @"export_ms", @"accel_ms"]) if (tele[k]) ms[[k substringToIndex:k.length - 3]] = tele[k];
   NSMutableDictionary *reply = [@{
     @"id": r[@"id"] ?: [NSNull null], @"ok": @YES, @"tier": @(TIERS[tier]), @"out": out, @"w": @(w), @"h": @(h),
     @"profile": profileName, @"spp": @(spp), @"spp_total": @(first + spp), @"ms": ms,
     @"bounces": @[@(sc[30]), @(sc[31]), @(sc[32]), @(sc[33])],
+    @"oidn_space": denoise ? (oidnXyz ? @"xyz" : @"rgb") : @"none",
   } mutableCopy];
   for (NSString *k in @[@"blas_built", @"tlas_rebuilt", @"tlas_gpu_ms", @"energy_before", @"energy_after", @"energy_rel_err"])
     if (tele[k]) reply[k] = tele[k];

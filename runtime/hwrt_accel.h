@@ -226,9 +226,15 @@ static HwRtPose primitive_pose(const uint32_t *sc, uint32_t pb) {
   return pose;
 }
 
+enum { PEN_DISPERSIVE = 1u << 20 }; // host-only primitive flag: a dispersive dielectric
+
 static uint32_t primitive_mask(const uint32_t *sc, uint32_t pb) {
   if (sc[pb + 2u] & 2u) return 0x4u;  // F_NOCAM takes precedence
   if (sc[pb + 2u] & 16u) return 0x8u; // F_NOSHADOW: seen by camera and bounce rays, never by shadow rays
+  // Straight-line tinted transmission is a fair shadow for thin glass, but a prism deviates
+  // light by tens of degrees. Dispersive glass blocks shadow rays; the light it refracts
+  // reaches surfaces only along path-traced (caustic) paths, with its true spectral spread.
+  if (sc[pb + 2u] & PEN_DISPERSIVE) return 0x1u;
   return sc[sc[5] + sc[pb + 1u] * 12u] == 2u ? 0x2u : 0x1u;
 }
 

@@ -521,6 +521,7 @@ static uint probe_slot(uint path, uint depth, uint probe, uint stride) {
 
 static bool shade_glass(device Paths& paths, constant uint* sc, uint path, Sampler rng,
 #if CFX_OPTICS
+                        constant OpticsUniforms& optics, device const OpticsSurface* surfaces,
                         thread const OpticalRay& rt) {
 #else
                         constant WfParams& p, thread const HwRtCtx& hw, thread uint& child) {
@@ -545,7 +546,7 @@ static bool shade_glass(device Paths& paths, constant uint* sc, uint path, Sampl
 #else
     float3 geom = optics_normal(sc, prim, point, rt), normal = geom;
 #endif
-    if (!optics_glass(sc, prim, mat, t, point, geom, normal, 2 + depth * 4, rng, o, d, thr, flags)) return false;
+    if (!optics_glass(optics, surfaces, sc, prim, mat, t, point, geom, normal, 2 + depth * 4, rng, o, d, thr, flags)) return false;
     if (main_limit(sc, flags)) flags |= LAST;
     if (depth == 31 || !roulette(sc, rng, depth, thr)) return false;
     store_ray(paths, path, o, d, thr, flags + DEPTH);
@@ -667,7 +668,7 @@ kernel void wf_shade_glass(device Paths& paths [[buffer(0)]],
                            constant WfParams& p [[buffer(7)]],
                            HWRT_MESH_KERNEL_ARGS
 #if CFX_OPTICS
-                           OPT_UNIFORMS, OPT_ACCEL,
+                           OPT_UNIFORMS, OPT_ACCEL, OPT_SURFACES,
 #endif
                            uint local [[thread_index_in_threadgroup]],
                            uint i [[thread_position_in_grid]]) {
@@ -679,7 +680,7 @@ kernel void wf_shade_glass(device Paths& paths [[buffer(0)]],
         Sampler rng = sampler_for(sc, p, rootData[root], sample_of(root, p));
 #if CFX_OPTICS
         OpticalRay rt = {{HWRT_MESH_CONTEXT}, motion, bool(optics.flags & OPT_MOTION), shutter_time(optics, rng)};
-        live = shade_glass(paths, sc, path, rng, rt);
+        live = shade_glass(paths, sc, path, rng, optics, surfaces, rt);
 #else
         live = shade_glass(paths, sc, path, rng, p, {HWRT_MESH_CONTEXT}, child);
 #endif

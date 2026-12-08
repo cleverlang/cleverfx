@@ -60,7 +60,7 @@ static float3 trace_optics(constant OpticsUniforms& optics, constant uint* sc,
 #endif
         uint dim = 2 + 4 * depth;
         if (type == GLASS) {
-            if (!optics_glass(sc, prim, mat, t, point, normal, entering ? shading : -shading,
+            if (!optics_glass(optics, surfaces, sc, prim, mat, t, point, normal, entering ? shading : -shading,
                               dim, rng, o, d, throughput, flags)) break;
         } else {
             uint nBits[3], gBits[3], pBits[3], dBits[3], trap = 0;

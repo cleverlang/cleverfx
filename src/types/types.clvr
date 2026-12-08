@@ -76,7 +76,9 @@ data Plastic(
   val patScale: F32 = 1.0f32,
   val patCol2: Vec3? = null,
   val wetness: F32 = 0.0f32,
-  val filmNm: F32 = 0.0f32
+  val filmNm: F32 = 0.0f32,
+  val filmIor: F32 = 1.38f32,
+  val filmVar: F32 = 0.0f32
 )
 
 data Metal(
@@ -86,14 +88,20 @@ data Metal(
   val patScale: F32 = 1.0f32,
   val patCol2: Vec3? = null,
   val wetness: F32 = 0.0f32,
-  val filmNm: F32 = 0.0f32
+  val filmNm: F32 = 0.0f32,
+  val filmIor: F32 = 1.38f32,
+  val filmVar: F32 = 0.0f32
 )
 
 data Glass(
   val col: Vec3? = null,
   val rough: F32 = 0.0f32,
   val ior: F32 = 1.5f32,
-  val absorb: Vec3? = null
+  val absorb: Vec3? = null,
+  val abbe: F32 = 0.0f32,     // Abbe number V_d: 25 flint/crystal, 55 crown/diamond, 0 non-dispersive
+  val filmNm: F32 = 0.0f32,   // Airy thin-film coating thickness in nanometres (bubbles, dichroic glass)
+  val filmIor: F32 = 1.38f32, // coating index
+  val filmVar: F32 = 0.0f32   // relative coating thickness variation (draining swirls), 0..1
 )
 
 data Water(
@@ -121,7 +129,9 @@ data Clay(
   val patScale: F32 = 1.0f32,
   val patCol2: Vec3? = null,
   val wetness: F32 = 0.0f32,
-  val filmNm: F32 = 0.0f32
+  val filmNm: F32 = 0.0f32,
+  val filmIor: F32 = 1.38f32,
+  val filmVar: F32 = 0.0f32
 )
 
 // ── Primitives & Lights ────────────────────────────────────────────────────
@@ -196,7 +206,20 @@ data Softbox(
   val size: F32 = 1.5f32,
   val rad: Vec3? = null,
   val nocam: Bool = true,
-  val oneside: Bool = true
+  val oneside: Bool = true,
+  val caustics: Bool = false // paths that reach it through glass after a diffuse bounce count
+)
+
+// A collimated strip light: a narrow upright emitter at the back of a matte black channel.
+// The channel passes rays within about atan(width / length) of `aim`, so the light leaves as
+// a thin, nearly parallel sheet: the beam for prisms and spectral caustics.
+data StripLight(
+  val pos: Vec3? = null,      // bottom centre of the emitter
+  val aim: Vec3? = null,      // the beam travels horizontally toward this point
+  val width: F32 = 0.03f32,
+  val height: F32 = 0.3f32,
+  val length: F32 = 0.7f32,   // collimating channel length
+  val rad: Vec3? = null
 )
 
 data ReededWall(
