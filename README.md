@@ -32,12 +32,13 @@ runScene(out) {
 
 `render` accepts a scene package, a `.clvr` program, or `.cfx` IR. Use `--spp`, `--fps`, `--frames`, `--w` and `--h` for delivery settings. Repeat `--dump-frame N FILE.png` to capture pre-encode stills. `--adaptive 0` traces the full requested sample count. `--wavefront` selects the compact hardware ray-tracing backend. `out/cleverfx-rt --help` lists runtime options.
 
-## Two flagship scenes
+## Flagship scenes
 
 | Scene | What to look for | Delivery |
 | --- | --- | --- |
 | [Waterpark POV v2](examples/waterpark_pov_v2/src/main.clvr) | A banked, swept flume under moving clouds, an acrylic tunnel, a rippling ocean, and connected water crowns at splashdown | 120 frames · 5 seconds |
 | [CleverFX Studio](examples/cleverfx_studio/src/main.clvr) | Beveled brass type on wet stone, a glass ribbon, jade subdivision geometry, and lathed vessels under HDRI and softboxes | 72 frames · 3 seconds |
+| [Confession Room](examples/confession_room_tv/src/main.clvr) | A rigged character in a velvet wingback, talking, blinking and gesturing to a synthesized speech track (muxed in), under a warm key with magenta and cyan neon rims, with two camera cuts | 408 frames · 17 seconds |
 
 ```bash
 ./cleverfx render examples/waterpark_pov_v2 --wavefront --w 1920 --h 1080 --frames 120 --fps 24 \
@@ -46,6 +47,7 @@ runScene(out) {
 ./cleverfx render examples/cleverfx_studio --wavefront --w 1920 --h 1080 --frames 72 --fps 24 \
   --spp 48 --adaptive 0 --denoiser oidn --oidn-q high --grade film --temporal 0.34 --strict \
   --out out/cleverfx_studio.mp4
+examples/confession_room_tv/demo.sh   # assets (rigged .glb, speech .wav), then 1080p video with audio + stills
 ```
 
 ## Scene architecture
@@ -60,6 +62,7 @@ runScene(out) {
 `runScene(out)` emits a static scene plus an optional NDJSON animation stream. Render evaluates the program, resolves assets, packs the scene and builds acceleration structures. Hardware rays use the mesh hit's triangle ID and barycentrics to interpolate normals and UVs. The default hardware megakernel selects a specialized plain-glass shader when the scene uses neither mesh geometry nor water waves. Ray tracing and the denoise/grade pipeline can overlap while the encoder preserves frame order.
 
 - **Modeling** · Indexed OBJ and GLB assets, PNG base-color, normal and roughness maps, and `TriMesh` procedural geometry. `sweep`, `loft`, `lathe`, `extrude`, `heightfield`, `metaballMesh`, `text3d` and `loopSubdiv` generate meshes. `placeOn` and `alignTo` use bounds for relative placement.
+- **Characters** · Rigged glTF 2.0 characters (skins, morph targets, clips) skinned on the GPU each frame with an in-place BLAS refit; `character(..., audio, lipsync = true)` lipsyncs ARKit blendshapes and head nods to a speech track and muxes it into the video. `tools/gen_rigged_character.py` builds a test humanoid; `tools/test_skinning.py` checks deformation against Blender's importer. [Bench](BENCH_SKINNING.md)
 - **Lighting and materials** · Physical `sunSky` with clouds, Radiance `hdri`, analytic `haze`, softboxes, procedural tile, concrete, wood, checker and stripe patterns, and animated dielectric `water`.
 - **Camera and delivery** · Thin-lens depth of field, banked camera `roll`, `shutter` motion blur, OIDN or MetalFX, and the film grade. `inspect` and `lint` report scene and animation geometry. `--strict` runs the pixel oracle after rendering.
 
