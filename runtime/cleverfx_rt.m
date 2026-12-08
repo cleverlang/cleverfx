@@ -587,7 +587,8 @@ int main(int argc, char **argv) {
     if (useHwRt) {
       if (!dev.supportsRaytracing) die("Hardware ray tracing not supported on this GPU");
       double b0 = now_s();
-      hwrt = build_hwrt_accel(dev, queue, sceneWords, streamPath != NULL, meshAssets);
+      hwrt = build_hwrt_accel(dev, queue, sceneWords, streamPath != NULL, meshAssets,
+                               streamPath && stream.hasTime ? stream.time : 0.0f);
       hwrtBuildMs = (now_s() - b0) * 1000.0;
     }
     Wavefront wavefront = {0};
@@ -852,6 +853,8 @@ int main(int argc, char **argv) {
       id<MTLCommandBuffer> tlasCB = nil;
       if (streamPath) {
         stream_apply(&stream, &hwrt, slot, sceneWords, frameScene, step == 0);
+        skin_encode_frame(&hwrt.skins, queue, hwrt.mesh.vertices, slot,
+                          stream.hasTime ? stream.time : (float)f / (float)fps);
         if (!hwrt.timedPass[slot]) {
           tlasCB = [queue commandBuffer];
           tlasCB.label = @"CleverFX TLAS update";
@@ -1148,6 +1151,7 @@ int main(int argc, char **argv) {
         finish_frame(pendingCB, pendingRTCB, pendingTlasCB, pendingPost, pendingFrame, pendingPB, pendingCvTex,
                      writer, vInput, adaptor, fps, frameDumps ? frameDumps[@(pendingFrame)] : nil, &encWaitS);
         if (streamPath && pendingFrame >= 0) tlasUpdateMs += hwrt_update_ms(&hwrt, pendingSlot, pendingTlasCB);
+        if (streamPath && pendingFrame >= 0) skin_collect(&hwrt.skins, pendingSlot);
         if (useAdaptive && pendingFrame >= 0) {
           totalSamplesTraced += *(const uint32_t *)bufSumSpp[pendingSlot].contents;
           countedFrames++;
@@ -1174,6 +1178,7 @@ int main(int argc, char **argv) {
       finish_frame(pendingCB, pendingRTCB, pendingTlasCB, pendingPost, pendingFrame, pendingPB, pendingCvTex,
                    writer, vInput, adaptor, fps, frameDumps ? frameDumps[@(pendingFrame)] : nil, &encWaitS);
       if (streamPath && pendingFrame >= 0) tlasUpdateMs += hwrt_update_ms(&hwrt, pendingSlot, pendingTlasCB);
+      if (streamPath && pendingFrame >= 0) skin_collect(&hwrt.skins, pendingSlot);
       if (useAdaptive && pendingFrame >= 0) {
         totalSamplesTraced += *(const uint32_t *)bufSumSpp[pendingSlot].contents;
         countedFrames++;
@@ -1215,6 +1220,8 @@ int main(int argc, char **argv) {
     if (hasMeshes) fprintf(stderr, "  meshes: %u instances, %u BLASes, %llu unique triangles, %lu textures\n",
                            hwrt.meshInstances, hwrt.meshBlases, (unsigned long long)hwrt.uniqueMeshTris,
                            (unsigned long)hwrt.mesh.textures.count);
+    skin_report(&hwrt.skins);
+    skin_dump(&hwrt.skins, hwrt.mesh.vertices);
   }
   return 0;
 }

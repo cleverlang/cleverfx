@@ -3,6 +3,7 @@
 #include "mesh_loader.h"
 #include "decal_atlas.h"
 #include "hwrt_mesh_shared.h"
+#include "skinning.h"
 
 enum { HWRT_MESH_TYPE = 8 };
 
@@ -47,8 +48,12 @@ static void mesh_error(NSString *path, NSString *reason) {
 }
 
 static NSString *mesh_path(NSString *base, NSString *path) {
-    NSString *absolute = path.isAbsolutePath ? path : [base stringByAppendingPathComponent:path];
-    return absolute.stringByStandardizingPath.stringByResolvingSymlinksInPath;
+    // A character's settings ride along as a query (`rig.glb?clip=talk`); resolve only the file.
+    NSRange query = [path rangeOfString:@"?"];
+    NSString *file = query.location == NSNotFound ? path : [path substringToIndex:query.location];
+    NSString *absolute = file.isAbsolutePath ? file : [base stringByAppendingPathComponent:file];
+    absolute = absolute.stringByStandardizingPath.stringByResolvingSymlinksInPath;
+    return query.location == NSNotFound ? absolute : [absolute stringByAppendingString:[path substringFromIndex:query.location]];
 }
 
 // Four paths per mesh in source order: geometry, albedo, normal, roughness.
@@ -194,15 +199,24 @@ static void mesh_tangents(const PenMesh *mesh, MeshVert *verts) {
 }
 
 static MTLAccelerationStructureTriangleGeometryDescriptor *mesh_geometry(
-    MeshUpload *upload, NSString *path, MeshInfo *info) {
+    MeshUpload *upload, NSString *path, MeshInfo *info, SkinRig * __strong *rigOut) {
+    NSRange queryAt = [path rangeOfString:@"?"];
+    SkinRig *rig = nil;
+    if (queryAt.location != NSNotFound) {
+        rig = skin_rig_begin([path substringToIndex:queryAt.location], [path substringFromIndex:queryAt.location + 1]);
+        path = rig->path;
+    }
     NSString *ext = path.pathExtension.lowercaseString;
     BOOL gltf = [ext isEqualToString:@"glb"];
+    if (rig && !gltf) mesh_error(path, @"characters (skinned or animated meshes) must be glTF .glb files");
     PenMesh mesh = {0};
     NSDictionary *json = nil;
     NSData *bin = nil;
-    BOOL loaded = gltf ? pen_load_glb_assets(path.fileSystemRepresentation, &mesh, &json, &bin)
+    BOOL loaded = rig ? pen_load_glb_hooked(path.fileSystemRepresentation, &mesh, &json, &bin, skin_hook, (__bridge void *)rig)
+        : gltf ? pen_load_glb_assets(path.fileSystemRepresentation, &mesh, &json, &bin)
         : [ext isEqualToString:@"obj"] && pen_load_obj(path.fileSystemRepresentation, &mesh);
     if (!loaded || !mesh.nTris) mesh_error(path, @"could not load mesh geometry (.obj or .glb)");
+    if (rig) skin_rig_finish(rig, json, bin, mesh.nVerts);
 
     size_t vertOffset = upload->vertices.length / sizeof(MeshVert);
     size_t triOffset = upload->triangles.length / sizeof(simd_uint4);
@@ -231,6 +245,11 @@ static MTLAccelerationStructureTriangleGeometryDescriptor *mesh_geometry(
         vertices[i].uv = simd_make_float2(mesh.uv[i * 2], mesh.uv[i * 2 + 1]);
     }
     mesh_tangents(&mesh, vertices);
+    if (rig) {
+        rig->vertOffset = (uint32_t)vertOffset;
+        skin_set_tangents(rig, &vertices[0].tangent, sizeof(MeshVert));
+        *rigOut = rig;
+    }
 
     NSUInteger materialCount = pen_glb_array(json[@"materials"]).count;
     if (materialCount >= UINT32_MAX) mesh_error(path, @"too many glTF materials");
