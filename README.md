@@ -65,9 +65,51 @@ runScene(out) {
 
 See [SPEC.md](SPEC.md) for signatures and [SKILL.md](SKILL.md) for the agent workflow.
 
+## Profiles, warm session and ask (v2)
+
+`render --profile fast|final|path` picks a preset:
+
+- `fast` is 1 spp with bounces capped to 1 diffuse, 1 glossy and 4 transmission, plus fast OIDN.
+- `final` is 4 spp (try 8) of the full path tracer with high-quality OIDN.
+- `path` is the unchanged path tracer.
+
+Two stages of the hybrid design are implemented but opt-in, because they lowered PSNR against 128-spp references (see [BENCH_SESSION_FINAL.md](BENCH_SESSION_FINAL.md)):
+
+- `--bounce-cap D,G` caps secondary bounces.
+- `--atrous N` runs the symmetric, exactly energy-conserving firefly-excess exchange. It is gated by object ID, roughness, `dot(n, n_tap)^32`, plane distance and albedo.
+
+`./cleverfx session` starts a persistent daemon that reads JSON lines on stdin. It keeps the Metal device, pipelines, OIDN filters, HDRI textures and BLASes warm. Every render reports a tier:
+
+| Tier | Trigger |
+| --- | --- |
+| `reused` | Unchanged scene, or only the camera changed |
+| `updated` | Words such as materials or lights changed |
+| `rebuilt_tlas` | Objects moved, so only the TLAS is rebuilt |
+| `reloaded` | New shapes |
+
+Render requests can also carry a request-local `view`, `continue_from` (progressive samples) and `supersedes` (cancels a queued or running render). A separate `pick` op returns the 16-bit object ID under a pixel.
+
+```bash
+echo '{"id":1,"op":"render","scene":"examples/kinetic_vault","profile":"fast","out":"out/a.png"}' | ./cleverfx session
+```
+
+`./cleverfx ask SCENE QUERY...` answers geometric questions from the scene IR without rendering:
+
+```bash
+./cleverfx ask examples/cleverfx_studio "bounds mesh#0" "screen mesh#0" "contact mesh#0 box#0" "auto_frame mesh#0 0.6"
+```
+
+The queries are:
+
+- `bounds` returns world AABBs.
+- `screen` returns the bbox in pixels, coverage %, fill, `inside_fraction` and cropping.
+- `ray` returns the first hit.
+- `contact` returns a signed gap, with touching, floating or penetrating.
+- `auto_frame` returns a view that fills a target fraction.
+
 ## MCP
 
-Add the following to a client's stdio MCP configuration, with the absolute path to this checkout. The four tools are `spec`, `inspect`, `preview`, and `render`.
+Add the following to a client's stdio MCP configuration, with the absolute path to this checkout. The tools are `spec`, `inspect`, `preview`, and `render`. In v2 three more run against the warm session: `render_view`, `pick`, and `ask`.
 
 ```json
 {
@@ -84,7 +126,7 @@ Add the following to a client's stdio MCP configuration, with the absolute path 
 }
 ```
 
-Run `python3 tools/test_mcp.py` to check the stdio workflow after building.
+Run `python3 tools/test_mcp.py` to check the stdio workflow after building. Run `python3 tools/test_session.py` for the session, ask and profile tests.
 
 ## Benchmarks
 

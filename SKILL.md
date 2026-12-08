@@ -12,4 +12,7 @@ Read [SPEC.md](SPEC.md) first. Use [CleverFX Studio](examples/cleverfx_studio/sr
 
 Set `CLEVER_BIN` and `OIDN_LIB`. Run `./cleverfx build` before rendering on Apple Silicon. The strict video oracle uses FFmpeg on PATH.
 
-For MCP, register the absolute path to `cleverfx` as the stdio command with args `["mcp"]`. Call `spec`, `inspect`, and `preview` before `render`. Pass a repo-relative or absolute `path`, or a complete trusted CleverLang program in `source`. MCP `render` accepts `.mp4`, `.png`, `.jpg`, or `.ppm` output paths and defaults to strict mode.
+For MCP, register the absolute path to `cleverfx` as the stdio command with args `["mcp"]`. Call `spec`, `inspect`, and `preview` before `render`. Pass a repo-relative or absolute `path`, or a complete trusted CleverLang program in `source`. MCP `render` accepts `.mp4`, `.png`, `.jpg`, or `.ppm` output paths and defaults to strict mode. For iteration, prefer the warm-session tools:
+- `ask` places and checks objects without rendering: `bounds`, `screen`, `contact` (signed gap), `ray`, and `auto_frame`.
+- `render_view` with `profile: "fast"` returns a 1080p frame in about 60–170 ms once the session is warm; `final` takes about 250–400 ms. Pass `view` to try a camera without editing the scene, `profile: "fast"` for blocking, and `continue: true` to add samples to the last frame.
+- `pick` names the object under a pixel.

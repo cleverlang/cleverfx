@@ -8,11 +8,13 @@
 #   ./cleverfx lint <scene> [--strict]        check geometry and all camera frames
 #   ./cleverfx render <scene> [renderer opts] render a scene package dir, a .clvr file, or a .cfx scene
 #   ./cleverfx preview <scene> [opts]         render at 1280x720, 16 spp, fast OIDN, film grade
-#   ./cleverfx mcp                            serve four agent tools over stdio
+#   ./cleverfx session                        warm GPU daemon: JSON render/pick/ask lines on stdin
+#   ./cleverfx ask <scene> "<query>"...       bounds | screen | ray | contact | auto_frame | objects
+#   ./cleverfx mcp                            serve seven agent tools over stdio
 #
-# Add --strict to render or preview for a JSON render verdict and nonzero exit on issues.
-# Renderer options are forwarded to out/cleverfx-rt (--out, --spp, --fps, --frames, --w, --h,
-# --grade, --denoiser, --oidn-q, --dump-frame N FILE, --swrt, ...); run `out/cleverfx-rt --help`.
+# render --profile fast|final|path picks 1-spp previs, 4-8 spp + high OIDN, or the full path
+# tracer (--atrous N and --bounce-cap D,G opt into the experimental hybrid stages). Add --strict to render or preview for a JSON verdict and nonzero exit on issues.
+# Renderer options go to out/cleverfx-rt (--out, --spp, --fps, --frames, --w, --h, --grade, ...).
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CLEVER=${CLEVER_BIN:-/Users/betterclever/projects/clever/worktrees/gpu-reg-lean/.lake/build/bin/clever}
@@ -20,7 +22,7 @@ export CLEVER_BIN="$CLEVER"
 die() { echo "cleverfx: $*" >&2; exit 1; }
 
 usage() {
-  sed -n '2,15p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+  sed -n '2,17p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
 }
 
 abspath() { # resolve against the caller's working directory
@@ -164,6 +166,8 @@ case "$sub" in
   spec)    exec cat "$ROOT/SPEC.md" ;;
   inspect|lint) exec python3 "$ROOT/tools/lint.py" "$@" ;;
   mcp)     exec python3 "$ROOT/tools/cleverfx_mcp.py" "$@" ;;
+  session) need_runtime; exec python3 "$ROOT/tools/session.py" "$@" ;;
+  ask)     exec python3 "$ROOT/tools/ask.py" "$@" ;;
   render)  cmd_render "$@" ;;
   preview)
     [[ $# -ge 1 ]] || die "usage: cleverfx preview <scene> [renderer options]"

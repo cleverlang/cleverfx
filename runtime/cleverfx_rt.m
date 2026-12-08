@@ -297,6 +297,7 @@ static id<MTLComputePipelineState> load_pso(id<MTLDevice> dev, NSString *libPath
 #include "optics.h"
 #include "optics_motion.h"
 #include "wavefront.h"
+#include "profile.h"
 
 static void encode_trace_pass(id<MTLCommandBuffer> cb, id<MTLComputePipelineState> pso,
                               const Wavefront *wf, const HwRtAccel *hw, const OpticsFrame *optics, int slot,
@@ -390,6 +391,8 @@ static BOOL scene_has_water_waves(const uint32_t *scene) {
   return NO;
 }
 
+static int session_main(int argc, char **argv);
+
 static void usage(void) {
   fprintf(stderr,
     "cleverfx-rt: zero-copy Metal 4 + (OIDN Metal | MetalFX-TD) + VideoToolbox renderer\n\n"
@@ -424,7 +427,14 @@ static void usage(void) {
     "  --megakernel        use the single-pass megakernel backend (default)\n"
     "  --motion-blur       use a half-frame shutter when the scene does not specify one\n"
     "  --swrt              use software stackless SAH BVH instead of Hardware RT\n"
-    "  --dump-frame N F    save frame N as PPM to F (repeatable)\n");
+    "  --dump-frame N F    save frame N as PPM to F (repeatable)\n"
+    "  --profile P         fast (1 spp, capped bounces, fast OIDN) | final (4-8 spp, full bounces,\n"
+    "                      high OIDN) | path (default: full path tracer, 24 spp)\n"
+    "  --atrous N          final: N levels of the symmetric energy-conserving firefly exchange before\n"
+    "                      OIDN (default 0 = off; measured to lower PSNR, see BENCH_SESSION_FINAL.md)\n"
+    "  --bounce-cap D,G[,T,N] cap diffuse,glossy[,transmission,total] bounces (fast default 1,1,4,4)\n"
+    "  --energy-audit      print the image energy before and after the a-trous exchange\n"
+    "  --session           serve NDJSON render/pick requests on stdin with a warm GPU (see session.h)\n");
 }
 
 int main(int argc, char **argv) {
@@ -448,10 +458,20 @@ int main(int argc, char **argv) {
     float temporalAlpha = 0.72f;
     float adaptiveThresh = -1.0f; // -1 = auto (0.015 when hwrt && spp >= 32)
     int useHwRt = 1;
+    RenderProfile profile = PROFILE_PATH;
+    int sppSet = 0, oidnQSet = 0, adaptiveSet = 0, energyAudit = 0;
+    uint32_t atrousLevels = 0u;
+    BounceCap bounceCap = BOUNCE_KEEP;
+    int capSet = 0;
     int useWavefrontOpt = 0; // default off: megakernel+stack-free RIS+async OIDN wins on adaptive/film; --wavefront wins on raw glass-heavy scenes
 
     for (int i = 1; i < argc; i++) {
       if (!strcmp(argv[i], "-h") || !strcmp(argv[i], "--help")) { usage(); return 0; }
+      else if (!strcmp(argv[i], "--session")) return session_main(argc, argv);
+      else if (!strcmp(argv[i], "--profile") && i + 1 < argc) profile = profile_parse(argv[++i]);
+      else if (!strcmp(argv[i], "--atrous") && i + 1 < argc) atrousLevels = (uint32_t)atoi(argv[++i]);
+      else if (!strcmp(argv[i], "--bounce-cap") && i + 1 < argc) { bounceCap = profile_parse_cap(argv[++i]); capSet = 1; }
+      else if (!strcmp(argv[i], "--energy-audit")) energyAudit = 1;
       else if (!strcmp(argv[i], "--scene") && i + 1 < argc) scenePath = argv[++i];
       else if (!strcmp(argv[i], "--asset-dir") && i + 1 < argc) assetDir = argv[++i];
       else if (!strcmp(argv[i], "--stream") && i + 1 < argc) streamPath = argv[++i];
@@ -459,12 +479,12 @@ int main(int argc, char **argv) {
       else if (!strcmp(argv[i], "--motion-blur")) motionBlur = YES;
       else if (!strcmp(argv[i], "--out") && i + 1 < argc) outPath = argv[++i];
       else if (!strcmp(argv[i], "--denoiser") && i + 1 < argc) denoiserName = argv[++i];
-      else if (!strcmp(argv[i], "--oidn-q") && i + 1 < argc) oidnQName = argv[++i];
+      else if (!strcmp(argv[i], "--oidn-q") && i + 1 < argc) { oidnQName = argv[++i]; oidnQSet = 1; }
       else if (!strcmp(argv[i], "--w") && i + 1 < argc) outW = (uint32_t)atoi(argv[++i]);
       else if (!strcmp(argv[i], "--h") && i + 1 < argc) outH = (uint32_t)atoi(argv[++i]);
       else if (!strcmp(argv[i], "--in-w") && i + 1 < argc) inW = (uint32_t)atoi(argv[++i]);
       else if (!strcmp(argv[i], "--in-h") && i + 1 < argc) inH = (uint32_t)atoi(argv[++i]);
-      else if (!strcmp(argv[i], "--spp") && i + 1 < argc) spp = (uint32_t)atoi(argv[++i]);
+      else if (!strcmp(argv[i], "--spp") && i + 1 < argc) { spp = (uint32_t)atoi(argv[++i]); sppSet = 1; }
       else if (!strcmp(argv[i], "--pass") && i + 1 < argc) perPass = (uint32_t)atoi(argv[++i]);
       else if (!strcmp(argv[i], "--frames") && i + 1 < argc) frames = (uint32_t)atoi(argv[++i]);
       else if (!strcmp(argv[i], "--fps") && i + 1 < argc) fps = (uint32_t)atoi(argv[++i]);
@@ -474,7 +494,7 @@ int main(int argc, char **argv) {
       else if (!strcmp(argv[i], "--bitrate") && i + 1 < argc) bitrateMbps = atoi(argv[++i]);
       else if (!strcmp(argv[i], "--exposure") && i + 1 < argc) exposure = (float)atof(argv[++i]);
       else if (!strcmp(argv[i], "--temporal") && i + 1 < argc) temporalAlpha = (float)atof(argv[++i]);
-      else if (!strcmp(argv[i], "--adaptive") && i + 1 < argc) adaptiveThresh = (float)atof(argv[++i]);
+      else if (!strcmp(argv[i], "--adaptive") && i + 1 < argc) { adaptiveThresh = (float)atof(argv[++i]); adaptiveSet = 1; }
       else if (!strcmp(argv[i], "--codec") && i + 1 < argc) codecName = argv[++i];
       else if (!strcmp(argv[i], "--grade") && i + 1 < argc) gradeName = argv[++i];
       else if (!strcmp(argv[i], "--glass-split") && i + 1 < argc) glassSplit = strcmp(argv[++i], "off") != 0;
@@ -504,6 +524,12 @@ int main(int argc, char **argv) {
     if (streamPath && !useHwRt) die("--stream requires hardware ray tracing");
     if (strcmp(gradeName, "none") && strcmp(gradeName, "film")) die("--grade must be none or film");
     if (!fps || (!streamPath && !frames)) die("frame rate and frame count must be positive");
+    if (profile != PROFILE_PATH) {
+      if (!sppSet) spp = profile == PROFILE_FAST ? 1u : 4u;
+      if (!capSet) bounceCap = profile_default_cap(profile);
+      if (!oidnQSet) oidnQName = profile == PROFILE_FAST ? "fast" : "high";
+      if (!adaptiveSet) adaptiveThresh = 0.0f;
+    }
     int modeOidn = !strcmp(denoiserName, "oidn");
     int modeMfx  = !strcmp(denoiserName, "metalfx");
     if (spp == 0) spp = modeOidn ? 24u : 8u;
@@ -536,6 +562,7 @@ int main(int argc, char **argv) {
     NSArray *meshAssets = hasMeshes ? mesh_paths(exported, pathOffset, assetDir ? @(assetDir) :
                                                  [NSURL fileURLWithPath:@(scenePath)].URLByDeletingLastPathComponent.path) : nil;
     if (!glassSplit) sceneWords[60] |= 2u; // R_NO_GLASS_SPLIT
+    profile_cap_bounces(sceneWords, bounceCap);
 
     id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
     if (!dev) die("no Metal device");
@@ -590,6 +617,9 @@ int main(int argc, char **argv) {
       hwrt = build_hwrt_accel(dev, queue, sceneWords, streamPath != NULL, meshAssets);
       hwrtBuildMs = (now_s() - b0) * 1000.0;
     }
+    int useAtrous = profile == PROFILE_FINAL && atrousLevels > 0 && useHwRt && !modeMfx;
+    HybridFx hybrid = {0};
+    if (useAtrous) hybrid = hybrid_make(dev, inW, inH, atrousLevels);
     Wavefront wavefront = {0};
     if (useWavefront) wavefront = make_wavefront(dev, hasMeshes);
     NSString *opticsLibrary = wavefront_library(hasMeshes, YES);
@@ -1061,9 +1091,21 @@ int main(int argc, char **argv) {
         [enc setBytes:&pp length:sizeof(pp) atIndex:5];
         [enc dispatchThreads:MTLSizeMake(inW, inH, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
         [enc endEncoding];
+        if (useAtrous) {
+          hybrid_encode_pick(cb1, &hybrid, hwrt.tlas, hwrt.desc[slot].instancedAccelerationStructures, frameScene);
+          if (energyAudit) hybrid_encode_sum(cb1, &hybrid, bufOidnCol[postSlot], 0);
+          hybrid_encode_atrous(cb1, &hybrid, bufOidnCol[postSlot], bufGbuf[postSlot], frameScene);
+          if (energyAudit) hybrid_encode_sum(cb1, &hybrid, bufOidnCol[postSlot], 1);
+        }
 
         if (modeOidn) {
           [cb1 commit];
+          if (energyAudit && useAtrous) {
+            [cb1 waitUntilCompleted];
+            double before = hybrid_read_sum(&hybrid, 0), after = hybrid_read_sum(&hybrid, 1);
+            fprintf(stderr, "cleverfx-rt: energy audit frame %u: before %.6e after %.6e rel %.3e\n", f, before, after,
+                    fabs(after - before) / fmax(fabs(before), 1e-30));
+          }
           id<MTLCommandBuffer> cb2 = [postQueue commandBuffer];
           cb2.label = @"CleverFX temporal tone and grade";
           int hCur = (int)(f & 1u);
@@ -1202,11 +1244,11 @@ int main(int argc, char **argv) {
       ? ((double)totalSamplesTraced / ((double)countedFrames * (double)npix))
       : (double)spp;
     fprintf(stderr,
-      "cleverfx-rt: %ux%u -> %ux%u (rt=%s, denoiser=%s%s%s, grade=%s), %u spp (avg=%.1f, adapt=%.3f, RIS=%u), %u frames, codec=%s\n"
+      "cleverfx-rt: %ux%u -> %ux%u (rt=%s, denoiser=%s%s%s, grade=%s, profile=%s), %u spp (avg=%.1f, adapt=%.3f, RIS=%u), %u frames, codec=%s\n"
       "  setup: %.0f ms (hwrt_build: %.1f ms, tris=%llu) | enc_wait: %.0f ms | finalize: %.0f ms\n"
       "  RENDER: %.2f s (%.1f ms/frame, %.1f FPS) | TOTAL WALL: %.2f s (%.1f ms/frame)\n",
       inW, inH, outW, outH, useWavefront ? "wavefront HW-RT" : (useHwRt ? "HW-RT" : "SW-BVH"), denoiserName, modeOidn ? ":" : "", modeOidn ? oidnQName : "",
-      useGrade ? "film" : "none",
+      useGrade ? "film" : "none", profile_name(profile),
       spp, avgSpp, useAdaptive ? adaptiveThresh : 0.0f, risM, frames, codecName,
       (tSetupEnd - tStart) * 1000.0, hwrtBuildMs, (unsigned long long)hwrt.totalTris, encWaitS * 1000.0, (tAllEnd - tRenderEnd) * 1000.0,
       renderWallS, (renderWallS * 1000.0) / (double)frames, (double)frames / renderWallS,
@@ -1218,3 +1260,5 @@ int main(int argc, char **argv) {
   }
   return 0;
 }
+
+#include "session.h"
