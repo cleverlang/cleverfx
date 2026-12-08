@@ -564,7 +564,19 @@ def mat4_mul(a, b):
     return [[sum(a[k][r] * b[c][k] for k in range(4)) for r in range(4)] for c in range(4)]
 
 
-def load_glb(path):
+def part_matches(name, part):
+    """The renderer's `file.glb#PART` rule (runtime/hwrt_mesh.h, mesh_select_part)."""
+    invert = part.startswith("!")
+    needle = (part[1:] if invert else part).lower()
+    anchored = needle.startswith("*")
+    needle = needle[1:] if anchored else needle
+    if not needle:
+        raise ValueError("empty mesh part after '#'")
+    hit = isinstance(name, str) and (name.lower().endswith(needle) if anchored else needle in name.lower())
+    return hit != invert
+
+
+def load_glb(path, part=None):
     data = Path(path).read_bytes()
     magic, _, total = struct.unpack_from("<III", data, 0)
     if magic != 0x46546C67:
@@ -610,6 +622,12 @@ def load_glb(path):
             for prim in doc["meshes"][node["mesh"]].get("primitives", []):
                 if prim.get("mode", 4) != 4:
                     continue
+                if part is not None:
+                    mats = doc.get("materials", [])
+                    mi = prim.get("material")
+                    name = mats[mi].get("name") if isinstance(mi, int) and mi < len(mats) else None
+                    if not part_matches(name, part):
+                        continue
                 pos = read(prim["attributes"]["POSITION"])
                 base = len(verts)
                 for p in pos:
@@ -632,6 +650,7 @@ class Object:
     def __init__(self, index, kind, ordinal, line, mat, name, build, flags):
         self.index, self.kind, self.ordinal, self.line = index, kind, ordinal, line
         self.mat, self.name, self.build, self.flags = mat, name, build, flags
+        self.take = None
         self._shape = None
 
     @property
@@ -646,6 +665,8 @@ class Object:
             out["mat"] = self.mat
         if self.name:
             out["name"] = self.name
+        if self.take is not None:
+            out["take"] = self.take
         return out
 
 
@@ -682,9 +703,14 @@ class Scene:
     def __init__(self, ir, asset_root):
         ir, assets = split_assets(ir)
         self.objects, self.camera = [], {"pos": (0.0, -5.0, 1.0), "target": (0.0, 0.0, 1.0), "lens": 50.0}
-        counts = {}
+        counts, takes = {}, {}
         for line, text in enumerate(ir.splitlines(), 1):
             tokens = shlex.split(text, comments=True)
+            if tokens and tokens[0] == "take":
+                opts = dict(zip(tokens[1::2], tokens[2::2]))
+                if "prim" in opts:
+                    takes[int(opts["prim"])] = opts.get("path", "")
+                continue
             if not tokens or tokens[0] not in ALLOWED:
                 continue
             kind, args = tokens[0], tokens[1:]
@@ -709,6 +735,14 @@ class Scene:
             if kind == "arealight":
                 flags = ["light", "nocam"]
             self.objects.append(Object(len(self.objects), kind, ordinal, line, f.get("mat"), name, shape, flags))
+        # A take(...) template only lends its material to the .cfxtake bodies and is never traced.
+        for prim, path in takes.items():
+            if prim < len(self.objects):
+                obj = self.objects[prim]
+                obj.take = path
+                obj.flags = sorted(set(obj.flags) | {"nocam", "noshadow"})
+                obj.build = (lambda path=path: (_ for _ in ()).throw(ValueError(
+                    f"take template: its bodies are animated from {path}; geometry queries do not cover take bodies")))
 
     @staticmethod
     def shape(kind, f, assets, asset_root):
@@ -740,8 +774,11 @@ class Scene:
             key = path.split("/", 1)[1].rsplit(".", 1)[0]
             verts, tris = load_obj(assets[key])
         else:
+            path, _, part = path.partition("#") if "#" in path else (path, "", None)
             file = Path(path) if Path(path).is_absolute() else Path(asset_root) / path
-            verts, tris = load_glb(file) if file.suffix.lower() == ".glb" else load_obj(
+            if part is not None and file.suffix.lower() != ".glb":
+                raise ValueError("a '#part' selector needs a .glb with named materials")
+            verts, tris = load_glb(file, part) if file.suffix.lower() == ".glb" else load_obj(
                 file.read_text(encoding="utf-8").splitlines())
         rot = rotation(f.get("rot", (0.0, 0.0, 0.0)))
         scale, pos = f.get("scale", (1.0, 1.0, 1.0)), f.get("pos", (0.0, 0.0, 0.0))
@@ -758,7 +795,7 @@ class Scene:
     def select(self, selector):
         sel = str(selector).strip()
         if sel == "all":
-            return list(self.objects)
+            return [o for o in self.objects if o.take is None]
         if sel.lstrip("#").isdigit():
             i = int(sel.lstrip("#"))
             if i < len(self.objects):

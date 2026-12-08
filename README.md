@@ -99,6 +99,8 @@ Two stages of the hybrid design are implemented but opt-in, because they lowered
 
 Render requests can also carry a request-local `view`, `continue_from` (progressive samples) and `supersedes` (cancels a queued or running render). A separate `pick` op returns the 16-bit object ID under a pixel.
 
+Spectral scenes (glass with `abbe` or a thin film) denoise in CIE XYZ by default; set `"oidn_space": "rgb"` or `"xyz"` to force a space, and the reply reports the one used. The scene's `overlay { }` layer is composited after tonemapping: `"t"` (seconds) and `"duration"` set the time the layer is drawn at and the length that auto-progress bars use, and `"overlay": false` skips it. Scenes with `take(...)` are refused; render them with `./cleverfx render`.
+
 ```bash
 echo '{"id":1,"op":"render","scene":"examples/kinetic_vault","profile":"fast","out":"out/a.png"}' | ./cleverfx session
 ```

@@ -7,6 +7,9 @@
  *   {"id":1,"op":"render","scene":"/abs/scene.cfx","asset_dir":"/abs","out":"/abs/a.png",
  *    "w":1920,"h":1080,"profile":"final","spp":4,"view":{"pos":[..],"target":[..],"lens":35},
  *    "exposure":1,"continue_from":0,"supersedes":0}
+ *   Optional render keys: "oidn_space":"auto|rgb|xyz" (auto = XYZ for dispersion or thin films),
+ *   "overlay":false (skip the scene's 2D layer), "t" and "duration" (seconds; the overlay's time
+ *   and the length auto-progress bars use). Scenes with take(...) are refused (film renderer only).
  *   {"id":2,"op":"pick","x":960,"y":540}
  *   {"id":3,"op":"stats"}            {"id":4,"op":"quit"}
  *
@@ -217,7 +220,11 @@ static void session_oidn(uint32_t w, uint32_t h, int q) {
 static NSString *fkey(float x) { return [NSString stringWithFormat:@"%.6g", fabsf(x) < 1e-12f ? 0.0f : x]; }
 
 static NSString *mesh_file_key(NSString *path) {
-  NSDictionary *attrs = [NSFileManager.defaultManager attributesOfItemAtPath:path error:NULL];
+  // A `file.glb#part` selector (see mesh_path) names a file plus a material filter: stat the file,
+  // keep the fragment in the key so each part caches its own BLAS.
+  NSRange hash = [path rangeOfString:@"#" options:NSBackwardsSearch];
+  NSString *file = hash.location == NSNotFound ? path : [path substringToIndex:hash.location];
+  NSDictionary *attrs = [NSFileManager.defaultManager attributesOfItemAtPath:file error:NULL];
   if (!attrs) mesh_error(path, @"mesh file is missing");
   return [NSString stringWithFormat:@"%@|%@|%.6f", path, attrs[NSFileSize],
           [attrs[NSFileModificationDate] timeIntervalSince1970]];
