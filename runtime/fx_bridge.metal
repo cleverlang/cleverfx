@@ -470,3 +470,81 @@ kernel void cleverfx_grade_film(
   float3 s = clamp(aces_srgb(c) + n, 0.0f, 1.0f);
   outBgra.write(half4(half3(s), 1.0h), gid);
 }
+
+// ── CIE XYZ denoising space (spectral scenes) ────────────────────────────────────────────
+// Dispersion carries Rec.709 weights with negative lobes for hues outside the gamut, so the
+// averaged radiance of a saturated caustic can have a negative channel. Clamping it in RGB
+// before OIDN would bleach the hue. These kernels hand OIDN white-normalized CIE XYZ instead
+// (a positive cone that contains every physical spectrum) and return to linear Rec.709 after
+// it; the only positive clamp in RGB is the tonemapper's at output.
+constant float3x3 REC709_TO_XYZN = float3x3(   // columns; rows of XYZ scaled by 1/D65 white
+    float3(0.4124564f / 0.95047f, 0.2126729f, 0.0193339f / 1.08883f),
+    float3(0.3575761f / 0.95047f, 0.7151522f, 0.1191920f / 1.08883f),
+    float3(0.1804375f / 0.95047f, 0.0721750f, 0.9503041f / 1.08883f));
+constant float3x3 XYZN_TO_REC709 = float3x3(
+    float3(3.2404542f * 0.95047f, -0.9692660f * 0.95047f, 0.0556434f * 0.95047f),
+    float3(-1.5371385f, 1.8760108f, -0.2040259f),
+    float3(-0.4985314f * 1.08883f, 0.0415560f * 1.08883f, 1.0572252f * 1.08883f));
+
+kernel void cleverfx_unpack_oidn_xyz(
+    device const float* tiledAcc [[buffer(0)]],
+    device const float* gbuf     [[buffer(1)]],
+    device float*       outCol   [[buffer(2)]],
+    device float*       outAlb   [[buffer(3)]],
+    device float*       outNrm   [[buffer(4)]],
+    constant PackParams& p       [[buffer(5)]],
+    uint2 gid [[thread_position_in_grid]]) {
+  if (gid.x >= p.w || gid.y >= p.h) return;
+  uint pix = gid.y * p.w + gid.x;
+  uint o = pix * 3u;
+  uint ti = pixelToTileIdx(gid.x, gid.y, p.w, p.h) * 3u;
+  float3 col = float3(tiledAcc[ti], tiledAcc[ti + 1u], tiledAcc[ti + 2u]) * p.invSpp;
+  // Guard only against NaN and the noise floor below zero luminance-space; every physical
+  // spectrum is non-negative in XYZ, so this keeps out-of-gamut Rec.709 hues intact.
+  float3 xyz = REC709_TO_XYZN * col;
+  xyz = select(max(xyz, float3(0.0f)), float3(0.0f), isnan(xyz));
+  outCol[o + 0u] = xyz.x;
+  outCol[o + 1u] = xyz.y;
+  outCol[o + 2u] = xyz.z;
+
+  uint gi = pix * 16u;
+  float3 alb = clamp(float3(gbuf[gi + 0u] + gbuf[gi + 3u],
+                            gbuf[gi + 1u] + gbuf[gi + 4u],
+                            gbuf[gi + 2u] + gbuf[gi + 5u]), 0.0f, 1.0f);
+  alb = clamp(REC709_TO_XYZN * alb, 0.0f, 1.0f);
+  outAlb[o + 0u] = alb.x;
+  outAlb[o + 1u] = alb.y;
+  outAlb[o + 2u] = alb.z;
+
+  outNrm[o + 0u] = gbuf[gi + 6u];
+  outNrm[o + 1u] = gbuf[gi + 7u];
+  outNrm[o + 2u] = gbuf[gi + 8u];
+}
+
+// In place, after OIDN: white-normalized XYZ back to linear Rec.709 (unclamped).
+kernel void cleverfx_xyz_to_rec709(
+    device float* rgb [[buffer(0)]],
+    constant uint2& size [[buffer(1)]],
+    uint2 gid [[thread_position_in_grid]]) {
+  if (gid.x >= size.x || gid.y >= size.y) return;
+  uint o = (gid.y * size.x + gid.x) * 3u;
+  float3 c = XYZN_TO_REC709 * float3(rgb[o], rgb[o + 1u], rgb[o + 2u]);
+  rgb[o] = c.x;
+  rgb[o + 1u] = c.y;
+  rgb[o + 2u] = c.z;
+}
+
+// ── 2D overlay composite ─────────────────────────────────────────────────────────────────
+// One full-screen triangle, scissored to the drawn area. The layer texture is premultiplied
+// BGRA8 written by CoreGraphics; fixed-function blending does "over".
+struct OverlayVertex { float4 position [[position]]; };
+
+vertex OverlayVertex cleverfx_overlay_vertex(uint vid [[vertex_id]]) {
+  float2 uv = float2((vid << 1) & 2, vid & 2);
+  return { float4(uv * 2.0f - 1.0f, 0.0f, 1.0f) };
+}
+
+fragment half4 cleverfx_overlay_fragment(OverlayVertex in [[stage_in]],
+                                         texture2d<half, access::read> layer [[texture(0)]]) {
+  return layer.read(uint2(in.position.xy));
+}

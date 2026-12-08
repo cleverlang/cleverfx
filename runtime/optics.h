@@ -3,12 +3,13 @@
 #include "hdri_loader.h"
 #include "optics_shared.h"
 
-_Static_assert(sizeof(OpticsUniforms) == 208 && sizeof(OpticsSurface) == 32, "optics layout");
+_Static_assert(sizeof(OpticsUniforms) == 208 && sizeof(OpticsSurface) == 48, "optics layout");
 
 typedef struct {
   OpticsUniforms defaults;
   float shutter, endShutter;
   BOOL shutterAuthored;
+  BOOL spectral;                // dispersive or thin-film glass in the scene
   id<MTLBuffer> surface, cdf;
   id<MTLTexture> hdri;
 } Optics;
@@ -113,8 +114,34 @@ static Optics parse_optics(const char *path, const char *assetRoot, const uint32
           optics_values(t, ++k, &mat.wetness, 1, path, line);
         } else if ([key isEqualToString:@"filmnm"]) {
           optics_values(t, ++k, &mat.filmNm, 1, path, line);
+        } else if ([key isEqualToString:@"abbe"]) {
+          optics_values(t, ++k, &mat.abbe, 1, path, line);
+        } else if ([key isEqualToString:@"filmior"]) {
+          optics_values(t, ++k, &mat.filmIor, 1, path, line);
+        } else if ([key isEqualToString:@"filmvar"]) {
+          optics_values(t, ++k, &mat.filmVar, 1, path, line);
         }
       }
+      if (mat.abbe < 0 || (mat.abbe > 0 && mat.abbe < 5) || mat.filmIor < 0 ||
+          (mat.filmIor > 0 && mat.filmIor < 1) || mat.filmVar < 0 || mat.filmVar > 1)
+        optics_error(path, line, @"abbe must be 0 or at least 5, filmior at least 1, filmvar within 0..1");
+      if ((mat.filmIor > 0 || mat.filmVar > 0) && !mat.filmNm)
+        optics_error(path, line, @"filmior and filmvar require filmnm");
+      if (mat.abbe > 0 && ![t[2] isEqualToString:@"glass"])
+        optics_error(path, line, @"abbe requires a glass material");
+      if ([t[2] isEqualToString:@"glass"]) {
+        if (mat.pattern || mat.wetness || mat.filmNm < 0)
+          optics_error(path, line, @"glass supports abbe, filmnm, filmior and filmvar only");
+        if (mat.abbe > 0 || mat.filmNm > 0) {
+          mat.glassFx = 1;
+          opt.spectral = YES;
+          u->flags |= OPT_GLASSFX;
+        }
+        if (!mat.filmIor) mat.filmIor = 1.38f;
+        [materials appendBytes:&mat length:sizeof(mat)];
+        continue;
+      }
+      if (!mat.filmIor) mat.filmIor = 1.38f;
       if (mat.pattern || mat.wetness || mat.filmNm) {
         if (mat.scale <= 0 || mat.wetness < 0 || mat.wetness > 1 || mat.filmNm < 0 ||
             fminf(mat.color[0], fminf(mat.color[1], mat.color[2])) < 0)
@@ -208,7 +235,7 @@ static Optics parse_optics(const char *path, const char *assetRoot, const uint32
   opt.shutterAuthored |= endHasShutter;
   if (!u->flags && !mayEnableShutter && opt.shutter == 0 && opt.endShutter == 0) return opt;
   OpticsSurface fallback = {0};
-  NSUInteger count = (u->flags & OPT_SURFACE) ? scene[0] : 0;
+  NSUInteger count = (u->flags & (OPT_SURFACE | OPT_GLASSFX)) ? scene[0] : 0;
   if (count) {
     opt.surface = [dev newBufferWithLength:count * sizeof(OpticsSurface) options:MTLResourceStorageModeShared];
     if (!opt.surface) die("could not allocate optical surface table");

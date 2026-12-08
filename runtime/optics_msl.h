@@ -1,4 +1,5 @@
 #include "optics_shared.h"
+#include "optics_spectral.h"
 
 using MotionTlas = acceleration_structure<instancing, instance_motion>;
 constant constexpr float OPT_PI = 3.141592653589793f;
@@ -414,6 +415,13 @@ static float3 haze_segment(constant OpticsUniforms& u, constant uint* sc,
     return scattered;
 }
 
+static float film_thickness(device const OpticsSurface& s, float3 p) {
+    if (s.filmVar <= 0.0f) return s.filmNm;
+    // Draining films are thinner on top; swirls come from low-frequency turbulence.
+    float swirl = optics_fbm(p * 3.3f + float3(0.0f, 0.0f, optics_noise(p * 1.7f) * 2.0f));
+    return s.filmNm * max(1.0f + s.filmVar * (2.0f * swirl - 1.0f), 0.05f);
+}
+
 static float square_integral(float x) {
     return floor(0.5f * x) + min(fract(0.5f * x) * 2.0f, 1.0f);
 }
@@ -485,11 +493,15 @@ static void optics_surface(constant OpticsUniforms& u, device const OpticsSurfac
         }
     }
     if (s.filmNm > 0.0f) {
-        float c = saturate(abs(dot(geomN, d)));
-        float cosFilm = sqrt(1.0f - (1.0f - c * c) / (1.38f * 1.38f));
-        float3 phase = (4.0f * OPT_PI * 1.38f * cosFilm * s.filmNm) / float3(630, 532, 465);
-        float3 interference = 0.5f + 0.5f * cos(phase);
-        base *= mix(float3(0.72f), float3(1.0f), interference);
+        // Belcour-Barla Airy interference of a dielectric film over the base.
+        float c = max(saturate(abs(dot(geomN, d))), 1e-4f);
+        float thickness = film_thickness(s, p);
+        if (mat[0] == METAL) {
+            base = airy_conductor(c, s.filmIor, saturate(base), thickness);
+        } else {
+            float3 film = airy_dielectric(c, 1.0f, s.filmIor, 1.5f, thickness);
+            base *= mix(float3(0.72f), float3(1.0f), film / max(max3(film), 1e-4f));
+        }
     }
     hwrt_write3(mat + 1, base);
     mat[4] = bits(rough);

@@ -40,7 +40,8 @@ static float3 optics_emission(constant uint* sc, thread uint* mat, uint prim, fl
     return hwrt_read3(result);
 }
 
-static bool optics_glass(constant uint* sc, uint prim, thread const uint* mat, float t,
+static bool optics_glass(constant OpticsUniforms& optics, device const OpticsSurface* surfaces,
+                         constant uint* sc, uint prim, thread const uint* mat, float t,
                          float3 point, float3 geomNormal, float3 normal,
                          uint dim, Sampler rng, thread float3& o, thread float3& d,
                          thread float3& throughput, thread uint& flags) {
@@ -62,7 +63,21 @@ static bool optics_glass(constant uint* sc, uint prim, thread const uint* mat, f
         throughput *= hwrt_read3(tr);
     }
     float ci = -dot3(d, normal);
-    float eta = entering ? 1.0f / sf(sc, mb + 8) : sf(sc, mb + 8);
+    float ior = sf(sc, mb + 8);
+    // Spectral extensions are a uniform branch: scenes without them pay one flag test.
+    float abbe = 0.0f, filmNm = 0.0f, lambda = 0.0f;
+    if (optics.flags & OPT_GLASSFX) {
+        device const OpticsSurface& fx = surfaces[prim];
+        if (fx.glassFx) {
+            abbe = fx.abbe;
+            filmNm = fx.filmNm > 0.0f ? film_thickness(fx, point) : 0.0f;
+            if (abbe > 0.0f) {
+                lambda = spec_wavelength(rng.one(SPECTRAL_DIM));
+                ior = spec_cauchy(ior, abbe, lambda);
+            }
+        }
+    }
+    float eta = entering ? 1.0f / ior : ior;
     float3 n = entering ? normal : -normal;
     bool reflected;
     float rough = as_type<float>(mat[4]);
@@ -82,12 +97,30 @@ static bool optics_glass(constant uint* sc, uint prim, thread const uint* mat, f
         float c = saturate(abs(ci));
         auto fresnel = clv_glassFresnel(bits(eta), bits(c));
         float fr = as_type<float>(fresnel.r0), ct = as_type<float>(fresnel.r1);
-        if (fr < 1.0f && (sc[pb + 2] & NOREFL)) fr = 0.0f;
-        reflected = rng.one(dim + 3) < fr;
+        if (filmNm > 0.0f && fr < 1.0f) {
+            // Airy reflectance of the coating. The film is lossless, so T = 1 - R per channel;
+            // one channel-averaged choice keeps the path count and the weights carry the hue.
+            float outside = entering ? 1.0f : ior, inside = entering ? ior : 1.0f;
+            float3 film = airy_dielectric(max(c, 1e-4f), outside, surfaces[prim].filmIor, inside, filmNm);
+            if (sc[pb + 2] & NOREFL) film = 0.0f;
+            float pr = clamp((film.x + film.y + film.z) * (1.0f / 3.0f), 0.02f, 0.98f);
+            reflected = rng.one(dim + 3) < pr;
+            throughput *= reflected ? film / pr : (1.0f - film) / (1.0f - pr);
+        } else {
+            if (fr < 1.0f && (sc[pb + 2] & NOREFL)) fr = 0.0f;
+            reflected = rng.one(dim + 3) < fr;
+        }
         d = reflected ? fma(n, 2.0f * c, d) : unit(d * eta + n * (eta * c - ct));
         if (reflected) flags &= ~STRAIGHT;
     }
-    if (!reflected) throughput *= hwrt_read3(mat + 1);
+    if (!reflected) {
+        throughput *= hwrt_read3(mat + 1);
+        // The first dispersive transmission commits the path to its hero wavelength.
+        if (lambda > 0.0f && !(flags & SPECTRAL)) {
+            throughput *= spec_weight(lambda);
+            flags |= SPECTRAL;
+        }
+    }
     o = fma(geom, reflected ? RAY_OFFSET : -RAY_OFFSET, point);
     if (flags & ROUGH) flags |= GLASS_AFTER_ROUGH;
     flags = (flags | SPECULAR) + (reflected ? GLOSSY : TRANSMIT);

@@ -24,6 +24,7 @@ ZERO = (0.0, 0.0, 0.0)
 ONE = (1.0, 1.0, 1.0)
 MATERIALS = {"lambert", "metal", "glass", "plastic", "emit", "brand", "clay", "water"}
 PRIMITIVES = {"box", "rbox", "sphere", "cyl", "torus", "rect", "arealight", "mesh"}
+OVERLAY_KINDS = {"text", "badge", "bar", "panel"}
 ASSET_ARGS = {"path", "tex", "norm"}
 OPTIONS = {
     **dict.fromkeys("pos target focus zenith nadir col emit absorb sss_col c lo hi half a b u v loc rad "
@@ -31,7 +32,7 @@ OPTIONS = {
     **dict.fromkeys("lens fstop bokeh roll diffuse glossy transmission total clamp rr rough ior coat coatrough "
                     "waveamp wavescale flowspeed sss bump bumpscale r rib major minor power mat axis "
                     "shutter path tex norm strength sunradius turbidity clouds exposure density heightfalloff "
-                    "sunscatter pattern patscale wetness filmnm".split(), 1),
+                    "sunscatter pattern patscale wetness filmnm abbe filmior filmvar".split(), 1),
     "shift": 2,
     **dict.fromkeys("light flip norefl noshadow caustics nocam oneside nosmooth".split(), 0),
 }
@@ -44,7 +45,7 @@ ALLOWED = {
     "haze": "density color heightfalloff sunscatter",
     "bounces": "diffuse glossy transmission total clamp rr",
     "material": "col rough emit ior coat coatrough absorb waveamp wavescale flowspeed sss sss_col bump bumpscale "
-                "pattern patscale patcol2 wetness filmnm",
+                "pattern patscale patcol2 wetness filmnm abbe filmior filmvar",
     "group": "lo hi",
     "end": "",
     "arealight": "loc target size power col",
@@ -253,6 +254,10 @@ def parse_scene(ir, assets, asset_root):
             if not tokens:
                 continue
             kind, *args = tokens
+            if kind == "overlay":
+                if not args or args[0] not in OVERLAY_KINDS:
+                    raise ValueError("overlay needs text, badge, bar or panel")
+                continue
             if kind not in ALLOWED:
                 raise ValueError(f"unknown statement '{kind}'")
             if kind == "material":

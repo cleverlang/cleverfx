@@ -64,6 +64,14 @@ private fun putMatName(b: &mut Buf<U8>, id: U32) {
   putU32(b, id)
 }
 
+private fun putFilm(b: &mut Buf<U8>, filmNm: F32, filmIor: F32, filmVar: F32) {
+  if (filmNm != 0.0f32) {
+    putBytes(b, b" filmnm "); putF32(b, filmNm)
+    if (filmIor != 1.38f32) { putBytes(b, b" filmior "); putF32(b, filmIor) }
+    if (filmVar != 0.0f32) { putBytes(b, b" filmvar "); putF32(b, filmVar) }
+  }
+}
+
 private fun putOpticsMaterial(b: &mut Buf<U8>, pattern: U32, scale: F32, color: Vec3?, wetness: F32, filmNm: F32) {
   if (pattern != 0u32) {
     putBytes(b, b" pattern "); putU32(b, pattern)
@@ -71,7 +79,6 @@ private fun putOpticsMaterial(b: &mut Buf<U8>, pattern: U32, scale: F32, color: 
     if (color != null) { putBytes(b, b" patcol2 "); putVec3Ir(b, color) }
   }
   if (wetness != 0.0f32) { putBytes(b, b" wetness "); putF32(b, wetness) }
-  if (filmNm != 0.0f32) { putBytes(b, b" filmnm "); putF32(b, filmNm) }
 }
 
 // ── Scene Builder ──────────────────────────────────────────────────────────
@@ -83,6 +90,7 @@ data Scene(
   val origY: Buf<F32>,
   val origZ: Buf<F32>,
   val matStack: Buf<U32>,
+  val frameOverlay: Buf<U8>, // this frame's overlay items, written when the record closes
   val meta: Buf<U32> // [0]=matCount, [1]=primCount, [2]=frameObjs, [3]=hasStream, [4]=inFrame, [5]=shutter authored
 )
 
@@ -94,7 +102,7 @@ fun newScene(): Scene {
   var meta = Buf<U32>()
   meta.push(0u32); meta.push(0u32); meta.push(0u32); meta.push(0u32); meta.push(0u32)
   meta.push(0u32)
-  var sc = Scene(Buf<U8>(), Buf<U8>(), ox, oy, oz, ms, meta)
+  var sc = Scene(Buf<U8>(), Buf<U8>(), ox, oy, oz, ms, Buf<U8>(), meta)
   putBytes(sc.ir, b"# CleverFX Scene IR (generated from CleverLang)\n")
   sc
 }
@@ -254,6 +262,7 @@ impl Scene {
     putBytes(this.ir, b" coat "); putF32(this.ir, p.coat)
     putBytes(this.ir, b" coatrough "); putF32(this.ir, p.coatRough)
     putOpticsMaterial(this.ir, p.pattern, p.patScale, p.patCol2, p.wetness, p.filmNm)
+    putFilm(this.ir, p.filmNm, p.filmIor, p.filmVar)
     this.ir.push(10u8)
     m
   }
@@ -265,6 +274,7 @@ impl Scene {
     putBytes(this.ir, b" metal col "); putVec3Ir(this.ir, col)
     putBytes(this.ir, b" rough "); putF32(this.ir, p.rough)
     putOpticsMaterial(this.ir, p.pattern, p.patScale, p.patCol2, p.wetness, p.filmNm)
+    putFilm(this.ir, p.filmNm, p.filmIor, p.filmVar)
     this.ir.push(10u8)
     m
   }
@@ -278,6 +288,8 @@ impl Scene {
     putBytes(this.ir, b" rough "); putF32(this.ir, g.rough)
     putBytes(this.ir, b" ior "); putF32(this.ir, g.ior)
     putBytes(this.ir, b" absorb "); putVec3Ir(this.ir, abs)
+    if (g.abbe != 0.0f32) { putBytes(this.ir, b" abbe "); putF32(this.ir, g.abbe) }
+    putFilm(this.ir, g.filmNm, g.filmIor, g.filmVar)
     this.ir.push(10u8)
     m
   }
@@ -319,6 +331,7 @@ impl Scene {
     putBytes(this.ir, b" bump "); putF32(this.ir, c.bump)
     putBytes(this.ir, b" bumpscale "); putF32(this.ir, c.bumpScale)
     putOpticsMaterial(this.ir, c.pattern, c.patScale, c.patCol2, c.wetness, c.filmNm)
+    putFilm(this.ir, c.filmNm, c.filmIor, c.filmVar)
     this.ir.push(10u8)
     m
   }
@@ -473,6 +486,24 @@ impl Scene {
     putBytes(this.ir, b" light rad "); putVec3Ir(this.ir, rad)
     if (s.nocam) { putBytes(this.ir, b" nocam") }
     if (s.oneside) { putBytes(this.ir, b" oneside") }
+    if (s.caustics) { putBytes(this.ir, b" caustics") }
+    this.ir.push(10u8)
+    id
+  }
+
+  // A rect emitter whose lit side is u x v (u and v are half-extent vectors).
+  fun rectLight(&mut this, c: Vec3, u: Vec3, v: Vec3, rad: Vec3, oneside: Bool = true,
+                nocam: Bool = true, caustics: Bool = false): Obj {
+    val em = this.emit(Emit(rad = rad))
+    val id = this.nextPrim()
+    putBytes(this.ir, b"rect c "); putVec3Ir(this.ir, this.origin() + c)
+    putBytes(this.ir, b" u "); putVec3Ir(this.ir, u)
+    putBytes(this.ir, b" v "); putVec3Ir(this.ir, v)
+    putBytes(this.ir, b" mat "); putMatName(this.ir, em.id)
+    putBytes(this.ir, b" light rad "); putVec3Ir(this.ir, rad)
+    if (nocam) { putBytes(this.ir, b" nocam") }
+    if (oneside) { putBytes(this.ir, b" oneside") }
+    if (caustics) { putBytes(this.ir, b" caustics") }
     this.ir.push(10u8)
     id
   }
@@ -493,6 +524,12 @@ impl Scene {
         putBytes(this.stream, b"\"objs\":[]")
       } else {
         this.stream.push(93u8)
+      }
+      if (this.frameOverlay.len > 0u64) {
+        putBytes(this.stream, b",\"overlay\":[")
+        for (i in 0u64 until this.frameOverlay.len) { this.stream.push(this.frameOverlay[i]) }
+        this.stream.push(93u8)
+        this.frameOverlay.clear()
       }
       putBytes(this.stream, b"}\n")
       this.meta[4u64] = 0u32
@@ -536,6 +573,175 @@ impl Scene {
     if (this.meta[3u64] == 1u32) {
       out.write(b"===CLEVERFX_STREAM===\n")
       out.write(this.stream)
+    }
+  }
+}
+
+// ── 2D motion-graphics overlay ─────────────────────────────────────────────
+// `overlay { ... }` composites crisp CoreText typography and vector shapes over the
+// tonemapped frame inside the renderer, before hardware video encoding. Positions are
+// fractions of the frame with y measured up from the bottom; sizes are pixels at 1080p and
+// scale with the output height. Times are seconds from the first frame: `start`/`end` bound
+// the element (end 0 = until the last frame), `fadeIn`/`fadeOut` ease opacity, `slide` eases
+// the element in from a horizontal offset, and `typeOn` reveals text over that many seconds.
+// A static block applies to every frame; a block inside `animate` applies to that frame only.
+
+data Overlay(val out: Buf<U8>, val meta: Buf<U32>) // meta[0] = JSON mode, meta[1] = items
+
+private fun putJsonText(b: &mut Buf<U8>, s: &String) {
+  b.push(34u8)
+  val bs = s.utf8
+  for (i in 0u64 until bs.len) {
+    val ch = bs[i]
+    if (ch == 10u8) { b.push(92u8); b.push(110u8) }
+    else if (ch == 13u8) { b.push(92u8); b.push(114u8) }
+    else if (ch == 9u8) { b.push(92u8); b.push(116u8) }
+    else if (ch < 32u8) { b.push(32u8) }
+    else {
+      if (ch == 34u8 || ch == 92u8) { b.push(92u8) }
+      b.push(ch)
+    }
+  }
+  b.push(34u8)
+}
+
+impl Overlay {
+  fun begin(&mut this, kind: &Bytes) {
+    if (this.meta[0u64] == 1u32) {
+      if (this.meta[1u64] != 0u32) { this.out.push(44u8) }
+      putBytes(this.out, b"{\"k\":\""); putBytes(this.out, kind); this.out.push(34u8)
+    } else {
+      putBytes(this.out, b"overlay "); putBytes(this.out, kind)
+    }
+    this.meta[1u64] = this.meta[1u64] + 1u32
+  }
+
+  fun key(&mut this, k: &Bytes) {
+    if (this.meta[0u64] == 1u32) {
+      putBytes(this.out, b",\""); putBytes(this.out, k); putBytes(this.out, b"\":")
+    } else {
+      this.out.push(32u8); putBytes(this.out, k); this.out.push(32u8)
+    }
+  }
+
+  fun num(&mut this, k: &Bytes, v: F32) { this.key(k); putF32(this.out, v) }
+
+  fun word(&mut this, k: &Bytes, v: &String) {
+    this.key(k)
+    if (this.meta[0u64] == 1u32) { putJsonText(this.out, v) } else { putStr(this.out, v) }
+  }
+
+  fun text(&mut this, v: &String) {
+    this.key(b"text")
+    if (this.meta[0u64] == 1u32) { putJsonText(this.out, v) } else { putPath(this.out, v) }
+  }
+
+  fun color(&mut this, k: &Bytes, c: Vec3) {
+    this.key(k)
+    if (this.meta[0u64] == 1u32) { putVec3Json(this.out, c) } else { putVec3Ir(this.out, c) }
+  }
+
+  fun timing(&mut this, start: F32, end: F32, fadeIn: F32, fadeOut: F32, slide: F32) {
+    if (start != 0.0f32) { this.num(b"start", start) }
+    if (end != 0.0f32) { this.num(b"end", end) }
+    if (fadeIn != 0.0f32) { this.num(b"fadein", fadeIn) }
+    if (fadeOut != 0.0f32) { this.num(b"fadeout", fadeOut) }
+    if (slide != 0.0f32) { this.num(b"slide", slide) }
+  }
+
+  fun finish(&mut this) {
+    if (this.meta[0u64] == 1u32) { this.out.push(125u8) } else { this.out.push(10u8) }
+  }
+
+  fun label(&mut this, text: String, x: F32 = 0.08f32, y: F32 = 0.5f32, size: F32 = 32.0f32,
+            weight: String = "regular", color: Vec3? = null, alpha: F32 = 1.0f32, align: String = "left",
+            tracking: F32 = 0.0f32, shadow: F32 = 0.55f32, start: F32 = 0.0f32, end: F32 = 0.0f32,
+            fadeIn: F32 = 0.0f32, fadeOut: F32 = 0.0f32, slide: F32 = 0.0f32, typeOn: F32 = 0.0f32) {
+    this.begin(b"text")
+    this.text(text)
+    this.num(b"x", x); this.num(b"y", y); this.num(b"size", size)
+    this.word(b"weight", weight)
+    this.color(b"color", color ?: Vec3(1.0f32, 1.0f32, 1.0f32))
+    if (alpha != 1.0f32) { this.num(b"alpha", alpha) }
+    this.word(b"align", align)
+    if (tracking != 0.0f32) { this.num(b"tracking", tracking) }
+    this.num(b"shadow", shadow)
+    this.timing(start, end, fadeIn, fadeOut, slide)
+    if (typeOn != 0.0f32) { this.num(b"typeon", typeOn) }
+    this.finish()
+  }
+
+  fun title(&mut this, text: String, x: F32 = 0.08f32, y: F32 = 0.84f32, size: F32 = 72.0f32,
+            weight: String = "bold", color: Vec3? = null, alpha: F32 = 1.0f32, align: String = "left",
+            tracking: F32 = -0.5f32, shadow: F32 = 0.6f32, start: F32 = 0.0f32, end: F32 = 0.0f32,
+            fadeIn: F32 = 0.0f32, fadeOut: F32 = 0.0f32, slide: F32 = 0.0f32, typeOn: F32 = 0.0f32) {
+    this.label(text, x, y, size, weight, color, alpha, align, tracking, shadow, start, end, fadeIn, fadeOut, slide, typeOn)
+  }
+
+  fun subtitle(&mut this, text: String, x: F32 = 0.08f32, y: F32 = 0.77f32, size: F32 = 28.0f32,
+               weight: String = "regular", color: Vec3? = null, alpha: F32 = 0.86f32, align: String = "left",
+               tracking: F32 = 0.2f32, shadow: F32 = 0.5f32, start: F32 = 0.0f32, end: F32 = 0.0f32,
+               fadeIn: F32 = 0.0f32, fadeOut: F32 = 0.0f32, slide: F32 = 0.0f32, typeOn: F32 = 0.0f32) {
+    this.label(text, x, y, size, weight, color, alpha, align, tracking, shadow, start, end, fadeIn, fadeOut, slide, typeOn)
+  }
+
+  // A rounded pill with centred text.
+  fun badge(&mut this, text: String, x: F32 = 0.80f32, y: F32 = 0.86f32, size: F32 = 26.0f32,
+            weight: String = "bold", bg: Vec3? = null, color: Vec3? = null, alpha: F32 = 1.0f32,
+            tracking: F32 = 1.0f32, start: F32 = 0.0f32, end: F32 = 0.0f32,
+            fadeIn: F32 = 0.0f32, fadeOut: F32 = 0.0f32, slide: F32 = 0.0f32) {
+    this.begin(b"badge")
+    this.text(text)
+    this.num(b"x", x); this.num(b"y", y); this.num(b"size", size)
+    this.word(b"weight", weight)
+    this.color(b"bg", bg ?: Vec3(0.95f32, 0.35f32, 0.15f32))
+    this.color(b"color", color ?: Vec3(1.0f32, 1.0f32, 1.0f32))
+    if (alpha != 1.0f32) { this.num(b"alpha", alpha) }
+    if (tracking != 0.0f32) { this.num(b"tracking", tracking) }
+    this.timing(start, end, fadeIn, fadeOut, slide)
+    this.finish()
+  }
+
+  // A progress bar: a translucent track and a fill. `progress` < 0 follows the shot's time.
+  fun bar(&mut this, x: F32 = 0.08f32, y: F32 = 0.12f32, w: F32 = 0.30f32, h: F32 = 0.012f32,
+          progress: F32 = -1.0f32, color: Vec3? = null, track: F32 = 0.22f32, alpha: F32 = 1.0f32,
+          start: F32 = 0.0f32, end: F32 = 0.0f32, fadeIn: F32 = 0.0f32, fadeOut: F32 = 0.0f32,
+          slide: F32 = 0.0f32) {
+    this.begin(b"bar")
+    this.num(b"x", x); this.num(b"y", y); this.num(b"w", w); this.num(b"h", h)
+    this.num(b"progress", progress)
+    this.color(b"color", color ?: Vec3(1.0f32, 1.0f32, 1.0f32))
+    this.num(b"track", track)
+    if (alpha != 1.0f32) { this.num(b"alpha", alpha) }
+    this.timing(start, end, fadeIn, fadeOut, slide)
+    this.finish()
+  }
+
+  // A rounded rectangle, e.g. the plate behind a lower third. `radius` is in 1080p pixels.
+  fun panel(&mut this, x: F32 = 0.06f32, y: F32 = 0.08f32, w: F32 = 0.36f32, h: F32 = 0.12f32,
+            color: Vec3? = null, alpha: F32 = 0.55f32, radius: F32 = 14.0f32, start: F32 = 0.0f32,
+            end: F32 = 0.0f32, fadeIn: F32 = 0.0f32, fadeOut: F32 = 0.0f32, slide: F32 = 0.0f32) {
+    this.begin(b"panel")
+    this.num(b"x", x); this.num(b"y", y); this.num(b"w", w); this.num(b"h", h)
+    this.color(b"color", color ?: Vec3(0.04f32, 0.045f32, 0.06f32))
+    this.num(b"alpha", alpha)
+    this.num(b"radius", radius)
+    this.timing(start, end, fadeIn, fadeOut, slide)
+    this.finish()
+  }
+}
+
+impl Scene {
+  fun overlay(&mut this, body: (&mut Overlay).() -> Unit) {
+    var meta = Buf<U32>()
+    meta.push(this.meta[4u64]); meta.push(0u32)
+    var o = Overlay(Buf<U8>(), meta)
+    body(o)
+    if (this.meta[4u64] == 1u32) {
+      if (this.frameOverlay.len > 0u64 && o.out.len > 0u64) { this.frameOverlay.push(44u8) }
+      for (i in 0u64 until o.out.len) { this.frameOverlay.push(o.out[i]) }
+    } else {
+      for (i in 0u64 until o.out.len) { this.ir.push(o.out[i]) }
     }
   }
 }

@@ -1,0 +1,85 @@
+package spectral_prism_studio
+
+import std.*
+import cleverfx.*
+
+// Spectral Prism Studio: a white beam crosses dark slate, enters a dense flint prism
+// (n_d 1.72, Abbe 20) near minimum deviation and leaves as a 7-degree fan of hero
+// wavelengths that paints the floor and a matte card. The beam is a collimated strip light. Dichroic spheres (a TiO2-like coating
+// on crown glass) and soap bubbles (a draining water film in air) show Airy interference.
+
+// An upright equilateral prism: side `side`, height `h`, rotated `deg` about z.
+fun prismMesh(side: F32, h: F32, deg: F32): TriMesh {
+  var tri = Buf<Vec2>()
+  val r = side / 3.0f32.sqrt()
+  for (k in 0u32 until 3u32) {
+    val a = (90.0f32 + 120.0f32 * k.toF32() + deg) * 0.017453292f32
+    tri.push(Vec2(r * a.cos(), r * a.sin()))
+  }
+  extrude(tri, h, bevel = 0.003f32, bevelSegs = 2u32)
+}
+
+// A thin card in plan: centre (cx, cy), facing direction angle `deg`, width w, height h.
+fun cardMesh(cx: F32, cy: F32, deg: F32, w: F32, h: F32): TriMesh {
+  val a = deg * 0.017453292f32
+  val nx = a.cos()
+  val ny = a.sin()
+  val tx = -ny * w * 0.5f32
+  val ty = nx * w * 0.5f32
+  val t = 0.012f32
+  var quad = Buf<Vec2>()
+  quad.push(Vec2(cx - tx - nx * t, cy - ty - ny * t))
+  quad.push(Vec2(cx + tx - nx * t, cy + ty - ny * t))
+  quad.push(Vec2(cx + tx + nx * t, cy + ty + ny * t))
+  quad.push(Vec2(cx - tx + nx * t, cy - ty + ny * t))
+  extrude(quad, h, bevel = 0.004f32, bevelSegs = 2u32)
+}
+
+fun main(io: Io): U8 {
+  val (stdout, _, _, _, _, _, _, _) = io
+  var out = stdout
+  runScene(out) {
+    camera(Cam(pos = v3(1.55f32, -2.35f32, 1.18f32), target = v3(0.12f32, 0.42f32, 0.12f32),
+      lens = 30.0f32, fstop = 9.0f32, focus = v3(0.1f32, 0.3f32, 0.12f32)))
+    hdri(Hdri(path = "../assets/hdri/studio.hdr", rot = 1.1f32, strength = 0.02f32))
+    sky(Sky(zenith = rgb(0.002f32, 0.002f32, 0.003f32), nadir = rgb(0.001f32, 0.001f32, 0.001f32)))
+    bounces(Bounces(diffuse = 3u32, glossy = 6u32, trans = 12u32, total = 14u32, clamp = 100000.0f32))
+
+    val slate = plastic(Plastic(col = rgb(0.055f32, 0.060f32, 0.068f32), rough = 0.42f32, coat = 0.25f32,
+      coatRough = 0.18f32, pattern = PAT_CONCRETE, patScale = 1.6f32, patCol2 = rgb(0.030f32, 0.033f32, 0.040f32)))
+    val card = clay(Clay(col = rgb(0.80f32, 0.80f32, 0.79f32), rough = 0.95f32, sss = 0.0f32, bump = 0.0f32))
+    val flint = glass(Glass(col = rgb(0.995f32, 0.995f32, 0.995f32), ior = 1.72f32, abbe = 20.0f32))
+    val dichroicA = glass(Glass(col = rgb(0.98f32, 0.99f32, 1.0f32), ior = 1.52f32,
+      filmNm = 470.0f32, filmIor = 2.3f32, filmVar = 0.08f32))
+    val dichroicB = glass(Glass(col = rgb(0.98f32, 0.99f32, 1.0f32), ior = 1.52f32,
+      filmNm = 610.0f32, filmIor = 2.3f32, filmVar = 0.08f32))
+    val bubble = glass(Glass(col = rgb(1.0f32, 1.0f32, 1.0f32), ior = 1.0f32,
+      filmNm = 430.0f32, filmIor = 1.33f32, filmVar = 0.7f32))
+
+    floor(z = 0.0f32, half = 12.0f32, mat = slate)
+
+    // Beam: a collimated strip light (3 cm emitter, 70 cm black channel, about +-2.5 degrees)
+    // grazes the slate toward the prism. Light it sends through glass reaches surfaces along
+    // path-traced caustic paths, one hero wavelength at a time.
+    stripLight(StripLight(pos = v3(-1.75f32, -0.02f32, 0.012f32), aim = v3(0.0f32, -0.02f32, 0.012f32),
+      width = 0.03f32, height = 0.30f32, length = 0.75f32, rad = rgb(3600.0f32, 3540.0f32, 3440.0f32)))
+
+    triMesh(prismMesh(0.5f32, 0.36f32, -28.0f32), flint, smooth = false)
+
+    // The fan leaves at 57-65 degrees; the card faces back along 61 degrees, 1.55 m away.
+    triMesh(cardMesh(0.75f32, 1.36f32, 241.0f32, 0.95f32, 0.62f32), card, smooth = false)
+
+    sphere(Sphere(c = v3(-0.62f32, 0.62f32, 0.15f32), r = 0.15f32, mat = dichroicA))
+    sphere(Sphere(c = v3(-0.30f32, 1.02f32, 0.11f32), r = 0.11f32, mat = dichroicB))
+    sphere(Sphere(c = v3(0.62f32, -0.40f32, 0.09f32), r = 0.09f32, mat = dichroicB))
+    sphere(Sphere(c = v3(-0.18f32, -0.62f32, 0.42f32), r = 0.17f32, mat = bubble))
+    sphere(Sphere(c = v3(0.30f32, -0.86f32, 0.30f32), r = 0.10f32, mat = bubble))
+    sphere(Sphere(c = v3(-0.62f32, -0.15f32, 0.62f32), r = 0.12f32, mat = bubble))
+
+    // Dim, hidden key lights give the glass something to reflect.
+    softbox(Softbox(pos = v3(-1.8f32, -2.4f32, 2.6f32), aim = v3(-0.2f32, 0.0f32, 0.2f32), size = 0.9f32,
+      rad = rgb(1.4f32, 1.5f32, 1.7f32)))
+    softbox(Softbox(pos = v3(2.4f32, 1.6f32, 2.2f32), aim = v3(0.0f32, 0.2f32, 0.2f32), size = 0.7f32,
+      rad = rgb(0.35f32, 0.31f32, 0.27f32)))
+  }
+}

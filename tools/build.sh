@@ -94,7 +94,7 @@ metallib runtime/wavefront.metal cleverfx_optics_mesh $MFLAGS -std=metal3.1 -DCF
 echo "[5/5] Linking out/cleverfx-rt (Metal 4 + MetalFX + VideoToolbox)..."
 clang -O2 -fobjc-arc -Wall -Wno-deprecated-declarations -Iruntime runtime/cleverfx_rt.m \
   -framework Metal -framework MetalFX -framework CoreVideo -framework VideoToolbox \
-  -framework AVFoundation -framework CoreMedia -framework Foundation -framework CoreGraphics -framework ImageIO \
+  -framework AVFoundation -framework CoreMedia -framework Foundation -framework CoreGraphics -framework CoreText -framework ImageIO \
   -o out/cleverfx-rt
 
 ls -l out/cleverfx_core out/cleverfx-rt "$B"/*.metallib | awk '{printf "  %8d  %s\n", $5, $NF}'

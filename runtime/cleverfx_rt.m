@@ -296,6 +296,7 @@ static id<MTLComputePipelineState> load_pso(id<MTLDevice> dev, NSString *libPath
 
 #include "optics.h"
 #include "optics_motion.h"
+#include "overlay2d.h"
 #include "wavefront.h"
 
 static void encode_trace_pass(id<MTLCommandBuffer> cb, id<MTLComputePipelineState> pso,
@@ -424,7 +425,9 @@ static void usage(void) {
     "  --megakernel        use the single-pass megakernel backend (default)\n"
     "  --motion-blur       use a half-frame shutter when the scene does not specify one\n"
     "  --swrt              use software stackless SAH BVH instead of Hardware RT\n"
-    "  --dump-frame N F    save frame N as PPM to F (repeatable)\n");
+    "  --dump-frame N F    save frame N as PPM to F (repeatable)\n"
+    "  --oidn-space S      auto (default: xyz for dispersion or thin films) | rgb | xyz\n"
+    "  --no-overlay        skip the scene's 2D overlay layer\n");
 }
 
 int main(int argc, char **argv) {
@@ -448,6 +451,8 @@ int main(int argc, char **argv) {
     float temporalAlpha = 0.72f;
     float adaptiveThresh = -1.0f; // -1 = auto (0.015 when hwrt && spp >= 32)
     int useHwRt = 1;
+    const char *oidnSpaceName = "auto";
+    BOOL overlayEnabled = YES;
     int useWavefrontOpt = 0; // default off: megakernel+stack-free RIS+async OIDN wins on adaptive/film; --wavefront wins on raw glass-heavy scenes
 
     for (int i = 1; i < argc; i++) {
@@ -483,6 +488,8 @@ int main(int argc, char **argv) {
       else if (!strcmp(argv[i], "--megakernel")) useWavefrontOpt = 0;
       else if (!strcmp(argv[i], "--swrt")) useHwRt = 0;
       else if (!strcmp(argv[i], "--no-fx")) denoiserName = "none";
+      else if (!strcmp(argv[i], "--oidn-space") && i + 1 < argc) oidnSpaceName = argv[++i];
+      else if (!strcmp(argv[i], "--no-overlay")) overlayEnabled = NO;
       else if (!strcmp(argv[i], "--dump-frame") && i + 2 < argc) {
         const char *index = argv[++i];
         char *end;
@@ -503,6 +510,8 @@ int main(int argc, char **argv) {
     if (useWavefront && !useHwRt) die("--wavefront requires hardware ray tracing");
     if (streamPath && !useHwRt) die("--stream requires hardware ray tracing");
     if (strcmp(gradeName, "none") && strcmp(gradeName, "film")) die("--grade must be none or film");
+    if (strcmp(oidnSpaceName, "auto") && strcmp(oidnSpaceName, "rgb") && strcmp(oidnSpaceName, "xyz"))
+      die("--oidn-space must be auto, rgb or xyz");
     if (!fps || (!streamPath && !frames)) die("frame rate and frame count must be positive");
     int modeOidn = !strcmp(denoiserName, "oidn");
     int modeMfx  = !strcmp(denoiserName, "metalfx");
@@ -542,6 +551,12 @@ int main(int argc, char **argv) {
     Optics optics = parse_optics(scenePath, assetDir, sceneWords, dev, streamPath || motionBlur);
     if (!useHwRt && (optics.defaults.flags || optics.shutter > 0 || optics.endShutter > 0 || motionBlur))
       die("scene optics require hardware ray tracing");
+    BOOL oidnXyz = !strcmp(oidnSpaceName, "xyz") || (!strcmp(oidnSpaceName, "auto") && optics.spectral);
+    if (optics.defaults.flags & OPT_GLASSFX) {
+      const OpticsSurface *table = optics.surface.contents;
+      for (uint32_t pi = 0; pi < sceneWords[0]; pi++)
+        if (table[pi].abbe > 0.0f) sceneWords[64u + pi * PEN_PRIM_WORDS + 2u] |= PEN_DISPERSIVE;
+    }
 
     PenStream stream = {0};
     PenStreamCam baseCam = {.base = cam0, .shift = {bits_f32(sceneWords[57]), bits_f32(sceneWords[58])},
@@ -602,7 +617,10 @@ int main(int argc, char **argv) {
     OpticsMotion motion = {0};
     const HwRtAccel *traceHw = useHwRt ? &hwrt : NULL;
     id<MTLComputePipelineState> psoPackMfx    = load_pso(dev, @"out/build/cleverfx_fx_bridge.metallib", @"cleverfx_pack_mfx");
-    id<MTLComputePipelineState> psoUnpackOidn = load_pso(dev, @"out/build/cleverfx_fx_bridge.metallib", @"cleverfx_unpack_oidn");
+    id<MTLComputePipelineState> psoUnpackOidn = load_pso(dev, @"out/build/cleverfx_fx_bridge.metallib",
+                                                         modeOidn && oidnXyz ? @"cleverfx_unpack_oidn_xyz" : @"cleverfx_unpack_oidn");
+    id<MTLComputePipelineState> psoXyzToRgb = modeOidn && oidnXyz
+      ? load_pso(dev, @"out/build/cleverfx_fx_bridge.metallib", @"cleverfx_xyz_to_rec709") : nil;
     id<MTLComputePipelineState> psoToneTex    = load_pso(dev, @"out/build/cleverfx_fx_bridge.metallib", @"cleverfx_tonemap_bgra");
     id<MTLComputePipelineState> psoToneBuf    = load_pso(dev, @"out/build/cleverfx_fx_bridge.metallib", @"cleverfx_tonemap_buf_bgra");
     id<MTLComputePipelineState> psoTempTone   = load_pso(dev, @"out/build/cleverfx_fx_bridge.metallib", @"cleverfx_temporal_tonemap");
@@ -793,6 +811,24 @@ int main(int argc, char **argv) {
       die("CVMetalTextureCacheCreate failed");
     }
 
+    // 2D overlay layer. Its timeline spans the delivered frames.
+    uint32_t timelineFrames = frames;
+    if (streamPath && strcmp(streamPath, "-")) {
+      FILE *count = fopen(streamPath, "r");
+      char *row = NULL;
+      size_t cap = 0;
+      ssize_t len;
+      timelineFrames = 0;
+      while (count && (len = getline(&row, &cap, count)) >= 0)
+        if (strspn(row, " \t\r\n") != (size_t)len) timelineFrames++;
+      free(row);
+      if (count) fclose(count);
+    }
+    Overlay2D overlay = overlay_create(dev, scenePath, outW, outH, (float)timelineFrames / (float)fps);
+    BOOL overlayScene = overlayEnabled && (overlay.items.count > 0 || streamPath);
+    NSDictionary *cvAttrs = overlayScene ? @{(NSString *)kCVMetalTextureUsage:
+      @(MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget)} : nil;
+
     double tSetupEnd = now_s();
     double encWaitS = 0.0;
     uint32_t nWarm = modeMfx ? warmup : 0u;
@@ -869,10 +905,15 @@ int main(int argc, char **argv) {
       if (!isWarmup) {
         if (CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, adaptor.pixelBufferPool, &pb) != kCVReturnSuccess)
           die("CVPixelBufferPoolCreatePixelBuffer failed");
-        if (CVMetalTextureCacheCreateTextureFromImage(kCFAllocatorDefault, texCache, pb, NULL,
+        if (CVMetalTextureCacheCreateTextureFromImage(kCFAllocatorDefault, texCache, pb, (__bridge CFDictionaryRef)cvAttrs,
                                                       MTLPixelFormatBGRA8Unorm, outW, outH, 0, &cvTex) != kCVReturnSuccess)
           die("CVMetalTextureCacheCreateTextureFromImage failed");
         texBgra = CVMetalTextureGetTexture(cvTex);
+      }
+      BOOL drawOverlay = NO;
+      if (overlayScene && !isWarmup) {
+        double t = streamPath && stream.hasTime ? stream.time : (double)f / (double)fps;
+        drawOverlay = overlay_raster(&overlay, dev, (int)(f & 1u), streamPath ? stream.overlay : nil, t);
       }
 
       // (1) CleverLang RT + G-buffer + Unpack command buffer
@@ -1046,6 +1087,7 @@ int main(int argc, char **argv) {
           [enc2 setBytes:&tp length:sizeof(tp) atIndex:0];
           [enc2 dispatchThreads:MTLSizeMake(outW, outH, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
           [enc2 endEncoding];
+          if (drawOverlay) overlay_encode(&overlay, cb1, texBgra, (int)(f & 1u));
         }
         [cb1 commit];
       } else {
@@ -1069,6 +1111,15 @@ int main(int argc, char **argv) {
           int hCur = (int)(f & 1u);
           int hPrev = 1 - hCur;
           StabParams sp = { outW, outH, (f == 0u || stream.resetHistory) ? 0.0f : temporalAlpha, fexp };
+          if (psoXyzToRgb) {
+            id<MTLComputeCommandEncoder> encX = [cb2 computeCommandEncoder];
+            uint32_t size[2] = { inW, inH };
+            [encX setComputePipelineState:psoXyzToRgb];
+            [encX setBuffer:bufOidnOut[postSlot] offset:0 atIndex:0];
+            [encX setBytes:size length:sizeof(size) atIndex:1];
+            [encX dispatchThreads:MTLSizeMake(inW, inH, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+            [encX endEncoding];
+          }
           id<MTLComputeCommandEncoder> enc2 = [cb2 computeCommandEncoder];
           [enc2 setComputePipelineState:psoTempTone];
           [enc2 setBuffer:bufOidnOut[postSlot] offset:0 atIndex:0];
@@ -1106,6 +1157,7 @@ int main(int argc, char **argv) {
             [enc3 dispatchThreads:MTLSizeMake(outW, outH, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
             [enc3 endEncoding];
           }
+          if (drawOverlay) overlay_encode(&overlay, cb2, texBgra, (int)(f & 1u));
           OIDNH filter = oidnFlt[postSlot];
           void (^submitPost)(void) = ^{
             pOidnExecuteFilterAsync(filter);
@@ -1139,6 +1191,7 @@ int main(int argc, char **argv) {
           [enc2 setBytes:&tp length:sizeof(tp) atIndex:1];
           [enc2 dispatchThreads:MTLSizeMake(outW, outH, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
           [enc2 endEncoding];
+          if (drawOverlay) overlay_encode(&overlay, cb1, texBgra, (int)(f & 1u));
           [cb1 commit];
         }
       }
@@ -1212,6 +1265,27 @@ int main(int argc, char **argv) {
       renderWallS, (renderWallS * 1000.0) / (double)frames, (double)frames / renderWallS,
       wallS, (wallS * 1000.0) / (double)frames);
     if (streamPath) fprintf(stderr, "  tlas_update_ms: %.3f (GPU average per frame)\n", tlasUpdateMs / frames);
+    if (modeOidn) fprintf(stderr, "  oidn_space: %s\n", oidnXyz ? "CIE XYZ (white-normalized)" : "linear Rec.709");
+    if (overlay.pso) {
+      // Time the composite pass alone: a scratch frame, the last layer, one command buffer each.
+      id<MTLTexture> scratch = make_tex(dev, MTLPixelFormatBGRA8Unorm, outW, outH,
+                                        MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead, MTLStorageModePrivate);
+      double gpu = 0;
+      int runs = 0;
+      for (int r = 0; r < 64 && !CGRectIsNull(overlay.current); ++r) {
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        overlay_encode(&overlay, cb, scratch, (int)((frames - 1u) & 1u));
+        [cb commit];
+        [cb waitUntilCompleted];
+        if (r >= 4) { gpu += cb.GPUEndTime - cb.GPUStartTime; runs++; }
+      }
+      overlay.compositedFrames -= (uint32_t)MIN(64, overlay.compositedFrames);
+      fprintf(stderr, "  overlay: %u frames composited | CoreText raster %.3f ms/frame CPU (%u rastered, %u reused) | "
+                      "composite %.3f ms GPU\n",
+              overlay.compositedFrames, overlay.rasterFrames ? overlay.rasterMs / overlay.rasterFrames : 0.0,
+              overlay.rasterFrames, overlay.reusedFrames, runs ? gpu * 1000.0 / runs : 0.0);
+    }
+    overlay_release(&overlay);
     if (hasMeshes) fprintf(stderr, "  meshes: %u instances, %u BLASes, %llu unique triangles, %lu textures\n",
                            hwrt.meshInstances, hwrt.meshBlases, (unsigned long long)hwrt.uniqueMeshTris,
                            (unsigned long)hwrt.mesh.textures.count);
