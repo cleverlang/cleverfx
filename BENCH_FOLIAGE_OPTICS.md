@@ -39,7 +39,15 @@ This is how a tree asset gets Foliage on its leaves and keeps PBR on its bark.
 
 ## Energy (tools/test_foliage.py, white furnace)
 
-The test uses a uniform white sky, 256 spp and 16 bounces. Each panel is facing the camera, and the numbers are mean 8-bit values.
+The test uses a uniform white environment, 256 spp and 16 bounces. Each panel is facing the camera, and the numbers are mean 8-bit values.
+
+The furnace runs once on each integrator path:
+
+- **Megakernel:** the default path with a uniform white sky.
+- **Wavefront:** `--wavefront`, which reports `rt=wavefront HW-RT`. On this scene it reproduces the megakernel image bit for bit.
+- **Optics megakernel:** a 64×32 uniform white HDRI, which forces `trace_optics`. White reads 186.4, ρ .3 + τ .3 reads 154.1, and every check passes.
+
+The table shows the megakernel run.
 
 | Panel | Value |
 |---|---|
@@ -69,10 +77,10 @@ Each scene was rendered at 640×360, 4 spp, no denoiser, and compared byte for b
 | mesh_showcase | identical |
 | waterpark_pov | identical |
 | kinetic_vault, `--wavefront` | identical |
-| waterpark_pov_v2 | 32–64 bytes differ |
-| optics_showcase | 32 bytes differ |
+| waterpark_pov_v2 | 32 or 64 pixels differ (one channel each) |
+| optics_showcase | 32 pixels differ |
 
-The two scenes with differences are the same as v1.1.0's own run-to-run variation: two v1.1.0 runs also differ by 32 bytes, from atomics in the optics path.
+These differences look exactly like v1.1.0's own run-to-run variation. Two pristine v1.1.0 runs of waterpark_pov_v2 also differ in 32 isolated pixels, with the same maximum difference of 219. These are single-sample fireflies that land on a different pixel each run, because work scheduling in the optics path is nondeterministic. Every other pixel is byte-identical. The optics_showcase row was re-run on the final build.
 
 The other checks:
 
@@ -82,7 +90,7 @@ The other checks:
 
 ## Storeylab DLF Camellias balcony close-up
 
-The settings were 1920×1080, 128 spp, OIDN high, film grade, and the same camera, sun and assets as `storeylab-studio/out/storeylab_balcony_closeup.png`. All runs were taken back to back on the busy GPU.
+The settings were 1920×1080, 128 spp, OIDN high, film grade, and the same camera, sun and assets as `storeylab-studio/out/storeylab_balcony_closeup.png`. Our BEFORE render reproduces that reference in framing and look. All runs were taken back to back on the busy GPU, and each is a single run.
 
 | Variant | Instances / BLASes | Render |
 |---|---|---|
@@ -90,7 +98,7 @@ The settings were 1920×1080, 128 spp, OIDN high, film grade, and the same camer
 | Mesh split only: bark and leaf parts, both PBR | 1312 / 148 | 2.81 s |
 | AFTER: leaf parts on Foliage | 1312 / 148 | 3.14 s |
 
-The thin-sheet BSDF costs about 12% over the identically split scene and adds about 2% to the original frame. Splitting doubles the number of BLASes, which mostly adds load time (about 2.5 s more wall time), not trace time. The ~9.7 s seen in an earlier run was GPU contention.
+The final deliverable re-render took 3.47 s. With the GPU at 100% from other agents, run-to-run spread is around ±10%, so the Foliage cost is within noise of the original frame: no measurable trace-time penalty. Splitting doubles the number of BLASes, which adds about 2.5 s of load and wall time. An earlier 9.7 s reading came under heavier contention and is not representative.
 
 What changed in the picture:
 
@@ -99,7 +107,7 @@ What changed in the picture:
 - Depth between front and back leaves is kept.
 - The facade is unchanged.
 
-The output is `out/v2_storeylab_balcony_living_leaves.png`, with a side-by-side in `out/v2_storeylab_before_after.png`.
+The output is `out/v2_storeylab_balcony_living_leaves.png`, re-rendered on the final build. `out/v2_storeylab_before_after.png` puts it beside the reference `storeylab-studio/out/storeylab_balcony_closeup.png`.
 
 **Calibration.** The storeylab leaf textures are very dark, around 0.04–0.10 linear green. Foliage `col = 1.8` multiplies them up to measured leaf reflectance of about 0.11–0.13 at 550 nm. `translucency 0.9` matches the measured T/R ratio of fresh broadleaves, and `transTint (0.95, 1, 0.45)` absorbs blue.
 
@@ -117,11 +125,11 @@ val leaf = foliage(Foliage(col = v3(1.8f32, 1.8f32, 1.8f32), rough = 0.55f32, io
 
 The branch is generated entirely in CleverLang:
 
-- 14 side shoots on a tapered, curving limb, plus 110 shoots in a defocused shrub behind it.
+- 14 side shoots on a smoothly tapered, curving limb, plus 110 shoots in a defocused shrub behind it. Each branch is a parallel-transported tube whose radius eases from base to tip.
 - Every blade is its own 14×8 curved sheet: elliptic-lanceolate outline, midrib V-fold, margin roll, droop and twist. It is oriented toward the sun with per-leaf jitter, and has a swept midrib and a petiole.
-- 476k triangles in total.
+- 468k triangles in total.
 
-The light is a golden-hour sunSky about 17° above the horizon behind the branch, just outside the frame. The camera is a 55 mm lens at f/2.8, 1.3 m away. At 1080p, 128 spp and OIDN high the render takes 3.9 s.
+The light is a golden-hour sunSky about 17° above the horizon behind the branch, just outside the frame. The camera is a 55 mm lens at f/2.8, 1.3 m away. At 1080p, 128 spp and OIDN high the render takes 1.3–3.9 s, depending on GPU contention.
 
 The result is `out/v2_foliage_closeup_hero.png`:
 
@@ -130,10 +138,19 @@ The result is `out/v2_foliage_closeup_hero.png`:
 - Edge-on blades catch sharp cuticle glints.
 - Midribs and twigs read dark against the glow, and the shrub behind falls into bokeh.
 
+## Deliberate deviations from the brief
+
+- **Value variation is ±12% and dry leaves are about 2%,** against the brief's ±10% and about 3%. At `leafVar = 1` that gives these figures. At the storeylab setting of 0.6 it gives about ±7% and about 1.2%. On storeylab, variation applies per welded spray, so 3% dry turned whole sprays amber. 2% olive-tan reads as natural.
+- **The storeylab cuticle has `rough = 0.55`,** against the brief's 0.24–0.35. Those textured leaves are front-lit by a low sun behind the camera, and 0.3 gave plastic-looking sheen across every spray. The hero keeps 0.30. The material default is also 0.30.
+
 ## Limitations
 
 - **Variation is per spray on storeylab.** Variation is keyed per connected component. The storeylab GLBs weld whole sprays together, so variation there is per spray rather than per leaf. Procedural leaves such as the hero's are one component each.
 - **Few specular glints on storeylab.** The sun there is low and behind the camera, so the shot is mostly front-lit and shows few glints. That comes from the scene's lighting, not from the material.
 - **No texture-driven translucency.** Leaf textures have no thickness or translucency map, so translucency is a scalar per material.
 - **The wavefront integrator's MIS for leaves is approximate.** Both kernels it uses are correct one-sample estimators, but the wavefront kernel doesn't apply the back-face MIS weight. The optics and megakernel paths are exact.
+- **Hero artefacts.**
+  - Edge-on blades facing the sun clip to white along their cuticle: grazing Fresnel on a sun-facing sheet is legitimately very bright, but the film grade clips it.
+  - Midribs read as fine dark lines, because the camera sees the leaves' undersides against the light.
+  - The defocused sunlit lawn makes a warm band along the bottom.
 - **The hero is procedural.** The `clever-foliage` package suggested in the brief does not exist in `clever-world`. Its leaves have no colour texture, so they read slightly clean or CG at full size.

@@ -68,12 +68,26 @@ rect c 0 0 -1.6 u 0.6 0 0 v 0 0 0.6 mat grey
 """
 
 
-def test_furnace(work):
-    scene = work / "furnace.cfx"
-    scene.write_text(FURNACE)
-    ppm = work / "furnace.ppm"
-    run = render(scene, ppm, "--spp", "256", "--w", "480", "--h", "270", "--exposure", "0.35")
-    check("furnace renders", run.returncode == 0 and ppm.is_file(), run.stderr[-500:])
+def white_hdri(path):
+    """A uniform white Radiance panorama, so the optics megakernel (HDRI path) sees a furnace."""
+    sys.path.insert(0, str(ROOT / "tools"))
+    from gen_studio_hdri import panorama
+    panorama(path, 64, 32, lambda azimuth, elevation: (1.0, 1.0, 1.0))
+
+
+def test_furnace(work, mode):
+    """mode: megakernel (default sky path), wavefront, or optics (uniform HDRI forces trace_optics)."""
+    scene = work / f"furnace_{mode}.cfx"
+    text, extra = FURNACE, []
+    if mode == "optics":
+        white_hdri(work / "white.hdr")
+        text += "hdri path white.hdr rot 0 strength 1\n"
+    if mode == "wavefront":
+        extra = ["--wavefront"]
+    scene.write_text(text)
+    ppm = work / f"furnace_{mode}.ppm"
+    run = render(scene, ppm, "--spp", "256", "--w", "480", "--h", "270", "--exposure", "0.35", *extra)
+    check(f"[{mode}] furnace renders", run.returncode == 0 and ppm.is_file(), run.stderr[-500:])
     if run.returncode:
         return
     img = read_ppm(ppm)
@@ -86,14 +100,14 @@ def test_furnace(work):
         return panel_mean(img, px - 6, px + 6, py - 6, py + 6)
 
     white, a, b, c, d, grey = panel(-3.2, 0), panel(-1.6, 0), panel(0, 0), panel(1.6, 0), panel(3.2, 0), panel(0, -1.6)
-    print(f"  furnace 8-bit means: white {white:.1f}  leaf(rho .5, tau .5) {a:.1f}  leaf(asks 2.7) {b:.1f}  "
+    print(f"  [{mode}] furnace 8-bit means: white {white:.1f}  leaf(rho .5, tau .5) {a:.1f}  leaf(asks 2.7) {b:.1f}  "
           f"leaf(.3,.3) {c:.1f}  leaf(.3, 0) {d:.1f}  lambert .6 {grey:.1f}")
     # rho + tau = 1 plus a Fresnel coat that only redistributes: within 3% of a white Lambertian.
-    check("furnace: rho + tau = 1 matches white", abs(a - white) <= 0.03 * white, (a, white))
+    check(f"[{mode}] furnace: rho + tau = 1 matches white", abs(a - white) <= 0.03 * white, (a, white))
     # Asking for rho 0.9 with tau 1.8 is limited to tau 0.1: never brighter than white.
-    check("furnace: over-asked transmittance is clamped (no energy gain)", b <= white * 1.01, (b, white))
-    check("furnace: rho .3 + tau .3 sits near Lambert .6", abs(c - grey) <= 0.05 * grey, (c, grey))
-    check("furnace: transmission adds energy (tau 0.3 vs 0)", c > d * 1.15, (c, d))
+    check(f"[{mode}] furnace: over-asked transmittance is clamped (no energy gain)", b <= white * 1.01, (b, white))
+    check(f"[{mode}] furnace: rho .3 + tau .3 sits near Lambert .6", abs(c - grey) <= 0.05 * grey, (c, grey))
+    check(f"[{mode}] furnace: transmission adds energy (tau 0.3 vs 0)", c > d * 1.15, (c, d))
 
 
 # ------------------------------------------------------------------ parts
@@ -170,7 +184,8 @@ def main():
         return 1
     with tempfile.TemporaryDirectory(prefix="cfx-foliage-") as tmp:
         work = Path(tmp)
-        test_furnace(work)
+        for mode in ("megakernel", "wavefront", "optics"):
+            test_furnace(work, mode)
         test_parts(work)
         test_dsl(work)
     print(f"\n{'ALL PASS' if not FAILURES else f'{len(FAILURES)} FAILED: ' + ', '.join(FAILURES)}")
