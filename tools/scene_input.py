@@ -67,7 +67,11 @@ def read_scene(path):
     else:
         with tempfile.TemporaryDirectory(prefix="cleverfx-") as scratch:
             work = Path(scratch)
-            if not any((parent / "clever.toml").is_file() for parent in path.parents):
+            is_package_main = (path.name == "main.clvr" and path.parent.name == "src" and
+                               (path.parent.parent / "clever.toml").is_file())
+            if not is_package_main:
+                # A standalone scene file (for example examples/shot.clvr inside this
+                # repository) compiles as its own package that depends on CleverFX.
                 source = path.read_text(encoding="utf-8")
                 if PACKAGE.search(source):
                     path = write_package(work / "package", source)

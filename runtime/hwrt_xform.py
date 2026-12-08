@@ -24,6 +24,7 @@ struct HwRtInstance {
 struct HwRtCtx {
   instance_acceleration_structure tlas;
   device const HwRtInstance* instances;
+  thread uint* lastInstance; // gbuf only: TLAS instance of the most recent closest hit
 };
 
 static float3 hwrt_read3(thread const uint* p) {
@@ -50,6 +51,7 @@ if mesh:
     hwrt_header = hwrt_header.replace("""struct HwRtCtx {
   instance_acceleration_structure tlas;
   device const HwRtInstance* instances;
+  thread uint* lastInstance; // gbuf only: TLAS instance of the most recent closest hit
 };
 
 """, "")
@@ -57,7 +59,9 @@ if mesh:
 if mode == "gbuf":
     hwrt_header += """
 static void hwrt_prev_hit(thread uint* p, uint pi, thread const HwRtCtx& hw) {
-  device const HwRtInstance& inst = hw.instances[pi];
+  // The hit word holds the shading primitive (user instance ID). Take bodies share one
+  // shading primitive, so reproject with the transform of the TLAS instance that was hit.
+  device const HwRtInstance& inst = hw.instances[hw.lastInstance ? *hw.lastInstance : pi];
   if (inst.moved & 2u) {
     float3 local = inst.inverse * float4(hwrt_read3(p), 1.0f);
     hwrt_write3(p, inst.previous * float4(local, 1.0f));
@@ -126,7 +130,8 @@ isect_body = """  // Apple Silicon Fixed-Function Hardware Ray Tracing (triangle
   auto res = it.intersect(r, clv_hw.tlas, mask);
   if (res.type == intersection_type::triangle) {
     l0[0] = as_type<uint>(res.distance);
-    l0[1] = res.instance_id;
+    l0[1] = res.user_instance_id; // shading primitive (take bodies share their template)
+    if (clv_hw.lastInstance) *clv_hw.lastInstance = res.instance_id;
   } else {
     l0[0] = l5;
     l0[1] = 0xFFFFFFFFu;
@@ -166,7 +171,7 @@ shadow_body = """  // Apple Silicon Fixed-Function Hardware RT Shadow Ray:
       r.min_distance = tmin;
       auto gh = itg.intersect(r, clv_hw.tlas, 0x2u);
       if (gh.type != intersection_type::triangle) break;
-      uint pi = gh.instance_id;
+      uint pi = gh.user_instance_id;
       uint pb = 64u + pi * 20u;
       uint matIdx = l1[(pb & 65535u) + 1u];
       uint mb = l1[5u] + matIdx * 12u;
@@ -183,8 +188,8 @@ shadow_body = """  // Apple Silicon Fixed-Function Hardware RT Shadow Ray:
 
 if mesh:
     isect_body = isect_body.replace(
-        "    l0[1] = res.instance_id;",
-        """    l0[1] = res.instance_id;
+        "    if (clv_hw.lastInstance) *clv_hw.lastInstance = res.instance_id;",
+        """    if (clv_hw.lastInstance) *clv_hw.lastInstance = res.instance_id;
     mesh_write_hit(l0, mesh_surface(clv_hw, res.instance_id, res.primitive_id,
                                     res.triangle_barycentric_coord));""")
     isect_body = isect_body.replace(
@@ -193,8 +198,8 @@ if mesh:
     mesh_write_hit(l0, {float3(0), float3(0), float3(1), -1.0f, -1.0f});""")
     shadow_body = shadow_body.replace(
         "      tr *= gcol * 0.92f;",
-        """      if (clv_hw.meshInstances[pi].flags & MESH_INSTANCE)
-        gcol *= mesh_surface(clv_hw, pi, gh.primitive_id, gh.triangle_barycentric_coord).color;
+        """      if (clv_hw.meshInstances[gh.instance_id].flags & MESH_INSTANCE)
+        gcol *= mesh_surface(clv_hw, gh.instance_id, gh.primitive_id, gh.triangle_barycentric_coord).color;
       tr *= gcol * 0.92f;""")
 
 s = replace_fn_body(s, fn_isect, isect_body)
@@ -396,7 +401,9 @@ if mesh:
     s = s.replace("    uint clv_gid [[thread_position_in_grid]]) {\n",
                   "    HWRT_MESH_KERNEL_ARGS\n    uint clv_gid [[thread_position_in_grid]]) {\n", 1)
     s = s.replace("  HwRtCtx clv_hw = { clv_tlas, clv_instances };",
-                  "  HwRtCtx clv_hw = {clv_tlas, clv_instances, meshVerts, meshTris, meshInstances, &meshArgs};", 1)
+                  "  uint clv_lastInstance = 0xFFFFFFFFu;\n"
+                  "  HwRtCtx clv_hw = {clv_tlas, clv_instances, meshVerts, meshTris, meshInstances, &meshArgs,"
+                  + (" &clv_lastInstance};" if mode == "gbuf" else " nullptr};"), 1)
 
 if not mesh:
     # In the generated waterNormal ABI, l0 is the result and l4 is the input normal.

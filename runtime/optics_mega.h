@@ -45,7 +45,7 @@ static float3 trace_optics(constant OpticsUniforms& optics, constant uint* sc,
         }
         if (flags & LAST) break;
 #if HWRT_MESH
-        MeshSurface surface = optics_mesh_surface(rt, prim, hit.triangle, hit.bary);
+        MeshSurface surface = optics_mesh_surface(rt, hit.instance, hit.triangle, hit.bary);
         bool isMesh = surface.roughness >= 0.0f;
         float3 normal = isMesh ? surface.geom : optics_normal(sc, prim, point, rt);
         texture_material(mat, surface);
@@ -65,7 +65,11 @@ static float3 trace_optics(constant OpticsUniforms& optics, constant uint* sc,
         } else {
             uint nBits[3], gBits[3], pBits[3], dBits[3], trap = 0;
             hwrt_write3(dBits, d);
+#if HWRT_MESH
+            optics_surface(optics, surfaces, sc, prim, point, geom, d, rt, mat, hit.instance);
+#else
             optics_surface(optics, surfaces, sc, prim, point, geom, d, rt, mat);
+#endif
             hwrt_write3(pBits, point);
             hwrt_write3(gBits, shading);
             clv_shadingNormal(nBits, mat, gBits, pBits, dBits, &trap);

@@ -11,7 +11,14 @@ struct MeshInfo {
     uint triOffset, vertOffset;
     int albedoTex, normalTex, roughTex;
     uint flags;
+    uint albedo; // packed sRGB RGBA8888 as 0xRRGGBBAA; alpha 0 = no per-instance override
+    uint reserved;
 };
+
+static float3 mesh_albedo(uint packed) {
+    float3 c = float3(packed >> 24, (packed >> 16) & 0xffu, (packed >> 8) & 0xffu) * (1.0f / 255.0f);
+    return select(pow((c + 0.055f) * (1.0f / 1.055f), 2.4f), c * (1.0f / 12.92f), c <= 0.04045f);
+}
 
 struct MeshSurfaceInfo {
     float3 color;
@@ -37,6 +44,7 @@ struct HwRtCtx {
     device const uint4* meshTris;
     device const MeshInfo* meshInstances;
     constant MeshArguments* meshArgs;
+    thread uint* lastInstance; // gbuf only: TLAS instance of the most recent closest hit
 };
 
 struct MeshSurface {
@@ -74,6 +82,7 @@ static MeshSurface mesh_surface(thread const HwRtCtx& hw, uint instance, uint tr
     int normalTex = info.normalTex < 0 ? surface.normalTex : info.normalTex;
     int roughTex = info.roughTex < 0 ? surface.roughTex : info.roughTex;
     float3 color = surface.color;
+    if (info.albedo & 0xffu) color *= mesh_albedo(info.albedo);
     float rough = surface.roughness, metal = surface.metallic;
     if (albedoTex >= 0) color *= hw.meshArgs->textures[albedoTex].sample(linearSampler, uv, level(0)).rgb;
     if (roughTex >= 0) {

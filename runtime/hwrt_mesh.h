@@ -16,6 +16,8 @@ typedef struct {
     uint32_t triOffset, vertOffset;
     int32_t albedoTex, normalTex, roughTex;
     uint32_t flags;
+    uint32_t albedo; // packed sRGB RGBA8888 as 0xRRGGBBAA; alpha 0 = no per-instance override
+    uint32_t reserved;
 } MeshInfo;
 
 typedef struct {
@@ -25,7 +27,7 @@ typedef struct {
 } MeshSurfaceInfo;
 
 _Static_assert(sizeof(MeshVert) == 48 && offsetof(MeshVert, tangent) == 32, "Metal vertex layout");
-_Static_assert(sizeof(MeshInfo) == 24, "Metal instance mesh layout");
+_Static_assert(sizeof(MeshInfo) == 32, "Metal instance mesh layout");
 _Static_assert(sizeof(MeshSurfaceInfo) == 48 && offsetof(MeshSurfaceInfo, roughness) == 16,
                "Metal mesh surface layout");
 

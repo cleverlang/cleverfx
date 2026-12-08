@@ -24,7 +24,8 @@ static float shutter_time(constant OpticsUniforms& u, Sampler rng) {
     if (u.volume[2] == 0.0f) return 1.0f;
     // Digitally shifted base-2 strata also cover the shutter during adaptive passes.
     uint scramble = rng.blue(191).x | (clv_hash2(rng.x ^ (rng.y << 16), rng.seed) & 0xffffffu);
-    return float((reverse_bits(rng.sample) ^ scramble) >> 8) * 0x1p-24f * u.volume[2];
+    // The open shutter ends at the frame's pose (time 1), where the G-buffer guides are traced.
+    return 1.0f - float((reverse_bits(rng.sample) ^ scramble) >> 8) * 0x1p-24f * u.volume[2];
 }
 
 static void optics_camera(constant OpticsUniforms& u, constant uint* sc, Sampler rng,
@@ -57,12 +58,16 @@ static void optics_camera(constant OpticsUniforms& u, constant uint* sc, Sampler
     }
 }
 
+// primitive: the shading primitive in the packed scene (the TLAS user instance ID).
+// instance: the TLAS instance, which owns the transform and mesh data. They differ only
+// for .cfxtake bodies, which all shade as their take's template primitive.
 struct OpticalHit {
     float distance;
     uint primitive;
 #if HWRT_MESH
     uint triangle;
     float2 bary;
+    uint instance;
 #endif
 };
 
@@ -75,9 +80,10 @@ static OpticalHit optics_hit(constant uint* sc, float3 o, float3 d, bool cam, th
         auto hit = it.intersect(r, rt.motion, cam ? 0xBu : 0xFu, rt.time);
         if (hit.type == intersection_type::triangle) {
 #if HWRT_MESH
-            return {hit.distance, hit.instance_id, hit.primitive_id, hit.triangle_barycentric_coord};
+            return {hit.distance, hit.user_instance_id, hit.primitive_id, hit.triangle_barycentric_coord,
+                    hit.instance_id};
 #else
-            return {hit.distance, hit.instance_id};
+            return {hit.distance, hit.user_instance_id};
 #endif
         }
         return {1e30f, MISS};
@@ -89,7 +95,8 @@ static OpticalHit optics_hit(constant uint* sc, float3 o, float3 d, bool cam, th
     it.force_opacity(forced_opacity::opaque);
     auto hit = it.intersect(r, rt.hw.tlas, cam ? 0xBu : 0xFu);
     if (hit.type == intersection_type::triangle)
-        return {hit.distance, hit.instance_id, hit.primitive_id, hit.triangle_barycentric_coord};
+        return {hit.distance, hit.user_instance_id, hit.primitive_id, hit.triangle_barycentric_coord,
+                hit.instance_id};
     return {1e30f, MISS};
 #else
     uint ob[3], db[3], hit[2];
@@ -120,7 +127,7 @@ static float3 optics_visibility(constant uint* sc, float3 o, float3 d, float dis
     for (uint hop = 0; hop < 4 && r.min_distance < distance; ++hop) {
         auto glass = it.intersect(r, rt.motion, 0x2u, rt.time);
         if (glass.type != intersection_type::triangle) break;
-        uint pb = 64u + glass.instance_id * 20u;
+        uint pb = 64u + glass.user_instance_id * 20u;
         float3 color = sv(sc, sc[5] + sc[pb + 1u] * 12u + 1u);
 #if HWRT_MESH
         color *= mesh_surface(rt.hw, glass.instance_id, glass.primitive_id, glass.triangle_barycentric_coord).color;
@@ -158,6 +165,7 @@ static OpticalTransform optics_transform(uint prim, thread const OpticalRay& rt)
 }
 
 #if HWRT_MESH
+// `prim` is the TLAS instance here: the transform and mesh data are per instance.
 static MeshSurface optics_mesh_surface(thread const OpticalRay& rt, uint prim, uint triangle, float2 bary) {
     if (!rt.moving || !(rt.hw.instances[prim].moved & 2u)) return mesh_surface(rt.hw, prim, triangle, bary);
     return mesh_surface(rt.hw, prim, triangle, bary, transpose(optics_transform(prim, rt).inverse));
@@ -424,7 +432,7 @@ static float filtered_square(float x, float w) {
 
 static void optics_surface(constant OpticsUniforms& u, device const OpticsSurface* table,
                            constant uint* sc, uint prim, float3 p, float3 geomN, float3 d,
-                           thread const OpticalRay& rt, thread uint* mat) {
+                           thread const OpticalRay& rt, thread uint* mat, uint instance) {
     if (!(u.flags & OPT_SURFACE)) return;
     device const OpticsSurface& s = table[prim];
     if (!(s.pattern || s.wetness > 0.0f || s.filmNm > 0.0f)) return;
@@ -434,10 +442,10 @@ static void optics_surface(constant OpticsUniforms& u, device const OpticsSurfac
     float pooled = 0.0f;
     if (s.pattern) {
         float3 local = p, normal = geomN;
-        device const HwRtInstance& inst = rt.hw.instances[prim];
+        device const HwRtInstance& inst = rt.hw.instances[instance];
         if ((inst.moved & 1u) || (rt.moving && (inst.moved & 2u))) {
-            OpticalTransform frame = optics_transform(prim, rt);
-            local = optics_local(prim, p, frame, rt);
+            OpticalTransform frame = optics_transform(instance, rt);
+            local = optics_local(instance, p, frame, rt);
             float3x3 inv = frame.inverse;
             normal = normalize(float3(dot(cross(inv[1], inv[2]), geomN),
                                       dot(cross(inv[2], inv[0]), geomN),
@@ -494,4 +502,10 @@ static void optics_surface(constant OpticsUniforms& u, device const OpticsSurfac
     hwrt_write3(mat + 1, base);
     mat[4] = bits(rough);
     mat[5] = bits(max(rough * rough, 0.001f));
+}
+
+static void optics_surface(constant OpticsUniforms& u, device const OpticsSurface* table,
+                           constant uint* sc, uint prim, float3 p, float3 geomN, float3 d,
+                           thread const OpticalRay& rt, thread uint* mat) {
+    optics_surface(u, table, sc, prim, p, geomN, d, rt, mat, prim);
 }
