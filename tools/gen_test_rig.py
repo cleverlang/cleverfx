@@ -28,8 +28,9 @@ def build(path, rings=24, segments=16, radius=0.15, height=2.0):
             pos.append((radius * x, y, radius * z))
             nrm.append((x, 0.0, z))
             uv.append((s / segments, r / rings))
-            joints.append((0, 1, 0, 0))
-            weights.append((1 - w_tip, w_tip, 0.0, 0.0))
+            # Unused influences point at joint 0 (glTF: zero-weight slots should reference joint 0).
+            joints.append((0, 1 if w_tip > 0 else 0, 0, 0) if w_tip < 1 else (1, 0, 0, 0))
+            weights.append((1 - w_tip, w_tip, 0.0, 0.0) if w_tip < 1 else (1.0, 0.0, 0.0, 0.0))
             k = 0.08 * max(0.0, math.sin(math.pi * (y - 1.0) / 1.0)) if y > 1.0 else 0.0
             bulge.append((k * x, 0.0, k * z))
     idx = []

@@ -659,6 +659,9 @@ static void skin_rig_finish(SkinRig *rig, NSDictionary *json, NSData *bin, uint3
     PenGlbBuffer buffer = {bin.bytes, bin.length};
     skin_load_clip(rig, json, buffer);
     NSString *curves = skin_query_value(rig->query, @"lipsync");
+    if (curves.length && ([curves isEqualToString:@"1"] || [curves caseInsensitiveCompare:@"true"] == NSOrderedSame))
+        skin_die(rig->path, @"lipsync=1 needs its curves computed from the audio first: render the scene with "
+                             "`cleverfx render` (it runs tools/lipsync.py), or pass lipsync=/path/curves.json");
     if (curves.length) skin_load_curves(rig, curves);
 }
 

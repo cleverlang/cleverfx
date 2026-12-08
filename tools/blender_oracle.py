@@ -55,13 +55,15 @@ for obj in list(scene.objects) + [m.data.shape_keys for m in meshes if m.data.sh
 frame = time * fps
 scene.frame_set(int(frame), subframe=frame - int(frame))
 deps = bpy.context.evaluated_depsgraph_get()
-verts = []
-for m in meshes:
+verts, rest = [], []
+# Only skinned meshes (the importer can add helper meshes, e.g. bone display shapes).
+for m in [m for m in meshes if any(mod.type == "ARMATURE" for mod in m.modifiers)]:
     ev = m.evaluated_get(deps)
     mesh = ev.to_mesh()
     mw = m.matrix_world
     verts += [list(mw @ v.co) for v in mesh.vertices]
     ev.to_mesh_clear()
+    rest += [list(v.co) for v in m.data.vertices]   # bind pose, glTF POSITION in Blender (Z-up) axes
 with open(out, "w") as f:
-    json.dump({"validator": report, "verts": verts}, f)
+    json.dump({"validator": report, "verts": verts, "rest": rest}, f)
 print("ORACLE", json.dumps(report))

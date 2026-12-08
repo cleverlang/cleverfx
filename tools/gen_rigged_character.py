@@ -50,8 +50,8 @@ JOINTS = [  # name, parent, bind position (world)
     ("chest", "spine", (0, 1.25, -0.01)),
     ("neck", "chest", (0, 1.455, -0.012)),
     ("head", "neck", (0, 1.565, 0.0)),
-    ("eye_L", "head", (0.0315, 1.662, 0.0745)),
-    ("eye_R", "head", (-0.0315, 1.662, 0.0745)),
+    ("eye_L", "head", (0.0315, 1.662, 0.0675)),
+    ("eye_R", "head", (-0.0315, 1.662, 0.0675)),
     ("clavicle_L", "chest", (0.035, 1.425, 0.0)),
     ("upperarm_L", "clavicle_L", tuple(SH_L)),
     ("lowerarm_L", "upperarm_L", tuple(EL_L)),
@@ -141,6 +141,7 @@ C = lambda a, b, ra, rb: (lambda p: sd_cone(p, a, b, ra, rb))
 # ---------------------------------------------------------------------------- head (2 mm)
 
 Y_LIP, Z_LIP = 1.5885, 0.100
+MOUTH_BAG, MOUTH_BAG_R = np.array([0, Y_LIP - 0.004, 0.071]), np.array([0.025, 0.016, 0.023])
 EYE_R = 0.0122
 EYES = [JPOS["eye_L"], JPOS["eye_R"]]
 
@@ -151,7 +152,7 @@ def head_part():
     h.add(E((0, 1.600, 0.034), (0.054, 0.044, 0.060)), "skin", 0.022)         # jaw
     h.add(E((0, 1.576, 0.062), (0.023, 0.017, 0.030)), "skin", 0.016)         # chin
     for s in (1, -1):
-        h.add(E((0.042 * s, 1.638, 0.062), (0.022, 0.015, 0.022)), "skin", 0.014)   # cheekbone
+        h.add(E((0.040 * s, 1.636, 0.058), (0.020, 0.013, 0.020)), "skin", 0.022)   # cheekbone
         h.add(E((0.075 * s, 1.645, -0.006), (0.011, 0.030, 0.020)), "skin", 0.004)  # ear
         h.add(E((0.028 * s, 1.681, 0.080), (0.021, 0.0065, 0.011)), "skin", 0.010)  # brow ridge
     h.add(C((0, 1.668, 0.086), (0, 1.633, 0.104), 0.0072, 0.0092), "skin", 0.010)   # nose bridge
@@ -160,20 +161,31 @@ def head_part():
         h.add(E((0.0115 * s, 1.625, 0.096), (0.0078, 0.0072, 0.0088)), "skin", 0.005)  # alar wings
     h.add(E((0, 1.5953, 0.0965), (0.0225, 0.0050, 0.0080)), "lips", 0.005)         # upper lip
     h.add(E((0, 1.5818, 0.0945), (0.0205, 0.0060, 0.0082)), "lips", 0.005)         # lower lip
-    h.add(C((0, 1.565, -0.012), (0, 1.43, -0.016), 0.057, 0.061), "skin", 0.03)   # neck (tucks into collar)
-    # Hair: a cap standing proud of the cranium, cut by a hairline plane, with volume on top.
-    hairline = lambda p: ((p - np.array([0, 1.676, 0.0])) @ np.array([0, -0.55, 0.835]))
-    h.add(lambda p: np.maximum(sd_ellipsoid(p, np.array([0, 1.680, -0.012]), np.array([0.081, 0.099, 0.099])), hairline(p)),
-          "hair", 0.002)
-    h.add(lambda p: np.maximum(sd_ellipsoid(p, np.array([0.006, 1.728, 0.020]), np.array([0.066, 0.048, 0.075])),
-                               hairline(p) - 0.004), "hair", 0.012)
-    for s in (1, -1):
-        h.add(C((0.011 * s, 1.6835, 0.0905), (0.043 * s, 1.6875, 0.081), 0.0030, 0.0020), "brow", 0.002)
+    h.add(C((0, 1.565, -0.014), (0, 1.43, -0.018), 0.049, 0.055), "skin", 0.03)   # neck (tucks into collar)
     # Almond eye openings (the eyeballs sit inside) and the lip parting groove.
     for c in EYES:
-        h.add(E(c + [0, 0.0005, 0.0075], (0.0168, 0.0082, 0.016)), None, 0.003, "s")
-    h.add(E((0, Y_LIP, 0.103), (0.0205, 0.0015, 0.013)), None, 0.0015, "s")
+        h.add(E(c + [0, 0.0005, 0.0125], (0.0165, 0.0080, 0.0150)), None, 0.003, "s")
+    # The mouth: a slot through the lips into a bag inside the head, so the lips curl inward
+    # into a closed cavity (one watertight surface; the jaw morph opens it).
+    h.add(E(MOUTH_BAG, MOUTH_BAG_R), None, 0.004, "s")
+    h.add(E((0, Y_LIP, 0.097), (0.0205, 0.0016, 0.022)), None, 0.002, "s")
     return h
+
+def hair_part():
+    """A cap standing proud of the cranium, cut by a hairline plane, with volume on top."""
+    hairline = lambda p: ((p - np.array([0, 1.676, 0.0])) @ np.array([0, -0.55, 0.835]))
+    h = Part()
+    h.add(lambda p: np.maximum(sd_ellipsoid(p, np.array([0, 1.680, -0.012]), np.array([0.080, 0.098, 0.098])), hairline(p)),
+          "hair")
+    h.add(lambda p: np.maximum(sd_ellipsoid(p, np.array([0.006, 1.728, 0.020]), np.array([0.066, 0.048, 0.075])),
+                               hairline(p) - 0.004), "hair", 0.012)
+    return h
+
+def brow_part():
+    b = Part()
+    for s in (1, -1):
+        b.add(C((0.011 * s, 1.6885, 0.0875), (0.043 * s, 1.6860, 0.0785), 0.0028, 0.0018), "brow", 0.002)
+    return b
 
 # ---------------------------------------------------------------------------- hands (2.5 mm)
 
@@ -229,8 +241,8 @@ def body_part():
         b.add(E(sh + [-0.020 * s, -0.004, 0], (0.058, 0.050, 0.056)), "shirt", 0.05)
         b.add(C(sh, el, 0.054, 0.043), "shirt", 0.025)
         b.add(C(el, wr - 0.004 * (wr - el) / np.linalg.norm(wr - el), 0.043, 0.036), "shirt", 0.012)
-    b.add(C((0, 1.425, -0.014), (0, 1.452, -0.010), 0.066, 0.062), "shirt", 0.03)          # crew neckline band
-    b.add(C((0, 1.40, -0.016), (0, 1.50, -0.016), 0.056, 0.056), None, 0.006, "s")        # neck opening
+    b.add(C((0, 1.425, -0.014), (0, 1.484, -0.012), 0.074, 0.070), "shirt", 0.03)          # crew neckline band
+    b.add(C((0, 1.40, -0.016), (0, 1.52, -0.016), 0.060, 0.060), None, 0.012, "s")        # neck opening
     for s in (1, -1):                                                                      # cuff openings
         el, wr = (EL_L, WR_L) if s > 0 else (EL_R, WR_R)
         dd = (wr - el) / np.linalg.norm(wr - el)
@@ -565,10 +577,10 @@ def pose_at(t, duration):
 
 MATERIALS = {  # base color (linear), roughness
     "skin": ((0.30, 0.165, 0.105), 0.50), "lips": ((0.24, 0.085, 0.072), 0.40), "hair": ((0.016, 0.012, 0.010), 0.55),
-    "brow": ((0.018, 0.013, 0.010), 0.95), "shirt": ((0.020, 0.115, 0.125), 0.85), "pants": ((0.028, 0.040, 0.075), 0.78),
+    "brow": ((0.018, 0.013, 0.010), 0.95), "shirt": ((0.115, 0.022, 0.030), 0.85), "pants": ((0.028, 0.040, 0.075), 0.78),
     "shoe": ((0.62, 0.60, 0.57), 0.5), "sole": ((0.08, 0.075, 0.07), 0.7), "sclera": ((0.78, 0.74, 0.70), 0.12),
     "iris": ((0.07, 0.035, 0.018), 0.10), "pupil": ((0.004, 0.003, 0.003), 0.05), "teeth": ((0.72, 0.68, 0.58), 0.28),
-    "mouth": ((0.075, 0.018, 0.020), 0.6), "tongue": ((0.42, 0.11, 0.11), 0.45),
+    "mouth": ((0.035, 0.008, 0.009), 0.7), "tongue": ((0.20, 0.05, 0.05), 0.45),
 }
 
 def build(path, duration, verbose=True):
@@ -581,31 +593,36 @@ def build(path, duration, verbose=True):
     head = head_part()
     hv, ht = surface_nets(head, (-0.10, 1.43, -0.125), (0.10, 1.785, 0.14), 0.002)
     hv, hn, ht, htags = finish(head, hv, ht, 0.002)
-    # Open the mouth: remove the faces at the bottom of the lip parting groove.
     cen = (hv[ht[:, 0]] + hv[ht[:, 1]] + hv[ht[:, 2]]) / 3
-    ymin = hv[ht].min(axis=1)[:, 1]
-    ymax = hv[ht].max(axis=1)[:, 1]
-    # Only the faces deep in the groove go, so the opening's edge stays hidden behind the lips.
-    slit = (np.abs(cen[:, 0]) < 0.0185) & (ymin <= Y_LIP + 0.0006) & (ymax >= Y_LIP - 0.0006) & (cen[:, 2] > 0.086) & \
-           (cen[:, 2] < 0.0965)
-    ht, htags = ht[~slit], htags[~slit]
-    log(f"head: {len(hv)} verts, {len(ht)} tris (mouth opening: {slit.sum()} faces removed)")
-    for tag in ("skin", "lips", "hair", "brow"):
+    fnrm = hn[ht[:, 0]] + hn[ht[:, 1]] + hn[ht[:, 2]]
+    inside = (np.abs(sd_ellipsoid(cen, MOUTH_BAG, MOUTH_BAG_R)) < 0.0035) & (((MOUTH_BAG - cen) * fnrm).sum(axis=1) > 0)
+    htags = np.where(inside, "mouth", htags)
+    log(f"head: {len(hv)} verts, {len(ht)} tris ({inside.sum()} in the mouth)")
+    for tag in ("skin", "lips", "mouth"):
         pieces.append((tag, hv, hn, ht[htags == tag], "head", "face", None))
+    hp = hair_part()
+    v, t = surface_nets(hp, (-0.10, 1.55, -0.13), (0.10, 1.80, 0.12), 0.002)
+    v, n, t, _ = finish(hp, v, t, 0.002)
+    log(f"hair: {len(v)} verts, {len(t)} tris")
+    pieces.append(("hair", v, n, t, "head", "none", None))
+    bp = brow_part()
+    v, t = surface_nets(bp, (-0.055, 1.676, 0.066), (0.055, 1.700, 0.098), 0.0012)
+    v, n, t, _ = finish(bp, v, t, 0.0012)
+    pieces.append(("brow", v, n, t, "head", "face", None))
 
     for side in ("L", "R"):
         hp = hand_part(side)
         wr, he = (WR_L, HE_L) if side == "L" else (WR_R, HE_R)
         lo = np.minimum(wr, he) - 0.11
         hi = np.maximum(wr, he) + 0.11
-        v, t = surface_nets(hp, lo, hi, 0.0025)
-        v, n, t, _ = finish(hp, v, t, 0.0025)
+        v, t = surface_nets(hp, lo, hi, 0.003)
+        v, n, t, _ = finish(hp, v, t, 0.003)
         log(f"hand {side}: {len(v)} verts, {len(t)} tris")
         pieces.append(("skin", v, n, t, f"hand_{side}", "none", None))
 
     body = body_part()
-    bv, bt = surface_nets(body, (-0.62, -0.02, -0.17), (0.62, 1.52, 0.25), 0.005)
-    bv, bn, bt, btags = finish(body, bv, bt, 0.005)
+    bv, bt = surface_nets(body, (-0.62, -0.02, -0.17), (0.62, 1.52, 0.25), 0.0065)
+    bv, bn, bt, btags = finish(body, bv, bt, 0.0065)
     log(f"body: {len(bv)} verts, {len(bt)} tris")
     for tag in ("shirt", "pants", "shoe", "sole"):
         pieces.append((tag, bv, bn, bt[btags == tag], "body", "none", None))
@@ -620,22 +637,19 @@ def build(path, duration, verbose=True):
         pieces.append(("pupil", v, n, t[face_ang < 7.5], eye, "none", None))
         pieces.append(("iris", v, n, t[(face_ang >= 7.5) & (face_ang < 21)], eye, "none", None))
         pieces.append(("sclera", v, n, t[face_ang >= 21], eye, "none", None))
-        lv, ln, lt = shell(c, EYE_R + 0.0016, math.radians(4), math.radians(62), math.radians(-80), math.radians(80))
+        lv, ln, lt = shell(c, EYE_R + 0.0016, math.radians(4), math.radians(70), math.radians(-80), math.radians(80))
         pieces.append(("skin", lv, ln, lt, "head", "lidL" if i == 0 else "lidR", c))
+        lv, ln, lt = shell(c, EYE_R + 0.0012, math.radians(114), math.radians(165), math.radians(-80), math.radians(80), 6)
+        pieces.append(("skin", lv, ln, lt, "head", "none", None))
 
-    # Mouth interior: cavity, teeth and tongue.
-    cv, cn, ct = uv_sphere(np.array([0, Y_LIP - 0.007, 0.076]), 1.0, 16, 24)
-    cv = (cv - [0, Y_LIP - 0.007, 0.076]) * [0.024, 0.021, 0.020] + [0, Y_LIP - 0.007, 0.076]
-    cn = cn / [0.024, 0.021, 0.020]
-    cn /= np.linalg.norm(cn, axis=1, keepdims=True)
-    pieces.append(("mouth", cv, cn, ct, "head", "inner_cavity", None))
-    tv, tn, tt = arc_band(Y_LIP + 0.0012, Y_LIP + 0.0085, 0.0985, 0.032, math.radians(38))
+    # Teeth arcs just inside the slot; the tongue on the bag floor.
+    tv, tn, tt = arc_band(Y_LIP + 0.0010, Y_LIP + 0.0085, 0.0905, 0.026, math.radians(34))
     pieces.append(("teeth", tv, tn, tt, "head", "upper", None))
-    tv, tn, tt = arc_band(Y_LIP - 0.0085, Y_LIP - 0.0014, 0.0960, 0.030, math.radians(36))
+    tv, tn, tt = arc_band(Y_LIP - 0.0085, Y_LIP - 0.0012, 0.0885, 0.024, math.radians(33))
     pieces.append(("teeth", tv, tn, tt, "head", "jaw", None))
-    gv, gn, gt = uv_sphere(np.array([0, Y_LIP - 0.013, 0.074]), 1.0, 12, 20)
-    gv = (gv - [0, Y_LIP - 0.013, 0.074]) * [0.017, 0.0065, 0.020] + [0, Y_LIP - 0.013, 0.074]
-    gn = gn / [0.017, 0.0065, 0.020]
+    gv, gn, gt = uv_sphere(np.array([0, Y_LIP - 0.0125, 0.070]), 1.0, 12, 20)
+    gv = (gv - [0, Y_LIP - 0.0125, 0.070]) * [0.017, 0.006, 0.020] + [0, Y_LIP - 0.0125, 0.070]
+    gn = gn / [0.017, 0.006, 0.020]
     gn /= np.linalg.norm(gn, axis=1, keepdims=True)
     pieces.append(("tongue", gv, gn, gt, "head", "jaw", None))
 
@@ -668,12 +682,13 @@ def build(path, duration, verbose=True):
             weights = np.zeros((len(v), 4))
             weights[:, 0] = 1
         elif group == "head":
-            joints, weights = weights_for(v, "head" if kind != "face" else "neck", sigma=0.012)
-            if kind != "face":
-                joints[:] = 0
-                joints[:, 0] = JI["head"]
-                weights[:] = 0
-                weights[:, 0] = 1
+            hw = smooth((v[:, 1] - 1.515) / 0.04)            # fully head from the jaw line up
+            cw = smooth((1.47 - v[:, 1]) / 0.04) * (1 - hw)    # neck base blends into the chest
+            joints = np.zeros((len(v), 4), int)
+            joints[:, :3] = [JI["head"], JI["neck"], JI["chest"]]
+            weights = np.zeros((len(v), 4))
+            weights[:, 0], weights[:, 2] = hw, cw
+            weights[:, 1] = 1 - hw - cw
         else:
             joints, weights = weights_for(v, group)
         mk = "inner" if kind == "inner_cavity" else kind
@@ -681,24 +696,33 @@ def build(path, duration, verbose=True):
         if kind == "inner_cavity":   # the cavity floor follows the jaw so the opening never shows a gap
             low = smooth((Y_LIP - 0.004 - v[:, 1]) / 0.012)
             deltas["jawOpen"] = (rot_x(v, JAW_PIVOT, JAW_ANGLE) - v) * low[:, None]
+        ndeltas = {m: np.zeros_like(n) for m in MORPHS}
+        jw = {"face": lambda: jaw_weight(v, "face"), "jaw": lambda: np.ones(len(v)),
+              "inner_cavity": lambda: smooth((Y_LIP - 0.004 - v[:, 1]) / 0.012)}.get(kind)
+        if jw is not None:
+            ndeltas["jawOpen"] = (rot_x(n, np.zeros(3), JAW_ANGLE) - n) * jw()[:, None]
+        if kind in ("lidL", "lidR"):
+            ndeltas["eyeBlinkLeft" if kind == "lidL" else "eyeBlinkRight"] = rot_x(n, np.zeros(3), math.radians(62)) - n
         targets = []
         for name in MORPHS:
-            d = deltas[name]
-            nz = np.nonzero(np.abs(d).max(axis=1) > 1e-7)[0]
-            acc = {"count": len(v), "componentType": 5126, "type": "VEC3"}
-            if len(nz):
-                lo, hi = d.min(axis=0), d.max(axis=0)
-                idx = g._view(nz.astype("<u4").tobytes())
-                val = g._view(d[nz].astype("<f4").tobytes())
-                acc["sparse"] = {"count": int(len(nz)), "indices": {"bufferView": idx, "componentType": UINT},
-                                 "values": {"bufferView": val}}
-            else:
-                lo = hi = np.zeros(3)
-            acc["min"] = [float(x) for x in lo]
-            acc["max"] = [float(x) for x in hi]
-            g.doc["accessors"].append(acc)
-            targets.append({"POSITION": len(g.doc["accessors"]) - 1})
+            target = {}
+            for attr, d in (("POSITION", deltas[name]), ("NORMAL", ndeltas[name])):
+                nz = np.nonzero(np.abs(d).max(axis=1) > 1e-7)[0]
+                acc = {"count": len(v), "componentType": 5126, "type": "VEC3"}
+                if len(nz):   # sparse: only the moved vertices are stored (a zero target has no data)
+                    idx = g._view(nz.astype("<u4").tobytes())
+                    val = g._view(d[nz].astype("<f4").tobytes())
+                    acc["sparse"] = {"count": int(len(nz)), "indices": {"bufferView": idx, "componentType": UINT},
+                                     "values": {"bufferView": val}}
+                if attr == "POSITION":   # required for POSITION targets: bounds of the full (densified) data
+                    lo, hi = d.min(axis=0), d.max(axis=0)
+                    acc["min"] = [float(x) for x in lo]
+                    acc["max"] = [float(x) for x in hi]
+                g.doc["accessors"].append(acc)
+                target[attr] = len(g.doc["accessors"]) - 1
+            targets.append(target)
         weights = weights / weights.sum(axis=1, keepdims=True)
+        joints = np.where(weights > 0, joints, 0)   # zero-weight influences reference joint 0
         attrs = {
             "POSITION": g.accessor([tuple(map(float, x)) for x in v], "VEC3", target=ARRAY_BUFFER, bounds=True),
             "NORMAL": g.accessor([tuple(map(float, x)) for x in n], "VEC3", target=ARRAY_BUFFER),
@@ -756,7 +780,7 @@ def build(path, duration, verbose=True):
 if __name__ == "__main__":
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("out", type=Path)
-    ap.add_argument("--duration", type=float, default=14.0)
+    ap.add_argument("--duration", type=float, default=18.0)
     a = ap.parse_args()
     a.out.parent.mkdir(parents=True, exist_ok=True)
     build(a.out, a.duration)

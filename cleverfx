@@ -62,6 +62,23 @@ need_scene_work() {
   fi
 }
 
+mux_audio() {
+  local video=$1 list=$2 ffmpeg
+  ffmpeg=$(command -v ffmpeg || true)
+  [[ -n "$ffmpeg" ]] || { echo "cleverfx: ffmpeg not found; the video has no audio" >&2; return 0; }
+  local inputs=() a n=0
+  while IFS= read -r a; do inputs+=(-i "$a"); n=$((n + 1)); done < <(python3 -c 'import json,sys; print("\n".join(json.load(open(sys.argv[1]))))' "$list")
+  # Padded with silence and cut at the video's end, so the video keeps its length either way.
+  local mix=(-filter_complex "[1:a]apad[a]" -map "[a]")
+  if (( n > 1 )); then
+    local labels="" i; for ((i = 1; i <= n; i++)); do labels+="[$i:a]"; done
+    mix=(-filter_complex "${labels}amix=inputs=$n:normalize=0:duration=longest,apad[a]" -map "[a]")
+  fi
+  local tmp="${video%.mp4}.audio.tmp.mp4"
+  "$ffmpeg" -hide_banner -loglevel error -y -i "$video" "${inputs[@]}" -map 0:v "${mix[@]}" -c:v copy -c:a aac -b:a 192k \
+    -shortest -movflags +faststart "$tmp" && mv -f "$tmp" "$video" && echo "cleverfx: muxed audio into $video" >&2
+}
+
 cmd_render() {
   [[ $# -ge 1 ]] || die "usage: cleverfx render <scene-dir | scene.clvr | scene.cfx> [renderer options]"
   local scene; scene=$(abspath "$1"); shift
@@ -81,7 +98,7 @@ cmd_render() {
     python3 "$ROOT/tools/scene_input.py" "$scene" "$scene_work"
     cfx="$scene_work/scene.cfx"
     [[ ! -s "$scene_work/stream.jsonl" ]] || ndj="$scene_work/stream.jsonl"
-  elif awk '/^#@cleverfx-obj / || /^===CLEVERFX_STREAM===$/ { found = 1; exit } END { exit !found }' "$scene"; then
+  elif awk '/^#@cleverfx-obj / || /^===CLEVERFX_STREAM===$/ || /[?&]lipsync=(1|true)[&"]/ || /[?&]audio=/ { found = 1; exit } END { exit !found }' "$scene"; then
     need_scene_work
     python3 "$ROOT/tools/scene_input.py" "$scene" "$scene_work"
     cfx="$scene_work/scene.cfx"
@@ -142,6 +159,10 @@ cmd_render() {
   mkdir -p out
   "${cmd[@]}" ${args[@]+"${args[@]}"}
   if [[ "$show_help" == 1 ]]; then return 0; fi
+  # A character's speech track (character(audio = ...)) goes into the video.
+  if [[ -n "$scene_work" && -s "$scene_work/audio.json" && "$output" == *.mp4 && -s "$output" ]]; then
+    mux_audio "$output" "$scene_work/audio.json"
+  fi
   local index fmt source target
   for ((index=0; index<conversions; index++)); do
     source=${convert_from[$index]}; target=${convert_to[$index]}

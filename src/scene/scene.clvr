@@ -22,14 +22,18 @@ private fun putStr(b: &mut Buf<U8>, s: &String) {
   for (i in 0u64 until bs.len) { b.push(bs[i]) }
 }
 
-private fun putPath(b: &mut Buf<U8>, s: &String) {
-  b.push(34u8)
+private fun putPathBody(b: &mut Buf<U8>, s: &String) {
   val bs = s.utf8
   for (i in 0u64 until bs.len) {
     val ch = bs[i]
     if (ch == 34u8 || ch == 92u8) { b.push(92u8) }
     b.push(ch)
   }
+}
+
+private fun putPath(b: &mut Buf<U8>, s: &String) {
+  b.push(34u8)
+  putPathBody(b, s)
   b.push(34u8)
 }
 
@@ -342,6 +346,34 @@ impl Scene {
     if (normalMap != null) { putBytes(this.ir, b" norm "); putPath(this.ir, normalMap) }
     if (roughMap != null) { putBytes(this.ir, b" rough "); putPath(this.ir, roughMap) }
     if (!m.smooth) { putBytes(this.ir, b" nosmooth") }
+    this.ir.push(10u8)
+    id
+  }
+
+  // A rigged glTF character (skins, morph targets, animation clips): skinned on the GPU each
+  // frame, with its acceleration structure refit. `anim` names a clip in the file (its first when
+  // null); `audio` is a speech WAV muxed into the video; with `lipsync` the curves for jaw, lips,
+  // blinks and head nods are computed from that audio (tools/lipsync.py) when the scene renders.
+  // `start` offsets the clip (seconds), `speed` scales it; the clip loops unless `loop` is false.
+  fun character(&mut this, path: String, anim: String? = null, audio: String? = null, lipsync: Bool = false,
+                pos: Vec3? = null, rot: Vec3? = null, scale: Vec3? = null, mat: Mat? = null,
+                start: F32 = 0.0f32, speed: F32 = 1.0f32, loop: Bool = true): Obj {
+    val id = this.nextPrim()
+    val p = this.origin() + (pos ?: Vec3(0.0f32, 0.0f32, 0.0f32))
+    putBytes(this.ir, b"mesh path \""); putPathBody(this.ir, path); putBytes(this.ir, b"?rig=1")
+    if (anim != null) { putBytes(this.ir, b"&clip="); putPathBody(this.ir, anim) }
+    if (audio != null) { putBytes(this.ir, b"&audio="); putPathBody(this.ir, audio) }
+    if (lipsync) { putBytes(this.ir, b"&lipsync=1") }
+    if (start != 0.0f32) { putBytes(this.ir, b"&t="); putF32(this.ir, start) }
+    if (speed != 1.0f32) { putBytes(this.ir, b"&speed="); putF32(this.ir, speed) }
+    if (!loop) { putBytes(this.ir, b"&loop=0") }
+    this.ir.push(34u8)
+    putBytes(this.ir, b" pos "); putVec3Ir(this.ir, p)
+    if (rot != null) { putBytes(this.ir, b" rot "); putVec3Ir(this.ir, rot) }
+    if (scale != null) { putBytes(this.ir, b" scale "); putVec3Ir(this.ir, scale) }
+    if (mat != null || this.matStack.len > 1u64) {
+      putBytes(this.ir, b" mat "); putMatName(this.ir, this.resolveMat(mat))
+    }
     this.ir.push(10u8)
     id
   }
