@@ -3,6 +3,7 @@
 #include "mesh_loader.h"
 #include "decal_atlas.h"
 #include "hwrt_mesh_shared.h"
+#include "skinning.h"
 
 enum { HWRT_MESH_TYPE = 8 };
 
@@ -52,11 +53,18 @@ static void mesh_error(NSString *path, NSString *reason) {
 // kept (`#!PART` keeps the others; a leading `*`, as in `#*-leaf`, matches only the end of the name). This lets one asset carry two scene materials, e.g. bark and
 // thin-sheet leaves. The fragment stays part of the resolved path, so each part is its own BLAS.
 static NSString *mesh_path(NSString *base, NSString *path) {
-    NSRange hash = [path rangeOfString:@"#" options:NSBackwardsSearch];
-    NSString *fragment = hash.location == NSNotFound ? @"" : [path substringFromIndex:hash.location];
-    NSString *file = hash.location == NSNotFound ? path : [path substringToIndex:hash.location];
+    // A character's settings ride along as a query (`rig.glb?clip=talk`), a part selector as a
+    // fragment (`tree.glb#leaf`): resolve only the file and keep both suffixes. The query may name
+    // other files (audio), so the fragment is looked for before it only.
+    NSRange query = [path rangeOfString:@"?"];
+    NSString *suffix = query.location == NSNotFound ? @"" : [path substringFromIndex:query.location];
+    NSString *head = query.location == NSNotFound ? path : [path substringToIndex:query.location];
+    NSRange hash = [head rangeOfString:@"#" options:NSBackwardsSearch];
+    NSString *fragment = hash.location == NSNotFound ? @"" : [head substringFromIndex:hash.location];
+    NSString *file = hash.location == NSNotFound ? head : [head substringToIndex:hash.location];
     NSString *absolute = file.isAbsolutePath ? file : [base stringByAppendingPathComponent:file];
-    return [absolute.stringByStandardizingPath.stringByResolvingSymlinksInPath stringByAppendingString:fragment];
+    absolute = absolute.stringByStandardizingPath.stringByResolvingSymlinksInPath;
+    return [[absolute stringByAppendingString:fragment] stringByAppendingString:suffix];
 }
 
 // Keep the triangles of one material part (see mesh_path). Vertices are left as they are.
@@ -264,23 +272,33 @@ static void mesh_tangents(const PenMesh *mesh, MeshVert *verts) {
 }
 
 static MTLAccelerationStructureTriangleGeometryDescriptor *mesh_geometry(
-    MeshUpload *upload, NSString *path, MeshInfo *info) {
+    MeshUpload *upload, NSString *path, MeshInfo *info, SkinRig * __strong *rigOut) {
+    NSRange queryAt = [path rangeOfString:@"?"];
+    SkinRig *rig = nil;
+    if (queryAt.location != NSNotFound) {
+        rig = skin_rig_begin([path substringToIndex:queryAt.location], [path substringFromIndex:queryAt.location + 1]);
+        path = rig->path;
+    }
     NSString *ext = path.pathExtension.lowercaseString;
     NSRange hash = [path rangeOfString:@"#" options:NSBackwardsSearch];
     NSString *part = hash.location == NSNotFound ? nil : [path substringFromIndex:hash.location + 1];
     NSString *file = hash.location == NSNotFound ? path : [path substringToIndex:hash.location];
     ext = file.pathExtension.lowercaseString;
     BOOL gltf = [ext isEqualToString:@"glb"];
+    if (rig && !gltf) mesh_error(path, @"characters (skinned or animated meshes) must be glTF .glb files");
+    if (rig && part) mesh_error(path, @"a character cannot also take a '#part' selector");
     PenMesh mesh = {0};
     NSDictionary *json = nil;
     NSData *bin = nil;
-    BOOL loaded = gltf ? pen_load_glb_assets(file.fileSystemRepresentation, &mesh, &json, &bin)
+    BOOL loaded = rig ? pen_load_glb_hooked(file.fileSystemRepresentation, &mesh, &json, &bin, skin_hook, (__bridge void *)rig)
+        : gltf ? pen_load_glb_assets(file.fileSystemRepresentation, &mesh, &json, &bin)
         : [ext isEqualToString:@"obj"] && pen_load_obj(file.fileSystemRepresentation, &mesh);
     if (!loaded || !mesh.nTris) mesh_error(path, @"could not load mesh geometry (.obj or .glb)");
     if (part) {
         if (!gltf) mesh_error(path, @"a '#part' selector needs a .glb with named materials");
         mesh_select_part(&mesh, json, path, part);
     }
+    if (rig) skin_rig_finish(rig, json, bin, mesh.nVerts);
     uint16_t *componentKeys = mesh_component_keys(&mesh);
 
     size_t vertOffset = upload->vertices.length / sizeof(MeshVert);
@@ -310,6 +328,11 @@ static MTLAccelerationStructureTriangleGeometryDescriptor *mesh_geometry(
         vertices[i].uv = simd_make_float2(mesh.uv[i * 2], mesh.uv[i * 2 + 1]);
     }
     mesh_tangents(&mesh, vertices);
+    if (rig) {
+        rig->vertOffset = (uint32_t)vertOffset;
+        skin_set_tangents(rig, &vertices[0].tangent, sizeof(MeshVert));
+        if (rigOut) *rigOut = rig;
+    }
 
     NSUInteger materialCount = pen_glb_array(json[@"materials"]).count;
     if (materialCount >= UINT32_MAX) mesh_error(path, @"too many glTF materials");

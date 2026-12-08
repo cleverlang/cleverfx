@@ -38,9 +38,19 @@ static inline void pen_mesh_free(PenMesh *mesh) {
     memset(mesh, 0, sizeof(*mesh));
 }
 
-typedef struct {
+struct PenMeshBuilder;
+// Optional per-primitive observer for skinned loads: called after a primitive's vertices are appended.
+typedef int (*PenGlbPrimitiveHook)(void *context, const struct PenMeshBuilder *builder, const void *root,
+                                   const void *buffer, const void *primitive, size_t node,
+                                   uint32_t firstVertex, uint32_t vertexCount);
+
+typedef struct PenMeshBuilder {
     PenMesh mesh;
     size_t vertexCapacity, triangleCapacity, tangentCapacity, materialCapacity;
+    // Skin-aware loads only (all zero for static meshes): skinned nodes keep bind-space vertices.
+    PenGlbPrimitiveHook hook;
+    void *hookContext;
+    size_t node;
 } PenMeshBuilder;
 
 static inline void *pen_mesh_grow(void *ptr, size_t *capacity, size_t count, size_t stride) {
@@ -557,7 +567,9 @@ static inline int pen_glb_primitive(NSDictionary *root, PenGlbBuffer buffer, NSD
         }
         prev = index;
     }
-    return hasNormals || pen_glb_generate_normals(mesh, firstVertex, firstTri);
+    if (!hasNormals && !pen_glb_generate_normals(mesh, firstVertex, firstTri)) return 0;
+    return !b->hook || b->hook(b->hookContext, b, (__bridge const void *)root, &buffer,
+                               (__bridge const void *)primitive, b->node, firstVertex, (uint32_t)pos.count);
 }
 
 static inline int pen_glb_append_mesh(NSDictionary *root, PenGlbBuffer buffer, NSDictionary *mesh,
@@ -659,8 +671,11 @@ static inline int pen_glb_scene(NSDictionary *root, PenGlbBuffer buffer, PenMesh
         simd_float4x4 local;
         if (!node || !pen_glb_transform(node, &local)) goto done;
         simd_float4x4 world = simd_mul(visits[i].parent, local);
+        // glTF: a skinned mesh's own node transform is ignored; its vertices are already in bind space.
+        simd_float4x4 meshWorld = b->hook && node[@"skin"] ? matrix_identity_float4x4 : world;
+        b->node = visits[i].node;
         if (node[@"mesh"] && !pen_glb_append_mesh(root, buffer, pen_glb_item(root[@"meshes"], node[@"mesh"]),
-                                                  world, b)) goto done;
+                                                  meshWorld, b)) goto done;
         id children = node[@"children"];
         if (children && !pen_glb_array(children)) goto done;
         for (id entry in pen_glb_array(children))
@@ -679,8 +694,8 @@ done:
  * and scene instances are flattened into one mesh. Skinning, morph targets,
  * compressed geometry and external buffers are outside this geometry API.
  */
-static inline int pen_load_glb_assets(const char *path, PenMesh *out, NSDictionary * __strong *json,
-                                     NSData * __strong *embeddedBin) {
+static inline int pen_load_glb_hooked(const char *path, PenMesh *out, NSDictionary * __strong *json,
+                                      NSData * __strong *embeddedBin, PenGlbPrimitiveHook hook, void *context) {
     if (!path || !out) return 0;
     @autoreleasepool {
         NSString *filename = [NSString stringWithUTF8String:path];
@@ -720,6 +735,8 @@ static inline int pen_load_glb_assets(const char *path, PenMesh *out, NSDictiona
             buffer.binSize = size;
         }
         PenMeshBuilder b = {0};
+        b.hook = hook;
+        b.hookContext = context;
         if (!pen_glb_scene(root, buffer, &b) || !b.mesh.nTris) {
             pen_mesh_free(&b.mesh);
             return 0;
@@ -732,6 +749,11 @@ static inline int pen_load_glb_assets(const char *path, PenMesh *out, NSDictiona
         }
         return 1;
     }
+}
+
+static inline int pen_load_glb_assets(const char *path, PenMesh *out, NSDictionary * __strong *json,
+                                     NSData * __strong *embeddedBin) {
+    return pen_load_glb_hooked(path, out, json, embeddedBin, NULL, NULL);
 }
 
 static inline int pen_load_glb(const char *path, PenMesh *out) {

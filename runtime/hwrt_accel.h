@@ -207,6 +207,7 @@ typedef struct {
   uint32_t primInstances;  // scene primitives; .cfxtake bodies follow them in the TLAS
   uint8_t *hidden;         // per primitive: a take template, never traced itself
   MeshGpu mesh;
+  SkinSet skins; // glTF characters: GPU-skinned meshes whose BLASes are refit every frame
 } HwRtAccel;
 
 static simd_float3 primitive_origin(const uint32_t *sc, uint32_t p, uint32_t type) {
@@ -334,7 +335,8 @@ static double hwrt_update_ms(const HwRtAccel *hw, int slot, id<MTLCommandBuffer>
 #include "cfxtake_rt.h"
 
 static HwRtAccel build_hwrt_accel(id<MTLDevice> dev, id<MTLCommandQueue> queue, const uint32_t *sc,
-                                  BOOL streaming, NSArray<NSArray<NSString *> *> *assets, CfxTakeSet *takes) {
+                                  BOOL streaming, NSArray<NSArray<NSString *> *> *assets, CfxTakeSet *takes,
+                                  float skinTime) {
   uint32_t nPrims = sc[0], count = nPrims ? nPrims : 1;
   HwRtAccel out = {0};
   out.primInstances = count;
@@ -353,6 +355,9 @@ static HwRtAccel build_hwrt_accel(id<MTLDevice> dev, id<MTLCommandQueue> queue, 
   NSMutableData *meshInfos = assets.count ? [NSMutableData dataWithLength:count * sizeof(MeshInfo)] : nil;
   MeshInfo *infos = meshInfos.mutableBytes;
   MeshUpload meshes = {0};
+  out.skins = (SkinSet){.rigs = [NSMutableArray array], .cpuMs = [NSMutableData data], .skinMs = [NSMutableData data],
+                        .refitMs = [NSMutableData data]};
+  NSMutableArray<MTLAccelerationStructureTriangleGeometryDescriptor *> *skinGeos = [NSMutableArray array];
   if (assets.count) {
     if (dev.argumentBuffersSupport != MTLArgumentBuffersTier2) die("mesh textures require Metal tier 2 argument buffers");
     meshes = (MeshUpload){dev, [NSMutableData data], [NSMutableData data], [NSMutableData data],
@@ -395,27 +400,42 @@ static HwRtAccel build_hwrt_accel(id<MTLDevice> dev, id<MTLCommandQueue> queue, 
       if (asset >= assets.count) die("missing mesh asset in scene export");
       NSArray<NSString *> *paths = assets[asset];
       NSString *path = paths[0];
-      NSNumber *cached = meshIndices[path];
+      // Every character instance deforms on its own, so it never shares a BLAS.
+      BOOL character = [path rangeOfString:@"?"].location != NSNotFound;
+      NSNumber *cached = character ? nil : meshIndices[path];
       if (cached) {
         uint32_t first = cached.unsignedIntValue;
         blasIndex[pi] = blasIndex[first];
         infos[pi] = infos[first];
       } else {
         blasIndex[pi] = (uint32_t)blases.count;
-        meshIndices[path] = @(pi);
+        if (!character) meshIndices[path] = @(pi);
       }
       MeshInfo *info = &infos[pi];
       if (!cached) {
-        MTLAccelerationStructureTriangleGeometryDescriptor *geo = mesh_geometry(&meshes, path, info);
+        SkinRig *rig = nil;
+        MTLAccelerationStructureTriangleGeometryDescriptor *geo = mesh_geometry(&meshes, path, info, &rig);
         MTLPrimitiveAccelerationStructureDescriptor *desc = [MTLPrimitiveAccelerationStructureDescriptor descriptor];
         desc.geometryDescriptors = @[geo];
         desc.usage = MTLAccelerationStructureUsagePreferFastIntersection;
+        if (rig) desc.usage |= MTLAccelerationStructureUsageRefit;
         MTLAccelerationStructureSizes size = [dev accelerationStructureSizesWithDescriptor:desc];
         id<MTLAccelerationStructure> blas = [dev newAccelerationStructureWithSize:size.accelerationStructureSize];
         if (!blas) die("could not allocate mesh BLAS");
         [blases addObject:blas];
         [descs addObject:desc];
         scratchSize = MAX(scratchSize, size.buildScratchBufferSize);
+        if (rig) {
+          rig->prim = pi;
+          rig->blas = blas;
+          rig->desc = desc;
+          rig->scratch = [dev newBufferWithLength:MAX(rig->rebuild ? size.buildScratchBufferSize : size.refitScratchBufferSize, 16u)
+                                          options:MTLResourceStorageModePrivate];
+          if (!rig->scratch) die("could not allocate BLAS refit scratch");
+          [out.skins.rigs addObject:rig];
+          [skinGeos addObject:geo];
+          out.skins.totalVerts += rig->vertCount;
+        }
         out.uniqueMeshTris += geo.triangleCount;
         out.meshBlases++;
       }
@@ -486,6 +506,29 @@ static HwRtAccel build_hwrt_accel(id<MTLDevice> dev, id<MTLCommandQueue> queue, 
     out.meshInstances += takes->bodies;
   }
   if (assets.count) out.mesh = mesh_upload(&meshes, mesh_buffer(dev, meshInfos));
+  if (out.skins.rigs.count) {
+    // Characters: the BLAS reads positions straight from the shared shading vertices (48-byte
+    // MeshVert stride), which skin_deform rewrites in place; one write feeds shading and refit.
+    NSError *error = nil;
+    id<MTLLibrary> lib = [dev newLibraryWithURL:[NSURL fileURLWithPath:@"out/build/cleverfx_skinning.metallib"] error:&error];
+    id<MTLFunction> fn = [lib newFunctionWithName:@"skin_deform"];
+    out.skins.pso = fn ? [dev newComputePipelineStateWithFunction:fn error:&error] : nil;
+    if (!out.skins.pso) die(error.localizedDescription.UTF8String ?: "could not load skin_deform");
+    for (NSUInteger k = 0; k < out.skins.rigs.count; ++k) {
+      SkinRig *rig = out.skins.rigs[k];
+      MTLAccelerationStructureTriangleGeometryDescriptor *geo = skinGeos[k];
+      geo.vertexBuffer = out.mesh.vertices;
+      geo.vertexBufferOffset = (NSUInteger)rig->vertOffset * sizeof(MeshVert);
+      geo.vertexStride = sizeof(MeshVert);
+      skin_rig_upload(rig, dev);
+      skin_write_frame(rig, 0, skinTime);
+    }
+    // Build each character's BLAS from its first animated pose, not the bind pose.
+    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+    skin_dispatch(&out.skins, enc, out.mesh.vertices, 0);
+    [enc endEncoding];
+    skin_setup_timing(&out.skins, dev);
+  }
 
   id<MTLBuffer> scratch = [dev newBufferWithLength:MAX(scratchSize, 1u) options:MTLResourceStorageModePrivate];
   if (!scratch) die("could not allocate BLAS scratch buffer");

@@ -1,0 +1,5 @@
+[package]
+name = "confession_room_tv"
+
+[deps]
+cleverfx = { path = "../.." }

@@ -37,8 +37,10 @@ fun meshMat(m: &Mat, hit: &Hit): Mat {
     else if (hit.meshMetal <= 0.0) M_PLASTIC
     else if (hit.meshMetal >= 1.0) M_METAL
     else M_MESH_PBR
+  // Clay's subsurface tint (aux) follows the glTF base colour too, so one clay material can
+  // shade a whole character (skin, cloth, hair) from its per-primitive colours.
   leafVary(Mat(ty, mul(m.col, hit.tint), r, fmax(r * r, if (ty == M_GLASS) 0.000001 else 0.001),
-    m.aux, m.ior, m.strength, m.coatA, m.bumpAmp, if (ty == M_MESH_PBR) hit.meshMetal else m.bumpScale), hit.leaf)
+    if (ty == M_CLAY) mul(m.aux, hit.tint) else m.aux, m.ior, m.strength, m.coatA, m.bumpAmp, if (ty == M_MESH_PBR) hit.meshMetal else m.bumpScale), hit.leaf)
 }
 
 fun meshFace(hit: &Hit, geom: V3, ray: V3): V3 {

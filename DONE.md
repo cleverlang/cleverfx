@@ -1,6 +1,6 @@
 # DONE: CleverFX v2.0 release integration (`feat/cfx-v2-release`)
 
-`feat/cfx-v2-release` starts at `v1.1.0` (`73dfdc6`) and has four `--no-ff` merges, each built and tested before the next, plus two integration commits. The final head is `bc3d3e7` plus this report's commit. Nothing was pushed.
+`feat/cfx-v2-release` starts at `v1.1.0` (`73dfdc6`) and has five `--no-ff` merges, each built and tested before the next, plus integration commits. The first four pillars ended at `bc3d3e7`; skinning was merged last (see [Wave 7B](#wave-7b-skinning-merge-pillar-d)). Nothing was pushed.
 
 | Merge | Branch tip | What it brings | Report |
 | --- | --- | --- | --- |
@@ -8,6 +8,7 @@
 | `39e7abc` | `feat/cfx-optics-2d` `ba6a5a5` | Pillar B: hero-wavelength dispersion, Belcour-Barla Airy films, XYZ OIDN, CoreText + Metal `overlay { }` | [Pillar B](docs/v2/DONE_PILLAR_B_OPTICS_2D.md) |
 | `7f7d8a1` | `feat/cfx-take-rockfall` `86d2e88` | Pillar C: clever-world CGEO / CFXT take playback on a dynamic HW-RT TLAS | [Pillar C](docs/v2/DONE_PILLAR_C_TAKE_ROCKFALL.md) |
 | `b339c5f` | `feat/cfx-foliage-optics` `b21e26b` | Wave 3C: thin-sheet foliage BSDF (`M_LEAF`) and `Mesh(part = …)` | [Foliage](docs/v2/DONE_WAVE3C_FOLIAGE_OPTICS.md) |
+| this merge | `feat/cfx-skinning` `ac21651` | Pillar D: glTF skins, morph targets and clips; GPU `skin_deform` and BLAS refit; `character()` DSL; lipsync and audio mux | [Skinning](docs/v2/DONE_PILLAR_D_SKINNING.md) |
 
 Each branch's own report is kept verbatim under `docs/v2/`, including its caveats. foliage-optics was still uncommitted when this integration started. It committed `b21e26b` with a clean worktree partway through, so it was merged last.
 
@@ -110,7 +111,66 @@ See `/Users/betterclever/projects/clever/clever-world/METAL4_HOST_BENCH.md`. In 
 - **clever-sim-fluid:** matches its CPU reference to under 1 µm RMS. It is 3.8–4.4× faster for MPM and 11.3× for 128³ smoke.
 - **clever-sim:** its GPU solver is 4.2× slower than the CPU on the rockfall take, with 11–35× the CPU's body-pair penetration. It is 5–7.5× faster on domino grids from 10K bodies. Another agent rebuilt clever-sim after these runs, so its numbers describe the earlier binary.
 
-## Status after Wave 7B
+## Wave 7B: skinning merge (Pillar D)
 
-- **`feat/cfx-skinning` was not merged.** It has one commit, `90b7c05` (runtime loader, `skin_deform` kernel and BLAS refit), but no DONE.md. Its DSL, lint, `scene_input.py` and CLI changes are still uncommitted, and `tools/lipsync.py` is untracked. A dry run (`git merge-tree`) conflicts in `runtime/cleverfx_rt.m`, `runtime/hwrt_accel.h`, `runtime/hwrt_mesh.h` and `tools/build.sh`. `hwrt_accel.h` is the file where Pillar C's UserID descriptors and the session daemon already interact. Merge it when the branch is finished, then re-run the session tests and the take parity.
-- **The release tree is unchanged since `a411021`.** The Wave 7B Metal results (three-backend parity, clever-splat, clever-foliage, clever-sim Wave 6A) are in `/Users/betterclever/projects/clever/clever-world/METAL4_HOST_BENCH.md` §4–§7.
+`feat/cfx-skinning` committed its final tip, `ac21651`, with a clean worktree before this merge. Its DONE.md is kept as [docs/v2/DONE_PILLAR_D_SKINNING.md](docs/v2/DONE_PILLAR_D_SKINNING.md), and its `BENCH_SKINNING.md` came in with the merge.
+
+**Conflicts resolved.** Seven files conflicted. Most were additive:
+
+- **`tools/build.sh`:** both metallibs (`cleverfx_take`, `cleverfx_skinning`).
+- **`src/scene/scene.clvr`:** `putPartPath` sits on top of skinning's `putPathBody`/`putPath` split, and `take()` and `character()` are both present. The closing brace between them was added by hand.
+- **`runtime/mesh_variant.py`:** skinning's clay-aux tint (`mul(m.aux, hit.tint)` for `M_CLAY`) is wrapped in foliage's `leafVary(…, hit.leaf)`.
+- **`runtime/cleverfx_rt.m`:**
+  - `build_hwrt_accel` takes both `&takes` and the skin start time.
+  - `skin_encode_frame` runs inside Pillar C's `dynamicTlas` block when there is a stream, with the same `filmTime` the takes use, before the TLAS update.
+  - `skin_collect` runs next to `hwrt_update_ms`.
+- **`DONE.md`:** this report kept; skinning's moved to `docs/v2/`.
+
+**Integration fixes git could not see:**
+
+1. **Path suffixes.** Foliage parts use `file.glb#part`; characters use `rig.glb?rig=1&clip=…`.
+   - `mesh_path` and `mesh_geometry` now split the `?query` off first. Then they look for `#part` only in the file part, because a query can name other files, such as an audio WAV.
+   - Both suffixes are kept in the resolved path, and the mesh loads from the bare file.
+   - A character with a `#part` selector is now an explicit error.
+2. **Session daemon.**
+   - `session.h` called the old three-argument `mesh_geometry`; it now passes `NULL` for the rig, and `mesh_geometry` tolerates a NULL `rigOut`.
+   - Sessions never run `skin_deform`, so scenes with `character(...)` are refused with `ok:false`, like take scenes, rather than tracing the bind pose. `mesh_file_key` would also have failed to stat a `?rig=` path.
+
+**Verification on the merged tree (Apple M5 Max):**
+
+- **Build and tests.**
+  - `tools/build.sh` is clean apart from the existing unused-function warnings.
+  - `./cleverfx check`: rc 0.
+  - `tools/test_mcp.py`: PASS. `tools/test_session.py` and `tools/test_foliage.py`: ALL PASS.
+  - `./cleverfx lint` exits 0 on the confession room, the hero, both take scenes, `botanical_hero` and `spectral_prism_studio`.
+- **Pillar parity.** Raw 640 × 360 frames at 16 spp with no denoiser. All 13 are byte-identical to the pre-merge release tree:
+  - `botanical_hero`, both megakernel and `--wavefront`;
+  - `cleverfx_studio`, `kinetic_vault` and `kinetic_vault --motion-blur`;
+  - `spectral_prism_studio`, both megakernel and `--wavefront`;
+  - `domino_sunrise_10k`, frames 0 and 64;
+  - `rockfall_avalanche`, frames 0 and 64;
+  - `motion_graphics_showcase`, frame 64;
+  - `mesh_showcase`.
+- **Skinning against Blender's glTF importer** (`tools/test_skinning.py`):
+  - Test rig: worst error 1.39e-5 m.
+  - `character.glb` (`idle_talk`, t = 0, 4.2 and 9.7 s): worst error 7.43e-6 m.
+  - Both pass the 1e-4 m tolerance. `tools/check_gltf.py` reports 0 errors and 0 warnings on the character.
+- **Character parity.** The `confession_room_tv` frame 170 (640 × 360, 16 spp, raw) is byte-identical to the same render on `feat/cfx-skinning`. I inspected the frame: two-handed gesture, jaw open.
+  - Skin 0.056 ms median, BLAS refit 0.427 ms median, over 172 frames.
+- **Session daemon.**
+  - A character scene is refused with the new message.
+  - A take scene is still refused.
+  - A `#part` scene renders.
+  - A spectral scene reports `oidn_space: xyz`.
+  - The daemon keeps serving after both refusals.
+- **Take + character in one scene.** This is a temporary copy of `rockfall_avalanche` with a character, not committed. Its 70 frames render: 756 take bodies plus a skinned character, 760 TLAS instances.
+  - TLAS update 0.419 ms per frame; skin 0.060 ms and refit 0.435 ms median.
+  - In frames 20 and 64 the boulders fall and pile up, and the posed character stands in front of them.
+
+**Caveats:**
+
+- Characters animate only when the scene has a stream (time-varying camera or `animate`), as on the skinning branch. Otherwise they render at the start pose.
+- Skinning's own caveats stand, including that the 0.43 ms refit misses its 0.3 ms target. See its report.
+- The confession room needs `examples/confession_room_tv/make_assets.sh`; its assets are gitignored.
+
+Wave 7B's Metal 4 hardware results are in `/Users/betterclever/projects/clever/clever-world/METAL4_HOST_BENCH.md` §4–§7: three-backend parity, clever-splat, clever-foliage, and the clever-sim Wave 6A re-bench.

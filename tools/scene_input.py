@@ -15,6 +15,8 @@ from mesh_assets import materialize_assets
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_CLEVER = "/Users/betterclever/projects/clever/worktrees/gpu-reg-lean/.lake/build/bin/clever"
 STREAM_MARKER = "===CLEVERFX_STREAM==="
+MESH_PATH = re.compile(r'(\bmesh\b[^\n]*?\bpath[ \t]+)"((?:[^"\\\n]|\\.)*)"')
+LIPSYNC_FPS = 60
 PACKAGE = re.compile(r"^[ \t]*package[ \t]+([A-Za-z_]\w*)[ \t]*(?://[^\r\n]*)?\r?$",
                      re.MULTILINE | re.ASCII)
 
@@ -95,6 +97,50 @@ def asset_directory(path):
     return path.parent
 
 
+def prepare_characters(ir, asset_dir, work):
+    """Resolve each rigged character's audio and compute its lipsync curves.
+
+    A character's settings ride on its mesh path as a query (`rig.glb?clip=talk&audio=a.wav&lipsync=1`).
+    `lipsync=1` becomes `lipsync=<curves.json>` computed from the audio by tools/lipsync.py; the audio
+    paths are listed in work/audio.json for the CLI to mux into the video."""
+    audio, count = [], 0
+
+    def rewrite(match):
+        nonlocal count
+        prefix, raw = match.groups()
+        path = re.sub(r"\\(.)", r"\1", raw)
+        if "?" not in path:
+            return match.group(0)
+        file, query = path.split("?", 1)
+        params = [kv.split("=", 1) if "=" in kv else [kv, ""] for kv in query.split("&") if kv]
+        values = dict(params)
+        sound = values.get("audio")
+        if sound:
+            sound_path = Path(sound) if Path(sound).is_absolute() else Path(asset_dir) / sound
+            if not sound_path.is_file():
+                raise ValueError(f"character audio does not exist: {sound_path}")
+            sound_path = sound_path.resolve()
+            values["audio"] = str(sound_path)
+            if str(sound_path) not in audio:
+                audio.append(str(sound_path))
+        if values.get("lipsync", "").lower() in ("1", "true"):
+            if not sound:
+                raise ValueError(f"character {file}: lipsync needs audio")
+            curves = Path(work).resolve() / f"lipsync{count}.json"
+            count += 1
+            subprocess.run([sys.executable, str(ROOT / "tools/lipsync.py"), str(values["audio"]), str(curves),
+                            "--fps", str(LIPSYNC_FPS)], check=True, timeout=600, stdout=sys.stderr)
+            values["lipsync"] = str(curves)
+        query = "&".join(f"{k}={values[k]}" if values[k] != "" else k for k, _ in params)
+        text = f"{file}?{query}".replace("\\", "\\\\").replace('"', '\\"')
+        return f'{prefix}"{text}"'
+
+    ir = MESH_PATH.sub(rewrite, ir)
+    if audio:
+        (Path(work) / "audio.json").write_text(json.dumps(audio), encoding="utf-8")
+    return ir
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("scene", type=Path)
@@ -103,6 +149,7 @@ def main():
     try:
         ir, stream = read_scene(args.scene)
         ir = materialize_assets(ir, args.work)
+        ir = prepare_characters(ir, asset_directory(args.scene), args.work)
         (args.work / "scene.cfx").write_text(ir, encoding="utf-8")
         (args.work / "stream.jsonl").write_text(stream, encoding="utf-8")
     except (OSError, ValueError, subprocess.SubprocessError) as error:

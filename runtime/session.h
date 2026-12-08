@@ -9,7 +9,8 @@
  *    "exposure":1,"continue_from":0,"supersedes":0}
  *   Optional render keys: "oidn_space":"auto|rgb|xyz" (auto = XYZ for dispersion or thin films),
  *   "overlay":false (skip the scene's 2D layer), "t" and "duration" (seconds; the overlay's time
- *   and the length auto-progress bars use). Scenes with take(...) are refused (film renderer only).
+ *   and the length auto-progress bars use). Scenes with take(...) or character(...) are refused
+ *   (film renderer only).
  *   {"id":2,"op":"pick","x":960,"y":540}
  *   {"id":3,"op":"stats"}            {"id":4,"op":"quit"}
  *
@@ -277,7 +278,7 @@ static uint32_t session_blas(const uint32_t *sc, uint32_t pi, NSArray<NSArray<NS
       memcpy(info, S.meshByKey[key].bytes, sizeof(*info));
     }
     MTLAccelerationStructureTriangleGeometryDescriptor *geo = nil;
-    if (!hit) geo = mesh_geometry(&S.upload, paths[0], info);
+    if (!hit) geo = mesh_geometry(&S.upload, paths[0], info, NULL);
     info->albedoTex = mesh_texture(&S.upload, paths[1], nil, nil, nil, YES, paths[1].length != 0);
     info->normalTex = mesh_texture(&S.upload, paths[2], nil, nil, nil, NO, paths[2].length != 0);
     info->roughTex = mesh_texture(&S.upload, paths[3], nil, nil, nil, NO, paths[3].length != 0);
@@ -481,6 +482,10 @@ static int session_load(NSString *scene, NSString *assetDir, NSMutableDictionary
   NSRegularExpression *takeLine = [NSRegularExpression regularExpressionWithPattern:@"^\\s*take\\s" options:NSRegularExpressionAnchorsMatchLines error:&takeErr];
   if ([takeLine firstMatchInString:ir options:0 range:NSMakeRange(0, ir.length)])
     @throw [NSException exceptionWithName:@"cfx" reason:@"scenes with take(...) render with ./cleverfx render, not the session daemon" userInfo:nil];
+  // Characters (character(...): a `.glb?rig=1...` mesh path) are skinned per film frame; a session
+  // never runs skin_deform, so it would trace the bind pose.
+  if ([ir rangeOfString:@"?rig=1"].location != NSNotFound)
+    @throw [NSException exceptionWithName:@"cfx" reason:@"scenes with character(...) render with ./cleverfx render, not the session daemon" userInfo:nil];
   // Optics first: dispersive glass sets PEN_DISPERSIVE, which the instance masks below read.
   Optics optics = parse_optics(scene.fileSystemRepresentation, assetDir.fileSystemRepresentation, words, S.dev, NO);
   if (optics.defaults.flags & OPT_GLASSFX) {

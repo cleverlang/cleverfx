@@ -317,6 +317,16 @@ def parse_scene(ir, assets, asset_root):
                         if name != "path" and name not in f:
                             continue
                         path = f[name]
+                        if name == "path" and "?" in path:  # a rigged character: settings ride as a query
+                            path, query = path.split("?", 1)
+                            if not path.lower().endswith((".glb", ".gltf")):
+                                raise ValueError(f"a rigged character must be glTF (.glb): {path!r}")
+                            for kv in query.split("&"):
+                                key, _, value = kv.partition("=")
+                                if key not in ("rig", "clip", "audio", "lipsync", "t", "speed", "loop", "rebuild"):
+                                    raise ValueError(f"unknown character setting {key!r} in {f[name]!r}")
+                                if key == "audio" and not (asset_root / value).is_file():
+                                    raise ValueError(f"character audio does not exist: {value!r}")
                         inline = re.fullmatch(r"@cleverfx-obj/([0-9]+)\.obj", path) if name == "path" else None
                         if name == "path" and path in PROCEDURAL_GEOMETRY:
                             continue

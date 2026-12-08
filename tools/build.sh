@@ -11,6 +11,7 @@
 #   out/build/cleverfx_optics{,_mesh}.metallib optical megakernel and wavefront pipelines
 #   out/build/cleverfx_fx_bridge.metallib     MetalFX/OIDN packing, adaptive sampler, tonemap & film grade
 #   out/build/cleverfx_take.metallib          .cfxtake BodyPose48 -> dynamic TLAS instance streaming
+#   out/build/cleverfx_skinning.metallib      glTF morph targets + linear-blend skinning (characters)
 #   out/cleverfx-rt                           Metal 4 + OIDN/MetalFX + VideoToolbox renderer
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -75,6 +76,7 @@ metallib "$B/cleverfx_rt.metal"   cleverfx_rt   $MFLAGS
 metallib "$B/cleverfx_gbuf.metal" cleverfx_gbuf $MFLAGS
 metallib runtime/fx_bridge.metal  cleverfx_fx_bridge -O3
 metallib runtime/cfxtake.metal    cleverfx_take -O3 -I runtime
+metallib runtime/skinning.metal   cleverfx_skinning -O3
 
 echo "[4/5] Hardware-RT transform + Metal libraries..."
 python3 runtime/hwrt_xform.py "$B/cleverfx_rt.metal"   "$B/cleverfx_rt_hwrt.metal"   rt "$B/wavefront_helpers.h"
