@@ -109,3 +109,8 @@ See `/Users/betterclever/projects/clever/clever-world/METAL4_HOST_BENCH.md`. In 
 - **clever-gpu:** passes its hardware gate. The 1080p frame renders in 1.01 ms.
 - **clever-sim-fluid:** matches its CPU reference to under 1 µm RMS. It is 3.8–4.4× faster for MPM and 11.3× for 128³ smoke.
 - **clever-sim:** its GPU solver is 4.2× slower than the CPU on the rockfall take, with 11–35× the CPU's body-pair penetration. It is 5–7.5× faster on domino grids from 10K bodies. Another agent rebuilt clever-sim after these runs, so its numbers describe the earlier binary.
+
+## Status after Wave 7B
+
+- **`feat/cfx-skinning` was not merged.** It has one commit, `90b7c05` (runtime loader, `skin_deform` kernel and BLAS refit), but no DONE.md. Its DSL, lint, `scene_input.py` and CLI changes are still uncommitted, and `tools/lipsync.py` is untracked. A dry run (`git merge-tree`) conflicts in `runtime/cleverfx_rt.m`, `runtime/hwrt_accel.h`, `runtime/hwrt_mesh.h` and `tools/build.sh`. `hwrt_accel.h` is the file where Pillar C's UserID descriptors and the session daemon already interact. Merge it when the branch is finished, then re-run the session tests and the take parity.
+- **The release tree is unchanged since `a411021`.** The Wave 7B Metal results (three-backend parity, clever-splat, clever-foliage, clever-sim Wave 6A) are in `/Users/betterclever/projects/clever/clever-world/METAL4_HOST_BENCH.md` §4–§7.
