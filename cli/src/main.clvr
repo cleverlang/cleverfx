@@ -5,10 +5,15 @@ import self.ir.*
 import self.lint.*
 import self.ask.*
 import self.session.*
+import self.mcp.*
+import self.probe.*
 
 fun usage(o: &mut Out) {
   o.write(b"cleverfx-cli: CleverFX host tools in CleverLang\n\n")
   o.write(b"  lint|inspect SCENE [--stream NDJSON|-] [--frames N] [--json] [--strict]\n")
+  o.write(b"  session | mcp          (JSON lines / MCP on stdin; replies on the error stream)\n")
+  o.write(b"  probe FILE [--part NAME] [--t SECONDS]   .cgeo .cfxtake .cfxvol .glb .obj .hdr .png .exr\n")
+  o.write(b"  gen cgeo|cfxtake|cfxvol OUT\n")
   o.write(b"  ask SCENE [QUERY ...] [--batch JSON|FILE|-] [--view JSON] [--w N] [--h N]\n")
 }
 
@@ -27,9 +32,12 @@ partial fun main(io: Io): U8 {
   val cmd = str(args.bytes(0u64))
   if (cmd == "lint" || cmd == "inspect") { return lintMain(out, eout, inp, fs, paths, rest) }
   if (cmd == "ask") { return askMain(out, eout, inp, fs, paths, rest) }
+  if (cmd == "probe") { return probeMain(out, eout, fs, paths, rest) }
+  if (cmd == "gen") { return genMain(out, eout, fs, paths, rest) }
   // session and mcp answer on the error stream, which is unbuffered: the launcher swaps the
   // two streams, so the peer reads replies on its standard output
   if (cmd == "session") { return sessionMain(eout, inp, clock, net, fs, paths, args) }
+  if (cmd == "mcp") { return mcpMain(eout, inp, clock, net, fs, paths, args) }
   usage(eout)
   2u8
 }

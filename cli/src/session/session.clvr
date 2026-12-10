@@ -272,9 +272,10 @@ partial fun Session.render(&mut this, req: &JsonValue, dry: Bool, clock: &mut Cl
     is Ok -> parsed.value.share()
     is Err -> return Err("the GPU daemon sent an invalid reply: ${reply}")
   }
-  if (!(jBool(gpu, "ok") ?: false)) { return Ok(reply) }
+  val ok = jBool(gpu, "ok") ?: false
   var j = jsonWriter()
   j.beginObj()
+  if (gpu.get("id") == null) { idOf(j, req) }
   for (i in 0u64 until gpu.size()) {
     val k = gpu.keyAt(i) ?: ""
     val v = gpu.at(i)
@@ -283,11 +284,13 @@ partial fun Session.render(&mut this, req: &JsonValue, dry: Bool, clock: &mut Cl
       j.value(v)
     }
   }
-  j.kRnd("front_ms", frontMs, 2u32)
   j.kStr("front_tier", tierName(plan.tier))
-  if (sceneArg != null) {
-    j.kBool("compiled", !hit)
-    if (!hit) { j.kRnd("compile_ms", compileMs, 1u32) }
+  if (ok) {
+    j.kRnd("front_ms", frontMs, 2u32)
+    if (sceneArg != null) {
+      j.kBool("compiled", !hit)
+      if (!hit) { j.kRnd("compile_ms", compileMs, 1u32) }
+    }
   }
   j.endObj()
   Ok(j.text())

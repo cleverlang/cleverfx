@@ -215,6 +215,7 @@ private partial fun buildShape(scene: &mut AskScene, i: U64, fs: &mut Fs, paths:
     val file = absFrom(scene.assetRoot, path)
     val isGlb = endsWithNoCase(file, ".glb")
     if (hash != null && !isGlb) { return Err("a '#part' selector needs a .glb with named materials") }
+    if (!isFile(fs, paths, file)) { return Err("[Errno 2] No such file or directory: ${pyQuote(file)}") }
     val bytes = readFile(fs, paths, file)?
     if (isGlb) {
       askLoadGlb(bytes, part, hash != null, verts, tris)?

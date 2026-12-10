@@ -1,0 +1,1276 @@
+package cleverfx
+import std.*
+
+// Wavefront OBJ and glTF 2.0 binary (.glb) geometry in pure CleverLang: the CPU side of
+// runtime/mesh_loader.h (pen_load_obj, pen_load_glb) and of runtime/hwrt_mesh.h (the `#part`
+// selector, tangent frames, connected-component keys). gltf_skin.clvr adds rigs.
+//
+//   objLoad(bytes)            v / vt / vn / f, negative indices, fan triangulation, one vertex
+//                             per (position, uv, normal) corner, normals generated per position
+//                             where the file has none, v flipped so (0, 0) is the top left.
+//   glbLoad(bytes, part)      every triangle primitive of the default scene, flattened through
+//                             the node hierarchy, converted from glTF +Y-up to CleverFX +Z-up
+//                             ((x, y, z) -> (x, -z, y)); `part` is the `file.glb#PART` selector
+//                             ("" keeps everything).
+//
+// Both return a HostMesh: `pos`/`nrm` xyz, `uv`, `tan` xyzw (w = handedness, 0 when no tangent
+// could be derived) per vertex, three indices a triangle, the glTF material ordinal and the
+// 16-bit connected-component key of every triangle.
+//
+// The lower layer is public for callers that walk a document themselves (the `ask` oracle):
+// glbOpen, glbAccessorF32, glbAccessorU32, glbPartMatches, glbNodeMatrix, glbMaterialName.
+//
+// A malformed or truncated file is an `Err`; nothing here traps on hostile input: every
+// accessor is checked against its bufferView and the BIN chunk before a byte is read, and the
+// node walk visits each node at most once.
+
+const GLB_NONE: U64 = 0xffffffffffffffffu64
+
+// Loader limits, so that a small hostile file cannot ask for unbounded memory (an accessor
+// without a bufferView, or one mesh instanced by many nodes, costs the file nothing): the
+// elements of an accessor that has no bufferView, and the vertices and triangles of one
+// flattened mesh. The C loader has no such limits; it runs out of memory instead.
+const GLB_MAX_VIEWLESS: U64 = 4194304u64
+const GLB_MAX_VERTICES: U64 = 8388608u64
+const GLB_MAX_TRIANGLES: U64 = 16777216u64
+const GLB_NO_MATERIAL: U32 = 0xffffffffu32
+
+// One glTF primitive's share of a flattened mesh.
+data GlbPrim(
+  val node: U32,           // the node that instanced it (GLB_NO_MATERIAL: a file without nodes)
+  val prim: U64,           // the primitive's JSON node (GlbDoc.json)
+  val firstVertex: U32, val vertexCount: U32, val firstTri: U32, val triCount: U32,
+  val material: U32        // glTF material ordinal, GLB_NO_MATERIAL for the default
+)
+
+data HostMesh(
+  val pos: Buf<F32>, val nrm: Buf<F32>, val uv: Buf<F32>, val tan: Buf<F32>, val idx: Buf<U32>,
+  val triMaterial: Buf<U32>,   // per triangle; empty for OBJ
+  val triKey: Buf<U32>,        // per triangle: 16-bit connected-component key
+  val prims: Buf<GlbPrim>,     // empty for OBJ
+  // the `#part` selector matched nothing: `idx` is one zero-area triangle (0, 0, 0), as the
+  // renderer keeps so that instance lists do not change
+  val emptyPart: Bool
+)
+
+fun HostMesh.vertexCount(&this): U64 = this.pos.len / 3u64
+fun HostMesh.triCount(&this): U64 = this.idx.len / 3u64
+
+// ============================================================================ OBJ
+
+private fun objIsSpace(c: U8): Bool = c == 32u8 || (c >= 9u8 && c <= 13u8)
+
+private fun objSkipSpace(b: &Bytes, from: U64, to: U64): U64 {
+  var p = from
+  while (p < to && objIsSpace(b[p])) decreases (to - p) { p = p + 1u64 }
+  p
+}
+
+private fun objTokenEnd(b: &Bytes, from: U64, to: U64): U64 {
+  var p = from
+  while (p < to && !objIsSpace(b[p])) decreases (to - p) { p = p + 1u64 }
+  p
+}
+
+// The float token starting at or after `from` (pen_obj_float): its value and end, or null
+// when it is missing, malformed or not finite.
+private data ObjFloat(val value: F32, val end: U64)
+
+private fun objFloat(b: &Bytes, from: U64, to: U64): ObjFloat? {
+  var s = objSkipSpace(b, from, to)
+  val e = objTokenEnd(b, s, to)
+  if (s < e && b[s] == 43u8) { s = s + 1u64 }
+  if (s >= e) { return null }
+  val r = parseF32In(b, s, e)
+  when (r) {
+    is Ok -> {
+      if (!finite32(r.value)) { return null }
+      ObjFloat(r.value, e)
+    }
+    is Err -> null
+  }
+}
+
+// A 1-based (or negative, from-the-end) index of `count` items (pen_obj_index): the 0-based
+// index and where the digits end; null when it is 0, malformed or out of range.
+private data ObjIndex(val index: U32, val end: U64)
+
+private fun objIndex(b: &Bytes, from: U64, to: U64, count: U64): ObjIndex? {
+  var p = from
+  var neg = false
+  if (p < to && (b[p] == 45u8 || b[p] == 43u8)) {
+    neg = b[p] == 45u8
+    p = p + 1u64
+  }
+  val first = p
+  var v = 0u64
+  while (p < to && b[p] >= 48u8 && b[p] <= 57u8) decreases (to - p) {
+    if (v > 0xffffffffu64) { return null }
+    v = v * 10u64 + (b[p] - 48u8).toU64()
+    p = p + 1u64
+  }
+  if (p == first || v == 0u64 || v > count) { return null }
+  val i = if (neg) count - v else v - 1u64
+  ObjIndex(i.truncU32(), p)
+}
+
+private data ObjCorner(val p: U32, val t: U32, val n: U32)
+
+// `p`, `p/t`, `p//n` or `p/t/n` (pen_obj_corner)
+private fun objCorner(b: &Bytes, from: U64, to: U64, np: U64, nt: U64, nn: U64): ObjCorner? {
+  val pi = objIndex(b, from, to, np) ?: return null
+  var at = pi.end
+  var t = GLB_NO_MATERIAL
+  var n = GLB_NO_MATERIAL
+  if (at < to && b[at] == 47u8) {
+    at = at + 1u64
+    if (at >= to || b[at] != 47u8) {
+      val ti = objIndex(b, at, to, nt) ?: return null
+      t = ti.index
+      at = ti.end
+    }
+    if (at < to && b[at] == 47u8) {
+      val ni = objIndex(b, at + 1u64, to, nn) ?: return null
+      n = ni.index
+      at = ni.end
+    }
+  }
+  if (at != to) { return null }
+  ObjCorner(pi.index, t, n)
+}
+
+fun objLoad(b: &Bytes): Result<HostMesh, String> {
+  var px = Buf<F32>()            // file positions, 3 each
+  var uvs = Buf<F32>()           // file uvs, 2 each, v already flipped
+  var normals = Buf<F32>()       // file normals, 3 each, normalized
+  var posFirst = Buf<U32>()      // per position: 1 + its first vertex, 0 for none
+  var vertP = Buf<U32>()         // per output vertex: its position, uv, normal and next variant
+  var vertT = Buf<U32>()
+  var vertN = Buf<U32>()
+  var vertNext = Buf<U32>()
+  var pos = Buf<F32>()
+  var nrm = Buf<F32>()
+  var uv = Buf<F32>()
+  var idx = Buf<U32>()
+  var lineNo = 0u64
+  var at = 0u64
+  while (at < b.len) decreases (b.len - at) {
+    lineNo = lineNo + 1u64
+    var end = b.findByte(10u8, at)
+    val next = if (end < b.len) end + 1u64 else b.len
+    if (end < b.len) { end = end + 1u64 }       // keep the line break as trailing white space
+    val hash = byteFindTo(b, 35u8, at, end)
+    if (hash < end) { end = hash }
+    val kind = objSkipSpace(b, at, end)
+    val kindEnd = objTokenEnd(b, kind, end)
+    at = next
+    // a line without arguments is skipped (pen_load_obj: `if (!*p) continue`)
+    val klen = if (kindEnd >= end) 0u64 else kindEnd - kind
+    val k0 = if (klen > 0u64) b[kind] else 0u8
+    val k1 = if (klen == 2u64) b[kind + 1u64] else 0u8
+    if (klen == 1u64 && k0 == 118u8) {          // v
+      var p = kindEnd
+      for (k in 0u64 until 3u64) {
+        val f = objFloat(b, p, end) ?: return Err("OBJ line $lineNo: invalid vertex position")
+        px.push(f.value)
+        p = f.end
+      }
+      posFirst.push(0u32)
+      if (posFirst.len >= 0xffffffffu64) { return Err("OBJ has too many positions") }
+    } else if (klen == 2u64 && k0 == 118u8 && k1 == 116u8) {   // vt
+      val u = objFloat(b, kindEnd, end) ?: return Err("OBJ line $lineNo: invalid texture coordinate")
+      var v = 0.0f32
+      if (objSkipSpace(b, u.end, end) < end) {
+        val f = objFloat(b, u.end, end) ?: return Err("OBJ line $lineNo: invalid texture coordinate")
+        v = f.value
+      }
+      uvs.push(u.value)
+      uvs.push(1.0f32 - v)
+    } else if (klen == 2u64 && k0 == 118u8 && k1 == 110u8) {   // vn
+      var p = kindEnd
+      var xyz = [0.0f32; 3]
+      for (k in 0u64 until 3u64) {
+        val f = objFloat(b, p, end) ?: return Err("OBJ line $lineNo: invalid normal")
+        xyz[k] = f.value
+        p = f.end
+      }
+      val n = glbUnit(xyz[0].toF64(), xyz[1].toF64(), xyz[2].toF64())
+      normals.push(n.x)
+      normals.push(n.y)
+      normals.push(n.z)
+    } else if (klen == 1u64 && k0 == 102u8) {   // f
+      var corners = 0u64
+      var first = 0u32
+      var prev = 0u32
+      var p = objSkipSpace(b, kindEnd, end)
+      while (p < end) decreases (end - p) {
+        val te = objTokenEnd(b, p, end)
+        val key = objCorner(b, p, te, px.len / 3u64, uvs.len / 2u64, normals.len / 3u64)
+          ?: return Err("OBJ line $lineNo: invalid face corner")
+        // A position usually has only a few UV/normal variants.
+        var link = posFirst[key.p.toU64()]
+        var steps = vertP.len + 1u64
+        while (link != 0u32 && steps > 0u64 &&
+               (vertT[(link - 1u32).toU64()] != key.t || vertN[(link - 1u32).toU64()] != key.n))
+          decreases (steps) {
+          link = vertNext[(link - 1u32).toU64()]
+          steps = steps - 1u64
+        }
+        var i = 0u32
+        if (link != 0u32) {
+          i = link - 1u32
+        } else {
+          if (vertP.len >= 0xfffffffeu64) { return Err("OBJ has too many vertices") }
+          i = vertP.len.truncU32()
+          val pp = key.p.toU64() * 3u64
+          pos.push(px[pp])
+          pos.push(px[pp + 1u64])
+          pos.push(px[pp + 2u64])
+          if (key.n == GLB_NO_MATERIAL) {
+            nrm.push(0.0f32)
+            nrm.push(0.0f32)
+            nrm.push(0.0f32)
+          } else {
+            val nn = key.n.toU64() * 3u64
+            nrm.push(normals[nn])
+            nrm.push(normals[nn + 1u64])
+            nrm.push(normals[nn + 2u64])
+          }
+          if (key.t == GLB_NO_MATERIAL) {
+            uv.push(0.0f32)
+            uv.push(0.0f32)
+          } else {
+            uv.push(uvs[key.t.toU64() * 2u64])
+            uv.push(uvs[key.t.toU64() * 2u64 + 1u64])
+          }
+          vertP.push(key.p)
+          vertT.push(key.t)
+          vertN.push(key.n)
+          vertNext.push(posFirst[key.p.toU64()])
+          posFirst[key.p.toU64()] = i + 1u32
+        }
+        if (corners == 0u64) { first = i }
+        if (corners >= 2u64) {
+          idx.push(first)
+          idx.push(prev)
+          idx.push(i)
+        }
+        prev = i
+        corners = corners + 1u64
+        p = objSkipSpace(b, te, end)
+      }
+      if (corners < 3u64) { return Err("OBJ line $lineNo: a face needs at least 3 corners") }
+    }
+  }
+  if (idx.len == 0u64) { return Err("OBJ has no faces") }
+  if (idx.len / 3u64 > 0xffffffffu64) { return Err("OBJ has too many triangles") }
+
+  // Accumulate by position so missing normals stay continuous across UV seams.
+  var sums = Buf<F64>()
+  for (i in 0u64 until px.len) { sums.push(0.0f64) }
+  for (t in 0u64 until idx.len / 3u64) {
+    val n = meshFaceNormal(pos, idx[t * 3u64], idx[t * 3u64 + 1u64], idx[t * 3u64 + 2u64])
+    for (j in 0u64 until 3u64) {
+      val pp = vertP[idx[t * 3u64 + j].toU64()].toU64() * 3u64
+      sums[pp] = sums[pp] + n[0]
+      sums[pp + 1u64] = sums[pp + 1u64] + n[1]
+      sums[pp + 2u64] = sums[pp + 2u64] + n[2]
+    }
+  }
+  for (i in 0u64 until vertP.len) {
+    if (vertN[i] == GLB_NO_MATERIAL) {
+      val pp = vertP[i].toU64() * 3u64
+      val n = glbUnit(sums[pp], sums[pp + 1u64], sums[pp + 2u64])
+      nrm[i * 3u64] = n.x
+      nrm[i * 3u64 + 1u64] = n.y
+      nrm[i * 3u64 + 2u64] = n.z
+    }
+  }
+  var tan = Buf<F32>()
+  for (i in 0u64 until vertP.len * 4u64) { tan.push(0.0f32) }
+  meshTangents(pos, nrm, uv, idx, tan)
+  val keys = meshComponentKeys(vertP.len, idx)
+  Ok(HostMesh(pos, nrm, uv, tan, idx, Buf<U32>(), keys, Buf<GlbPrim>(), false))
+}
+
+// ============================================================================ shared mesh passes
+
+// the unnormalized face normal of triangle (a, b, c), in F64 (pen_mesh_face_normal)
+fun meshFaceNormal(pos: &Buf<F32>, a: U32, b: U32, c: U32): Array<F64, 3> {
+  val ia = a.toU64() * 3u64
+  val ib = b.toU64() * 3u64
+  val ic = c.toU64() * 3u64
+  val sx = pos[ib].toF64() - pos[ia].toF64()
+  val sy = pos[ib + 1u64].toF64() - pos[ia + 1u64].toF64()
+  val sz = pos[ib + 2u64].toF64() - pos[ia + 2u64].toF64()
+  val tx = pos[ic].toF64() - pos[ia].toF64()
+  val ty = pos[ic + 1u64].toF64() - pos[ia + 1u64].toF64()
+  val tz = pos[ic + 2u64].toF64() - pos[ia + 2u64].toF64()
+  [sy * tz - sz * ty, sz * tx - sx * tz, sx * ty - sy * tx]
+}
+
+// Tangent frames (hwrt_mesh.h mesh_tangents). A vertex whose `tan` w is not 0 on entry keeps
+// that tangent, re-orthogonalized against its normal; the others get one derived from the UV
+// gradients of their triangles. A vertex with no usable tangent is left as it was.
+fun meshTangents(pos: &Buf<F32>, nrm: &Buf<F32>, uv: &Buf<F32>, idx: &Buf<U32>, tan: &mut Buf<F32>) {
+  val nv = pos.len / 3u64
+  var sums = Buf<F32>()          // 6 per vertex: tangent sum, bitangent sum
+  for (i in 0u64 until nv * 6u64) { sums.push(0.0f32) }
+  for (i in 0u64 until idx.len / 3u64) {
+    val j0 = idx[i * 3u64].toU64()
+    val j1 = idx[i * 3u64 + 1u64].toU64()
+    val j2 = idx[i * 3u64 + 2u64].toU64()
+    val e1x = pos[j1 * 3u64] - pos[j0 * 3u64]
+    val e1y = pos[j1 * 3u64 + 1u64] - pos[j0 * 3u64 + 1u64]
+    val e1z = pos[j1 * 3u64 + 2u64] - pos[j0 * 3u64 + 2u64]
+    val e2x = pos[j2 * 3u64] - pos[j0 * 3u64]
+    val e2y = pos[j2 * 3u64 + 1u64] - pos[j0 * 3u64 + 1u64]
+    val e2z = pos[j2 * 3u64 + 2u64] - pos[j0 * 3u64 + 2u64]
+    val ax = uv[j1 * 2u64] - uv[j0 * 2u64]
+    val ay = uv[j1 * 2u64 + 1u64] - uv[j0 * 2u64 + 1u64]
+    val bx = uv[j2 * 2u64] - uv[j0 * 2u64]
+    val by = uv[j2 * 2u64 + 1u64] - uv[j0 * 2u64 + 1u64]
+    val det = ax * by - ay * bx
+    if (!(det.abs() < 1e-20f32)) {
+      val o = if (det < 0.0f32) -1.0f32 else 1.0f32
+      val tx = (e1x * by - e2x * ay) * o
+      val ty = (e1y * by - e2y * ay) * o
+      val tz = (e1z * by - e2z * ay) * o
+      val btx = (e2x * ax - e1x * bx) * o
+      val bty = (e2y * ax - e1y * bx) * o
+      val btz = (e2z * ax - e1z * bx) * o
+      for (k in 0u64 until 3u64) {
+        val j = idx[i * 3u64 + k].toU64() * 6u64
+        sums[j] = sums[j] + tx
+        sums[j + 1u64] = sums[j + 1u64] + ty
+        sums[j + 2u64] = sums[j + 2u64] + tz
+        sums[j + 3u64] = sums[j + 3u64] + btx
+        sums[j + 4u64] = sums[j + 4u64] + bty
+        sums[j + 5u64] = sums[j + 5u64] + btz
+      }
+    }
+  }
+  for (i in 0u64 until nv) {
+    val nx = nrm[i * 3u64]
+    val ny = nrm[i * 3u64 + 1u64]
+    val nz = nrm[i * 3u64 + 2u64]
+    val provided = tan[i * 4u64 + 3u64] != 0.0f32
+    var tx = if (provided) tan[i * 4u64] else sums[i * 6u64]
+    var ty = if (provided) tan[i * 4u64 + 1u64] else sums[i * 6u64 + 1u64]
+    var tz = if (provided) tan[i * 4u64 + 2u64] else sums[i * 6u64 + 2u64]
+    val d = nx * tx + ny * ty + nz * tz
+    tx = tx - nx * d
+    ty = ty - ny * d
+    tz = tz - nz * d
+    val len = (tx * tx + ty * ty + tz * tz).sqrt()
+    if (len > 1e-20f32 && finite32(len)) {
+      tx = tx / len
+      ty = ty / len
+      tz = tz / len
+      var sign = tan[i * 4u64 + 3u64]
+      if (!provided) {
+        // cross(n, t) . bitangent sum
+        val cx = ny * tz - nz * ty
+        val cy = nz * tx - nx * tz
+        val cz = nx * ty - ny * tx
+        val s = cx * sums[i * 6u64 + 3u64] + cy * sums[i * 6u64 + 4u64] + cz * sums[i * 6u64 + 5u64]
+        sign = if (s < 0.0f32) -1.0f32 else 1.0f32
+      }
+      tan[i * 4u64] = tx
+      tan[i * 4u64 + 1u64] = ty
+      tan[i * 4u64 + 2u64] = tz
+      tan[i * 4u64 + 3u64] = sign
+    }
+  }
+}
+
+private fun meshFind(parent: &mut Buf<U32>, x: U32): U32 {
+  var r = x
+  var steps = parent.len
+  while (parent[r.toU64()] != r && steps > 0u64) decreases (steps) {
+    val g = parent[parent[r.toU64()].toU64()]
+    parent[r.toU64()] = g
+    r = g
+    steps = steps - 1u64
+  }
+  r
+}
+
+// A 16-bit key per triangle, constant over each connected component (triangles sharing
+// vertices) and hashed from the component's smallest vertex (mesh_component_keys).
+fun meshComponentKeys(vertexCount: U64, idx: &Buf<U32>): Buf<U32> {
+  var parent = Buf<U32>()
+  for (v in 0u64 until vertexCount) { parent.push(v.truncU32()) }
+  for (i in 0u64 until idx.len / 3u64) {
+    var a = meshFind(parent, idx[i * 3u64])
+    for (k in 1u64 until 3u64) {
+      val c = meshFind(parent, idx[i * 3u64 + k])
+      if (a != c) {
+        if (a < c) { parent[c.toU64()] = a } else {
+          parent[a.toU64()] = c
+          a = c
+        }
+      }
+    }
+  }
+  var keys = Buf<U32>()
+  for (i in 0u64 until idx.len / 3u64) {
+    var h = meshFind(parent, idx[i * 3u64]) *% 0x9E3779B1u32
+    h = h ^ (h >> 15u32)
+    h = h *% 0x85EBCA77u32
+    h = h ^ (h >> 13u32)
+    keys.push(h >> 16u32)
+  }
+  keys
+}
+
+// ============================================================================ GLB container
+
+// A parsed .glb: the JSON document, the BIN chunk's span inside the file bytes, and the node
+// ids of the elements of the top-level arrays (so that `accessors[i]` is O(1)).
+data GlbDoc(
+  val json: JsonValue, val binAt: U64, val binLen: U64, val hasBin: Bool,
+  val accessors: Buf<U64>, val views: Buf<U64>, val nodes: Buf<U64>, val meshes: Buf<U64>,
+  val materials: Buf<U64>, val skins: Buf<U64>, val animations: Buf<U64>, val scenes: Buf<U64>,
+  val hasScenes: Bool
+)
+
+// 0 null, 1 bool, 2 number, 3 string, 4 array, 5 object
+private fun glbKind(j: &JsonValue, n: U64): U32 = when (j.kindOf(n)) {
+  JsonKind.Null -> 0u32
+  JsonKind.Bool -> 1u32
+  JsonKind.Num -> 2u32
+  JsonKind.Str -> 3u32
+  JsonKind.Arr -> 4u32
+  JsonKind.Obj -> 5u32
+}
+
+// member `key` of the object at node `n`: its node, GLB_NONE when `n` is not an object or has
+// no such member
+fun glbGet(j: &JsonValue, n: U64, key: &String): U64 {
+  if (!glbIsObj(j, n)) { return GLB_NONE }
+  j.getOf(n, key) ?: GLB_NONE
+}
+
+// As pen_glb_number: `missing` for an absent value, GLB_NONE for anything but an integer in
+// [0, 2^32 - 1].
+fun glbNum(j: &JsonValue, n: U64, missing: U64): U64 {
+  if (n == GLB_NONE) { return missing }
+  val x = j.f64Of(n) ?: return GLB_NONE
+  if (!(x >= 0.0f64) || x > 4294967295.0f64 || x != x.floor()) { return GLB_NONE }
+  x.truncU64()
+}
+
+fun glbIsArr(j: &JsonValue, n: U64): Bool = n != GLB_NONE && glbKind(j, n) == 4u32
+fun glbIsObj(j: &JsonValue, n: U64): Bool = n != GLB_NONE && glbKind(j, n) == 5u32
+
+// element count of an array (0 for anything else)
+fun glbLen(j: &JsonValue, n: U64): U64 = if (glbIsArr(j, n)) j.sizeOf(n) else 0u64
+
+private fun glbSame(a: &Bytes, b: &Bytes): Bool = a == b
+
+fun glbStrIs(j: &JsonValue, n: U64, lit: &String): Bool {
+  if (n == GLB_NONE) { return false }
+  val s = j.strOf(n) ?: return false
+  glbSame(s.utf8, lit.utf8)
+}
+
+fun glbStr(j: &JsonValue, n: U64): String? {
+  if (n == GLB_NONE) { return null }
+  j.strOf(n)
+}
+
+// a boolean member's value; false when it is absent or not a boolean
+fun glbBool(j: &JsonValue, n: U64): Bool {
+  if (n == GLB_NONE) { return false }
+  j.boolOf(n) ?: false
+}
+
+// a number's value; `missing` when it is absent or not a number
+fun glbF64(j: &JsonValue, n: U64, missing: F64): F64 {
+  if (n == GLB_NONE) { return missing }
+  j.f64Of(n) ?: missing
+}
+
+// the nodes of the elements of the array at `n` (empty for anything else)
+fun glbElements(j: &JsonValue, n: U64): Buf<U64> {
+  var out = Buf<U64>()
+  if (!glbIsArr(j, n)) { return out }
+  val count = j.sizeOf(n)
+  if (count == 0u64) { return out }
+  var p = j.firstOf(n)
+  for (i in 0u64 until count) {
+    out.push(p)
+    if (i + 1u64 < count) { p = j.nextOf(p) }
+  }
+  out
+}
+
+// element `id` (a JSON number node) of a table of object nodes; GLB_NONE when out of range or
+// not an object (pen_glb_item)
+fun glbItem(j: &JsonValue, table: &Buf<U64>, id: U64): U64 {
+  val i = glbNum(j, id, GLB_NONE)
+  if (i >= table.len) { return GLB_NONE }
+  if (glbIsObj(j, table[i])) table[i] else GLB_NONE
+}
+
+fun glbOpen(b: &Bytes): Result<GlbDoc, String> {
+  val length = b.len
+  if (length < 20u64 || leU32(b, 0u64) != 0x46546c67u32) { return Err("not a GLB file") }
+  if (leU32(b, 4u64) != 2u32) { return Err("GLB container version is not 2") }
+  if (leU32(b, 8u64).toU64() != length) { return Err("GLB length field differs from the file size") }
+  var json: JsonValue? = null
+  var binAt = 0u64
+  var binLen = 0u64
+  var hasBin = false
+  var offset = 12u64
+  while (offset < length) decreases (length - offset) {
+    if (length - offset < 8u64) { return Err("truncated GLB chunk header") }
+    val size = leU32(b, offset).toU64()
+    val type = leU32(b, offset + 4u64)
+    if (size % 4u64 != 0u64 || size > length - offset - 8u64) {
+      return Err("GLB chunk is misaligned or outside the file")
+    }
+    if (offset == 12u64) {
+      if (type != 0x4e4f534au32) { return Err("first GLB chunk is not JSON") }
+      val parsed = parseJsonBytes(b.sub(offset + 8u64, size))
+      when (parsed) {
+        is Ok -> { json = parsed.value.share() }
+        is Err -> { return Err("GLB JSON chunk does not parse") }
+      }
+    } else if (type == 0x004e4942u32) {
+      if (hasBin || offset != 20u64 + leU32(b, 12u64).toU64()) { return Err("misplaced GLB BIN chunk") }
+      hasBin = true
+      binAt = offset + 8u64
+      binLen = size
+    } else if (type == 0x4e4f534au32) {
+      return Err("second GLB JSON chunk")
+    }
+    offset = offset + 8u64 + size
+  }
+  val j = json ?: return Err("GLB has no JSON chunk")
+  val root = j.node()
+  if (!glbIsObj(j, root)) { return Err("glTF root is not an object") }
+  if (!glbStrIs(j, glbGet(j, glbGet(j, root, "asset"), "version"), "2.0")) {
+    return Err("glTF asset.version is not 2.0")
+  }
+  if (hasBin) {
+    val buffers = glbElements(j, glbGet(j, root, "buffers"))
+    val embedded = if (buffers.len > 0u64 && glbIsObj(j, buffers[0u64])) buffers[0u64] else GLB_NONE
+    val size = glbNum(j, glbGet(j, embedded, "byteLength"), GLB_NONE)
+    if (embedded == GLB_NONE || glbGet(j, embedded, "uri") != GLB_NONE || size > binLen || binLen - size > 3u64) {
+      return Err("glTF buffer 0 does not match the embedded BIN chunk")
+    }
+    binLen = size
+  }
+  val scenesNode = glbGet(j, root, "scenes")
+  val accessors = glbElements(j, glbGet(j, root, "accessors"))
+  val views = glbElements(j, glbGet(j, root, "bufferViews"))
+  val nodes = glbElements(j, glbGet(j, root, "nodes"))
+  val meshes = glbElements(j, glbGet(j, root, "meshes"))
+  val materials = glbElements(j, glbGet(j, root, "materials"))
+  val skins = glbElements(j, glbGet(j, root, "skins"))
+  val animations = glbElements(j, glbGet(j, root, "animations"))
+  val scenes = glbElements(j, scenesNode)
+  Ok(GlbDoc(j, binAt, binLen, hasBin, accessors, views, nodes, meshes, materials, skins, animations,
+    scenes, scenesNode != GLB_NONE))
+}
+
+// ============================================================================ accessors
+
+// Where `count` elements of `elementSize` bytes start in the file, and their stride
+// (pen_glb_view). `viewId` is the JSON node of the bufferView index.
+private data GlbSpan(val at: U64, val stride: U64)
+
+private fun glbView(doc: &GlbDoc, viewId: U64, offset: U64, count: U64, elementSize: U64,
+  interleaved: Bool): GlbSpan? {
+  val view = glbItem(doc.json, doc.views, viewId)
+  if (view == GLB_NONE || count == 0u64 || !doc.hasBin) { return null }
+  if (glbNum(doc.json, glbGet(doc.json, view, "buffer"), GLB_NONE) != 0u64) { return null }
+  if (glbGet(doc.json, glbGet(doc.json, view, "extensions"), "EXT_meshopt_compression") != GLB_NONE) { return null }
+  val start = glbNum(doc.json, glbGet(doc.json, view, "byteOffset"), 0u64)
+  val length = glbNum(doc.json, glbGet(doc.json, view, "byteLength"), GLB_NONE)
+  if (start > doc.binLen || length > doc.binLen - start || offset > length) { return null }
+  val strideNode = glbGet(doc.json, view, "byteStride")
+  val stride = glbNum(doc.json, strideNode, elementSize)
+  if (stride == GLB_NONE) { return null }
+  if (strideNode != GLB_NONE && (!interleaved || stride < 4u64 || stride > 252u64 || stride % 4u64 != 0u64)) {
+    return null
+  }
+  if (stride < elementSize || elementSize > length - offset ||
+      count - 1u64 > (length - offset - elementSize) / stride) {
+    return null
+  }
+  val span = GlbSpan(doc.binAt + start + offset, stride)
+  span
+}
+
+// bytes per component; 0 for an unknown component type (skin_component_size)
+fun glbComponentSize(type: U64): U64 =
+  if (type == 5120u64 || type == 5121u64) 1u64
+  else if (type == 5122u64 || type == 5123u64) 2u64
+  else if (type == 5125u64 || type == 5126u64) 4u64
+  else 0u64
+
+// one component as a float (skin_component)
+private fun glbComponent(b: &Bytes, at: U64, type: U64, normalized: Bool): F32 {
+  if (type == 5126u64) { return leF32(b, at) }
+  if (type == 5121u64) {
+    val v = b[at].toF32()
+    return if (normalized) v / 255.0f32 else v
+  }
+  if (type == 5123u64) {
+    val v = leU16(b, at).toF32()
+    return if (normalized) v / 65535.0f32 else v
+  }
+  if (type == 5125u64) { return leU32(b, at).toF32() }
+  if (type == 5120u64) {
+    val v = b[at].truncI8().toF32()
+    if (!normalized) { return v }
+    val n = v / 127.0f32
+    return if (n < -1.0f32) -1.0f32 else n
+  }
+  if (type == 5122u64) {
+    val v = leU16(b, at).truncU16().truncI16().toF32()
+    if (!normalized) { return v }
+    val n = v / 32767.0f32
+    return if (n < -1.0f32) -1.0f32 else n
+  }
+  0.0f32
+}
+
+private fun glbUint(b: &Bytes, at: U64, size: U64): U32 =
+  if (size == 1u64) b[at].toU32() else if (size == 2u64) leU16(b, at) else leU32(b, at)
+
+// components per element of an accessor type; 0 for one the loader does not read
+fun glbTypeWidth(j: &JsonValue, typeNode: U64): U32 =
+  if (glbStrIs(j, typeNode, "SCALAR")) 1u32
+  else if (glbStrIs(j, typeNode, "VEC2")) 2u32
+  else if (glbStrIs(j, typeNode, "VEC3")) 3u32
+  else if (glbStrIs(j, typeNode, "VEC4")) 4u32
+  else if (glbStrIs(j, typeNode, "MAT4")) 16u32
+  else 0u32
+
+private data GlbSparse(val count: U64, val indexSize: U64, val indices: GlbSpan, val values: GlbSpan)
+
+// The sparse block of accessor `a` with `count` elements of `element` bytes, checked against
+// its views; `strict` also wants the indices strictly increasing (pen_glb_accessor).
+private fun glbSparse(b: &Bytes, doc: &GlbDoc, a: U64, count: U64, element: U64, strict: Bool): Result<GlbSparse?, String> {
+  val sparse = glbGet(doc.json, a, "sparse")
+  if (sparse == GLB_NONE) { return Ok(null) }
+  val indices = glbGet(doc.json, sparse, "indices")
+  val values = glbGet(doc.json, sparse, "values")
+  val n = glbNum(doc.json, glbGet(doc.json, sparse, "count"), 0u64)
+  val indexType = glbNum(doc.json, glbGet(doc.json, indices, "componentType"), GLB_NONE)
+  if (n == 0u64 || n > count || (indexType != 5121u64 && indexType != 5123u64 && indexType != 5125u64)) {
+    return Err("invalid sparse accessor")
+  }
+  val indexSize = glbComponentSize(indexType)
+  val ix = glbView(doc, glbGet(doc.json, indices, "bufferView"), glbNum(doc.json, glbGet(doc.json, indices, "byteOffset"), 0u64),
+    n, indexSize, false) ?: return Err("sparse indices are outside their bufferView")
+  val vs = glbView(doc, glbGet(doc.json, values, "bufferView"), glbNum(doc.json, glbGet(doc.json, values, "byteOffset"), 0u64),
+    n, element, false) ?: return Err("sparse values are outside their bufferView")
+  var previous = 0u32
+  for (i in 0u64 until n) {
+    val index = glbUint(b, ix.at + i * indexSize, indexSize)
+    if (index.toU64() >= count || (strict && i > 0u64 && index <= previous)) {
+      return Err("sparse indices are out of range or not increasing")
+    }
+    previous = index
+  }
+  val found: GlbSparse? = GlbSparse(n, indexSize, ix, vs)
+  Ok(found)
+}
+
+// Any accessor (dense and/or sparse, any component type, normalized or not) as floats, `width`
+// per element (skin_read). `a` is the accessor's JSON node.
+fun glbReadFloats(b: &Bytes, doc: &GlbDoc, a: U64, width: U32): Result<Buf<F32>, String> {
+  if (a == GLB_NONE || !glbIsObj(doc.json, a)) { return Err("missing accessor") }
+  if (width == 0u32 || glbTypeWidth(doc.json, glbGet(doc.json, a, "type")) != width) { return Err("accessor has the wrong type") }
+  val count = glbNum(doc.json, glbGet(doc.json, a, "count"), 0u64)
+  val type = glbNum(doc.json, glbGet(doc.json, a, "componentType"), GLB_NONE)
+  val component = glbComponentSize(type)
+  val normalized = glbBool(doc.json, glbGet(doc.json, a, "normalized"))
+  if (count == 0u64 || count == GLB_NONE || component == 0u64) { return Err("accessor is empty or has an unknown component type") }
+  if (width == 16u32 && component < 4u64) { return Err("MAT4 accessor must use 4-byte components") }
+  val w = width.toU64()
+  val element = component * w
+  var out = Buf<F32>()
+  val viewId = glbGet(doc.json, a, "bufferView")
+  if (viewId != GLB_NONE) {
+    val offset = glbNum(doc.json, glbGet(doc.json, a, "byteOffset"), 0u64)
+    if (offset == GLB_NONE) { return Err("invalid accessor byteOffset") }
+    // the view bounds `count` by the file's size before anything is reserved
+    val span = glbView(doc, viewId, offset, count, element, true) ?: return Err("accessor is outside its bufferView")
+    out = Buf<F32>.withCapacity(count * w)
+    for (i in 0u64 until count) {
+      for (c in 0u64 until w) { out.push(glbComponent(b, span.at + i * span.stride + c * component, type, normalized)) }
+    }
+  } else {
+    if (count > GLB_MAX_VIEWLESS) { return Err("accessor without a bufferView is too large") }
+    for (i in 0u64 until count * w) { out.push(0.0f32) }
+  }
+  val sp = glbSparse(b, doc, a, count, element, false)?
+  if (sp != null) {
+    for (i in 0u64 until sp.count) {
+      val at = glbUint(b, sp.indices.at + i * sp.indexSize, sp.indexSize).toU64()
+      for (c in 0u64 until w) {
+        out[at * w + c] = glbComponent(b, sp.values.at + i * element + c * component, type, normalized)
+      }
+    }
+  }
+  Ok(out)
+}
+
+// A SCALAR unsigned accessor (indices) as integers, exactly.
+fun glbReadUints(b: &Bytes, doc: &GlbDoc, a: U64): Result<Buf<U32>, String> {
+  if (a == GLB_NONE || !glbIsObj(doc.json, a)) { return Err("missing accessor") }
+  if (!glbStrIs(doc.json, glbGet(doc.json, a, "type"), "SCALAR")) { return Err("index accessor is not SCALAR") }
+  val count = glbNum(doc.json, glbGet(doc.json, a, "count"), 0u64)
+  val type = glbNum(doc.json, glbGet(doc.json, a, "componentType"), GLB_NONE)
+  if (count == 0u64 || count == GLB_NONE || (type != 5121u64 && type != 5123u64 && type != 5125u64)) {
+    return Err("index accessor is empty or not an unsigned integer type")
+  }
+  val size = glbComponentSize(type)
+  var out = Buf<U32>()
+  val viewId = glbGet(doc.json, a, "bufferView")
+  if (viewId != GLB_NONE) {
+    val offset = glbNum(doc.json, glbGet(doc.json, a, "byteOffset"), 0u64)
+    if (offset == GLB_NONE) { return Err("invalid accessor byteOffset") }
+    val span = glbView(doc, viewId, offset, count, size, true) ?: return Err("accessor is outside its bufferView")
+    out = Buf<U32>.withCapacity(count)
+    for (i in 0u64 until count) { out.push(glbUint(b, span.at + i * span.stride, size)) }
+  } else {
+    if (count > GLB_MAX_VIEWLESS) { return Err("accessor without a bufferView is too large") }
+    for (i in 0u64 until count) { out.push(0u32) }
+  }
+  val sp = glbSparse(b, doc, a, count, size, false)?
+  if (sp != null) {
+    for (i in 0u64 until sp.count) {
+      val at = glbUint(b, sp.indices.at + i * sp.indexSize, sp.indexSize).toU64()
+      out[at] = glbUint(b, sp.values.at + i * size, size)
+    }
+  }
+  Ok(out)
+}
+
+// accessor number `accessor` as floats, `width` components per element
+fun glbAccessorF32(b: &Bytes, doc: &GlbDoc, accessor: U64, width: U32): Result<Buf<F32>, String> {
+  if (accessor >= doc.accessors.len) { return Err("accessor $accessor does not exist") }
+  glbReadFloats(b, doc, doc.accessors[accessor], width)
+}
+
+// accessor number `accessor` (SCALAR, unsigned) as integers
+fun glbAccessorU32(b: &Bytes, doc: &GlbDoc, accessor: U64): Result<Buf<U32>, String> {
+  if (accessor >= doc.accessors.len) { return Err("accessor $accessor does not exist") }
+  glbReadUints(b, doc, doc.accessors[accessor])
+}
+
+// The static loader's rules for a mesh attribute or index accessor (pen_glb_accessor), on top
+// of what glbReadFloats checks: SCALAR indices are unnormalized unsigned integers; vectors are
+// floats, or for texture coordinates normalized u8/u16; offsets are aligned to the component;
+// byteStride only on vertex data; sparse indices strictly increase. The accessor's JSON node,
+// or an Err.
+private fun glbMeshAccessor(b: &Bytes, doc: &GlbDoc, id: U64, components: U32, uv: Bool): Result<U64, String> {
+  val a = glbItem(doc.json, doc.accessors, id)
+  if (a == GLB_NONE || glbTypeWidth(doc.json, glbGet(doc.json, a, "type")) != components) {
+    return Err("mesh accessor is missing or has the wrong type")
+  }
+  val count = glbNum(doc.json, glbGet(doc.json, a, "count"), 0u64)
+  val component = glbNum(doc.json, glbGet(doc.json, a, "componentType"), GLB_NONE)
+  val normNode = glbGet(doc.json, a, "normalized")
+  if (normNode != GLB_NONE && glbKind(doc.json, normNode) != 1u32) { return Err("accessor.normalized is not a boolean") }
+  val normalized = glbBool(doc.json, normNode)
+  val unsignedInt = component == 5121u64 || component == 5123u64
+  if (components == 1u32) {
+    if (normalized || (!unsignedInt && component != 5125u64)) { return Err("indices must be unnormalized unsigned integers") }
+  } else if (component == 5126u64) {
+    if (normalized) { return Err("float accessor cannot be normalized") }
+  } else if (!uv || !normalized || !unsignedInt) {
+    return Err("vertex attribute has an unsupported component type")
+  }
+  if (count == 0u64 || count == GLB_NONE) { return Err("mesh accessor is empty") }
+  val size = glbComponentSize(component)
+  val element = size * components.toU64()
+  val offset = glbNum(doc.json, glbGet(doc.json, a, "byteOffset"), 0u64)
+  if (offset == GLB_NONE) { return Err("invalid accessor byteOffset") }
+  val viewId = glbGet(doc.json, a, "bufferView")
+  if (viewId != GLB_NONE) {
+    val span = glbView(doc, viewId, offset, count, element, components != 1u32)
+    if (span == null || offset % size != 0u64) { return Err("mesh accessor is outside its bufferView or misaligned") }
+  } else if (offset != 0u64) {
+    return Err("accessor without a bufferView has a byteOffset")
+  }
+  glbSparse(b, doc, a, count, element, true)?
+  Ok(a)
+}
+
+// ============================================================================ nodes
+
+private fun glbVector(j: &JsonValue, n: U64, out: &mut Buf<F32>, count: U64): Bool {
+  out.clear()
+  if (!glbIsArr(j, n) || j.sizeOf(n) != count) { return false }
+  var p = j.firstOf(n)
+  for (i in 0u64 until count) {
+    val x = j.f64Of(p) ?: return false
+    val f = x.toF32()
+    if (!finite32(f)) { return false }
+    out.push(f)
+    if (i + 1u64 < count) { p = j.nextOf(p) }
+  }
+  true
+}
+
+// A node's local transform in F32 (pen_glb_transform): its `matrix`, or T * R * S with the
+// rotation normalized. null for malformed values or a zero-length rotation.
+fun glbNodeLocal(j: &JsonValue, node: U64): GlbM4? {
+  var v = Buf<F32>()
+  val matrix = glbGet(j, node, "matrix")
+  if (matrix != GLB_NONE) {
+    if (!glbVector(j, matrix, v, 16u64)) { return null }
+    var a = [0.0f32; 16]
+    for (i in 0u64 until 16u64) { a[i] = v[i] }
+    return GlbM4(a)
+  }
+  var t = Vec3f(0.0f32, 0.0f32, 0.0f32)
+  var r = GlbQuat(0.0f32, 0.0f32, 0.0f32, 1.0f32)
+  var s = Vec3f(1.0f32, 1.0f32, 1.0f32)
+  val tn = glbGet(j, node, "translation")
+  if (tn != GLB_NONE) {
+    if (!glbVector(j, tn, v, 3u64)) { return null }
+    t = Vec3f(v[0u64], v[1u64], v[2u64])
+  }
+  val rn = glbGet(j, node, "rotation")
+  if (rn != GLB_NONE) {
+    if (!glbVector(j, rn, v, 4u64)) { return null }
+    r = GlbQuat(v[0u64], v[1u64], v[2u64], v[3u64])
+  }
+  val sn = glbGet(j, node, "scale")
+  if (sn != GLB_NONE) {
+    if (!glbVector(j, sn, v, 3u64)) { return null }
+    s = Vec3f(v[0u64], v[1u64], v[2u64])
+  }
+  val len = (r.x * r.x + r.y * r.y + r.z * r.z + r.w * r.w).sqrt()
+  if (!(len > 0.0f32) || !finite32(len)) { return null }
+  glbM4FromTRS(t, r, s)
+}
+
+// The local transform of node number `node` as 16 column-major F64 values, straight from the
+// JSON numbers: its `matrix`, or T * R * S. With `normalize` the rotation is normalized first
+// (the renderer's rule); without, it is used as written (what tools/ask.py does).
+fun glbNodeMatrix(doc: &GlbDoc, node: U64, normalize: Bool): Result<Buf<F64>, String> {
+  if (node >= doc.nodes.len || !glbIsObj(doc.json, doc.nodes[node])) { return Err("node $node does not exist") }
+  val n = doc.nodes[node]
+  var out = Buf<F64>()
+  val matrix = glbGet(doc.json, n, "matrix")
+  if (matrix != GLB_NONE) {
+    val e = glbElements(doc.json, matrix)
+    if (e.len != 16u64) { return Err("node $node: matrix needs 16 numbers") }
+    for (i in 0u64 until 16u64) { out.push(doc.json.f64Of(e[i]) ?: return Err("node $node: matrix needs 16 numbers")) }
+    return Ok(out)
+  }
+  var t = [0.0f64; 3]
+  var r = [0.0f64, 0.0f64, 0.0f64, 1.0f64]
+  var s = [1.0f64, 1.0f64, 1.0f64]
+  val te = glbElements(doc.json, glbGet(doc.json, n, "translation"))
+  val re = glbElements(doc.json, glbGet(doc.json, n, "rotation"))
+  val se = glbElements(doc.json, glbGet(doc.json, n, "scale"))
+  if (glbGet(doc.json, n, "translation") != GLB_NONE) {
+    if (te.len != 3u64) { return Err("node $node: translation needs 3 numbers") }
+    for (i in 0u64 until 3u64) { t[i] = doc.json.f64Of(te[i]) ?: return Err("node $node: translation needs 3 numbers") }
+  }
+  if (glbGet(doc.json, n, "rotation") != GLB_NONE) {
+    if (re.len != 4u64) { return Err("node $node: rotation needs 4 numbers") }
+    for (i in 0u64 until 4u64) { r[i] = doc.json.f64Of(re[i]) ?: return Err("node $node: rotation needs 4 numbers") }
+  }
+  if (glbGet(doc.json, n, "scale") != GLB_NONE) {
+    if (se.len != 3u64) { return Err("node $node: scale needs 3 numbers") }
+    for (i in 0u64 until 3u64) { s[i] = doc.json.f64Of(se[i]) ?: return Err("node $node: scale needs 3 numbers") }
+  }
+  if (normalize) {
+    val l = (r[0] * r[0] + r[1] * r[1] + r[2] * r[2] + r[3] * r[3]).sqrt()
+    if (!(l > 0.0f64)) { return Err("node $node: rotation has zero length") }
+    for (i in 0u64 until 4u64) { r[i] = r[i] / l }
+  }
+  val x = r[0]
+  val y = r[1]
+  val z = r[2]
+  val w = r[3]
+  out.push((1.0f64 - 2.0f64 * (y * y + z * z)) * s[0])
+  out.push((2.0f64 * (x * y + z * w)) * s[0])
+  out.push((2.0f64 * (x * z - y * w)) * s[0])
+  out.push(0.0f64)
+  out.push((2.0f64 * (x * y - z * w)) * s[1])
+  out.push((1.0f64 - 2.0f64 * (x * x + z * z)) * s[1])
+  out.push((2.0f64 * (y * z + x * w)) * s[1])
+  out.push(0.0f64)
+  out.push((2.0f64 * (x * z + y * w)) * s[2])
+  out.push((2.0f64 * (y * z - x * w)) * s[2])
+  out.push((1.0f64 - 2.0f64 * (x * x + y * y)) * s[2])
+  out.push(0.0f64)
+  out.push(t[0])
+  out.push(t[1])
+  out.push(t[2])
+  out.push(1.0f64)
+  Ok(out)
+}
+
+// the name of material number `material`; null when there is no such material or it has no
+// string name
+fun glbMaterialName(doc: &GlbDoc, material: U32): String? {
+  if (material.toU64() >= doc.materials.len) { return null }
+  glbStr(doc.json, glbGet(doc.json, doc.materials[material.toU64()], "name"))
+}
+
+// ============================================================================ flattening
+
+// The streams a flattening pass appends to. Positions, normals and tangents are in glTF axes
+// until glbFinish converts them.
+data GlbBuild(
+  val pos: Buf<F32>, val nrm: Buf<F32>, val uv: Buf<F32>, val tan: Buf<F32>, val idx: Buf<U32>,
+  val triMaterial: Buf<U32>, val prims: Buf<GlbPrim>
+)
+
+fun glbBuildNew(): GlbBuild =
+  GlbBuild(Buf<F32>(), Buf<F32>(), Buf<F32>(), Buf<F32>(), Buf<U32>(), Buf<U32>(), Buf<GlbPrim>())
+
+// One primitive through `world` (pen_glb_primitive). Points and lines are skipped.
+private fun glbPrimitive(b: &Bytes, doc: &GlbDoc, primitive: U64, world: &GlbM4, node: U32,
+  m: &mut GlbBuild): Result<Bool, String> {
+  val mode = glbNum(doc.json, glbGet(doc.json, primitive, "mode"), 4u64)
+  if (mode <= 3u64) { return Ok(true) }
+  if (mode > 6u64) { return Err("primitive has an unknown mode") }
+  if (glbGet(doc.json, glbGet(doc.json, primitive, "extensions"), "KHR_draco_mesh_compression") != GLB_NONE) {
+    return Err("Draco-compressed primitives are not supported")
+  }
+  val attr = glbGet(doc.json, primitive, "attributes")
+  val posA = glbMeshAccessor(b, doc, glbGet(doc.json, attr, "POSITION"), 3u32, false)?
+  val pos = glbReadFloats(b, doc, posA, 3u32)?
+  val pcount = pos.len / 3u64
+  var nrm = Buf<F32>()
+  var uv = Buf<F32>()
+  var tangent = Buf<F32>()
+  var idx = Buf<U32>()
+  val nrmId = glbGet(doc.json, attr, "NORMAL")
+  if (nrmId != GLB_NONE) {
+    nrm = glbReadFloats(b, doc, glbMeshAccessor(b, doc, nrmId, 3u32, false)?, 3u32)?
+    if (nrm.len != pos.len) { return Err("NORMAL count differs from POSITION") }
+  }
+  val uvId = glbGet(doc.json, attr, "TEXCOORD_0")
+  if (uvId != GLB_NONE) {
+    uv = glbReadFloats(b, doc, glbMeshAccessor(b, doc, uvId, 2u32, true)?, 2u32)?
+    if (uv.len / 2u64 != pcount) { return Err("TEXCOORD_0 count differs from POSITION") }
+  }
+  val tanId = glbGet(doc.json, attr, "TANGENT")
+  if (tanId != GLB_NONE) {
+    tangent = glbReadFloats(b, doc, glbMeshAccessor(b, doc, tanId, 4u32, false)?, 4u32)?
+    if (tangent.len / 4u64 != pcount) { return Err("TANGENT count differs from POSITION") }
+  }
+  val idxId = glbGet(doc.json, primitive, "indices")
+  val indexed = idxId != GLB_NONE
+  if (indexed) { idx = glbReadUints(b, doc, glbMeshAccessor(b, doc, idxId, 1u32, false)?)? }
+  val count = if (indexed) idx.len else pcount
+  if (count < 3u64 || (mode == 4u64 && count % 3u64 != 0u64)) { return Err("primitive does not hold whole triangles") }
+
+  val firstVertex = m.pos.len / 3u64
+  val firstTri = m.idx.len / 3u64
+  val added = if (mode == 4u64) count / 3u64 else count - 2u64
+  if (firstVertex + pcount > GLB_MAX_VERTICES || firstTri + added > GLB_MAX_TRIANGLES) {
+    return Err("mesh is too large (more than $GLB_MAX_VERTICES vertices or $GLB_MAX_TRIANGLES triangles)")
+  }
+  val matNode = glbGet(doc.json, primitive, "material")
+  val material = glbNum(doc.json, matNode, GLB_NONE)
+  if (matNode != GLB_NONE && material >= doc.materials.len) { return Err("primitive names a missing material") }
+  val mat32 = if (material == GLB_NONE) GLB_NO_MATERIAL else material.truncU32()
+
+  val linear = glbM4Linear(world)
+  val determinant = glbM3Det(linear)
+  val hasNormals = nrm.len > 0u64 && determinant != 0.0f64
+  val normalMatrix = if (hasNormals) glbM3InverseTranspose(linear) else linear
+  val hasTangents = tangent.len > 0u64 && determinant != 0.0f64
+  for (i in 0u64 until pcount) {
+    val p = glbM4Point(world, pos[i * 3u64], pos[i * 3u64 + 1u64], pos[i * 3u64 + 2u64])
+    if (!finite32(p.x) || !finite32(p.y) || !finite32(p.z)) { return Err("vertex position is not finite") }
+    m.pos.push(p.x)
+    m.pos.push(p.y)
+    m.pos.push(p.z)
+    if (hasNormals) {
+      val x = nrm[i * 3u64].toF64()
+      val y = nrm[i * 3u64 + 1u64].toF64()
+      val z = nrm[i * 3u64 + 2u64].toF64()
+      val vx = glbM3MulX(normalMatrix, x, y, z)
+      val vy = glbM3MulY(normalMatrix, x, y, z)
+      val vz = glbM3MulZ(normalMatrix, x, y, z)
+      if (!glbFinite64(vx) || !glbFinite64(vy) || !glbFinite64(vz)) { return Err("vertex normal is not finite") }
+      val n = glbUnit(vx, vy, vz)
+      m.nrm.push(n.x)
+      m.nrm.push(n.y)
+      m.nrm.push(n.z)
+    } else {
+      m.nrm.push(0.0f32)
+      m.nrm.push(0.0f32)
+      m.nrm.push(0.0f32)
+    }
+    if (uv.len > 0u64) {
+      val u = uv[i * 2u64]
+      val v = uv[i * 2u64 + 1u64]
+      if (!finite32(u) || !finite32(v)) { return Err("texture coordinate is not finite") }
+      m.uv.push(u)
+      m.uv.push(v)
+    } else {
+      m.uv.push(0.0f32)
+      m.uv.push(0.0f32)
+    }
+    if (hasTangents) {
+      val x = tangent[i * 4u64].toF64()
+      val y = tangent[i * 4u64 + 1u64].toF64()
+      val z = tangent[i * 4u64 + 2u64].toF64()
+      val sign = tangent[i * 4u64 + 3u64]
+      val vx = glbM3MulX(linear, x, y, z)
+      val vy = glbM3MulY(linear, x, y, z)
+      val vz = glbM3MulZ(linear, x, y, z)
+      if (!glbFinite64(vx) || !glbFinite64(vy) || !glbFinite64(vz) || sign.abs() != 1.0f32) {
+        return Err("vertex tangent is not finite or its handedness is not +-1")
+      }
+      val t = glbUnit(vx, vy, vz)
+      m.tan.push(t.x)
+      m.tan.push(t.y)
+      m.tan.push(t.z)
+      m.tan.push(if (determinant < 0.0f64) 0.0f32 - sign else sign)
+    } else {
+      m.tan.push(0.0f32)
+      m.tan.push(0.0f32)
+      m.tan.push(0.0f32)
+      m.tan.push(0.0f32)
+    }
+  }
+  var a = 0u32
+  var prev = 0u32
+  val base = firstVertex.truncU32()
+  for (i in 0u64 until count) {
+    val raw = if (indexed) idx[i] else i.truncU32()
+    if (raw.toU64() >= pcount) { return Err("triangle index is outside the primitive's vertices") }
+    val index = raw + base
+    if (if (mode == 4u64) i % 3u64 == 0u64 else i == 0u64) { a = index }
+    if (if (mode == 4u64) i % 3u64 == 2u64 else i >= 2u64) {
+      val flip = (determinant < 0.0f64) != (mode == 5u64 && i % 2u64 != 0u64)
+      m.triMaterial.push(mat32)
+      m.idx.push(a)
+      m.idx.push(if (flip) index else prev)
+      m.idx.push(if (flip) prev else index)
+      if (mode == 5u64) { a = prev }
+    }
+    prev = index
+  }
+  if (!hasNormals) {
+    // pen_glb_generate_normals: area-weighted face normals summed per vertex of this primitive
+    var sums = Buf<F64>()
+    for (i in 0u64 until pcount * 3u64) { sums.push(0.0f64) }
+    for (t in firstTri until m.idx.len / 3u64) {
+      val n = meshFaceNormal(m.pos, m.idx[t * 3u64], m.idx[t * 3u64 + 1u64], m.idx[t * 3u64 + 2u64])
+      for (k in 0u64 until 3u64) {
+        val v = (m.idx[t * 3u64 + k].toU64() - firstVertex) * 3u64
+        sums[v] = sums[v] + n[0]
+        sums[v + 1u64] = sums[v + 1u64] + n[1]
+        sums[v + 2u64] = sums[v + 2u64] + n[2]
+      }
+    }
+    for (i in 0u64 until pcount) {
+      val n = glbUnit(sums[i * 3u64], sums[i * 3u64 + 1u64], sums[i * 3u64 + 2u64])
+      m.nrm[(firstVertex + i) * 3u64] = n.x
+      m.nrm[(firstVertex + i) * 3u64 + 1u64] = n.y
+      m.nrm[(firstVertex + i) * 3u64 + 2u64] = n.z
+    }
+  }
+  m.prims.push(GlbPrim(node, primitive, base, pcount.truncU32(), firstTri.truncU32(), added.truncU32(), mat32))
+  Ok(true)
+}
+
+private fun glbAppendMesh(b: &Bytes, doc: &GlbDoc, mesh: U64, world: &GlbM4, node: U32,
+  m: &mut GlbBuild): Result<Bool, String> {
+  val prims = glbElements(doc.json, glbGet(doc.json, mesh, "primitives"))
+  if (prims.len == 0u64) { return Err("mesh has no primitives") }
+  for (i in 0u64 until prims.len) {
+    if (!glbIsObj(doc.json, prims[i])) { return Err("mesh primitive is not an object") }
+    glbPrimitive(b, doc, prims[i], world, node, m)?
+  }
+  Ok(true)
+}
+
+// Flatten the default scene into `m` (pen_glb_scene): a breadth-first walk from the scene's
+// roots (or from every parentless node when the file has no scenes), each node at most once.
+// With `bindSpace`, a node that has a skin keeps its mesh in bind space (identity transform),
+// as glTF defines skinned meshes; that is the rig loader's mode.
+fun glbFlatten(b: &Bytes, doc: &GlbDoc, bindSpace: Bool, m: &mut GlbBuild): Result<Bool, String> {
+  val identity = glbM4Identity()
+  val n = doc.nodes.len
+  if (n == 0u64 && !doc.hasScenes) {
+    for (i in 0u64 until doc.meshes.len) {
+      if (!glbIsObj(doc.json, doc.meshes[i])) { return Err("mesh is not an object") }
+      glbAppendMesh(b, doc, doc.meshes[i], identity, GLB_NO_MATERIAL, m)?
+    }
+    return Ok(true)
+  }
+  if (n == 0u64) { return Err("glTF has scenes but no nodes") }
+  var visitNode = Buf<U64>()
+  var visitParent = Buf<GlbM4>()
+  var seen = Buf<U8>()
+  for (i in 0u64 until n) { seen.push(0u8) }
+  if (doc.hasScenes) {
+    val pick = glbNum(doc.json, glbGet(doc.json, doc.json.node(), "scene"), 0u64)
+    if (pick >= doc.scenes.len) { return Err("glTF names a missing scene") }
+    val roots = glbElements(doc.json, glbGet(doc.json, doc.scenes[pick], "nodes"))
+    for (i in 0u64 until roots.len) {
+      val r = glbNum(doc.json, roots[i], GLB_NONE)
+      if (r >= n || seen[r] != 0u8) { return Err("scene root is not a node or is listed twice") }
+      seen[r] = 1u8
+      visitNode.push(r)
+      visitParent.push(identity)
+    }
+  } else {
+    // Without a scene selection, start at every node that has no parent.
+    for (i in 0u64 until n) {
+      if (!glbIsObj(doc.json, doc.nodes[i])) { return Err("node is not an object") }
+      val kids = glbElements(doc.json, glbGet(doc.json, doc.nodes[i], "children"))
+      for (k in 0u64 until kids.len) {
+        val c = glbNum(doc.json, kids[k], GLB_NONE)
+        if (c >= n || seen[c] != 0u8) { return Err("node has two parents or a missing child") }
+        seen[c] = 1u8
+      }
+    }
+    for (i in 0u64 until n) {
+      if (seen[i] == 0u8) {
+        visitNode.push(i)
+        visitParent.push(identity)
+      }
+    }
+    for (i in 0u64 until n) { seen[i] = if (seen[i] == 0u8) 1u8 else 0u8 }
+  }
+  var i = 0u64
+  // every node is enqueued at most once (`seen`), so at most `n` visits
+  while (i < visitNode.len && i < n) decreases (n - i) {
+    val ni = visitNode[i]
+    val node = doc.nodes[ni]
+    if (!glbIsObj(doc.json, node)) { return Err("node is not an object") }
+    val local = glbNodeLocal(doc.json, node) ?: return Err("node $ni has an invalid transform")
+    val world = glbM4Mul(visitParent[i], local)
+    val meshId = glbGet(doc.json, node, "mesh")
+    if (meshId != GLB_NONE) {
+      val mesh = glbItem(doc.json, doc.meshes, meshId)
+      if (mesh == GLB_NONE) { return Err("node $ni names a missing mesh") }
+      val skinned = bindSpace && glbGet(doc.json, node, "skin") != GLB_NONE
+      glbAppendMesh(b, doc, mesh, if (skinned) identity else world, ni.truncU32(), m)?
+    }
+    val kidsNode = glbGet(doc.json, node, "children")
+    if (kidsNode != GLB_NONE && !glbIsArr(doc.json, kidsNode)) { return Err("node children is not an array") }
+    val kids = glbElements(doc.json, kidsNode)
+    for (k in 0u64 until kids.len) {
+      val c = glbNum(doc.json, kids[k], GLB_NONE)
+      if (c >= n || seen[c] != 0u8) { return Err("node hierarchy has a cycle, a shared child or a missing node") }
+      seen[c] = 1u8
+      visitNode.push(c)
+      visitParent.push(world)
+    }
+    i = i + 1u64
+  }
+  if (visitNode.len == 0u64 || (!doc.hasScenes && visitNode.len != n)) {
+    return Err("node hierarchy has no roots or unreachable nodes")
+  }
+  Ok(true)
+}
+
+// ============================================================================ #part
+
+private fun glbLower(s: &String): String = s.toLowerAscii()
+
+// The `file.glb#PART` rule (hwrt_mesh.h mesh_select_part): whether a triangle whose material
+// is called `name` (`hasName` false: no material or no string name) is kept. PART keeps names
+// containing it, `!PART` the others, a leading `*` (after the `!`) anchors the match at the
+// end of the name; case is ignored (ASCII). An empty needle is an error.
+fun glbPartMatches(name: &String, hasName: Bool, part: &String): Result<Bool, String> {
+  val pb = part.utf8
+  var from = 0u64
+  val invert = pb.len > 0u64 && pb[0u64] == 33u8
+  if (invert) { from = 1u64 }
+  val anchored = pb.len > from && pb[from] == 42u8
+  if (anchored) { from = from + 1u64 }
+  if (from >= pb.len) { return Err("empty mesh part after '#'") }
+  val needle = glbLower(textOf(pb, from, pb.len))
+  var hit = false
+  if (hasName) {
+    val lower = glbLower(name)
+    hit = if (anchored) lower.endsWith(needle) else lower.contains(needle)
+  }
+  Ok(hit != invert)
+}
+
+// ============================================================================ finishing
+
+private fun glbUpAxis(v: &mut Buf<F32>, stride: U64) {
+  for (i in 0u64 until v.len / stride) {
+    val y = v[i * stride + 1u64]
+    val z = v[i * stride + 2u64]
+    v[i * stride + 1u64] = 0.0f32 - z
+    v[i * stride + 2u64] = y
+  }
+}
+
+// A flattened build as a HostMesh (hwrt_mesh.h mesh_geometry): the `#part` selection, then
+// glTF +Y-up to CleverFX +Z-up, tangent frames and component keys.
+fun glbFinish(doc: &GlbDoc, build: GlbBuild, part: &String): Result<HostMesh, String> {
+  var pos = build.pos.share()
+  var nrm = build.nrm.share()
+  var tan = build.tan.share()
+  var idx = build.idx.share()
+  var triMaterial = build.triMaterial.share()
+  if (idx.len == 0u64) { return Err("GLB has no triangles") }
+  var empty = false
+  if (part.utf8.len > 0u64) {
+    // one decision per material, then a stable filter of the triangles
+    var keep = Buf<U8>()
+    for (i in 0u64 until doc.materials.len) {
+      val name = glbMaterialName(doc, i.truncU32())
+      val has = name != null
+      val named = name ?: ""
+      keep.push(if (glbPartMatches(named, has, part)?) 1u8 else 0u8)
+    }
+    val keepDefault = glbPartMatches("", false, part)?
+    var kept = 0u64
+    for (i in 0u64 until idx.len / 3u64) {
+      val mat = triMaterial[i]
+      val k = if (mat.toU64() < keep.len) keep[mat.toU64()] != 0u8 else keepDefault
+      if (k) {
+        idx[kept * 3u64] = idx[i * 3u64]
+        idx[kept * 3u64 + 1u64] = idx[i * 3u64 + 1u64]
+        idx[kept * 3u64 + 2u64] = idx[i * 3u64 + 2u64]
+        triMaterial[kept] = mat
+        kept = kept + 1u64
+      }
+    }
+    if (kept == 0u64) {
+      // Some LODs carry only one of the parts: keep one zero-area triangle, which ray tracing
+      // never hits, so the scene's instance list is unchanged.
+      idx[0u64] = 0u32
+      idx[1u64] = 0u32
+      idx[2u64] = 0u32
+      kept = 1u64
+      empty = true
+    }
+    idx.truncate(kept * 3u64)
+    triMaterial.truncate(kept)
+  }
+  glbUpAxis(pos, 3u64)
+  glbUpAxis(nrm, 3u64)
+  glbUpAxis(tan, 4u64)
+  meshTangents(pos, nrm, build.uv, idx, tan)
+  val keys = meshComponentKeys(pos.len / 3u64, idx)
+  Ok(HostMesh(pos, nrm, build.uv.share(), tan, idx, triMaterial, keys, build.prims.share(), empty))
+}
+
+// Static geometry of a .glb; `part` is the `#PART` selector, "" for everything.
+fun glbLoad(b: &Bytes, part: &String): Result<HostMesh, String> {
+  val doc = glbOpen(b)?
+  var build = glbBuildNew()
+  glbFlatten(b, doc, false, build)?
+  glbFinish(doc, build, part)
+}

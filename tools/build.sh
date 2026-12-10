@@ -101,5 +101,10 @@ clang -O2 -fobjc-arc -Wall -Wno-deprecated-declarations -Iruntime runtime/clever
   -framework AVFoundation -framework CoreMedia -framework Foundation -framework CoreGraphics -framework CoreText -framework ImageIO -lz \
   -o out/cleverfx-rt
 
-ls -l out/cleverfx_core out/cleverfx-rt "$B"/*.metallib | awk '{printf "  %8d  %s\n", $5, $NF}'
+echo "[host] out/cleverfx-cli (lint, ask, session, mcp, probe: CleverLang, cli/)..."
+mkdir -p out/build/cli
+"$CLEVER" build cli --target exe --release --no-lock -o out/build/cli
+cp out/build/cli/cleverfx_cli out/cleverfx-cli
+
+ls -l out/cleverfx_core out/cleverfx-cli out/cleverfx-rt "$B"/*.metallib | awk '{printf "  %8d  %s\n", $5, $NF}'
 echo "build.sh: done"

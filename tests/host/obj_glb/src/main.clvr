@@ -1,0 +1,357 @@
+package obj_glb_test
+import std.*
+import cleverfx.host.loaders.*
+
+// Test driver for src/host/loaders/{obj_glb,gltf_skin,glb_math}.clvr; tests/host/test_obj_glb.py
+// runs it and checks every result against independent Python. Output is one JSON object;
+// float arrays are printed as their IEEE-754 bit patterns (exact, and never NaN text).
+//
+//   obj FILE                         stats (+ streams with a trailing `dump`)
+//   glb FILE [PART|-] [dump]         stats of glbLoad(FILE, PART), per-material triangle counts
+//   part NAME|- PART                 glbPartMatches (NAME `-`: an unnamed material)
+//   accessor FILE N WIDTH            glbAccessorF32 (WIDTH 0: glbAccessorU32)
+//   nodes FILE                       glbNodeMatrix of every node, as written and normalized
+//   rig FILE                         joints, targets, clips, weight sums, joint index range
+//   pose FILE CLIP T START SPEED LOOP [CURVES]   clip time, palette, weights, deformed streams
+//   bench FILE N                     N loads of glbLoad and glbRigLoad, N poses + deforms
+//
+// A loader error prints `obj_glb_test: MESSAGE` to stderr and exits 1.
+
+@limits(heap = 2048 MiB)
+
+fun fail(e: &mut Out, s: &String): U8 {
+  e.write(b"obj_glb_test: ")
+  e.println(s.utf8)
+  1u8
+}
+
+fun num(a: &Bytes): U64 {
+  var v = 0u64
+  for (k in 0u64 until a.len) {
+    val c = a[k]
+    if (c < 48u8 || c > 57u8 || v > 100000000u64) { return 0u64 }
+    v = v * 10u64 + (c - 48u8).toU64()
+  }
+  v
+}
+
+fun real(a: &Bytes): F32 {
+  val r = parseF32In(a, 0u64, a.len)
+  when (r) {
+    is Ok -> r.value
+    is Err -> 0.0f32
+  }
+}
+
+fun readFile(fs: &mut Fs, path: &Bytes): Bytes? {
+  var input = Bytes()
+  val r = fs.withMappedFile(path) { view ->
+    input.append(view)
+    1u64
+  }
+  when (r) {
+    is FileMapping.Done -> input
+    FileMapping.Missing -> null
+    FileMapping.Failed -> null
+  }
+}
+
+fun bitsF32(s: &mut StringBuilder, key: &String, v: &Buf<F32>) {
+  s.add("\"$key\":[")
+  for (i in 0u64 until v.len) {
+    if (i > 0u64) { s.add(",") }
+    s.add("${v[i].toBits()}")
+  }
+  s.add("]")
+}
+
+fun listU32(s: &mut StringBuilder, key: &String, v: &Buf<U32>) {
+  s.add("\"$key\":[")
+  for (i in 0u64 until v.len) {
+    if (i > 0u64) { s.add(",") }
+    s.add("${v[i]}")
+  }
+  s.add("]")
+}
+
+fun listStr(s: &mut StringBuilder, key: &String, v: &Buf<String>) {
+  s.add("\"$key\":[")
+  for (i in 0u64 until v.len) {
+    if (i > 0u64) { s.add(",") }
+    s.add("\"")
+    s.add(v[i].share())
+    s.add("\"")
+  }
+  s.add("]")
+}
+
+// counts, the bounding box and an order-dependent checksum of the position bits
+fun stats(s: &mut StringBuilder, m: &HostMesh) {
+  var lo = [0.0f32; 3]
+  var hi = [0.0f32; 3]
+  var sum = 0u64
+  for (i in 0u64 until m.pos.len) {
+    val x = m.pos[i]
+    val k = i % 3u64
+    if (i < 3u64 || x < lo[k]) { lo[k] = x }
+    if (i < 3u64 || x > hi[k]) { hi[k] = x }
+    sum = (sum *% 1099511628211u64) ^ x.toBits().toU64()
+  }
+  s.add("\"verts\":${m.vertexCount()},\"tris\":${m.triCount()},\"emptyPart\":${if (m.emptyPart) 1u32 else 0u32},")
+  s.add("\"lo\":[${lo[0].toBits()},${lo[1].toBits()},${lo[2].toBits()}],")
+  s.add("\"hi\":[${hi[0].toBits()},${hi[1].toBits()},${hi[2].toBits()}],")
+  s.add("\"checksum\":$sum,\"prims\":${m.prims.len}")
+}
+
+fun streams(s: &mut StringBuilder, m: &HostMesh) {
+  s.add(",")
+  bitsF32(s, "pos", m.pos)
+  s.add(",")
+  bitsF32(s, "nrm", m.nrm)
+  s.add(",")
+  bitsF32(s, "uv", m.uv)
+  s.add(",")
+  bitsF32(s, "tan", m.tan)
+  s.add(",")
+  listU32(s, "idx", m.idx)
+  s.add(",")
+  listU32(s, "triMaterial", m.triMaterial)
+  s.add(",")
+  listU32(s, "triKey", m.triKey)
+}
+
+fun ms(a: U64, b: U64, n: U64): String = ((b - a).toF64() / 1000000.0f64 / n.toF64()).toFixed(3u32)
+
+partial fun main(io: Io): U8 {
+  val (sout, serr, _, fs0, clock0, _, _, args) = io
+  var out = sout
+  var err = serr
+  var fs = fs0
+  var clock = clock0
+  val cmd = args.bytes(0u64)
+  val a1 = args.bytes(1u64)
+  val a2 = args.bytes(2u64)
+  val a3 = args.bytes(3u64)
+  val a4 = args.bytes(4u64)
+  val a5 = args.bytes(5u64)
+  val a6 = args.bytes(6u64)
+  val a7 = args.bytes(7u64)
+  var s = stringBuilder()
+  s.add("{")
+  if (cmd == b"part") {
+    val name = textOf(a1, 0u64, a1.len)
+    val part = textOf(a2, 0u64, a2.len)
+    val r = glbPartMatches(name, !(a1 == b"-"), part)
+    when (r) {
+      is Err -> { return fail(err, r.error) }
+      is Ok -> { s.add("\"keep\":${if (r.value) 1u32 else 0u32}}") }
+    }
+    val text = s.build()
+    out.println(text.utf8)
+    return 0u8
+  }
+  val file = readFile(fs, a1) ?: return fail(err, "cannot read the input file")
+  if (cmd == b"obj") {
+    val r = objLoad(file)
+    when (r) {
+      is Err -> { return fail(err, r.error) }
+      is Ok -> {
+        stats(s, r.value)
+        if (a2 == b"dump") { streams(s, r.value) }
+      }
+    }
+  } else if (cmd == b"glb") {
+    val part = if (a2 == b"-") "" else textOf(a2, 0u64, a2.len)
+    val r = glbLoad(file, part)
+    when (r) {
+      is Err -> { return fail(err, r.error) }
+      is Ok -> {
+        stats(s, r.value)
+        if (a3 == b"dump") { streams(s, r.value) }
+      }
+    }
+  } else if (cmd == b"accessor") {
+    val dr = glbOpen(file)
+    when (dr) {
+      is Err -> { return fail(err, dr.error) }
+      is Ok -> {
+        val width = num(a3).truncU32()
+        if (width == 0u32) {
+          val r = glbAccessorU32(file, dr.value, num(a2))
+          when (r) {
+            is Err -> { return fail(err, r.error) }
+            is Ok -> { listU32(s, "values", r.value) }
+          }
+        } else {
+          val r = glbAccessorF32(file, dr.value, num(a2), width)
+          when (r) {
+            is Err -> { return fail(err, r.error) }
+            is Ok -> { bitsF32(s, "values", r.value) }
+          }
+        }
+      }
+    }
+  } else if (cmd == b"nodes") {
+    val dr = glbOpen(file)
+    when (dr) {
+      is Err -> { return fail(err, dr.error) }
+      is Ok -> {
+        s.add("\"nodes\":[")
+        for (i in 0u64 until dr.value.nodes.len) {
+          if (i > 0u64) { s.add(",") }
+          s.add("{")
+          for (pass in 0u64 until 2u64) {
+            val r = glbNodeMatrix(dr.value, i, pass == 1u64)
+            when (r) {
+              is Err -> { return fail(err, r.error) }
+              is Ok -> {
+                s.add(if (pass == 0u64) "\"raw\":[" else ",\"unit\":[")
+                for (k in 0u64 until r.value.len) {
+                  if (k > 0u64) { s.add(",") }
+                  s.add("${r.value[k].toBits()}")
+                }
+                s.add("]")
+              }
+            }
+          }
+          s.add("}")
+        }
+        s.add("]")
+      }
+    }
+  } else if (cmd == b"rig" || cmd == b"pose") {
+    val rr = glbRigLoad(file)
+    when (rr) {
+      is Err -> { return fail(err, rr.error) }
+      is Ok -> {
+        if (cmd == b"rig") {
+          s.add("\"verts\":${rr.value.vertexCount()},\"tris\":${rr.value.mesh.triCount()},")
+          s.add("\"nodes\":${rr.value.nodeParent.len},\"palette\":${rr.value.paletteCount()},")
+          s.add("\"morphDeltas\":${rr.value.morphSlot.len},")
+          listStr(s, "nodeNames", rr.value.nodeNames)
+          s.add(",")
+          listU32(s, "paletteNode", rr.value.paletteNode)
+          s.add(",")
+          listStr(s, "targets", rr.value.weightNames)
+          s.add(",")
+          bitsF32(s, "defaultWeights", rr.value.weightDefault)
+          s.add(",")
+          listStr(s, "clips", rigClipNames(rr.value))
+          s.add(",")
+          bitsF32(s, "durations", rr.value.clipDuration)
+          s.add(",")
+          listU32(s, "clipFirst", rr.value.clipFirst)
+          s.add(",")
+          listU32(s, "joints", rr.value.joints)
+          s.add(",")
+          bitsF32(s, "weights", rr.value.weights)
+          s.add(",")
+          bitsF32(s, "bindPos", rr.value.bindPos)
+        } else {
+          val clipName = if (a2 == b"-") "" else textOf(a2, 0u64, a2.len)
+          val cr = rigClipIndex(rr.value, clipName)
+          var clip = 0u64
+          when (cr) {
+            is Err -> { return fail(err, cr.error) }
+            is Ok -> { clip = cr.value }
+          }
+          val t = real(a3)
+          val ct = rigClipTime(rr.value, clip, t, real(a4), real(a5), !(a6 == b"0"))
+          var palette = Buf<F32>()
+          var weights = Buf<F32>()
+          if (a7.len > 0u64) {
+            val cj = readFile(fs, a7) ?: return fail(err, "cannot read the curves file")
+            val cv = rigCurvesLoad(rr.value, cj)
+            when (cv) {
+              is Err -> { return fail(err, cv.error) }
+              is Ok -> {
+                s.add("\"curves\":${cv.value.slot.len},")
+                rigPoseWith(rr.value, clip, ct, cv.value, t, palette, weights)
+              }
+            }
+          } else {
+            rigPose(rr.value, clip, ct, palette, weights)
+          }
+          var pos = Buf<F32>()
+          var nrm = Buf<F32>()
+          var tan = Buf<F32>()
+          if (!skinDeform(rr.value, palette, weights, pos, nrm, tan)) { return fail(err, "palette is too short") }
+          s.add("\"clip\":$clip,\"clipTime\":${ct.toBits()},")
+          bitsF32(s, "palette", palette)
+          s.add(",")
+          bitsF32(s, "weights", weights)
+          s.add(",")
+          bitsF32(s, "pos", pos)
+          s.add(",")
+          bitsF32(s, "nrm", nrm)
+          s.add(",")
+          bitsF32(s, "tan", tan)
+          s.add(",")
+          bitsF32(s, "restPos", rr.value.mesh.pos)
+        }
+      }
+    }
+  } else if (cmd == b"bench") {
+    val n = if (num(a2) == 0u64) 1u64 else num(a2)
+    var t0 = clock.now()
+    var tris = 0u64
+    for (i in 0u64 until n) {
+      val r = glbLoad(file, "")
+      when (r) {
+        is Err -> { return fail(err, r.error) }
+        is Ok -> { tris = tris + r.value.triCount() }
+      }
+    }
+    var t1 = clock.now()
+    s.add("\"bytes\":${file.len},\"tris\":${tris / n},\"glbLoad_ms\":${ms(t0, t1, n)},")
+    t0 = clock.now()
+    for (i in 0u64 until n) {
+      val r = glbOpen(file)
+      when (r) {
+        is Err -> { return fail(err, r.error) }
+        is Ok -> { tris = tris + r.value.nodes.len }
+      }
+    }
+    t1 = clock.now()
+    s.add("\"glbOpen_ms\":${ms(t0, t1, n)},")
+    t0 = clock.now()
+    var verts = 0u64
+    for (i in 0u64 until n) {
+      val r = glbRigLoad(file)
+      when (r) {
+        is Err -> { return fail(err, r.error) }
+        is Ok -> { verts = r.value.vertexCount() }
+      }
+    }
+    t1 = clock.now()
+    s.add("\"verts\":$verts,\"glbRigLoad_ms\":${ms(t0, t1, n)},")
+    val rr = glbRigLoad(file)
+    when (rr) {
+      is Err -> { return fail(err, rr.error) }
+      is Ok -> {
+        var palette = Buf<F32>()
+        var weights = Buf<F32>()
+        var pos = Buf<F32>()
+        var nrm = Buf<F32>()
+        var tan = Buf<F32>()
+        val frames = n * 20u64
+        t0 = clock.now()
+        for (i in 0u64 until frames) {
+          rigPose(rr.value, 0u64, rigClipTime(rr.value, 0u64, i.toF32() / 30.0f32, 0.0f32, 1.0f32, true), palette, weights)
+        }
+        t1 = clock.now()
+        s.add("\"rigPose_ms\":${ms(t0, t1, frames)},")
+        t0 = clock.now()
+        for (i in 0u64 until frames) { skinDeform(rr.value, palette, weights, pos, nrm, tan) }
+        t1 = clock.now()
+        s.add("\"skinDeform_ms\":${ms(t0, t1, frames)},\"palette\":${rr.value.paletteCount()}")
+      }
+    }
+  } else {
+    return fail(err, "unknown command")
+  }
+  s.add("}")
+  val text = s.build()
+  out.println(text.utf8)
+  0u8
+}

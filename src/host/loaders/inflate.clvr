@@ -1,0 +1,469 @@
+package cleverfx
+import std.*
+
+// zlib (RFC 1950) and DEFLATE (RFC 1951) for the image loaders, plus the CRC-32 and Adler-32
+// checksums PNG and zlib need.
+//
+//   zlibInflate    stored, fixed-Huffman and dynamic-Huffman blocks; the Adler-32 trailer is
+//                  verified. Malformed or truncated input is an `Err`, never a trap, and the
+//                  output is capped by the caller (`maxOut`), so a bomb cannot allocate freely.
+//   zlibDeflate    one fixed-Huffman block with greedy LZ77 over a 32 KiB window (hash of
+//                  three bytes, one candidate): the speed/ratio of zlib level 1.
+//   zlibStore      stored blocks only (no compression), for callers that want raw speed.
+
+// ---- checksums ------------------------------------------------------------------------------
+
+// the 256-entry table of the reflected CRC-32 polynomial 0xEDB88320
+fun crcTable(): Buf<U32> {
+  var t = Buf<U32>()
+  for (n in 0u32 until 256u32) {
+    var c = n
+    for (k in 0u32 until 8u32) {
+      c = if ((c & 1u32) != 0u32) 0xedb88320u32 ^ (c >> 1u32) else c >> 1u32
+    }
+    t.push(c)
+  }
+  t
+}
+
+// CRC-32 of bytes [from, to) continuing from `crc` (start with 0)
+fun crcUpdate(table: &Buf<U32>, crc: U32, b: &Bytes, from: U64, to: U64): U32 {
+  var c = crc ^ 0xffffffffu32
+  for (i in from until to) {
+    c = table[((c ^ b[i].toU32()) & 255u32).toU64()] ^ (c >> 8u32)
+  }
+  c ^ 0xffffffffu32
+}
+
+// Adler-32 of bytes [from, to) continuing from `adler` (start with 1)
+fun zlibAdler(adler: U32, b: &Bytes, from: U64, to: U64): U32 {
+  var a = (adler & 0xffffu32).toU64()
+  var s = (adler >> 16u32).toU64()
+  var i = from
+  while (i < to) decreases (to - i) {
+    // 5552 bytes is the longest run whose sums stay below 2^32 before the modulo
+    var end = i + 5552u64
+    if (end > to) { end = to }
+    for (k in i until end) {
+      a = a + b[k].toU64()
+      s = s + a
+    }
+    a = a % 65521u64
+    s = s % 65521u64
+    i = end
+  }
+  ((s << 16u64) | a).truncU32()
+}
+
+// ---- inflate --------------------------------------------------------------------------------
+
+private const INFL_EOF: U64 = 0xffffffffffffffffu64
+
+// `need` (0..32) bits from the stream, least significant first; INFL_EOF past the end
+private fun inflBits(b: &Bytes, end: U64, pos: &mut U64, acc: &mut U64, cnt: &mut U64, need: U64): U64 {
+  while (cnt < need) decreases (need - cnt) {
+    if (pos >= end) { return INFL_EOF }
+    acc = acc | (b[pos].toU64() << cnt)
+    pos = pos + 1u64
+    cnt = cnt + 8u64
+  }
+  if (need == 0u64) { return 0u64 }
+  val v = acc & ((1u64 << need) - 1u64)
+  acc = acc >> need
+  cnt = cnt - need
+  v
+}
+
+// A canonical Huffman table in one buffer: [0, 16) the number of codes of each length,
+// [16, 16 + n) the symbols ordered by code. False when the lengths over-subscribe the code
+// space, or leave it incomplete with more than one code (zlib's rule).
+private fun inflBuild(lengths: &Buf<U32>, from: U64, n: U64, table: &mut Buf<U32>): Bool {
+  table.clear()
+  for (i in 0u64 until 16u64 + n) { table.push(0u32) }
+  for (i in 0u64 until n) {
+    val l = lengths[from + i].toU64()
+    table[l] = table[l] + 1u32
+  }
+  if (table[0u64].toU64() == n) { return true }
+  var left = 1i64
+  for (l in 1u64 until 16u64) {
+    left = left * 2i64 - table[l].toI64()
+    if (left < 0i64) { return false }
+  }
+  var offs = Buf<U32>()
+  offs.push(0u32)
+  offs.push(0u32)
+  for (l in 1u64 until 15u64) { offs.push(offs[l] + table[l]) }
+  for (i in 0u64 until n) {
+    val l = lengths[from + i].toU64()
+    if (l != 0u64) {
+      table[16u64 + offs[l].toU64()] = i.truncU32()
+      offs[l] = offs[l] + 1u32
+    }
+  }
+  left == 0i64 || n - table[0u64].toU64() == 1u64
+}
+
+// the next symbol of `table`; INFL_EOF at the end of the input or on an unassigned code
+private fun inflSymbol(b: &Bytes, end: U64, pos: &mut U64, acc: &mut U64, cnt: &mut U64,
+  table: &Buf<U32>): U64 {
+  var code = 0i64
+  var first = 0i64
+  var index = 0i64
+  for (l in 1u64 until 16u64) {
+    val bit = inflBits(b, end, pos, acc, cnt, 1u64)
+    if (bit == INFL_EOF) { return INFL_EOF }
+    code = code | bit.truncI64()
+    val count = table[l].toI64()
+    if (code - count < first) {
+      return table[(16i64 + index + (code - first)).truncU64()].toU64()
+    }
+    index = index + count
+    first = (first + count) * 2i64
+    code = code * 2i64
+  }
+  INFL_EOF
+}
+
+private const INFL_LEN_BASE: Array<U32, 29> = [
+  3u32, 4u32, 5u32, 6u32, 7u32, 8u32, 9u32, 10u32, 11u32, 13u32, 15u32, 17u32, 19u32, 23u32, 27u32,
+  31u32, 35u32, 43u32, 51u32, 59u32, 67u32, 83u32, 99u32, 115u32, 131u32, 163u32, 195u32, 227u32,
+  258u32
+]
+private const INFL_LEN_EXTRA: Array<U32, 29> = [
+  0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 1u32, 1u32, 1u32, 1u32, 2u32, 2u32, 2u32, 2u32,
+  3u32, 3u32, 3u32, 3u32, 4u32, 4u32, 4u32, 4u32, 5u32, 5u32, 5u32, 5u32, 0u32
+]
+private const INFL_DIST_BASE: Array<U32, 30> = [
+  1u32, 2u32, 3u32, 4u32, 5u32, 7u32, 9u32, 13u32, 17u32, 25u32, 33u32, 49u32, 65u32, 97u32, 129u32,
+  193u32, 257u32, 385u32, 513u32, 769u32, 1025u32, 1537u32, 2049u32, 3073u32, 4097u32, 6145u32,
+  8193u32, 12289u32, 16385u32, 24577u32
+]
+private const INFL_DIST_EXTRA: Array<U32, 30> = [
+  0u32, 0u32, 0u32, 0u32, 1u32, 1u32, 2u32, 2u32, 3u32, 3u32, 4u32, 4u32, 5u32, 5u32, 6u32, 6u32,
+  7u32, 7u32, 8u32, 8u32, 9u32, 9u32, 10u32, 10u32, 11u32, 11u32, 12u32, 12u32, 13u32, 13u32
+]
+private const INFL_ORDER: Array<U32, 19> = [
+  16u32, 17u32, 18u32, 0u32, 8u32, 7u32, 9u32, 6u32, 10u32, 5u32, 11u32, 4u32, 12u32, 3u32, 13u32,
+  2u32, 14u32, 1u32, 15u32
+]
+
+// the literal/length and distance codes of one compressed block; 0 or an error text
+private fun inflCodes(b: &Bytes, end: U64, pos: &mut U64, acc: &mut U64, cnt: &mut U64,
+  lit: &Buf<U32>, dist: &Buf<U32>, out: &mut Buf<U8>, start: U64, maxOut: U64): String? {
+  // every symbol consumes at least one bit, so the input bounds the loop
+  var budget = (end - pos + 16u64) * 8u64 + 64u64
+  while (budget > 0u64) decreases (budget) {
+    budget = budget - 1u64
+    val sym = inflSymbol(b, end, pos, acc, cnt, lit)
+    if (sym == INFL_EOF) { return "deflate data ends inside a block or uses an unassigned code" }
+    if (sym < 256u64) {
+      if (out.len - start >= maxOut) { return "inflated data is larger than expected" }
+      out.push(sym.truncU8())
+    } else if (sym == 256u64) {
+      return null
+    } else {
+      val li = sym - 257u64
+      if (li >= 29u64) { return "invalid length code" }
+      val le = inflBits(b, end, pos, acc, cnt, INFL_LEN_EXTRA[li].toU64())
+      if (le == INFL_EOF) { return "deflate data ends inside a block" }
+      val len = INFL_LEN_BASE[li].toU64() + le
+      val ds = inflSymbol(b, end, pos, acc, cnt, dist)
+      if (ds == INFL_EOF || ds >= 30u64) { return "invalid distance code" }
+      val de = inflBits(b, end, pos, acc, cnt, INFL_DIST_EXTRA[ds].toU64())
+      if (de == INFL_EOF) { return "deflate data ends inside a block" }
+      val d = INFL_DIST_BASE[ds].toU64() + de
+      if (d > out.len - start) { return "distance reaches before the start of the data" }
+      if (len > maxOut || out.len - start > maxOut - len) { return "inflated data is larger than expected" }
+      for (k in 0u64 until len) {
+        val c = out[out.len - d]
+        out.push(c)
+      }
+    }
+  }
+  "deflate block does not end"
+}
+
+// Raw DEFLATE from bytes [from, end) appended to `out`, at most `maxOut` bytes. Answers the
+// offset just past the last block (byte aligned), or an error.
+fun inflateRaw(b: &Bytes, from: U64, end: U64, out: &mut Buf<U8>, maxOut: U64): Result<U64, String> {
+  if (from > end || end > b.len) { return Err("deflate range is outside the data") }
+  var pos = from
+  var acc = 0u64
+  var cnt = 0u64
+  val start = out.len
+  var fixedLit = Buf<U32>()
+  var fixedDist = Buf<U32>()
+  var lengths = Buf<U32>()
+  var lit = Buf<U32>()
+  var dist = Buf<U32>()
+  var clen = Buf<U32>()
+  var last = 0u64
+  var blocks = (end - from) * 8u64 + 8u64
+  while (last == 0u64 && blocks > 0u64) decreases (blocks) {
+    blocks = blocks - 1u64
+    last = inflBits(b, end, pos, acc, cnt, 1u64)
+    val kind = inflBits(b, end, pos, acc, cnt, 2u64)
+    if (last == INFL_EOF || kind == INFL_EOF) { return Err("deflate data ends before its final block") }
+    if (kind == 0u64) {
+      acc = 0u64
+      cnt = 0u64
+      if (!inRange(pos, 4u64, 1u64, end)) { return Err("stored block header is truncated") }
+      val n = leU16(b, pos).toU64()
+      val nn = leU16(b, pos + 2u64).toU64()
+      if ((n ^ nn) != 0xffffu64) { return Err("stored block length check failed") }
+      pos = pos + 4u64
+      if (!inRange(pos, n, 1u64, end)) { return Err("stored block is truncated") }
+      if (n > maxOut || out.len - start > maxOut - n) { return Err("inflated data is larger than expected") }
+      out.append(b.sub(pos, n))
+      pos = pos + n
+    } else if (kind == 1u64) {
+      if (fixedLit.len == 0u64) {
+        lengths.clear()
+        for (i in 0u64 until 288u64) {
+          lengths.push(if (i < 144u64) 8u32 else if (i < 256u64) 9u32 else if (i < 280u64) 7u32 else 8u32)
+        }
+        inflBuild(lengths, 0u64, 288u64, fixedLit)
+        lengths.clear()
+        for (i in 0u64 until 30u64) { lengths.push(5u32) }
+        inflBuild(lengths, 0u64, 30u64, fixedDist)
+      }
+      val e = inflCodes(b, end, pos, acc, cnt, fixedLit, fixedDist, out, start, maxOut)
+      if (e != null) { return Err(e) }
+    } else if (kind == 2u64) {
+      val nlen = inflBits(b, end, pos, acc, cnt, 5u64)
+      val ndist = inflBits(b, end, pos, acc, cnt, 5u64)
+      val ncode = inflBits(b, end, pos, acc, cnt, 4u64)
+      if (nlen == INFL_EOF || ndist == INFL_EOF || ncode == INFL_EOF) {
+        return Err("dynamic block header is truncated")
+      }
+      val nl = nlen + 257u64
+      val nd = ndist + 1u64
+      if (nl > 286u64 || nd > 30u64) { return Err("dynamic block declares too many codes") }
+      lengths.clear()
+      for (i in 0u64 until 19u64) { lengths.push(0u32) }
+      for (i in 0u64 until ncode + 4u64) {
+        val v = inflBits(b, end, pos, acc, cnt, 3u64)
+        if (v == INFL_EOF) { return Err("dynamic block header is truncated") }
+        lengths[INFL_ORDER[i].toU64()] = v.truncU32()
+      }
+      if (!inflBuild(lengths, 0u64, 19u64, clen)) { return Err("code length code is not a complete prefix code") }
+      lengths.clear()
+      var i = 0u64
+      while (i < nl + nd) decreases (nl + nd - i) {
+        val sym = inflSymbol(b, end, pos, acc, cnt, clen)
+        if (sym == INFL_EOF) { return Err("dynamic block code lengths are truncated or invalid") }
+        if (sym < 16u64) {
+          lengths.push(sym.truncU32())
+          i = i + 1u64
+        } else {
+          var prev = 0u32
+          var rep = 0u64
+          if (sym == 16u64) {
+            if (i == 0u64) { return Err("code length repeat with no previous length") }
+            prev = lengths[i - 1u64]
+            val x = inflBits(b, end, pos, acc, cnt, 2u64)
+            if (x == INFL_EOF) { return Err("dynamic block code lengths are truncated or invalid") }
+            rep = 3u64 + x
+          } else if (sym == 17u64) {
+            val x = inflBits(b, end, pos, acc, cnt, 3u64)
+            if (x == INFL_EOF) { return Err("dynamic block code lengths are truncated or invalid") }
+            rep = 3u64 + x
+          } else {
+            val x = inflBits(b, end, pos, acc, cnt, 7u64)
+            if (x == INFL_EOF) { return Err("dynamic block code lengths are truncated or invalid") }
+            rep = 11u64 + x
+          }
+          if (i + rep > nl + nd) { return Err("code length repeat runs past the tables") }
+          for (k in 0u64 until rep) { lengths.push(prev) }
+          i = i + rep
+        }
+      }
+      if (lengths[256u64] == 0u32) { return Err("dynamic block has no end-of-block code") }
+      if (!inflBuild(lengths, 0u64, nl, lit)) { return Err("literal/length code is not a valid prefix code") }
+      if (!inflBuild(lengths, nl, nd, dist)) { return Err("distance code is not a valid prefix code") }
+      val e = inflCodes(b, end, pos, acc, cnt, lit, dist, out, start, maxOut)
+      if (e != null) { return Err(e) }
+    } else {
+      return Err("reserved deflate block type")
+    }
+  }
+  if (last != 1u64) { return Err("deflate data ends before its final block") }
+  Ok(pos)
+}
+
+// A zlib stream in bytes [from, end) appended to `out` (at most `maxOut` bytes): how many
+// bytes were produced. The header and the Adler-32 trailer are checked.
+fun zlibInflate(b: &Bytes, from: U64, end: U64, out: &mut Buf<U8>, maxOut: U64): Result<U64, String> {
+  if (from > end || end > b.len || end - from < 6u64) { return Err("zlib stream is truncated") }
+  val cmf = b[from].toU32()
+  val flg = b[from + 1u64].toU32()
+  if ((cmf & 15u32) != 8u32 || (cmf >> 4u32) > 7u32 || ((cmf << 8u32) | flg) % 31u32 != 0u32) {
+    return Err("not a zlib stream")
+  }
+  if ((flg & 32u32) != 0u32) { return Err("zlib preset dictionaries are not supported") }
+  val start = out.len
+  val r = inflateRaw(b, from + 2u64, end, out, maxOut)
+  when (r) {
+    is Err -> Err(r.error.share())
+    is Ok -> {
+      val at = r.value
+      if (!inRange(at, 4u64, 1u64, end)) { return Err("zlib stream has no checksum") }
+      if (beU32(b, at) != zlibAdler(1u32, out, start, out.len)) { return Err("zlib checksum mismatch") }
+      Ok(out.len - start)
+    }
+  }
+}
+
+// ---- deflate --------------------------------------------------------------------------------
+
+private fun deflPut(out: &mut Buf<U8>, acc: &mut U64, cnt: &mut U64, value: U64, bits: U64) {
+  acc = acc | (value << cnt)
+  cnt = cnt + bits
+  while (cnt >= 8u64) decreases (cnt) {
+    out.push((acc & 255u64).truncU8())
+    acc = acc >> 8u64
+    cnt = cnt - 8u64
+  }
+}
+
+private fun deflReverse(code: U32, bits: U32): U32 {
+  var r = 0u32
+  var c = code
+  for (i in 0u32 until bits) {
+    r = (r << 1u32) | (c & 1u32)
+    c = c >> 1u32
+  }
+  r
+}
+
+// Encoder tables in one buffer:
+//   [0, 288)      fixed literal/length code, bit-reversed, | bits << 16
+//   [288, 547)    for a match length 3..258 at [288 + len]: symbol | extra bits << 16 | extra value << 24  (index 288+len, len >= 3)
+//   [547, 1059)   zlib's distance-code lookup (dist - 1 < 256 direct, else 256 + ((dist - 1) >> 7))
+private fun deflTables(): Buf<U32> {
+  var t = Buf<U32>()
+  for (s in 0u32 until 288u32) {
+    val e = if (s < 144u32) (0x30u32 + s) | (8u32 << 16u32)
+      else if (s < 256u32) (0x190u32 + (s - 144u32)) | (9u32 << 16u32)
+      else if (s < 280u32) (s - 256u32) | (7u32 << 16u32)
+      else (0xc0u32 + (s - 280u32)) | (8u32 << 16u32)
+    val bits = e >> 16u32
+    t.push(deflReverse(e & 0xffffu32, bits) | (bits << 16u32))
+  }
+  for (len in 0u32 until 259u32) {
+    var code = 0u32
+    if (len >= 3u32) {
+      for (c in 0u32 until 29u32) {
+        if (INFL_LEN_BASE[c.toU64()] <= len) { code = c }
+      }
+      // length 258 has its own code; lengths below share code 27 with extra bits
+      t.push((257u32 + code) | (INFL_LEN_EXTRA[code.toU64()] << 16u32) |
+        ((len - INFL_LEN_BASE[code.toU64()]) << 24u32))
+    } else {
+      t.push(0u32)
+    }
+  }
+  for (i in 0u32 until 512u32) {
+    val d = if (i < 256u32) i + 1u32 else ((i - 256u32) << 7u32) + 1u32
+    var code = 0u32
+    for (c in 0u32 until 30u32) {
+      if (INFL_DIST_BASE[c.toU64()] <= d) { code = c }
+    }
+    t.push(code)
+  }
+  t
+}
+
+private fun deflHash(b: &Bytes, i: U64): U64 {
+  val v = b[i].toU32() | (b[i + 1u64].toU32() << 8u32) | (b[i + 2u64].toU32() << 16u32)
+  ((v *% 0x9e3779b1u32) >> 17u32).toU64()
+}
+
+// Bytes [from, to) of `src` as one final fixed-Huffman DEFLATE block appended to `out`.
+fun deflateFixed(out: &mut Buf<U8>, src: &Bytes, from: U64, to: U64) {
+  val t = deflTables()
+  var head = Buf<U32>()
+  for (i in 0u64 until 32768u64) { head.push(0u32) }
+  var acc = 0u64
+  var cnt = 0u64
+  deflPut(out, acc, cnt, 3u64, 3u64) // BFINAL = 1, BTYPE = 01
+  var i = from
+  while (i < to) decreases (to - i) {
+    var len = 0u64
+    var dist = 0u64
+    if (i + 3u64 <= to) {
+      val h = deflHash(src, i)
+      val cand = head[h].toU64()
+      head[h] = (i - from + 1u64).truncU32()
+      if (cand != 0u64) {
+        val c = from + cand - 1u64
+        val d = i - c
+        if (d <= 32768u64) {
+          var max = to - i
+          if (max > 258u64) { max = 258u64 }
+          var l = 0u64
+          while (l < max && src[c + l] == src[i + l]) decreases (max - l) { l = l + 1u64 }
+          if (l >= 4u64 || (l == 3u64 && d < 4096u64)) {
+            len = l
+            dist = d
+          }
+        }
+      }
+    }
+    if (len == 0u64) {
+      val e = t[src[i].toU64()]
+      deflPut(out, acc, cnt, (e & 0xffffu32).toU64(), (e >> 16u32).toU64())
+      i = i + 1u64
+    } else {
+      val le = t[288u64 + len]
+      val sym = t[(le & 0xffffu32).toU64()]
+      deflPut(out, acc, cnt, (sym & 0xffffu32).toU64(), (sym >> 16u32).toU64())
+      val lx = ((le >> 16u32) & 255u32).toU64()
+      if (lx != 0u64) { deflPut(out, acc, cnt, (le >> 24u32).toU64(), lx) }
+      val d1 = dist - 1u64
+      val dc = t[547u64 + (if (d1 < 256u64) d1 else 256u64 + (d1 >> 7u64))]
+      deflPut(out, acc, cnt, deflReverse(dc, 5u32).toU64(), 5u64)
+      val dx = INFL_DIST_EXTRA[dc.toU64()].toU64()
+      if (dx != 0u64) { deflPut(out, acc, cnt, dist - INFL_DIST_BASE[dc.toU64()].toU64(), dx) }
+      // index a few positions inside the match so later matches can start there
+      var k = i + 1u64
+      val stop = if (len > 8u64) i + 8u64 else i + len
+      while (k < stop && k + 3u64 <= to) decreases (stop - k) {
+        head[deflHash(src, k)] = (k - from + 1u64).truncU32()
+        k = k + 1u64
+      }
+      i = i + len
+    }
+  }
+  val eob = t[256u64]
+  deflPut(out, acc, cnt, (eob & 0xffffu32).toU64(), (eob >> 16u32).toU64())
+  if (cnt > 0u64) { deflPut(out, acc, cnt, 0u64, 8u64 - cnt) }
+}
+
+// A zlib stream of `src` [from, to) appended to `out`, compressed with `deflateFixed`.
+fun zlibDeflate(out: &mut Buf<U8>, src: &Bytes, from: U64, to: U64) {
+  out.push(0x78u8)
+  out.push(0x01u8)
+  deflateFixed(out, src, from, to)
+  putBeU32(out, zlibAdler(1u32, src, from, to))
+}
+
+// A zlib stream of `src` [from, to) in stored blocks (no compression).
+fun zlibStore(out: &mut Buf<U8>, src: &Bytes, from: U64, to: U64) {
+  out.push(0x78u8)
+  out.push(0x01u8)
+  var i = from
+  var first = true
+  while (first || i < to) decreases (to - i + (if (first) 1u64 else 0u64)) {
+    first = false
+    var n = to - i
+    if (n > 65535u64) { n = 65535u64 }
+    out.push(if (i + n == to) 1u8 else 0u8)
+    putU16(out, n.truncU32())
+    putU16(out, (n ^ 0xffffu64).truncU32())
+    out.append(src.sub(i, n))
+    i = i + n
+  }
+  putBeU32(out, zlibAdler(1u32, src, from, to))
+}
