@@ -1,7 +1,7 @@
 static float3 trace_optics(constant OpticsUniforms& optics, constant uint* sc,
                            device const OpticsSurface* surfaces, device const float* cdf,
                            texture2d<float, access::read> hdri, Sampler rng,
-                           uint w, uint h, thread const OpticalRay& rt) {
+                           uint w, uint h, thread const OpticalRay& rt, LightTree tree) {
     float3 o, d;
     optics_camera(optics, sc, rng, w, h, rt.time, o, d);
     float3 throughput = 1.0f, radiance = 0.0f;
@@ -10,6 +10,7 @@ static float3 trace_optics(constant OpticsUniforms& optics, constant uint* sc,
     bool prevLeaf = false;
     uint flags = STRAIGHT | SPECULAR;
     uint nLights = min(sc[1], 16u);
+    bool useTree = optics.flags & OPT_LIGHTTREE;
 
     for (uint depth = 0; depth < 32; ++depth) {
         bool cam = depth == 0 || ((flags & STRAIGHT) && (sc[60] & 1));
@@ -31,7 +32,17 @@ static float3 trace_optics(constant OpticsUniforms& optics, constant uint* sc,
             if (((flags & GLASS_AFTER_ROUGH) && light != NO_LIGHT && !(sc[pb + 2] & CAUSTIC)) ||
                 optics_emitter_backface(sc, prim, light, d, rt)) break;
             float weight = 1.0f;
-            if (!(flags & SPECULAR) && light != NO_LIGHT) {
+            if (useTree) {
+#if HWRT_MESH
+                uint e = lt_hit_emitter(tree, light, hit.instance, hit.triangle);
+#else
+                uint e = lt_hit_emitter(tree, light, MISS, 0u);
+#endif
+                if (!(flags & SPECULAR) && e != LT_ROOT) {
+                    float pmf = lt_pmf(tree, e, prevPoint, prevNormal, prevLeaf);
+                    weight = mis(prevPdf, pmf * lt_emitter_pdf(sc, tree, e, prevPoint, d, t));
+                }
+            } else if (!(flags & SPECULAR) && light != NO_LIGHT) {
                 uint pBits[3], nBits[3], dBits[3];
                 hwrt_write3(dBits, d);
                 hwrt_write3(pBits, prevPoint);
@@ -113,14 +124,24 @@ static float3 trace_optics(constant OpticsUniforms& optics, constant uint* sc,
 
             float weights[16];
             bool leaf = mat[0] == LEAF;
-            float sum = light_weights(sc, nLights, pBits, nBits, weights, leaf);
             uint candidates = depth <= 1 ? clamp(sc[56], 1u, 8u) : 1u;
-            ShadowRay shadow = sample_lights(sc, rng, nLights, weights, sum, dim, candidates,
-                                             mat, wi, pBits, n, geom, tb, bb, throughput, false
+            float sum = 0.0f;
+            ShadowRay shadow;
+            if (useTree) {
+                shadow = sample_lights_tree(sc, tree, rng, dim, candidates, mat, wi, pBits, n, geom, tb, bb, throughput
 #if HWRT_MESH
-                                             , isMesh
+                                            , isMesh
 #endif
-                                             );
+                                            );
+            } else {
+                sum = light_weights(sc, nLights, pBits, nBits, weights, leaf);
+                shadow = sample_lights(sc, rng, nLights, weights, sum, dim, candidates,
+                                       mat, wi, pBits, n, geom, tb, bb, throughput, false
+#if HWRT_MESH
+                                       , isMesh
+#endif
+                                       );
+            }
             float3 shadowOrigin = optics_shadow_origin(sc, prim, point, geom, rt);
             if (shadow.tMax > 0.0f) {
                 shadow.origin = leaf && dot3(shadow.dir, geom) < 0.0f ? fma(geom, -RAY_OFFSET, point) : shadowOrigin;
@@ -166,7 +187,7 @@ kernel void cfx_optics_trace(device packed_float3* out [[buffer(0)]],
                              device const HwRtInstance* instances [[buffer(5)]],
                              device const uint* tiles [[buffer(7)]],
                              device const uint* indirect [[buffer(8)]],
-                             OPT_UNIFORMS, OPT_SURFACES, OPT_ENVIRONMENT, OPT_ACCEL,
+                             OPT_UNIFORMS, OPT_SURFACES, OPT_ENVIRONMENT, OPT_ACCEL, OPT_LIGHTTREE_ARGS,
                              HWRT_MESH_KERNEL_ARGS
                              uint index [[thread_position_in_grid]]) {
     uint w = uint(caps[1]), h = uint(caps[2]);
@@ -181,10 +202,12 @@ kernel void cfx_optics_trace(device packed_float3* out [[buffer(0)]],
         y = (tile / tw) * 4u + ((index & 31u) >> 3);
     }
     Sampler rng = {sc, x, y, clv_hash32(uint(caps[5]) + 0x5bd1e995u), uint(caps[3])};
+    LightTree tree = {ltNodes, ltEmitters, ltInstances,
+                      (optics.flags & OPT_LIGHTTREE) ? ltParams.emitters : 0u, ltParams.analytic};
     float3 sum = 0.0f;
     for (uint i = 0; i < uint(caps[4]); ++i, ++rng.sample) {
         OpticalRay rt = {{HWRT_MESH_CONTEXT}, motion, bool(optics.flags & OPT_MOTION), shutter_time(optics, rng)};
-        float3 color = trace_optics(optics, sc, surfaces, cdf, hdri, rng, w, h, rt);
+        float3 color = trace_optics(optics, sc, surfaces, cdf, hdri, rng, w, h, rt, tree);
         if (color.x + color.y + color.z < 1e20f) sum += color;
     }
     if (caps[3] > 0) sum += float3(out[index]);

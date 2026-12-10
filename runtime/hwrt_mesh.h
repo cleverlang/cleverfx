@@ -18,7 +18,7 @@ typedef struct {
     int32_t albedoTex, normalTex, roughTex;
     uint32_t flags;
     uint32_t albedo; // packed sRGB RGBA8888 as 0xRRGGBBAA; alpha 0 = no per-instance override
-    uint32_t reserved;
+    uint32_t reserved; // host only: the mesh's triangle count (light_tree.h)
 } MeshInfo;
 
 typedef struct {

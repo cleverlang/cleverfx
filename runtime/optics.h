@@ -358,10 +358,13 @@ static Optics parse_optics(const char *path, const char *assetRoot, const uint32
   return opt;
 }
 
+struct LightTree;
+
 typedef struct {
   OpticsUniforms uniforms;
   const Optics *assets;
   id<MTLAccelerationStructure> motion;
+  const struct LightTree *tree; // the many-light tree (light_tree.h), bound for the optical megakernel
 } OpticsFrame;
 
 static void optics_vec(float out[4], simd_float3 v) {

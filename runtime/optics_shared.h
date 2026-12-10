@@ -3,6 +3,7 @@
 enum {
   OPT_SUN = 1u, OPT_HDRI = 2u, OPT_HAZE = 4u, OPT_SURFACE = 8u, OPT_MOTION = 16u, OPT_GLASSFX = 32u,
   OPT_OPENPBR = 64u,            // anisotropy, fuzz (sheen) or random-walk subsurface on some material
+  OPT_LIGHTTREE = 128u,         // direct light comes from the many-light tree (light_tree.h)
   OPT_ANISO_LINEAR = 0u, OPT_ANISO_CIRCULAR = 1u,
   OPT_UNIFORMS_SLOT = 14, OPT_SURFACE_SLOT = 15, OPT_CDF_SLOT = 16, OPT_MOTION_SLOT = 17,
   OPT_HDRI_TEXTURE = 4

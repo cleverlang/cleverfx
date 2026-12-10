@@ -330,6 +330,7 @@ static id<MTLComputePipelineState> load_pso(id<MTLDevice> dev, NSString *libPath
 #include "wavefront.h"
 #include "profile.h"
 #include "agx.h"
+#include "light_tree.h"
 
 static void encode_trace_pass(id<MTLCommandBuffer> cb, id<MTLComputePipelineState> pso,
                               const Wavefront *wf, const HwRtAccel *hw, const OpticsFrame *optics, int slot,
@@ -351,6 +352,7 @@ static void encode_trace_pass(id<MTLCommandBuffer> cb, id<MTLComputePipelineStat
   if (hw) {
     bind_hwrt(enc, hw, slot);
     if (optics) bind_optics(enc, optics, hw);
+    if (optics && optics->tree) bind_light_tree(enc, optics->tree);
     [enc setBuffer:tiles offset:0 atIndex:7];
     [enc setBuffer:indirect offset:0 atIndex:8];
   }
@@ -509,6 +511,9 @@ static void usage(void) {
     "                      grain) after OIDN; agx: Blender's AgX Base view (LUT read from Blender.app);\n"
     "                      film-agx: the film finish formed through AgX (default none: ACES)\n"
     "  --dump-linear N F   save frame N's linear Rec.709 radiance (the image fed to the tonemap) as PFM\n"
+    "  --light-tree on|off|auto  direct light from a many-light BVH over every analytic light and\n"
+    "                      emissive mesh triangle (O(log N) per sample); auto: when the scene has more\n"
+    "                      than 16 lights or an emissive mesh (default auto)\n"
     "  --glass-split on|off on: the first 32 samples trace both Fresnel branches of smooth glass (less\n"
     "                      noise); off: one coin flip per hit, as a plain path tracer (default on)\n"
     "  --codec hevc|h264   VideoToolbox hardware codec (default hevc)\n"
@@ -547,6 +552,7 @@ int main(int argc, char **argv) {
     const char *denoiserName = "oidn";
     const char *oidnQName = "high";
     const char *gradeName = "none";
+    const char *lightTreeName = "auto";
     int glassSplit = 1;
     uint32_t outW = 1920, outH = 1080;
     uint32_t inW = 0, inH = 0;
@@ -598,6 +604,7 @@ int main(int argc, char **argv) {
       else if (!strcmp(argv[i], "--adaptive") && i + 1 < argc) { adaptiveThresh = (float)atof(argv[++i]); adaptiveSet = 1; }
       else if (!strcmp(argv[i], "--codec") && i + 1 < argc) codecName = argv[++i];
       else if (!strcmp(argv[i], "--grade") && i + 1 < argc) gradeName = argv[++i];
+      else if (!strcmp(argv[i], "--light-tree") && i + 1 < argc) lightTreeName = argv[++i];
       else if (!strcmp(argv[i], "--glass-split") && i + 1 < argc) glassSplit = strcmp(argv[++i], "off") != 0;
       else if (!strcmp(argv[i], "--hwrt")) useHwRt = 1;
       else if (!strcmp(argv[i], "--wavefront")) useWavefrontOpt = 1;
@@ -748,6 +755,34 @@ int main(int argc, char **argv) {
       hwrt = build_hwrt_accel(dev, queue, sceneWords, streamPath != NULL, meshAssets, &takes,
                                streamPath && stream.hasTime ? stream.time : 0.0f);
       hwrtBuildMs = (now_s() - b0) * 1000.0;
+    }
+    // The many-light tree: every analytic light and emissive mesh triangle, sampled in O(log N).
+    LightTree lightTree = {0};
+    {
+      BOOL emissiveMesh = NO;
+      for (uint32_t pi = 0; pi < sceneWords[0]; ++pi) {
+        uint32_t pb = 64u + pi * PEN_PRIM_WORDS;
+        if (sceneWords[pb] == HWRT_MESH_TYPE && sceneWords[sceneWords[5] + sceneWords[pb + 1u] * PEN_MAT_WORDS] == 4u)
+          emissiveMesh = YES;
+      }
+      BOOL want = !strcmp(lightTreeName, "on") ||
+                  (!strcmp(lightTreeName, "auto") && (sceneWords[1] > 16u || emissiveMesh));
+      if (strcmp(lightTreeName, "on") && strcmp(lightTreeName, "off") && strcmp(lightTreeName, "auto"))
+        die("--light-tree must be on, off or auto");
+      if (want && !useHwRt) die("the light tree requires hardware ray tracing");
+      if (want && useWavefront) die("the light tree renders in the optical megakernel: drop --wavefront");
+      if (want) {
+        lightTree = build_light_tree(dev, sceneWords, &hwrt);
+        optics.defaults.flags |= OPT_LIGHTTREE;
+        fprintf(stderr, "  light tree: %u emitters (%u lights, %u mesh triangles), %u nodes, built in %.1f ms\n",
+                lightTree.params.emitters, lightTree.params.analytic, lightTree.meshEmitters,
+                lightTree.params.nodes, lightTree.buildMs);
+      } else if (useHwRt) {
+        lightTree = build_light_tree(dev, (uint32_t[66]){0}, NULL); // bound but unused
+        if (sceneWords[1] > 16u)
+          fprintf(stderr, "cleverfx-rt: warning: %u lights but --light-tree off: only the first 16 are sampled\n",
+                  sceneWords[1]);
+      }
     }
     int useAtrous = profile == PROFILE_FINAL && atrousLevels > 0 && useHwRt && !modeMfx;
     HybridFx hybrid = {0};
@@ -1032,6 +1067,7 @@ int main(int argc, char **argv) {
       id<MTLComputePipelineState> frameRT = useOptics ? psoOptics : psoRT;
       OpticsFrame frameOptics = optics_frame(&optics, prevCam, shutter, inW, inH,
                                              movingInstances ? motion.tlas : nil);
+      frameOptics.tree = lightTree.nodes ? &lightTree : NULL;
       const OpticsFrame *opt = useOptics ? &frameOptics : NULL;
       const float fexp = (streamPath && stream.exposure > 0.0f) ? stream.exposure : exposure;
 
@@ -1064,6 +1100,11 @@ int main(int argc, char **argv) {
       frameScene[61] = f32_bits(filmTime);
       write_cam_to_scene(frameScene, curCam, prevCam,
                          inW, inH, jx, jy, modeMfx ? 1 : 0, nearPlane, &w2v, &v2c);
+      if ((optics.defaults.flags & OPT_LIGHTTREE) && light_tree_stale(&lightTree, frameScene)) {
+        LightTree rebuilt = build_light_tree(dev, frameScene, &hwrt);
+        light_tree_free(&lightTree);
+        lightTree = rebuilt;
+      }
 
       CVPixelBufferRef pb = NULL;
       CVMetalTextureRef cvTex = NULL;
