@@ -1,0 +1,81 @@
+package nedo_cloth_showcase
+import std.*
+import cleverfx.*
+import cfx_nedo.*
+
+// NeDO cloth showcase — CleverFX v3 lane 9.
+// Three silk layers (crimson, gold, ivory) fall onto a glass orb resting on a brass pedestal,
+// drape to the floor, and are twisted when the pedestal turns; a jelly ball drops and wobbles beside them.
+// Everything that moves is simulated by the NeDO learned optimizer (plugins/cfx-nedo) running
+// as CleverLang kernels on Metal, baked before the render and played back as deforming meshes.
+// 180 frames (6 s @ 30 fps).
+
+@limits(heap = 512 MiB)
+fun main(io: Io): U8 {
+  val (sout, _, _, _, _, _, _, _) = io
+  var out = sout
+  runScene(out) {
+    val frames = 180u32
+    val center = v3(0.0f32, 0.0f32, 0.3f32)
+
+    sky(Sky(zenith = rgb(0.025f32, 0.028f32, 0.036f32), nadir = rgb(0.012f32, 0.012f32, 0.016f32)))
+    bounces(Bounces(diffuse = 3u32, glossy = 4u32, trans = 10u32, total = 10u32, clamp = 8.0f32))
+    // Key, fill, top, rim and kicker lights sized for a one-metre set, and a dim blue cyclorama.
+    aimedLight(v3(-1.4f32, -1.8f32, 1.9f32), center, 1.0f32, rgb(17.0f32, 14.5f32, 11.5f32))
+    aimedLight(v3(2.0f32, -1.0f32, 1.0f32), center, 0.9f32, rgb(3.0f32, 4.2f32, 6.5f32))
+    aimedLight(v3(0.2f32, -0.3f32, 2.6f32), center, 1.2f32, rgb(5.0f32, 4.8f32, 4.5f32))
+    aimedLight(v3(0.8f32, 1.9f32, 1.3f32), center, 0.8f32, rgb(14.0f32, 10.0f32, 6.5f32))
+    aimedLight(v3(0.4f32, -2.4f32, 0.45f32), center, 0.6f32, rgb(2.5f32, 2.3f32, 2.1f32))
+    darkStudioFloor()
+    rectLight(c = v3(0.0f32, 2.6f32, 1.6f32), u = v3(4.5f32, 0.0f32, 0.0f32), v = v3(0.0f32, 0.0f32, 1.8f32),
+              rad = rgb(0.10f32, 0.14f32, 0.24f32), oneside = false, nocam = false)
+
+    val brass = metal(Metal(col = rgb(0.88f32, 0.68f32, 0.32f32), rough = 0.16f32))
+    val orbGlass = glass(Glass(col = rgb(0.97f32, 0.99f32, 1.0f32), ior = 1.52f32, absorb = rgb(0.05f32, 0.02f32, 0.01f32), abbe = 40.0f32))
+    val crimson = plastic(Plastic(col = rgb(0.50f32, 0.025f32, 0.05f32), rough = 0.34f32, coat = 0.3f32, coatRough = 0.18f32))
+    val gold = plastic(Plastic(col = rgb(0.80f32, 0.52f32, 0.14f32), rough = 0.30f32, coat = 0.35f32, coatRough = 0.16f32))
+    val ivory = plastic(Plastic(col = rgb(0.84f32, 0.80f32, 0.71f32), rough = 0.42f32, coat = 0.2f32, coatRough = 0.2f32))
+    val jelly = clay(Clay(col = rgb(0.10f32, 0.62f32, 0.55f32), rough = 0.18f32, sssCol = rgb(0.2f32, 0.95f32, 0.8f32), sss = 0.8f32,
+                          bump = 0.0f32, wetness = 0.7f32))
+
+    var sim = nedoSim("showcase", frames = frames, fps = 30u32, substeps = 10u32)
+    nedoCollider(sim, NedoCollider(name = "floor", kind = "floor"))
+    // The pedestal and the orb on it turn 270 degrees between 2.3 s and 4.8 s.
+    nedoCollider(sim, NedoCollider(name = "pedestal", kind = "box", halfExtents = v3(0.16f32, 0.16f32, 0.14f32), round = 0.06f32,
+                                   pos = v3(0.0f32, 0.0f32, 0.14f32), spin = 270.0f32, moveStart = 2.3f32, moveEnd = 4.8f32), mat = brass)
+    nedoCollider(sim, NedoCollider(name = "orb", kind = "sphere", radius = 0.13f32,
+                                   pos = v3(0.0f32, 0.0f32, 0.41f32), spin = 270.0f32, moveStart = 2.3f32, moveEnd = 4.8f32), mat = orbGlass)
+    nedoCloth(sim, NedoCloth(name = "silk", density = 0.4f32, stretch = 20.0f32, area = 40.0f32, bend = 0.003f32, iterations = 15u32,
+                           contactRadius = 0.003f32))
+    // Largest at the bottom so all three layers show; ~18 mm edges, 8 mm apart.
+    nedoSheet(sim, NedoSheet(name = "crimson", size = 1.1f32, res = 61u32, center = v3(0.16f32, 0.06f32, 0.62f32), angle = 0.0f32), mat = crimson)
+    nedoSheet(sim, NedoSheet(name = "gold", size = 0.86f32, res = 48u32, center = v3(0.12f32, 0.04f32, 0.628f32), angle = 18.0f32), mat = gold)
+    nedoSheet(sim, NedoSheet(name = "ivory", size = 0.62f32, res = 35u32, center = v3(0.08f32, 0.02f32, 0.636f32), angle = 36.0f32), mat = ivory)
+    nedoSoftBody(sim, NedoSoftBody(name = "jelly", radius = 0.12f32, res = 10u32, center = v3(0.78f32, -0.58f32, 0.35f32),
+                                   tilt = v3(20.0f32, 0.0f32, 35.0f32), velocity = v3(-0.25f32, 0.1f32, 0.0f32), young = 80000.0f32,
+                                   contactRadius = 0.008f32, contactStiffness = 20000.0f32), mat = jelly)
+    nedoBake(sim)
+
+    animate(frames, 30u32) { f, t ->
+      exposure(0.7f32)
+      val u = easeInOut(f.toF32() / frames.toF32())
+      val camPos = orbit(center, lerpf(2.9f32, 2.05f32, u), lerpf(-0.22f32, 0.38f32, u), lerpf(1.3f32, 0.78f32, u))
+      camera(Cam(pos = camPos, target = v3(0.26f32, -0.2f32, 0.24f32), lens = 50.0f32, fstop = 5.6f32))
+    }
+    overlay {
+      subtitle("NeDO learned optimizer  ·  CleverLang + Metal 4", x = 0.06f32, y = 0.07f32, size = 22.0f32,
+               start = 0.4f32, end = 5.4f32, fadeIn = 0.6f32, fadeOut = 0.6f32)
+    }
+  }
+}
+
+// A one-sided rect light at `pos` facing `aim` (half size `size`). Lights emit along u x v;
+// the stock Softbox builds v = u x n, whose u x v faces away from its target, so this orders
+// the edges the other way round.
+fun Scene.aimedLight(&mut this, pos: Vec3, aim: Vec3, size: F32, rad: Vec3) {
+  val n = (aim - pos).norm()
+  val upRef = if (n.z > 0.95f32 || n.z < -0.95f32) { Vec3(0.0f32, 1.0f32, 0.0f32) } else { Vec3(0.0f32, 0.0f32, 1.0f32) }
+  val u = n.cross(upRef).norm().scale(size)
+  val v = n.cross(u).norm().scale(size)
+  this.rectLight(pos, u, v, rad, oneside = true, nocam = true)
+}

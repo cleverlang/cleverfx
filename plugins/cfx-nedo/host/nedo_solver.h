@@ -114,6 +114,8 @@ typedef struct {
     // statistics
     uint64_t detections, refreshes, proactiveRefreshes, deferredRefreshes, steps, energyChecks, energyIncreases, pairsMax;
     double maxRelIncrease, detectMs, gpuMsStart, iterWallMs, csrMs;
+    uint64_t stepsEnergyUp;  // steps whose accepted iterate has more energy than the initial candidate
+    double maxStepRelIncrease;
     double lastEnergy[64];  // energy per iteration of the last step (entries 0..iterations)
     float maxRestEdge;      // longest rest edge (m), for the collider margin
 } Group;
@@ -406,6 +408,11 @@ static void group_step(Group *gr, const ColliderSpec *cs, uint32_t nColliders, d
         double rel = (b - a) / fmax(fabs(a), 1e-12);
         gr->energyChecks++;
         if (rel > 1e-6) { gr->energyIncreases++; if (rel > gr->maxRelIncrease) gr->maxRelIncrease = rel; }
+    }
+    double stepRel = (gr->lastEnergy[K] - gr->lastEnergy[0]) / fmax(fabs(gr->lastEnergy[0]), 1e-12);
+    if (stepRel > 1e-6) {
+        gr->stepsEnergyUp++;
+        if (stepRel > gr->maxStepRelIncrease) gr->maxStepRelIncrease = stepRel;
     }
     nedo_begin(g);
     nedo_dispatch_threads(g, @"nedoFinish", n);

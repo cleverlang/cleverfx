@@ -460,7 +460,8 @@ static int nedo_run_sim(NSString *libDir, const char *specPath, const char *outD
             @"msPerStepDetect": @(gr->detectMs / steps), @"msPerStepIterWall": @(gr->iterWallMs / steps), @"msPerStepPairUpload": @(gr->csrMs / steps), @"detections": @(gr->detections), @"refreshes": @(gr->refreshes),
             @"proactiveRefreshes": @(gr->proactiveRefreshes), @"deferredRefreshes": @(gr->deferredRefreshes),
             @"maxPairs": @(gr->pairsMax), @"energyIterationChecks": @(gr->energyChecks),
-            @"energyIncreases": @(gr->energyIncreases), @"maxRelativeIncrease": @(gr->maxRelIncrease)}];
+            @"energyIncreases": @(gr->energyIncreases), @"maxRelativeIncrease": @(gr->maxRelIncrease),
+            @"stepsEnergyUp": @(gr->stepsEnergyUp), @"maxStepRelativeIncrease": @(gr->maxStepRelIncrease)}];
     }
     NSDictionary *stats = @{
         @"fps": @(fps), @"substeps": @(substeps), @"frames": @(frames), @"wallSeconds": @(wallS),

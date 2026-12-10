@@ -63,11 +63,13 @@ def main():
                    "iterate_wall_ms_per_step": g["msPerStepIterWall"], "pair_upload_ms_per_step": g["msPerStepPairUpload"],
                    "detections": g.get("detections"), "refreshes": g.get("refreshes"),
                    "energy_increase_fraction": g["energyIncreases"] / max(g["energyIterationChecks"], 1),
+                   "steps_energy_up": g["stepsEnergyUp"], "steps": g["steps"],
                    "audit": stats["audit"]}
             rows.append(row)
             print(f"{name:32s} {row['ms_per_step']:7.1f} ms/step (gpu {row['gpu_ms_per_step']:.1f}, "
                   f"detect {row['detect_ms_per_step']:.1f})  {row['ms_per_frame']:8.1f} ms/frame  "
-                  f"energy increases {row['energy_increase_fraction']:.1%}")
+                  f"iterations with energy increase {row['energy_increase_fraction']:.1%}, "
+                  f"steps ending above their start {row['steps_energy_up']}/{row['steps']}")
     if args.json:
         args.json.write_text(json.dumps(rows, indent=1))
 
