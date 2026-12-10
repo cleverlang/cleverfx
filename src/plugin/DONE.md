@@ -277,6 +277,12 @@ Every `render`, `preview`, `lint` and `ask` builds the scene, so the budget is e
 `plugin list` builds it too and reports the violation; it also warns when a plugin dependency has
 no `caps` key (unsandboxed), or is granted more than its manifest's `caps` asks for.
 
+The budget covers capabilities, not what a plugin writes into the scene it is handed. A plugin
+holds `&mut Scene`, so it can add any scene statement, including a `mesh`, `hdri` or `take` whose
+path the renderer will open, and `Scene.ir` and `OracleSink.out` are public fields. Review a
+plugin's source as you would any dependency; the sandbox stops it reading files, the network,
+the clock and randomness in its own code.
+
 ## What a hook records
 
 Each hook writes one line of the scene IR. IR readers skip `#` lines, so the v2 renderer ignores
@@ -319,6 +325,23 @@ The `gpu` manifest key is checked against the device, not against what a kernel 
 - `./cleverfx check` type-checks `plugins/*/src/*.clvr` and `plugins/*/example/src/main.clvr`.
   A generic hook is only checked when a scene instantiates it, so ship an `example/` scene.
 
+### What API 1 does not cover yet
+
+- **No GPU handle reaches a solver.** `step(&mut this, dt)` receives no device. The HAL lane's
+  `GpuDevice` and `GpuEncoder` (`cfx3-gpu-hal/src/hal/gpu_hal.clvr`) are `cap class`es, so a solver
+  that drives them needs the capability passed in and granted in `caps`; API 1 passes none.
+  A probe of the other route, `par(gpu) for` over the solver's `Buf<F32>` state inside `step`,
+  was refused by the compiler's kernel profile (`a pointer is read from memory`); no GPU-stepped
+  plugin has been built. A GPU solver therefore needs API 2 (for example
+  `stepGpu(&mut this, gpu: &mut GpuDevice, dt)`), to be designed with `cfx3-gpu-hal` and
+  `cfx3-nedo-plugin`. Until then a `SimPlugin` steps on the CPU.
+- **Evaluation limits.** `tools/scene_input.py` builds the scene with `--dev` and gives the
+  compile and the run 60 seconds each; every pose travels as JSON in the frame stream. That suits
+  hundreds of bodies (the example: 100 bodies × 72 frames), not a 128³ grid or 550 bodies × 264
+  frames. A large solver should write a `.cfxtake` / `.cfxvol` offline and play it with `take(..)`.
+- **One solver per shot.** `simulate` owns the `animate` timeline, and a scene has one. Two
+  solvers in a shot must be stepped by one `SimPlugin` that wraps both.
+
 ## Language notes that shaped the design
 
 - No trait objects and no stored functions: the registry holds records, dispatch is generic.
@@ -337,6 +360,12 @@ Run on macOS (Apple silicon) with `CLEVER_BIN` = the pinned `gpu-reg-lean` compi
 ./cleverfx check                    # every module, example and plugin
 python3 tools/test_plugin_sdk.py    # 13 tests, no GPU or built renderer needed
 ```
+
+Results on this branch (2026-12-10): `./cleverfx check` passes all 14 entries;
+`tools/test_plugin_sdk.py` 13/13; the existing `tools/test_mcp.py` and `tools/test_session.py`
+pass after the edits to `ask.py`, `lint.py` and `cleverfx_mcp.py`; and
+`./cleverfx preview plugins/cfx-example-wave/example --frames 24 --strict` renders the solver's
+101 TLAS instances with a clean pixel oracle.
 
 `tools/test_plugin_sdk.py` covers:
 
