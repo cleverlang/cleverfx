@@ -1,6 +1,7 @@
 """Evaluate a CleverFX scene package or read its text IR."""
 
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -141,6 +142,99 @@ def prepare_characters(ir, asset_dir, work):
     return ir
 
 
+SIM_LINE = re.compile(r"^#@cleverfx-sim[ \t]+(\S+)[ \t]+(\S+)[ \t]+(\{.*\})[ \t]*$", re.MULTILINE)
+SIM_PATH = re.compile(r"^@cleverfx-sim/([^/]+)/([^/?#]+\.cfxdeform)(\?.*)?$")
+
+
+def sim_plugins():
+    """CleverFX v3 simulation plugins: a [cleverfx.plugin] table with kind = "sim" in
+    plugins/*/cleverfx-plugin.toml (beside the package's clever.toml, whose compiler rejects
+    unknown tables) or, for a compiler that accepts it, in plugins/*/clever.toml itself."""
+    import tomllib
+    found = {}
+    for name in ("clever.toml", "cleverfx-plugin.toml"):  # the sidecar wins
+        for manifest in sorted((ROOT / "plugins").glob(f"*/{name}")):
+            data = tomllib.loads(manifest.read_text(encoding="utf-8"))
+            plugin = data.get("cleverfx", {}).get("plugin", {})
+            if plugin.get("kind") == "sim" and plugin.get("id"):
+                found[plugin["id"]] = (manifest.parent, plugin)
+    return found
+
+
+def file_sha256(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for block in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def prepare_sims(ir, work):
+    """Bake the scene's simulations (`#@cleverfx-sim <plugin> <id> <spec>` lines) before rendering.
+
+    Each simulation runs once through its plugin's baker into out/sim-cache/<plugin>/<key>/, keyed
+    by the spec, the baker, its GPU kernels and the (pinned, verified) weights, and the
+    `@cleverfx-sim/<id>/<body>.cfxdeform` mesh paths are pointed at the baked deform caches."""
+    sims = SIM_LINE.findall(ir)
+    if not sims:
+        return ir
+    plugins = sim_plugins()
+    baked = {}
+    for plugin_id, sim_id, spec_text in sims:
+        if plugin_id not in plugins:
+            raise ValueError(f"simulation {sim_id!r} needs the {plugin_id!r} plugin (plugins/*/cleverfx-plugin.toml)")
+        directory, plugin = plugins[plugin_id]
+        baker = directory / plugin["baker"]
+        sources = [directory / plugin["build"]] if plugin.get("build") else []
+        sources += [p for pattern in ("host/*", "src/gpu/*.clvr") for p in directory.glob(pattern)]
+        stale = baker.is_file() and any(p.stat().st_mtime > baker.stat().st_mtime for p in sources if p.is_file())
+        if (stale or not baker.is_file()) and plugin.get("build"):
+            print(f"cleverfx: building plugin {plugin_id}", file=sys.stderr)
+            subprocess.run([str(directory / plugin["build"])], check=True, cwd=directory, stdout=sys.stderr)
+        if not baker.is_file():
+            raise ValueError(f"plugin {plugin_id}: baker {baker} is missing")
+        spec = json.loads(spec_text)
+        weights = plugin.get("weights", {})
+        if weights:
+            path = directory / weights["path"]
+            if file_sha256(path) != weights["sha256"]:
+                raise ValueError(f"plugin {plugin_id}: {path} does not match its pinned SHA-256")
+            spec["weights"] = str(path.resolve())
+        key = hashlib.sha256()
+        key.update(json.dumps(spec, sort_keys=True).encode())
+        for extra in [baker] + sorted(baker.parent.glob("*.metallib")):
+            key.update(file_sha256(extra).encode())
+        out = ROOT / "out/sim-cache" / plugin_id / f"{sim_id}-{key.hexdigest()[:16]}"
+        if not (out / "stats.json").is_file():
+            out.mkdir(parents=True, exist_ok=True)
+            (out / "spec.json").write_text(json.dumps(spec, indent=1), encoding="utf-8")
+            print(f"cleverfx: baking simulation {sim_id!r} with {plugin_id} -> {out}", file=sys.stderr)
+            args = [a.replace("{spec}", str(out / "spec.json")).replace("{outdir}", str(out))
+                    for a in plugin.get("bake_args", ["{spec}", "{outdir}"])]
+            subprocess.run([str(baker)] + args, check=True, stdout=sys.stderr)
+        else:
+            print(f"cleverfx: simulation {sim_id!r} already baked in {out}", file=sys.stderr)
+        baked[sim_id] = out
+
+    def rewrite(match):
+        prefix, raw = match.groups()
+        path = re.sub(r"\\(.)", r"\1", raw)
+        hit = SIM_PATH.match(path)
+        if not hit:
+            return match.group(0)
+        sim_id, name, query = hit.groups()
+        if sim_id not in baked:
+            raise ValueError(f"mesh {path!r} refers to a simulation that is not in the scene")
+        cache = baked[sim_id] / name
+        if not cache.is_file():
+            raise ValueError(f"simulation {sim_id!r} did not produce {name}")
+        text = f"{cache}{query or '?deform=1'}".replace("\\", "\\\\").replace('"', '\\"')
+        return f'{prefix}"{text}"'
+
+    ir = MESH_PATH.sub(rewrite, ir)
+    return SIM_LINE.sub(lambda m: f"# cleverfx-sim {m.group(1)} {m.group(2)}: baked in {baked[m.group(2)]}", ir)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("scene", type=Path)
@@ -149,6 +243,7 @@ def main():
     try:
         ir, stream = read_scene(args.scene)
         ir = materialize_assets(ir, args.work)
+        ir = prepare_sims(ir, args.work)
         ir = prepare_characters(ir, asset_directory(args.scene), args.work)
         (args.work / "scene.cfx").write_text(ir, encoding="utf-8")
         (args.work / "stream.jsonl").write_text(stream, encoding="utf-8")

@@ -1,0 +1,5 @@
+[package]
+name = "cfx_nedo"
+
+[deps]
+cleverfx = { path = "../.." }

@@ -151,6 +151,10 @@ def compare(metal, ref, rest):
         rows.append({"step": k + 1, "pos_max_abs": float(np.abs(pm - pr).max()), "moved": float(moved),
                      "energy_max_rel": float(np.max(np.abs(em - er) / np.maximum(np.abs(er), 1e-12))),
                      "ref_energy_first": float(er[0]), "ref_energy_last": float(er[-1]),
+                     "metal_energy_first": float(em[0]), "metal_energy_last": float(em[-1]),
+                     # how much of the step's starting energy the iterations removed
+                     "ref_descent": float((er[0] - er[-1]) / max(abs(er[0]), 1e-12)),
+                     "metal_descent": float((em[0] - em[-1]) / max(abs(em[0]), 1e-12)),
                      "ref_increases": int(np.sum(np.diff(er) > 1e-6 * np.abs(er[:-1]))),
                      "metal_increases": int(np.sum(np.diff(em) > 1e-6 * np.abs(em[:-1])))})
     return rows
@@ -205,6 +209,9 @@ def main():
                       f"max energy rel err {worst_e:.2e}, "
                       f"iterations with energy increase: metal {sum(r['metal_increases'] for r in rows)} "
                       f"/ upstream {sum(r['ref_increases'] for r in rows)} of {len(rows) * args.iterations}")
+                print(f"{'':7s} {dtype}: mean energy descent per step (E0-E15)/|E0|: "
+                      f"metal {np.mean([r['metal_descent'] for r in rows]):.4%} "
+                      f"/ upstream {np.mean([r['ref_descent'] for r in rows]):.4%}")
                 if dtype == "f32":
                     ok &= worst_x <= 1e-4 and first_e <= 1e-4
     if args.json:

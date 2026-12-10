@@ -88,6 +88,14 @@ typedef struct {
     id<MTLAccelerationStructure> blas;
     MTLPrimitiveAccelerationStructureDescriptor *desc;
     BOOL rebuild;
+    // Deform caches (runtime/deform_cache.h): baked per-frame positions instead of a rig.
+    BOOL deform;
+    NSData *deformData;
+    uint32_t deformFrames, deformTriCount;
+    float deformFps;
+    const uint32_t *deformTris;
+    const float *deformUV, *deformPos;
+    id<MTLBuffer> deformVin[2];
 }
 @end
 
@@ -629,6 +637,8 @@ static NSString *skin_query_value(NSString *query, NSString *key) {
     return nil;
 }
 
+#include "deform_cache.h"
+
 static SkinRig *skin_rig_begin(NSString *path, NSString *query) {
     SkinRig *rig = [SkinRig new];
     rig->path = path;
@@ -682,7 +692,12 @@ static id<MTLBuffer> skin_buffer(id<MTLDevice> dev, NSData *data) {
 }
 
 static void skin_rig_upload(SkinRig *rig, id<MTLDevice> dev) {
-    rig->vinBuf = skin_buffer(dev, rig->vin);
+    if (rig->deform) {
+        for (int s = 0; s < 2; ++s) rig->deformVin[s] = skin_buffer(dev, rig->vin);
+        rig->vinBuf = rig->deformVin[0];
+    } else {
+        rig->vinBuf = skin_buffer(dev, rig->vin);
+    }
     rig->deltaBuf = skin_buffer(dev, rig->deltas);
     size_t frame = rig->paletteCount * sizeof(simd_float4x4) + MAX(rig->weightCount, 1u) * sizeof(float);
     for (int s = 0; s < 2; ++s) {
@@ -695,7 +710,12 @@ static void skin_rig_upload(SkinRig *rig, id<MTLDevice> dev) {
 static double skin_write_frame(SkinRig *rig, int slot, float t) {
     double t0 = CFAbsoluteTimeGetCurrent();
     simd_float4x4 *palette = rig->frameBuf[slot].contents;
-    skin_pose(rig, t, palette, (float *)(palette + rig->paletteCount));
+    if (rig->deform) {
+        palette[0] = matrix_identity_float4x4;
+        deform_frame(rig, t, rig->deformVin[slot].contents);
+    } else {
+        skin_pose(rig, t, palette, (float *)(palette + rig->paletteCount));
+    }
     return (CFAbsoluteTimeGetCurrent() - t0) * 1000.0;
 }
 
@@ -703,7 +723,7 @@ static void skin_dispatch(const SkinSet *set, id<MTLComputeCommandEncoder> enc, 
     [enc setComputePipelineState:set->pso];
     for (SkinRig *rig in set->rigs) {
         SkinParams p = {rig->vertCount, rig->vertOffset, rig->weightCount, 0};
-        [enc setBuffer:rig->vinBuf offset:0 atIndex:0];
+        [enc setBuffer:rig->deform ? rig->deformVin[slot] : rig->vinBuf offset:0 atIndex:0];
         [enc setBuffer:rig->deltaBuf offset:0 atIndex:1];
         [enc setBuffer:rig->frameBuf[slot] offset:0 atIndex:2];
         [enc setBuffer:rig->frameBuf[slot] offset:rig->paletteCount * sizeof(simd_float4x4) atIndex:3];

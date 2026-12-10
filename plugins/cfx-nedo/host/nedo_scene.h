@@ -182,6 +182,7 @@ static SolverSettings parse_settings(NSDictionary *root, NSDictionary *g, int is
     o.clothRadius = jnum(ph, @"clothContactRadius", 0.002);
     o.clothK = jnum(ph, @"clothContactStiffness", 1000);
     o.frictionEps = jnum(ph, @"frictionEps", 0.01);
+    o.colliderMargin = jnum(ph, @"colliderMargin", -1);
     return o;
 }
 
@@ -274,6 +275,10 @@ static int nedo_run_sim(NSString *libDir, const char *specPath, const char *outD
         NedoModel *M = &groups[gi]->model;
         fprintf(stderr, "nedo: group %s: %u vertices, %zu faces, %zu edges, %zu hinges, %zu tets\n", M->name, M->n,
                 M->faces.n / 3, M->edges.n / 2, M->hinges.n / 4, M->tets.n / 4);
+        for (uint32_t k = 0; k < nc; ++k)
+            if (cs[k].kind)
+                fprintf(stderr, "nedo: group %s: collider %s inflated by %.2f mm (longest edge %.1f mm)\n", M->name,
+                        cs[k].name, 1000 * collider_margin(groups[gi], &cs[k]), 1000 * groups[gi]->maxRestEdge);
         for (uint32_t b = 0; b < M->nBodies; ++b) {
             if (ncache == 64) NEDO_DIE("too many bodies");
             Cache *c = &caches[ncache++];

@@ -1,0 +1,27 @@
+cfx-nedo — Neural Deformable Optimizer for CleverFX
+===================================================
+
+This plugin is a port of NeDO, the Neural Deformable Optimizer
+(https://github.com/zhojyu/nedo, commit 50b39c7), licensed under the Apache License 2.0
+(see LICENSE in this directory).
+
+  Jingyu Zhou, Chenyang Zhou, Junjie Cao, Miles Macklin, Anka He Chen.
+  Neural Deformable Optimizer. 2026. https://zhoujingyu.com/nedo.pdf
+
+Derived from NeDO:
+  - weights/nedo_weights_v1.f16bin is a converted copy of the pretrained checkpoint
+    checkpoints/2026-12-05.pt (SHA-256 2be06733c735120e89ad008b1a79e216290a3026db9b83d5cb6389e06b3c498f),
+    re-encoded as float16 by tools/convert_weights.py. The checkpoint was trained by the NeDO
+    authors on data from HOOD, ContourCraft and VTO-Dataset.
+  - src/gpu/network.clvr reimplements the NeDO network (encoder, MeanGraphBlock, decoder);
+    src/gpu/energy.clvr reimplements the NeDO energies (inertia, cloth stretching and bending,
+    Stable Neo-Hookean tetrahedra, contact and friction potentials); host/nedo_solver.h follows
+    the structure of nedo/solver/solver.py.
+  - src/gpu/collision.clvr and host/nedo_detect.h reimplement the Divide and Truncate (DAT)
+    step clamping and separating-plane certificates of nedo/collision/, which NeDO adapted
+    from Newton (https://github.com/newton-physics/newton, Apache License 2.0).
+
+Modifications: the code was rewritten in CleverLang (GPU kernels), Objective-C/C (Metal host)
+and Python (tools and tests); it does not contain upstream source files. No PyTorch, CUDA or
+Warp code runs at simulation time. tools/upstream.py and the tests import the upstream
+Python package from a separate checkout only to check parity.

@@ -100,6 +100,7 @@ typedef struct {
     int iterations, dat, reuseContacts, mode, submitIterations;
     float queryRadius, datGamma, restExclusion, edgeEps;
     float dt, gravity, damping, bodyRadius, bodyK, clothRadius, clothK, frictionEps;
+    float colliderMargin;   // < 0: derived from the mesh (collider_margin); otherwise metres
 } SolverSettings;
 
 typedef struct {
@@ -114,6 +115,7 @@ typedef struct {
     uint64_t detections, refreshes, proactiveRefreshes, deferredRefreshes, steps, energyChecks, energyIncreases, pairsMax;
     double maxRelIncrease, detectMs, gpuMsStart, iterWallMs, csrMs;
     double lastEnergy[64];  // energy per iteration of the last step (entries 0..iterations)
+    float maxRestEdge;      // longest rest edge (m), for the collider margin
 } Group;
 
 static void group_upload_pairs(Group *gr, const QuadVec *q, size_t nvt) {
@@ -170,6 +172,10 @@ static Group *group_create(NSString *libDir, NedoModel model, SolverSettings s, 
     NedoModel *m = &gr->model;
     uint32_t n = m->n;
     gr->p = nedo_buffer(g, @"p", sizeof(NedoParams)).contents;
+    for (size_t e = 0; e < m->edges.n; e += 2) {
+        V3 a = vget(m->rest.a, m->edges.a[e]), b = vget(m->rest.a, m->edges.a[e + 1]);
+        gr->maxRestEdge = fmaxf(gr->maxRestEdge, vlen(vsub(a, b)));
+    }
     NedoParams *p = gr->p;
     p->n = n;
     gr->nTiles = p->nTiles = (n + 7) / 8;
@@ -256,13 +262,37 @@ static Group *group_create(NSString *libDir, NedoModel model, SolverSettings s, 
     return gr;
 }
 
+// Contact acts on vertices only (as upstream): a flat triangle whose corners sit on a surface of
+// curvature radius R dips up to about L^2 / (6 R) below them (L: edge length, the centroid of an
+// equilateral triangle). The solver therefore sees each curved collider inflated by that
+// amount for the group's longest edge (+10% stretch allowance), so that triangle interiors and
+// edges also stay outside the true (rendered) surface. Flat floors need no margin.
+static float collider_margin(const Group *gr, const ColliderSpec *c) {
+    if (gr->s.colliderMargin >= 0) return c->kind == 0 ? 0 : gr->s.colliderMargin;
+    float R;
+    switch (c->kind) {
+    case 1: R = c->dims[0]; break;
+    case 2: R = c->dims[3]; break;
+    case 3: R = c->dims[1]; break;
+    case 4: R = c->dims[0]; break;
+    default: return 0;
+    }
+    float L = 1.1f * gr->maxRestEdge;
+    return L * L / (6.0f * fmaxf(R, 1e-3f));
+}
+
 static void group_set_colliders(Group *gr, const ColliderSpec *cs, uint32_t count, double t0, double t1) {
     NedoCollider *c = nedo_ptr(gr->g, @"colliders");
     for (uint32_t k = 0; k < count; ++k) {
         Xform a = collider_sim(&cs[k], t0), b = collider_sim(&cs[k], t1);
         c[k] = (NedoCollider){0};
         c[k].kind = cs[k].kind;
-        c[k].dims = (NedoF4){cs[k].dims[0], cs[k].dims[1], cs[k].dims[2], cs[k].dims[3]};
+        // inflate by the margin: sphere/capsule radius, box half extents + rounding, torus tube
+        float mg = collider_margin(gr, &cs[k]), d[4] = {cs[k].dims[0], cs[k].dims[1], cs[k].dims[2], cs[k].dims[3]};
+        if (cs[k].kind == 1 || cs[k].kind == 4) d[0] += mg;
+        if (cs[k].kind == 2) for (int q = 0; q < 4; ++q) d[q] += mg;
+        if (cs[k].kind == 3) d[1] += mg;
+        c[k].dims = (NedoF4){d[0], d[1], d[2], d[3]};
         xform_rows(&a, c[k].curR, &c[k].curT);
         xform_rows(&b, c[k].nextR, &c[k].nextT);
     }
