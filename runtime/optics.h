@@ -70,6 +70,8 @@ static void optics_values(NSArray<NSString *> *t, NSUInteger at, float *out, NSU
   for (NSUInteger j = 0; j < count; ++j) out[j] = optics_number(t[at + j], path, line);
 }
 
+#include "volume.h" // after optics_tokens, which it shares
+
 static Optics parse_optics(const char *path, const char *assetRoot, const uint32_t *scene,
                             id<MTLDevice> dev, BOOL mayEnableShutter) {
   NSString *source = [NSString stringWithContentsOfFile:@(path) encoding:NSUTF8StringEncoding error:NULL];
@@ -215,6 +217,9 @@ static Optics parse_optics(const char *path, const char *assetRoot, const uint32
           u->volume[0] < 0 || u->volume[1] < 0)
         optics_error(path, line, @"haze parameters must be nonnegative");
       u->flags = (u->flags & ~OPT_HAZE) | (u->haze[3] > 0 ? OPT_HAZE : 0);
+    } else if ([kind isEqualToString:@"volume"] || [kind isEqualToString:@"dustpuffs"] ||
+               [kind isEqualToString:@"dustpuff"]) {
+      u->flags |= OPT_VOLUME; // volume.h parses and loads them
     } else if ([kind isEqualToString:@"hdri"]) {
       hdriPath = nil;
       u->air[2] = 0;
@@ -308,6 +313,8 @@ typedef struct {
   OpticsUniforms uniforms;
   const Optics *assets;
   id<MTLAccelerationStructure> motion;
+  const VolumeSet *volumes;   // attach with optics_attach_volumes; NULL renders without them
+  VolumeUniforms volume;
 } OpticsFrame;
 
 static void optics_vec(float out[4], simd_float3 v) {
@@ -321,6 +328,7 @@ static OpticsFrame optics_frame(const Optics *assets, PenStreamCam prev, float s
   OpticsFrame frame = {.uniforms = assets->defaults, .assets = assets, .motion = motion};
   OpticsUniforms *u = &frame.uniforms;
   u->renderWidth = width;
+  u->flags &= ~OPT_VOLUME;
   u->volume[2] = shutter;
   if (motion) u->flags |= OPT_MOTION;
   if (shutter > 0) {
@@ -344,8 +352,17 @@ static OpticsFrame optics_frame(const Optics *assets, PenStreamCam prev, float s
   return frame;
 }
 
+// Volumes for this frame: volume_encode must already have run for it.
+static void optics_attach_volumes(OpticsFrame *frame, const VolumeSet *set) {
+  if (!set || !set->count) return;
+  frame->volumes = set;
+  frame->volume = set->frame;
+  frame->uniforms.flags |= OPT_VOLUME;
+}
+
 static void bind_optics(id<MTLComputeCommandEncoder> enc, const OpticsFrame *opt, const HwRtAccel *hw) {
   [enc setBytes:&opt->uniforms length:sizeof(opt->uniforms) atIndex:OPT_UNIFORMS_SLOT];
+  bind_volumes(enc, opt->volumes, &opt->volume);
   [enc setBuffer:opt->assets->surface offset:0 atIndex:OPT_SURFACE_SLOT];
   [enc setBuffer:opt->assets->cdf offset:0 atIndex:OPT_CDF_SLOT];
   [enc setTexture:opt->assets->hdri atIndex:OPT_HDRI_TEXTURE];

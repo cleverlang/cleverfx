@@ -3,7 +3,12 @@
  * A `take` statement in a .cfx scene names a CFXT0001 rigid-body take, its geometry and a
  * hidden template mesh primitive that carries the material:
  *
- *   take path "rockfall.cfxtake" geometry "boulders.cgeo" prim 7 [start S] [speed K] [up y|z]
+ *   take path "rockfall.cfxtake" geometry "boulders.cgeo" prim 7 [prims 7,8,9,10] [start S] [speed K] [up y|z]
+ *
+ * `prims` is the take's material table (take(materials = mats(...))): one hidden template mesh
+ * primitive per entry. A body's Per-Body Metadata `material_id` picks its template, so one take
+ * mixes granite, moss rock, timber and concrete; ids past the table use entry 0. The template's
+ * material also lends the body its texture maps (material_maps.h), projected in object space.
  *
  * Geometry is a CGEO0001 file or the built-in procedural "domino_box" / "box". Every .cgeo
  * part becomes one static BLAS whose vertices are re-centred on the part's centre of mass,
@@ -208,6 +213,7 @@ static void cfx_builtin_box(simd_float3 half, float bevel, NSMutableData *verts,
 typedef struct {
   NSString *path, *geometry;
   uint32_t prim, line;
+  uint32_t prims[16], primCount; // material table: template primitive per material_id
   float start, speed;
   BOOL yUp;
   CfxMap map;
@@ -312,6 +318,13 @@ static CfxTakeSet cfx_parse_takes(const char *scenePath, NSString *assetBase) {
       else if ([key isEqualToString:@"fallback"]) fallback = mesh_path(assetBase, value);
       else if ([key isEqualToString:@"fallbackgeometry"]) fallbackGeometry = geometry(value);
       else if ([key isEqualToString:@"prim"]) t.prim = (uint32_t)value.integerValue;
+      else if ([key isEqualToString:@"prims"]) {
+        NSArray<NSString *> *ids = [value componentsSeparatedByString:@","];
+        if (!ids.count || ids.count > 16)
+          cfx_fail(@(scenePath), [NSString stringWithFormat:@"line %u: prims lists 1 to 16 template primitives", line]);
+        t.primCount = 0;
+        for (NSString *id in ids) t.prims[t.primCount++] = (uint32_t)id.integerValue;
+      }
       else if ([key isEqualToString:@"start"]) t.start = value.floatValue;
       else if ([key isEqualToString:@"speed"]) t.speed = value.floatValue;
       else if ([key isEqualToString:@"up"] && ([value isEqualToString:@"y"] || [value isEqualToString:@"z"]))
@@ -327,6 +340,9 @@ static CfxTakeSet cfx_parse_takes(const char *scenePath, NSString *assetBase) {
     }
     if (tok.count % 2 == 0 || !t.path || !t.geometry || t.prim == UINT32_MAX || !(t.speed > 0))
       cfx_fail(@(scenePath), [NSString stringWithFormat:@"line %u: take needs path, geometry, prim and speed > 0", line]);
+    if (!t.primCount) t.prims[t.primCount++] = t.prim;
+    if (t.prims[0] != t.prim)
+      cfx_fail(@(scenePath), [NSString stringWithFormat:@"line %u: prims must start with prim", line]);
     if (items.count == 64) cfx_fail(@(scenePath), @"at most 64 takes per scene");
     parsed[items.count] = t;
     [items addObject:@(line)];
@@ -351,8 +367,9 @@ static void cfx_takes_build(CfxTakeSet *set, id<MTLDevice> dev, MeshUpload *uplo
     CfxTake *t = &set->items[ti];
     cfx_take_open(t);
     const CfxtHeader *h = t->h;
-    if (t->prim >= sc[0] || sc[64u + t->prim * 20u] != HWRT_MESH_TYPE)
-      cfx_fail(t->path, @"take prim must name the scene's template mesh primitive");
+    for (uint32_t k = 0; k < t->primCount; ++k)
+      if (t->prims[k] >= sc[0] || sc[64u + t->prims[k] * 20u] != HWRT_MESH_TYPE)
+        cfx_fail(t->path, @"take prim must name the scene's template mesh primitive");
     uint32_t pb = 64u + t->prim * 20u;
     t->mask = primitive_mask(sc, pb);
     BOOL smooth = bits_f32(sc[pb + 4u + 10u]) != 0;
@@ -453,6 +470,7 @@ static void cfx_takes_build(CfxTakeSet *set, id<MTLDevice> dev, MeshUpload *uplo
     // Per-body constants and per-instance mesh records with the packed albedo override.
     NSMutableData *table = [NSMutableData dataWithLength:(size_t)h->bodyCount * sizeof(CfxTakeBody)];
     CfxTakeBody *body = table.mutableBytes;
+    uint32_t perMaterial[16] = {0};
     for (uint32_t b = 0; b < h->bodyCount; ++b) {
       const CfxtBody *m = &t->bodies[b];
       simd_float3 scale = simd_make_float3(1, 1, 1);
@@ -460,9 +478,12 @@ static void cfx_takes_build(CfxTakeSet *set, id<MTLDevice> dev, MeshUpload *uplo
         simd_float3 he = simd_make_float3(m->halfExtents[0], m->halfExtents[1], m->halfExtents[2]);
         if (simd_reduce_min(he) > 0) scale = he / half0;
       }
-      body[b] = (CfxTakeBody){blasBase + m->meshId, scale.x, scale.y, scale.z};
+      uint32_t slot = m->materialId < t->primCount ? m->materialId : 0u;
+      perMaterial[slot]++;
+      body[b] = (CfxTakeBody){blasBase + m->meshId, scale.x, scale.y, scale.z, t->prims[slot]};
       MeshInfo info = partInfo[m->meshId];
       info.albedo = (m->color & 0xffu) ? m->color : 0u;
+      mesh_apply_material_maps(upload, &info, sc, t->prims[slot], YES);
       [meshInfos appendBytes:&info length:sizeof(info)];
       t->tris += parts[m->meshId].triCount;
     }
@@ -477,6 +498,12 @@ static void cfx_takes_build(CfxTakeSet *set, id<MTLDevice> dev, MeshUpload *uplo
       t->take = [dev newBufferWithBytes:t->map.bytes length:t->map.size options:MTLResourceStorageModeShared];
     }
     if (!t->bodyTable || !t->take) cfx_fail(t->path, @"could not allocate take buffers");
+    if (t->primCount > 1) {
+      fprintf(stderr, "cleverfx-rt: take %s: %u-material table, bodies per material:",
+              t->path.lastPathComponent.UTF8String, t->primCount);
+      for (uint32_t k = 0; k < t->primCount; ++k) fprintf(stderr, " %u", perMaterial[k]);
+      fprintf(stderr, "\n");
+    }
     t->instanceBase = next;
     next += h->bodyCount;
     set->bodies += h->bodyCount;

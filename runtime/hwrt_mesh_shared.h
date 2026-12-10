@@ -10,6 +10,8 @@ enum {
     MESH_INSTANCE = 1,
     MESH_SMOOTH = 2,
     MESH_ROUGH_RED = 4,
+    MESH_TRIPLANAR = 8,     // project the maps along X, Y, Z (MeshInfo.reserved: tiles per metre)
+    MESH_OBJECT_SPACE = 16, // triplanar in the instance's own space (take bodies), not world space
 };
 
 #endif

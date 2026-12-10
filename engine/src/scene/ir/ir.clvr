@@ -308,9 +308,10 @@ fun statement(t: &Bytes, toks: &Buf<U64>, p: &mut Buf<F32>, l: &mut Buf<F32>, m:
       pvec(t, toks, b"focus", st.cam.focus, false, err, ln), st.cam.shiftX, st.cam.shiftY, st.cam.bokehAspect,
       pnum(t, toks, b"roll", st.cam.roll, false, err, ln)), true)
   }
-  // Renderer-owned optics, overlay and .cfxtake statements travel separately from the packed geometry.
+  // Renderer-owned optics, overlay, .cfxtake and volume statements travel separately from the packed geometry.
   if (tokIs(t, toks, 0u64, b"sunsky") || tokIs(t, toks, 0u64, b"hdri") || tokIs(t, toks, 0u64, b"haze") ||
-      tokIs(t, toks, 0u64, b"overlay") || tokIs(t, toks, 0u64, b"take")) {
+      tokIs(t, toks, 0u64, b"overlay") || tokIs(t, toks, 0u64, b"take") ||
+      tokIs(t, toks, 0u64, b"volume") || tokIs(t, toks, 0u64, b"dustpuffs") || tokIs(t, toks, 0u64, b"dustpuff")) {
     return st
   }
   if (tokIs(t, toks, 0u64, b"sky")) {

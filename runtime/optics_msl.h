@@ -6,7 +6,9 @@ constant constexpr float OPT_PI = 3.141592653589793f;
 constant constexpr float OPT_TAU = 2.0f * OPT_PI;
 constant constexpr float OPT_HAZE_LIMIT = 450.0f;
 
-#define OPT_UNIFORMS constant OpticsUniforms& optics [[buffer(OPT_UNIFORMS_SLOT)]]
+#include "volume_msl.h"
+
+#define OPT_UNIFORMS constant OpticsUniforms& optics [[buffer(OPT_UNIFORMS_SLOT)]], OPT_VOLUMES
 #define OPT_SURFACES device const OpticsSurface* surfaces [[buffer(OPT_SURFACE_SLOT)]]
 #define OPT_ENVIRONMENT device const float* cdf [[buffer(OPT_CDF_SLOT)]], \
                         texture2d<float, access::read> hdri [[texture(OPT_HDRI_TEXTURE)]]
@@ -17,6 +19,7 @@ struct OpticalRay {
     MotionTlas motion;
     bool moving;
     float time;
+    VolumeCtx vol;
 };
 
 static float3 opt_xyz(constant float* v) { return float3(v[0], v[1], v[2]); }
@@ -520,4 +523,86 @@ static void optics_surface(constant OpticsUniforms& u, device const OpticsSurfac
                            constant uint* sc, uint prim, float3 p, float3 geomN, float3 d,
                            thread const OpticalRay& rt, thread uint* mat) {
     optics_surface(u, table, sc, prim, p, geomN, d, rt, mat, prim);
+}
+
+// ── Heterogeneous volumes (volume_msl.h): in-scattering along one ray segment ──────────────
+
+// Light scattered toward -d at a dust collision x, per unit single-scattering albedo.
+// Sun and HDRI are next-event estimated through the scene (sunbeams: rocks and cliffs cast
+// shafts into the plume) and through every volume. Multiple scattering is approximated with
+// three Wrenninge octaves: each further order sees the optical depth thinned (x0.35) and the
+// Henyey-Greenstein lobe broadened (g x0.5), weighted by the volume's multiScatter strength.
+// Sky fill (attenuated by the dust above) and ground bounce stand in for the rest of the
+// light field, so dense cores read as lit dust, not grey holes.
+static float3 volume_inscatter(constant OpticsUniforms& u, constant uint* sc, device const float* cdf,
+                               texture2d<float, access::read> hdri, Sampler rng, thread const OpticalRay& rt,
+                               uint depth, float3 x, float3 d, constant VolumeGrid& g, float jitter) {
+    float gHG = g.albedo[3], ms = g.dims[3];
+    float time = sf(sc, 61);
+    uint budget = depth == 0 ? 40u : 20u;
+    float coarse = depth == 0 ? 2.0f : 4.0f;
+    float3 light = 0.0f;
+    for (uint kind = OPT_SUN; kind <= OPT_HDRI; kind <<= 1) {
+        if (!(u.flags & kind)) continue;
+        float2 xi = rng.two(400 + depth * 8 + kind);
+        EnvironmentSample s = kind == OPT_SUN ? sun_sample(u, xi, time) : hdri_sample(u, cdf, hdri, xi);
+        if (s.pdf <= 0.0f || max3(s.rad) <= 0.0f) continue;
+        float3 vis = optics_visibility(sc, x, s.dir, 1e30f, rt);
+        if (max3(vis) <= 0.0f) continue;
+        float tau = volume_optical_depth(rt.vol, x, s.dir, 1e30f, coarse, jitter, budget) +
+                    haze_depth(u, x, s.dir, OPT_HAZE_LIMIT);
+        float mu = dot(d, s.dir);
+        float phase = 0.0f, a = 1.0f, b = 1.0f, c = 1.0f;
+        for (uint k = 0; k < 3; ++k) {
+            phase += c * vol_phase(mu, gHG * b) * exp(-a * tau);
+            a *= 0.35f;
+            b *= 0.5f;
+            c *= 0.6f * ms;
+        }
+        light += vis * (s.rad / s.pdf) * phase;
+    }
+    float3 sky = 0.0f, ground = 0.0f;
+    if (u.flags & OPT_SUN) {
+        float3 sun = opt_xyz(u.sun);
+        float3 away = normalize(float3(-sun.x, -sun.y, 0.0f) * 0.65f + float3(0.0f, 0.0f, 0.76f));
+        sky = physical_sky(u, away, time);
+        ground = solar_irradiance(u) * (max(sun.z, 0.0f) * 0.18f / OPT_PI);
+    } else if (!(u.flags & OPT_HDRI)) {
+        sky = (sv(sc, 24) + sv(sc, 27)) * 0.5f;
+        ground = sv(sc, 27) * 0.5f;
+    }
+    if (max3(sky + ground) > 0.0f) {
+        float up = volume_optical_depth(rt.vol, x, float3(0, 0, 1), 1e30f, 4.0f, jitter, 16u);
+        light += (0.5f * sky * exp(-0.6f * up) + 0.5f * ground) * (1.0f + 0.5f * ms);
+    }
+    return light;
+}
+
+// Woodcock-tracks the segment [0, distance) through every volume: the in-scatter estimate at
+// the first real collision (weighted by the albedo, so the tracking pdf cancels T sigma_t) is
+// added, and the throughput is multiplied by the ratio-tracking transmittance.
+static float3 volume_segment(constant OpticsUniforms& u, constant uint* sc, device const float* cdf,
+                             texture2d<float, access::read> hdri, Sampler rng, thread const OpticalRay& rt,
+                             uint depth, float3 o, float3 d, float distance, thread float3& throughput) {
+    if (!(u.flags & OPT_VOLUME)) return float3(0);
+    thread const VolumeCtx& v = rt.vol;
+    VolRng r = vol_rng(rng.x, rng.y, rng.seed, rng.sample, 0x51u + depth * 7u);
+    float jitter = r.next();
+    float3 radiance = 0.0f;
+    for (uint i = 0; i < v.u->count; ++i) {
+        constant VolumeGrid& g = v.u->grid[i];
+        VolSpan s = vol_span(g, o, d, distance);
+        if (!(s.t0 < s.t1)) continue;
+        VolTrack track = {&v, r, 1.0f, -1.0f, 0u};
+        vol_walk(v, i, s, track);
+        r = track.rng;
+        if (track.collision >= 0.0f) {
+            float3 x = fma(d, track.collision, o);
+            radiance += throughput * float3(g.albedo[0], g.albedo[1], g.albedo[2]) *
+                        volume_inscatter(u, sc, cdf, hdri, rng, rt, depth, x, d, g, jitter);
+        }
+        throughput *= track.transmittance;
+        if (max3(throughput) <= 0.0f) break;
+    }
+    return radiance;
 }

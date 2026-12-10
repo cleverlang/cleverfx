@@ -708,8 +708,9 @@ class Scene:
             tokens = shlex.split(text, comments=True)
             if tokens and tokens[0] == "take":
                 opts = dict(zip(tokens[1::2], tokens[2::2]))
-                if "prim" in opts:
-                    takes[int(opts["prim"])] = opts.get("path", "")
+                for prim in opts.get("prims", opts.get("prim", "")).split(","):
+                    if prim:
+                        takes[int(prim)] = opts.get("path", "")
                 continue
             if not tokens or tokens[0] not in ALLOWED:
                 continue

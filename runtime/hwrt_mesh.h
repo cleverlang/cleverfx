@@ -407,3 +407,5 @@ static void mesh_bind(id<MTLComputeCommandEncoder> enc, const MeshGpu *gpu) {
     [enc useResource:gpu->surfaces usage:MTLResourceUsageRead];
     for (id<MTLTexture> texture in gpu->textures) [enc useResource:texture usage:MTLResourceUsageRead];
 }
+
+#include "material_maps.h"

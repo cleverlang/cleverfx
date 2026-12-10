@@ -42,6 +42,51 @@ data SunSky(
 
 data Hdri(val path: String, val rot: F32 = 0.0f32, val strength: F32 = 1.0f32)
 
+// A heterogeneous participating medium from a CFXV0001 `.cfxvol` density-grid take (smoke,
+// dust; f16 extinction in m^-1 per voxel), played at film time with frame interpolation.
+// `density` scales the grid, `albedo` is the single-scattering colour, `g` the
+// Henyey-Greenstein anisotropy (0.5-0.8: dust glows when backlit), `multiScatter` (0..1) the
+// strength of the multiple-scattering approximation, `pos` offsets the grid's AABB, and
+// `upAxis` ("y" or "z") overrides the file's flag (unset bit 2 means +Y up).
+data Volume(
+  val path: String,
+  val density: F32 = 1.0f32,
+  val albedo: Vec3? = null,
+  val g: F32 = 0.55f32,
+  val multiScatter: F32 = 0.6f32,
+  val pos: Vec3? = null,
+  val start: F32 = 0.0f32,
+  val speed: F32 = 1.0f32,
+  val upAxis: String? = null,
+  val fallback: String? = null
+)
+
+// The procedural impact dust field: every `dustPuff` (and every entry of the JSON `table`) is a
+// billowing FBM puff, baked on the GPU into a density grid of `res` voxels along its longest
+// side each frame and rendered like a `.cfxvol`.
+data DustPuffs(
+  val density: F32 = 1.0f32,
+  val albedo: Vec3? = null,
+  val g: F32 = 0.6f32,
+  val multiScatter: F32 = 0.6f32,
+  val res: U32 = 128u32,
+  val noiseFreq: F32 = 1.1f32,
+  val table: String? = null
+)
+
+// One impact puff: born at `time` (s) at `pos`, it blasts out to `radius`, spreads by `growth`
+// over `life`, rises at `rise` m/s, drifts with `drift` (m/s, x and y), and settles out.
+data DustPuff(
+  val pos: Vec3? = null,
+  val time: F32 = 0.0f32,
+  val radius: F32 = 1.2f32,
+  val density: F32 = 1.0f32,
+  val rise: F32 = 0.5f32,
+  val drift: Vec3? = null,
+  val growth: F32 = 1.6f32,
+  val life: F32 = 3.5f32
+)
+
 data Haze(
   val density: F32 = 0.004f32,
   val color: Vec3? = null,
@@ -78,7 +123,18 @@ data Plastic(
   val wetness: F32 = 0.0f32,
   val filmNm: F32 = 0.0f32,
   val filmIor: F32 = 1.38f32,
-  val filmVar: F32 = 0.0f32
+  val filmVar: F32 = 0.0f32,
+  // PBR texture maps (PNG or JPEG): albedo (sRGB), tangent-space normal (OpenGL +Y) and
+  // roughness (grey, or glTF green). They shade every mesh, take body and heightfield that uses
+  // the material and has no maps of its own. `texScale` repeats the maps per UV unit, or per
+  // metre with `triplanar`, which projects them along X, Y and Z blended by pow(|n|, 4) (normal
+  // maps too): steep cliffs stay sharp with no UV stretching. Triplanar runs in world space
+  // on static geometry and in object space on take bodies, so textures ride with moving rocks.
+  val tex: String? = null,
+  val normalMap: String? = null,
+  val roughMap: String? = null,
+  val texScale: F32 = 1.0f32,
+  val triplanar: Bool = false
 )
 
 data Metal(
@@ -90,7 +146,18 @@ data Metal(
   val wetness: F32 = 0.0f32,
   val filmNm: F32 = 0.0f32,
   val filmIor: F32 = 1.38f32,
-  val filmVar: F32 = 0.0f32
+  val filmVar: F32 = 0.0f32,
+  // PBR texture maps (PNG or JPEG): albedo (sRGB), tangent-space normal (OpenGL +Y) and
+  // roughness (grey, or glTF green). They shade every mesh, take body and heightfield that uses
+  // the material and has no maps of its own. `texScale` repeats the maps per UV unit, or per
+  // metre with `triplanar`, which projects them along X, Y and Z blended by pow(|n|, 4) (normal
+  // maps too): steep cliffs stay sharp with no UV stretching. Triplanar runs in world space
+  // on static geometry and in object space on take bodies, so textures ride with moving rocks.
+  val tex: String? = null,
+  val normalMap: String? = null,
+  val roughMap: String? = null,
+  val texScale: F32 = 1.0f32,
+  val triplanar: Bool = false
 )
 
 data Glass(
@@ -131,7 +198,18 @@ data Clay(
   val wetness: F32 = 0.0f32,
   val filmNm: F32 = 0.0f32,
   val filmIor: F32 = 1.38f32,
-  val filmVar: F32 = 0.0f32
+  val filmVar: F32 = 0.0f32,
+  // PBR texture maps (PNG or JPEG): albedo (sRGB), tangent-space normal (OpenGL +Y) and
+  // roughness (grey, or glTF green). They shade every mesh, take body and heightfield that uses
+  // the material and has no maps of its own. `texScale` repeats the maps per UV unit, or per
+  // metre with `triplanar`, which projects them along X, Y and Z blended by pow(|n|, 4) (normal
+  // maps too): steep cliffs stay sharp with no UV stretching. Triplanar runs in world space
+  // on static geometry and in object space on take bodies, so textures ride with moving rocks.
+  val tex: String? = null,
+  val normalMap: String? = null,
+  val roughMap: String? = null,
+  val texScale: F32 = 1.0f32,
+  val triplanar: Bool = false
 )
 
 // Two-sided thin-sheet foliage. `col` is the chlorophyll reflectance (it multiplies a mesh's

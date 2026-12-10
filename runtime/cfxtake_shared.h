@@ -36,6 +36,7 @@ enum {
 typedef struct {
   cfx_u32 blas;        // index into the TLAS's instanced acceleration structures
   float sx, sy, sz;    // object scale applied before the pose (domino_box: half extents / template)
+  cfx_u32 userID;      // shading template primitive: the take's material table entry for material_id
 } CfxTakeBody;
 
 // Per-frame dispatch parameters for one take.
