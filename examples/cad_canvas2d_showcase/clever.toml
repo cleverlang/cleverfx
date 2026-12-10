@@ -1,0 +1,5 @@
+[package]
+name = "cad_canvas2d_showcase"
+
+[deps]
+cleverfx = { path = "../.." }

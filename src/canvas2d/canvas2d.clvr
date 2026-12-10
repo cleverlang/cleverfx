@@ -1,0 +1,401 @@
+package cleverfx
+import std.*
+import self.canvas2d.gpu.*
+import self.math.*
+import self.scene.*
+
+// ============================================================================
+// cleverfx :: canvas2d
+// A resolution-independent 2D canvas in CleverLang: vector shapes, MSDF typography, charts,
+// springs and keyframes, and image/video layers. A canvas is a display list that the
+// `canvasPass` kernel shades on the GPU (Metal or Vulkan/WebGPU) over the rendered frame:
+//
+//   animate(96u32, 24u32) { f, t ->
+//     canvas2d {
+//       panel(80.0f32, 80.0f32, 620.0f32, 300.0f32, rgb(0.03f32, 0.04f32, 0.06f32), 0.72f32, 18.0f32)
+//       kineticText("BRASS", 110.0f32, 300.0f32, 84.0f32, t)
+//       barChart(sales, 110.0f32, 110.0f32, 420.0f32, 150.0f32, t)
+//     }
+//   }
+//
+// The artboard is 1920 x 1080 units with the origin at the bottom left and y up, whatever
+// the output size; sizes are in those units. Time is ordinary data: call `spring`,
+// `track` or any easing with the frame time and draw the result.
+// ============================================================================
+
+const CANVAS_W: F32 = 1920.0f32
+const CANVAS_H: F32 = 1080.0f32
+
+const ALIGN_LEFT: U8 = 0u8
+const ALIGN_MIDDLE: U8 = 1u8
+const ALIGN_RIGHT: U8 = 2u8
+
+// `items` is the display list (16 words each); `state` = [alpha multiplier, x offset, y offset].
+data Canvas2D(val items: Buf<U32>, val state: Buf<F32>)
+
+fun newCanvas2D(): Canvas2D {
+  var state = Buf<F32>()
+  state.push(1.0f32); state.push(0.0f32); state.push(0.0f32)
+  Canvas2D(Buf<U32>(), state)
+}
+
+// ── Motion ──────────────────────────────────────────────────────────────────
+
+// Step response of a damped spring from 0 toward 1 at time t seconds. The defaults give a
+// quick settle with a slight overshoot; raise `damping` to remove the overshoot.
+fun spring(t: F32, stiffness: F32 = 170.0f32, damping: F32 = 18.0f32, mass: F32 = 1.0f32): F32 {
+  if (t <= 0.0f32) { return 0.0f32 }
+  val w0 = (stiffness / mass).sqrt()
+  val zeta = damping / (2.0f32 * (stiffness * mass).sqrt())
+  if (zeta < 0.9999f32) {
+    val wd = w0 * (1.0f32 - zeta * zeta).sqrt()
+    1.0f32 - (-zeta * w0 * t).exp() * ((wd * t).cos() + zeta * w0 / wd * (wd * t).sin())
+  } else {
+    1.0f32 - (-w0 * t).exp() * (1.0f32 + w0 * t)
+  }
+}
+
+// A spring that starts at `from` and settles on `to`, beginning at `start` seconds.
+fun springTo(from: F32, to: F32, t: F32, start: F32 = 0.0f32, stiffness: F32 = 170.0f32, damping: F32 = 18.0f32): F32 =
+  from + (to - from) * spring(t - start, stiffness, damping)
+
+// A keyframe: value `v` at time `t` seconds.
+data Key(val t: F32, val v: F32)
+
+const EASE_LINEAR: U8 = 0u8
+const EASE_IN_OUT: U8 = 1u8
+const EASE_OUT: U8 = 2u8
+const EASE_SPRING: U8 = 3u8
+
+// The value of a keyframe track at time t: held before the first key and after the last,
+// eased between neighbours. EASE_SPRING springs from each key to the next.
+fun track(keys: &Buf<Key>, t: F32, ease: U8 = 1u8): F32 {
+  if (keys.len == 0u64) { return 0.0f32 }
+  if (t <= keys[0u64].t) { return keys[0u64].v }
+  for (i in 1u64 until keys.len) {
+    val a = keys[i - 1u64]
+    val b = keys[i]
+    if (t < b.t) {
+      val span = b.t - a.t
+      val u = if (span > 0.0f32) { (t - a.t) / span } else { 1.0f32 }
+      val e = if (ease == EASE_IN_OUT) { easeInOutCubic(u) } else if (ease == EASE_OUT) { easeOutCubic(u) }
+        else if (ease == EASE_SPRING) { spring(t - a.t) } else { u }
+      return a.v + (b.v - a.v) * e
+    }
+  }
+  keys[keys.len - 1u64].v
+}
+
+// ── Display list ────────────────────────────────────────────────────────────
+
+private fun packColour(c: Vec3, alpha: F32): U32 {
+  val a = (clampf(alpha, 0.0f32, 1.0f32) * 255.0f32 + 0.5f32).truncU32()
+  val r = (clampf(c.x, 0.0f32, 1.0f32) * 255.0f32 + 0.5f32).truncU32()
+  val g = (clampf(c.y, 0.0f32, 1.0f32) * 255.0f32 + 0.5f32).truncU32()
+  val b = (clampf(c.z, 0.0f32, 1.0f32) * 255.0f32 + 0.5f32).truncU32()
+  (a << 24) | (r << 16) | (g << 8) | b
+}
+
+impl Canvas2D {
+  fun itemCount(&this): U64 = this.items.len / CV_ITEM.toU64()
+
+  fun item(&mut this, kind: U32, x0: F32, y0: F32, x1: F32, y1: F32, p0: F32, p1: F32, p2: F32, p3: F32,
+      q0: F32, q1: F32, q2: F32, q3: F32, colour: Vec3, alpha: F32, soft: F32 = 0.0f32, extra: F32 = 0.0f32) {
+    val a = alpha * this.state[0u64]
+    if (!(a > 0.001f32)) { return }
+    val pad = soft * 2.0f32 + 2.0f32
+    this.items.push(kind)
+    this.items.push((x0 - pad).toBits()); this.items.push((y0 - pad).toBits())
+    this.items.push((x1 + pad).toBits()); this.items.push((y1 + pad).toBits())
+    this.items.push(p0.toBits()); this.items.push(p1.toBits()); this.items.push(p2.toBits()); this.items.push(p3.toBits())
+    this.items.push(q0.toBits()); this.items.push(q1.toBits()); this.items.push(q2.toBits()); this.items.push(q3.toBits())
+    this.items.push(packColour(colour, a))
+    this.items.push(soft.toBits())
+    this.items.push(extra.toBits())
+  }
+
+  // Everything drawn inside `body` is faded by `alpha` and shifted by (dx, dy).
+  fun group(&mut this, alpha: F32, dx: F32, dy: F32, body: (&mut Canvas2D).() -> Unit) {
+    val a0 = this.state[0u64]
+    val x0 = this.state[1u64]
+    val y0 = this.state[2u64]
+    this.state[0u64] = a0 * clampf(alpha, 0.0f32, 1.0f32)
+    this.state[1u64] = x0 + dx
+    this.state[2u64] = y0 + dy
+    body(this)
+    this.state[0u64] = a0; this.state[1u64] = x0; this.state[2u64] = y0
+  }
+
+  // ── Shapes ────────────────────────────────────────────────────────────────
+
+  // A rectangle with its bottom-left corner at (x, y). `radius` rounds the corners;
+  // `stroke` > 0 draws an outline of that width inside the edge instead of filling.
+  fun rect(&mut this, x: F32, y: F32, w: F32, h: F32, colour: Vec3, alpha: F32 = 1.0f32,
+      radius: F32 = 0.0f32, stroke: F32 = 0.0f32, soft: F32 = 0.0f32) {
+    val ox = x + this.state[1u64]
+    val oy = y + this.state[2u64]
+    this.item(CV_RECT, ox, oy, ox + w, oy + h, ox + w * 0.5f32, oy + h * 0.5f32, w * 0.5f32, h * 0.5f32,
+      radius, stroke, 0.0f32, 0.0f32, colour, alpha, soft)
+  }
+
+  // A rounded plate with a soft drop shadow: the backing for a lower third or a chart card.
+  fun panel(&mut this, x: F32, y: F32, w: F32, h: F32, colour: Vec3, alpha: F32 = 0.72f32,
+      radius: F32 = 16.0f32, shadow: F32 = 0.45f32) {
+    if (shadow > 0.0f32) { this.rect(x, y - 8.0f32, w, h, Vec3(), shadow * alpha, radius, 0.0f32, 18.0f32) }
+    this.rect(x, y, w, h, colour, alpha, radius)
+  }
+
+  fun circle(&mut this, cx: F32, cy: F32, r: F32, colour: Vec3, alpha: F32 = 1.0f32, stroke: F32 = 0.0f32, soft: F32 = 0.0f32) {
+    val ox = cx + this.state[1u64]
+    val oy = cy + this.state[2u64]
+    this.item(CV_CIRCLE, ox - r, oy - r, ox + r, oy + r, ox, oy, r, 0.0f32, 0.0f32, stroke, 0.0f32, 0.0f32, colour, alpha, soft)
+  }
+
+  // A stroke of `width` with round caps.
+  fun line(&mut this, x0: F32, y0: F32, x1: F32, y1: F32, width: F32, colour: Vec3, alpha: F32 = 1.0f32) {
+    val ax = x0 + this.state[1u64]
+    val ay = y0 + this.state[2u64]
+    val bx = x1 + this.state[1u64]
+    val by = y1 + this.state[2u64]
+    val hw = width * 0.5f32
+    this.item(CV_LINE, (if (ax < bx) { ax } else { bx }) - hw, (if (ay < by) { ay } else { by }) - hw,
+      (if (ax > bx) { ax } else { bx }) + hw, (if (ay > by) { ay } else { by }) + hw,
+      ax, ay, bx, by, hw, 0.0f32, 0.0f32, 0.0f32, colour, alpha)
+  }
+
+  // A circular stroke from angle a0 counter-clockwise to a1 (radians, 0 = +x), with round caps.
+  fun arc(&mut this, cx: F32, cy: F32, r: F32, width: F32, a0: F32, a1: F32, colour: Vec3, alpha: F32 = 1.0f32) {
+    val sweep = a1 - a0
+    if (!(sweep > 0.0f32)) { return }
+    val ox = cx + this.state[1u64]
+    val oy = cy + this.state[2u64]
+    val hw = width * 0.5f32
+    if (sweep >= TAU - 0.0005f32) {
+      this.item(CV_CIRCLE, ox - r - hw, oy - r - hw, ox + r + hw, oy + r + hw, ox, oy, r + hw, 0.0f32,
+        0.0f32, width, 0.0f32, 0.0f32, colour, alpha)
+      return
+    }
+    this.item(CV_ARC, ox - r - hw, oy - r - hw, ox + r + hw, oy + r + hw, ox, oy, r, hw,
+      a0.cos(), a0.sin(), a1.cos(), a1.sin(), colour, alpha, 0.0f32, if (sweep > PI) { 1.0f32 } else { 0.0f32 })
+  }
+
+  fun triangle(&mut this, x0: F32, y0: F32, x1: F32, y1: F32, x2: F32, y2: F32, colour: Vec3, alpha: F32 = 1.0f32) {
+    val dx = this.state[1u64]
+    val dy = this.state[2u64]
+    val lo = fun3min(x0, x1, x2)
+    val hi = fun3max(x0, x1, x2)
+    val bottom = fun3min(y0, y1, y2)
+    val top = fun3max(y0, y1, y2)
+    this.item(CV_TRI, lo + dx, bottom + dy, hi + dx, top + dy, x0 + dx, y0 + dy, x1 + dx, y1 + dy,
+      x2 + dx, y2 + dy, 0.0f32, 0.0f32, colour, alpha)
+  }
+
+  // An image or video frame that the host has loaded as layer texels: `offset` words into the
+  // layer block, `pw` x `ph` texels (0xAARRGGBB), drawn in the rectangle with rounded corners.
+  fun image(&mut this, x: F32, y: F32, w: F32, h: F32, offset: U32, pw: U32, ph: U32,
+      alpha: F32 = 1.0f32, radius: F32 = 0.0f32) {
+    val ox = x + this.state[1u64]
+    val oy = y + this.state[2u64]
+    this.item(CV_IMAGE, ox, oy, ox + w, oy + h, ox, oy, w, h, radius, offset.toF32(), pw.toF32(), ph.toF32(),
+      Vec3(1.0f32, 1.0f32, 1.0f32), alpha)
+  }
+
+  // ── Typography ────────────────────────────────────────────────────────────
+
+  // Width of `text` set at `size` (the em size; capitals are 0.72 of it).
+  fun textWidth(&this, text: &String, size: F32, tracking: F32 = 0.0f32): F32 = textWidth(text, size, tracking)
+
+  // One glyph with its left edge at x and baseline at y; returns the advance.
+  fun glyph(&mut this, c: U8, x: F32, y: F32, size: F32, colour: Vec3, alpha: F32 = 1.0f32, soft: F32 = 0.0f32): F32 {
+    val unit = size * 0.72f32 / FONT_CAP_UNITS
+    if (fontHasGlyph(c) && size > 0.0f32) {
+      val perTexel = unit / FONT_TEXELS_PER_UNIT
+      val (column, row) = fontCell(c)
+      val ox = x + this.state[1u64] - FONT_PAD * perTexel
+      val oy = y + this.state[2u64] - FONT_PAD * perTexel
+      val side = FONT_CELL.toF32() * perTexel
+      this.item(CV_GLYPH, ox, oy, ox + side, oy + side, ox, oy, perTexel, 0.0f32,
+        (column * FONT_CELL).toF32(), (row * FONT_CELL).toF32(), FONT_CELL.toF32(), FONT_CELL.toF32(), colour, alpha, soft)
+    }
+    fontAdvance(c) * unit
+  }
+
+  // A line of text with its baseline at y. `shadow` > 0 adds a soft drop shadow of that strength.
+  fun text(&mut this, text: String, x: F32, y: F32, size: F32, colour: Vec3? = null, alpha: F32 = 1.0f32,
+      align: U8 = 0u8, tracking: F32 = 0.0f32, shadow: F32 = 0.0f32) {
+    val bytes = text.utf8
+    val ink = colour ?: Vec3(1.0f32, 1.0f32, 1.0f32)
+    val width = textWidth(text, size, tracking)
+    val start = if (align == ALIGN_MIDDLE) { x - width * 0.5f32 } else if (align == ALIGN_RIGHT) { x - width } else { x }
+    if (shadow > 0.0f32) {
+      var sx = start
+      for (i in 0u64 until bytes.len) {
+        sx += this.glyph(bytes[i], sx, y - size * 0.045f32, size, Vec3(), shadow * alpha, size * 0.05f32) + tracking
+      }
+    }
+    var pen = start
+    for (i in 0u64 until bytes.len) { pen += this.glyph(bytes[i], pen, y, size, ink, alpha) + tracking }
+  }
+
+  // Kinetic type: each glyph springs up into place `stagger` seconds after the one before,
+  // starting at `start`. Returns the time at which the last glyph begins.
+  fun kineticText(&mut this, text: String, x: F32, y: F32, size: F32, t: F32, colour: Vec3? = null,
+      start: F32 = 0.0f32, stagger: F32 = 0.045f32, rise: F32 = 0.6f32, align: U8 = 0u8,
+      tracking: F32 = 0.0f32, shadow: F32 = 0.5f32): F32 {
+    val bytes = text.utf8
+    val ink = colour ?: Vec3(1.0f32, 1.0f32, 1.0f32)
+    val width = textWidth(text, size, tracking)
+    var pen = if (align == ALIGN_MIDDLE) { x - width * 0.5f32 } else if (align == ALIGN_RIGHT) { x - width } else { x }
+    for (i in 0u64 until bytes.len) {
+      val local = t - start - i.toF32() * stagger
+      val settle = spring(local, 190.0f32, 15.0f32)
+      val opacity = clampf(local / 0.1f32, 0.0f32, 1.0f32)
+      val lift = (settle - 1.0f32) * size * rise
+      if (shadow > 0.0f32) { this.glyph(bytes[i], pen, y + lift - size * 0.045f32, size, Vec3(), shadow * opacity, size * 0.05f32) }
+      pen += this.glyph(bytes[i], pen, y + lift, size, ink, opacity) + tracking
+    }
+    start + (if (bytes.len > 0u64) { (bytes.len - 1u64).toF32() * stagger } else { 0.0f32 })
+  }
+
+  // A whole number that counts up to `value` as `progress` goes 0 to 1, with an optional suffix.
+  fun counter(&mut this, value: F32, progress: F32, x: F32, y: F32, size: F32, colour: Vec3? = null,
+      suffix: String = "", align: U8 = 0u8, shadow: F32 = 0.0f32) {
+    val shown = (value * clampf(progress, 0.0f32, 1.0f32) + 0.5f32).truncU32()
+    this.text("$shown$suffix", x, y, size, colour, 1.0f32, align, 0.0f32, shadow)
+  }
+
+  // ── Charts ────────────────────────────────────────────────────────────────
+
+  // Bars that spring up one after another from the baseline. `highlight` picks the bar drawn
+  // in `accent`. Values are scaled so the largest fills the height.
+  fun barChart(&mut this, values: &Buf<F32>, x: F32, y: F32, w: F32, h: F32, t: F32, colour: Vec3? = null,
+      accent: Vec3? = null, highlight: U64 = 0xffffffffu64, start: F32 = 0.0f32, stagger: F32 = 0.07f32, gap: F32 = 0.35f32) {
+    if (values.len == 0u64) { return }
+    var top = 0.0f32
+    for (i in 0u64 until values.len) { if (values[i] > top) { top = values[i] } }
+    if (!(top > 0.0f32)) { return }
+    val ink = colour ?: Vec3(0.86f32, 0.88f32, 0.92f32)
+    val hot = accent ?: Vec3(0.98f32, 0.72f32, 0.2f32)
+    val pitch = w / values.len.toF32()
+    val width = pitch * (1.0f32 - gap)
+    this.line(x, y, x + w, y, 2.0f32, ink, 0.45f32)
+    for (i in 0u64 until values.len) {
+      val grow = spring(t - start - i.toF32() * stagger, 150.0f32, 14.0f32)
+      val height = h * values[i] / top * grow
+      if (height > 0.5f32) {
+        val left = x + pitch * i.toF32() + (pitch - width) * 0.5f32
+        this.rect(left, y + 1.0f32, width, height, if (i == highlight) { hot } else { ink }, 1.0f32,
+          fun3min(width * 0.22f32, height * 0.5f32, 10.0f32))
+      }
+    }
+  }
+
+  // A polyline drawn on from left to right as `progress` goes 0 to 1, with a dot at its head.
+  fun lineChart(&mut this, values: &Buf<F32>, x: F32, y: F32, w: F32, h: F32, progress: F32,
+      colour: Vec3? = null, width: F32 = 5.0f32) {
+    if (values.len < 2u64) { return }
+    var lo = values[0u64]
+    var hi = values[0u64]
+    for (i in 1u64 until values.len) {
+      if (values[i] < lo) { lo = values[i] }
+      if (values[i] > hi) { hi = values[i] }
+    }
+    val span = if (hi > lo) { hi - lo } else { 1.0f32 }
+    val ink = colour ?: Vec3(0.35f32, 0.8f32, 1.0f32)
+    val segments = (values.len - 1u64).toF32()
+    val reach = clampf(progress, 0.0f32, 1.0f32) * segments
+    var headX = x
+    var headY = y + (values[0u64] - lo) / span * h
+    for (i in 0u64 until values.len - 1u64) {
+      val part = clampf(reach - i.toF32(), 0.0f32, 1.0f32)
+      if (part > 0.0f32) {
+        val x0 = x + w * i.toF32() / segments
+        val y0 = y + (values[i] - lo) / span * h
+        val x1 = x + w * (i + 1u64).toF32() / segments
+        val y1 = y + (values[i + 1u64] - lo) / span * h
+        headX = x0 + (x1 - x0) * part
+        headY = y0 + (y1 - y0) * part
+        this.line(x0, y0, headX, headY, width, ink)
+      }
+    }
+    if (reach > 0.0f32) {
+      this.circle(headX, headY, width * 2.4f32, ink, 0.28f32)
+      this.circle(headX, headY, width * 1.3f32, Vec3(1.0f32, 1.0f32, 1.0f32))
+    }
+  }
+
+  // A ring gauge: a faint full track and an arc covering `fraction` of it, from 12 o'clock clockwise.
+  fun donut(&mut this, cx: F32, cy: F32, r: F32, width: F32, fraction: F32, colour: Vec3? = null, track: F32 = 0.18f32) {
+    val ink = colour ?: Vec3(0.98f32, 0.72f32, 0.2f32)
+    this.circle(cx, cy, r + width * 0.5f32, Vec3(1.0f32, 1.0f32, 1.0f32), track, width)
+    val f = clampf(fraction, 0.0f32, 1.0f32)
+    if (f > 0.001f32) { this.arc(cx, cy, r, width, HALF_PI - f * TAU, HALF_PI, ink) }
+  }
+
+  // The display list as the words the kernel reads, with the font atlas appended:
+  // [header | items | atlas | layers]. Pass decoded image/video texels as `layers`.
+  fun pack(&this, layers: &Buf<U32>): Buf<U32> {
+    val atlas = fontAtlas()
+    var words = Buf<U32>()
+    val atlasAt = CV_HEADER.toU64() + this.items.len
+    words.push(this.itemCount().truncU32())
+    words.push(atlasAt.truncU32())
+    words.push(fontAtlasWidth()); words.push(fontAtlasHeight())
+    words.push(FONT_RANGE.toBits()); words.push(CANVAS_H.toBits())
+    words.push((atlasAt + atlas.len).truncU32()); words.push(0u32)
+    for (i in 0u64 until this.items.len) { words.push(this.items[i]) }
+    for (i in 0u64 until atlas.len) { words.push(atlas[i]) }
+    for (i in 0u64 until layers.len) { words.push(layers[i]) }
+    words
+  }
+}
+
+private fun fun3min(a: F32, b: F32, c: F32): F32 {
+  val m = if (a < b) { a } else { b }
+  if (m < c) { m } else { c }
+}
+
+private fun fun3max(a: F32, b: F32, c: F32): F32 {
+  val m = if (a > b) { a } else { b }
+  if (m > c) { m } else { c }
+}
+
+fun textWidth(text: &String, size: F32, tracking: F32 = 0.0f32): F32 {
+  val bytes = text.utf8
+  val unit = size * 0.72f32 / FONT_CAP_UNITS
+  var width = 0.0f32
+  for (i in 0u64 until bytes.len) { width += fontAdvance(bytes[i]) * unit + tracking }
+  // The last glyph's side bearing and tracking do not count.
+  if (bytes.len > 0u64) { width - 2.0f32 * unit - tracking } else { 0.0f32 }
+}
+
+// ── Scene integration ───────────────────────────────────────────────────────
+
+private fun putHexWords(b: &mut Buf<U8>, words: &Buf<U32>) {
+  val digits = b"0123456789abcdef"
+  for (i in 0u64 until words.len) {
+    val w = words[i]
+    for (k in 0u32 until 8u32) { b.push(digits[((w >> (28u32 - 4u32 * k)) & 15u32).toU64()]) }
+  }
+}
+
+impl Scene {
+  // Draw a 2D canvas over the frame. Outside `animate` it shows on every frame; inside, it
+  // is that frame's canvas, so anything computed from the frame time animates.
+  fun canvas2d(&mut this, body: (&mut Canvas2D).() -> Unit) {
+    var canvas = newCanvas2D()
+    body(canvas)
+    if (canvas.items.len == 0u64) { return }
+    if (this.meta[4u64] == 1u32) {
+      // Rides in the frame's overlay array; the renderer routes "canvas" items to the kernel.
+      if (this.frameOverlay.len > 0u64) { this.frameOverlay.push(44u8) }
+      this.frameOverlay.append(b"{\"k\":\"canvas\",\"words\":\"")
+      putHexWords(this.frameOverlay, canvas.items)
+      this.frameOverlay.append(b"\"}")
+    } else {
+      this.ir.append(b"#@canvas2d ")
+      putHexWords(this.ir, canvas.items)
+      this.ir.push(10u8)
+    }
+  }
+}

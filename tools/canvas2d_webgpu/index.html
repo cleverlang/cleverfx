@@ -1,0 +1,43 @@
+<!doctype html>
+<!-- canvas2d WGSL check: compiles out/build/canvas2d.wgsl with WebGPU, runs it on the demo
+     canvas and compares the layer with the CPU reference. To run:
+       python3 tools/test_canvas2d.py
+       mkdir /tmp/wg && cp tools/canvas2d_webgpu/index.html out/build/canvas2d.wgsl \
+         out/build/canvas2d_atlas.bin out/canvas_demo_t300.canvas out/canvas_demo_t300.bgra /tmp/wg
+       (cd /tmp/wg && python3 -m http.server 8791 --bind 127.0.0.1)   then open http://127.0.0.1:8791/ -->
+<title>pending</title><pre id=o>running</pre><script>
+(async()=>{const R={};try{
+const adapter=await navigator.gpu.requestAdapter();const dev=await adapter.requestDevice();
+R.adapter=adapter.info?{vendor:adapter.info.vendor,arch:adapter.info.architecture,desc:adapter.info.description}:null;
+const code=await (await fetch('canvas2d.wgsl')).text();
+dev.pushErrorScope('validation');
+const mod=dev.createShaderModule({code});const info=await mod.getCompilationInfo();
+R.messages=info.messages.map(m=>m.type+':'+m.lineNum+':'+m.message).slice(0,10);
+const atlas=new Uint32Array(await (await fetch('canvas2d_atlas.bin')).arrayBuffer());
+const hex=(await (await fetch('canvas_demo_t300.canvas')).text()).trim().split(' ')[1];
+const cpu=new Uint8Array(await (await fetch('canvas_demo_t300.bgra')).arrayBuffer());
+const n=hex.length/8, count=n/16, texels=atlas.length-4, words=8+n+texels;
+const list=new Uint32Array(words);const f=new Float32Array(list.buffer);
+list[0]=count;list[1]=8+n;list[2]=atlas[0];list[3]=atlas[1];list[4]=atlas[2];f[5]=1080;list[6]=words;
+for(let i=0;i<n;i++)list[8+i]=parseInt(hex.substr(i*8,8),16);
+list.set(atlas.subarray(4),8+n);
+const w=1920,h=1080,px=w*h;
+const layer=dev.createBuffer({size:px*4,usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_SRC});
+const lb=dev.createBuffer({size:words*4,usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_DST});dev.queue.writeBuffer(lb,0,list);
+const pb=dev.createBuffer({size:32,usage:GPUBufferUsage.UNIFORM|GPUBufferUsage.COPY_DST});
+dev.queue.writeBuffer(pb,0,new Uint32Array([px,0,0,words,0,w,h,0]));
+const trap=dev.createBuffer({size:16,usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_SRC});
+const pipe=await dev.createComputePipelineAsync({layout:'auto',compute:{module:mod,entryPoint:'clever_wgsl_canvasPass_k0'}});
+const bg=dev.createBindGroup({layout:pipe.getBindGroupLayout(0),entries:[{binding:0,resource:{buffer:layer}},{binding:1,resource:{buffer:lb}},{binding:2,resource:{buffer:pb}},{binding:3,resource:{buffer:trap}}]});
+const enc=dev.createCommandEncoder();const p=enc.beginComputePass();p.setPipeline(pipe);p.setBindGroup(0,bg);p.dispatchWorkgroups(Math.ceil(px/64));p.end();
+const rd=dev.createBuffer({size:px*4,usage:GPUBufferUsage.MAP_READ|GPUBufferUsage.COPY_DST});
+const rt=dev.createBuffer({size:16,usage:GPUBufferUsage.MAP_READ|GPUBufferUsage.COPY_DST});
+enc.copyBufferToBuffer(layer,0,rd,0,px*4);enc.copyBufferToBuffer(trap,0,rt,0,16);dev.queue.submit([enc.finish()]);
+const err=await dev.popErrorScope();R.validationError=err?err.message:null;
+await rd.mapAsync(GPUMapMode.READ);await rt.mapAsync(GPUMapMode.READ);
+const gpu=new Uint8Array(rd.getMappedRange());R.trap=new Uint32Array(rt.getMappedRange())[0];
+let diff=0,worst=0,covered=0;for(let i=0;i<cpu.length;i++){if(gpu[i]!==cpu[i]){diff++;worst=Math.max(worst,Math.abs(gpu[i]-cpu[i]));}if((i&3)===3&&gpu[i])covered++;}
+R.items=count;R.bytes=cpu.length;R.differing=diff;R.worst=worst;R.coveredPixels=covered;
+}catch(e){R.error=String(e)}
+window.__result=R;document.title='done';document.getElementById('o').textContent=JSON.stringify(R,null,1);})();
+</script>

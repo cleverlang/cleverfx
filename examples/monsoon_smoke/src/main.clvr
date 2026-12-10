@@ -71,6 +71,11 @@ fun main(io: Io): U8 {
     overlay {
       subtitle("MONSOON", x = 0.07f32, y = 0.1f32, size = 16f32)
     }
-    animate(3u32,24u32) { _, t -> camera(cam) }
+    animate(3u32,24u32) { _, t ->
+      camera(cam)
+      canvas2d {
+        text("CLEVERFX", 1320f32, 82f32, 60f32, rgb(0.98f32,0.84f32,0.58f32), 0.9f32)
+      }
+    }
   }
 }

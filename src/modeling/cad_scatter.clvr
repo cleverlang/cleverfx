@@ -1,0 +1,110 @@
+package cleverfx
+import std.*
+import self.geo.detail.*
+import self.geo.mesh.*
+import self.geo.spatial.*
+import self.math.*
+
+// ============================================================================
+// cleverfx :: modeling :: cad (scattering)
+// Blue-noise placement on a surface: area-weighted dart throwing with a hashed grid, so no
+// two points are closer than `minDist`, filtered by slope and altitude.
+// ============================================================================
+
+// `minSlope`/`maxSlope` bound the angle in radians between the surface normal and +Z
+// (0 = flat ground, HALF_PI = a vertical wall). `minAlt`/`maxAlt` bound world Z.
+data ScatterFilter(
+  val minSlope: F32 = 0.0f32, val maxSlope: F32 = 3.2f32,
+  val minAlt: F32 = -1.0e30f32, val maxAlt: F32 = 1.0e30f32)
+
+// A placement: position on the surface, its smooth normal, and `rand` in [0, 1) for
+// per-instance variation (size, spin, material choice).
+data ScatterPoint(val pos: Vec3, val normal: Vec3, val rand: F32)
+
+private fun cellCoord(x: F32, inv: F32): U64 = ((x * inv).floor().toF64() + 1048576.0f64).truncU64() & 0x1fffffu64
+
+private fun cellKey(p: Vec3, inv: F32, dx: U64, dy: U64, dz: U64): U64 =
+  (((cellCoord(p.x, inv) + dx - 1u64) & 0x1fffffu64) << 42) |
+  (((cellCoord(p.y, inv) + dy - 1u64) & 0x1fffffu64) << 21) |
+  ((cellCoord(p.z, inv) + dz - 1u64) & 0x1fffffu64)
+
+// Up to `count` points on `surface`, at least `minDist` apart, repeatable for a given `seed`.
+// Fewer are returned when the eligible area cannot hold that many.
+fun scatterPoisson(surface: &TriMesh, count: U32, minDist: F32, seed: U32 = 1u32,
+    where: ScatterFilter? = null): Buf<ScatterPoint> {
+  val filter = where ?: ScatterFilter()
+  var out = Buf<ScatterPoint>()
+  if (count == 0u32 || surface.triangleCount() == 0u64) { return out }
+  val cosMin = filter.maxSlope.cos()
+  val cosMax = filter.minSlope.cos()
+  // Cumulative area of the triangles whose facet passes the slope filter.
+  var cdf = Buf<F64>()
+  var tris = Buf<U64>()
+  var total = 0.0f64
+  for (t in 0u64 until surface.triangleCount()) {
+    val area = geoArea(surface.position(surface.ia[t].toU64()), surface.position(surface.ib[t].toU64()),
+      surface.position(surface.ic[t].toU64()))
+    val len = (area.x * area.x + area.y * area.y + area.z * area.z).sqrt()
+    if (len > 0.0f64) {
+      val up = (area.z / len).toF32()
+      if (up >= cosMin - 0.00001f32 && up <= cosMax + 0.00001f32) {
+        total += len * 0.5f64
+        cdf.push(total); tris.push(t)
+      }
+    }
+  }
+  if (tris.len == 0u64) { return out }
+  var state = Buf<U32>()
+  state.push(seed *% 0x9e3779b1u32 +% 0x7f4a7c15u32)
+  val spacing = if (minDist > 0.0f32) { minDist } else { 0.0f32 }
+  val inv = if (spacing > 0.0f32) { 1.0f32 / spacing } else { 1.0f32 }
+  var grid = hashMapOf<U64, U64>()
+  var chain = Buf<U64>()
+  val tries = count.toU64() * 40u64 + 256u64
+  for (attempt in 0u64 until tries) {
+    if (out.len >= count.toU64()) { break }
+    val pick = cadRand(state).toF64() * total
+    var lo = 0u64
+    var hi = tris.len - 1u64
+    for (guard in 0u64 until 64u64) {
+      if (lo >= hi) { break }
+      val mid = (lo + hi) / 2u64
+      if (cdf[mid] < pick) { lo = mid + 1u64 } else { hi = mid }
+    }
+    val t = tris[lo]
+    var u = cadRand(state)
+    var v = cadRand(state)
+    if (u + v > 1.0f32) { u = 1.0f32 - u; v = 1.0f32 - v }
+    val w = 1.0f32 - u - v
+    val ia = surface.ia[t].toU64()
+    val ib = surface.ib[t].toU64()
+    val ic = surface.ic[t].toU64()
+    val p = surface.position(ia).scale(w) + surface.position(ib).scale(u) + surface.position(ic).scale(v)
+    val tag = cadRand(state)
+    if (p.z >= filter.minAlt && p.z <= filter.maxAlt) {
+      var free = true
+      if (spacing > 0.0f32) {
+        for (dx in 0u64 until 3u64) {
+          for (dy in 0u64 until 3u64) {
+            for (dz in 0u64 until 3u64) {
+              var k = grid.get(cellKey(p, inv, dx, dy, dz)) ?: GEO_NONE
+              for (guard in 0u64 until out.len + 1u64) {
+                if (k == GEO_NONE || !free) { break }
+                if ((out[k].pos - p).len() < spacing) { free = false }
+                k = chain[k]
+              }
+            }
+          }
+        }
+      }
+      if (free) {
+        val n = geoUnit(surface.normal(ia).scale(w) + surface.normal(ib).scale(u) + surface.normal(ic).scale(v))
+        val key = cellKey(p, inv, 1u64, 1u64, 1u64)
+        chain.push(grid.get(key) ?: GEO_NONE)
+        grid.set(key, out.len)
+        out.push(ScatterPoint(p, n, tag))
+      }
+    }
+  }
+  out
+}

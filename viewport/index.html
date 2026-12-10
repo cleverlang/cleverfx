@@ -1,0 +1,452 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>CleverFX viewport</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  :root { --bg:#15171a; --panel:#1d2024; --line:#2c3036; --text:#d9dce1; --dim:#8a919c; --accent:#6aa9ff;
+          --x:#ff5d5d; --y:#5fd35f; --z:#5b9bff; --add:#57c26a; --del:#ef6a6a; }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body { background: var(--bg); color: var(--text); font: 13px/1.45 -apple-system, "Segoe UI", sans-serif;
+         display: grid; grid-template-columns: minmax(0, 1fr) 380px; grid-template-rows: 100%; }
+  main { display: flex; flex-direction: column; min-width: 0; padding: 12px; gap: 10px; }
+  #stage { position: relative; flex: 1; min-height: 0; display: flex; align-items: center; justify-content: center; }
+  canvas { max-width: 100%; max-height: 100%; aspect-ratio: 16 / 9; background: #000; border-radius: 6px;
+           cursor: grab; touch-action: none; outline: 1px solid var(--line); }
+  canvas.dragging { cursor: grabbing; }
+  canvas.axis { cursor: pointer; }
+  #hud { position: absolute; left: 10px; top: 8px; color: #fff; font: 11px ui-monospace, Menlo, monospace;
+         text-shadow: 0 1px 2px #000; pointer-events: none; white-space: pre; }
+  #timeline { display: flex; align-items: center; gap: 10px; background: var(--panel); border: 1px solid var(--line);
+              border-radius: 6px; padding: 8px 12px; }
+  #timeline input[type=range] { flex: 1; min-width: 0; }
+  #timeline label { color: var(--dim); white-space: nowrap; }
+  #frameLabel { font: 12px ui-monospace, Menlo, monospace; min-width: 118px; }
+  aside { background: var(--panel); border-left: 1px solid var(--line); display: flex; flex-direction: column;
+          min-height: 0; overflow: hidden; }
+  section { padding: 10px 12px; border-bottom: 1px solid var(--line); }
+  h2 { font-size: 11px; letter-spacing: .06em; text-transform: uppercase; color: var(--dim); margin: 0 0 6px; font-weight: 600; }
+  #scene { color: var(--dim); overflow-wrap: anywhere; font-size: 12px; }
+  #selection { font: 12px ui-monospace, Menlo, monospace; white-space: pre-wrap; overflow-wrap: anywhere; }
+  #selection .ok { color: var(--add); } #selection .no { color: #e8b45a; }
+  #objects { max-height: 150px; overflow: auto; font: 12px ui-monospace, Menlo, monospace; }
+  #objects div { padding: 1px 4px; border-radius: 3px; cursor: pointer; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  #objects div:hover { background: #2a2e34; } #objects div.sel { background: #2b4a78; }
+  #objects span { color: var(--dim); }
+  .row { display: flex; gap: 6px; flex-wrap: wrap; }
+  button { background: #2a2e34; color: var(--text); border: 1px solid #3a3f47; border-radius: 4px; padding: 4px 9px;
+           font: inherit; cursor: pointer; }
+  button:hover:not(:disabled) { border-color: var(--accent); } button:disabled { opacity: .45; cursor: default; }
+  #diffSection { flex: 1; min-height: 0; display: flex; flex-direction: column; border-bottom: 0; }
+  #diffNote { color: var(--dim); margin-bottom: 6px; overflow-wrap: anywhere; }
+  #diffNote.refused { color: #e8b45a; }
+  #diff { flex: 1; min-height: 60px; overflow: auto; margin: 0; background: #121416; border: 1px solid var(--line);
+          border-radius: 4px; padding: 6px 8px; font: 11px/1.5 ui-monospace, Menlo, monospace; white-space: pre; }
+  #diff .a { color: var(--add); } #diff .d { color: var(--del); } #diff .h { color: var(--accent); } #diff .m { color: var(--dim); }
+  #help { color: var(--dim); font-size: 11px; }
+  #error { color: var(--del); overflow-wrap: anywhere; }
+</style>
+</head>
+<body>
+<main>
+  <div id="stage"><canvas id="view" width="960" height="540"></canvas><div id="hud"></div></div>
+  <div id="timeline">
+    <label>Timeline</label>
+    <input id="frame" type="range" min="-1" max="0" value="-1" step="1" disabled>
+    <span id="frameLabel">base scene</span>
+    <label><input id="sceneCam" type="checkbox"> scene camera</label>
+  </div>
+</main>
+<aside>
+  <section><h2>Scene</h2><div id="scene">loading</div><div id="error"></div></section>
+  <section><h2>Selection</h2><div id="selection">Click an object to pick it.</div></section>
+  <section><h2>Objects</h2><div id="objects"></div></section>
+  <section>
+    <div class="row">
+      <button id="saveCam" title="Write the current view to camera(Cam(pos, target)) in the source">Save camera to source</button>
+      <button id="resetCam">Reset view</button>
+      <button id="undo" disabled>Undo last write</button>
+    </div>
+    <div id="help" style="margin-top:8px">Drag: orbit. Shift-drag or middle: pan. Wheel: zoom. Click: pick.
+      Drag a gizmo axis to move the picked object; releasing writes the source.</div>
+  </section>
+  <section id="diffSection"><h2>Source diff</h2><div id="diffNote">No edit written yet.</div><pre id="diff"></pre></section>
+</aside>
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const canvas = $("view"), ctx = canvas.getContext("2d");
+const AXES = [[1, 0, 0], [0, 1, 0], [0, 0, 1]], AXIS_COLOR = ["#ff5d5d", "#5fd35f", "#5b9bff"], AXIS_NAME = "XYZ";
+
+const S = {
+  cam: null, home: null, shownCam: null, frame: -1, frames: 0, fps: 24, image: null, objects: [], picked: null,
+  nudge: null, generation: 0, busy: false, queued: false, refineTimer: null, version: 0, drag: null, hover: -1,
+  info: null, writing: false,
+};
+
+// ---------------------------------------------------------------- vector maths and projection
+const add = (a, b) => [a[0] + b[0], a[1] + b[1], a[2] + b[2]];
+const sub = (a, b) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+const mul = (a, s) => [a[0] * s, a[1] * s, a[2] * s];
+const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+const len = a => Math.hypot(a[0], a[1], a[2]);
+const norm = a => { const n = len(a); return n > 0 ? mul(a, 1 / n) : [0, 0, 0]; };
+
+// The same pinhole model as tools/ask.py Camera (18 mm half-width sensor, Z up, shift and roll).
+function basis(cam) {
+  const fwd = norm(sub(cam.target, cam.pos));
+  let right = cross(fwd, [0, 0, 1]);
+  right = len(right) > 0 ? norm(right) : [1, 0, 0];
+  let up = cross(right, fwd);
+  if (cam.roll) {
+    const c = Math.cos(cam.roll), s = Math.sin(cam.roll);
+    [right, up] = [sub(mul(right, c), mul(up, s)), add(mul(up, c), mul(right, s))];
+  }
+  const tx = 18 / cam.lens;
+  return { fwd, right, up, tx, ty: tx * canvas.height / canvas.width };
+}
+function project(cam, p) {
+  const b = basis(cam), rel = sub(p, cam.pos), z = dot(rel, b.fwd);
+  if (z <= 1e-6) return null;
+  const shift = cam.shift || [0, 0];
+  const nx = dot(rel, b.right) / (z * b.tx) - shift[0], ny = dot(rel, b.up) / (z * b.ty) - shift[1];
+  return [(nx + 1) * 0.5 * canvas.width, (1 - ny) * 0.5 * canvas.height, z];
+}
+
+// ---------------------------------------------------------------- server
+async function api(path, body) {
+  const res = await fetch(path, body === undefined ? {} : { method: "POST", body: JSON.stringify(body) });
+  return res.json();
+}
+function viewOf(cam) { return { pos: cam.pos, target: cam.target, lens: cam.lens }; }
+
+function requestRender() {
+  S.generation++;
+  clearTimeout(S.refineTimer);
+  if (S.busy) { S.queued = true; return; }
+  draft();
+}
+async function draft() {
+  S.busy = true; S.queued = false;
+  const gen = S.generation;
+  const body = { quality: "draft", frame: S.frame < 0 ? null : S.frame, view: viewOf(S.cam) };
+  if (S.nudge) body.nudge = S.nudge;
+  if (S.followScene) { body.scene_camera = true; }
+  let reply;
+  try { reply = await api("/api/render", body); } catch (e) { reply = { ok: false, error: String(e) }; }
+  S.busy = false;
+  if (reply.ok) {
+    if (S.followScene && S.generation === gen) { adoptView(reply.view); }
+    await show(reply);
+  } else if (!reply.cancelled) { $("error").textContent = reply.error || ""; }
+  if (S.queued || S.generation !== gen) { draft(); return; }
+  S.refineTimer = setTimeout(() => refine(gen, null), 180);
+}
+// Progressive refinement: a denoised 4-spp frame, then more samples added to it while idle.
+async function refine(gen, from) {
+  if (gen !== S.generation || S.busy || S.drag) return;
+  const body = { quality: "final", frame: S.frame < 0 ? null : S.frame, view: viewOf(S.cam) };
+  if (S.nudge) body.nudge = S.nudge;
+  if (from) { body.continue_from = from.id; body.spp = Math.min(32, from.spp_total); }
+  let reply;
+  try { reply = await api("/api/render", body); } catch (e) { return; }
+  if (gen !== S.generation || !reply.ok) return;
+  await show(reply);
+  if (reply.spp_total < 128) S.refineTimer = setTimeout(() => refine(gen, reply), 30);
+}
+function adoptView(view) {
+  S.cam = { ...S.cam, pos: view.pos.slice(), target: view.target.slice(), lens: view.lens, shift: view.shift, roll: view.roll };
+}
+function show(reply) {
+  return new Promise(resolve => {
+    const img = new Image();
+    img.onload = () => {
+      S.image = img; S.info = reply;
+      S.shownCam = { ...S.cam, ...reply.view };
+      if (reply.version !== S.version) loadState();
+      $("error").textContent = reply.compile_error || "";
+      paint(); resolve();
+    };
+    img.onerror = () => resolve();
+    img.src = reply.image;
+  });
+}
+
+// ---------------------------------------------------------------- drawing
+function boundsOf(obj) {
+  if (!obj || !obj.min) return null;
+  const d = S.nudge && S.nudge.object === obj.id ? S.nudge.delta : [0, 0, 0];
+  return { min: add(obj.min, d), max: add(obj.max, d), center: add(obj.center, d) };
+}
+function gizmo() {
+  const b = boundsOf(S.picked);
+  if (!b || !S.picked.editable || !S.picked.editable.editable) return null;
+  const c = project(S.cam, b.center);
+  if (!c) return null;
+  const k = basis(S.cam), size = 90 * c[2] * k.tx / (canvas.width / 2); // world length of a ~90 px handle
+  const tips = AXES.map(a => project(S.cam, add(b.center, mul(a, size))));
+  return { center: b.center, c, tips, size };
+}
+function paint() {
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+  if (S.image) ctx.drawImage(S.image, 0, 0, canvas.width, canvas.height);
+  const b = boundsOf(S.picked);
+  if (b) {
+    const corners = [];
+    for (let i = 0; i < 8; i++) corners.push(project(S.cam, [i & 1 ? b.max[0] : b.min[0], i & 2 ? b.max[1] : b.min[1], i & 4 ? b.max[2] : b.min[2]]));
+    ctx.lineWidth = 1.5; ctx.strokeStyle = "#ffd34d"; ctx.beginPath();
+    for (let i = 0; i < 8; i++) for (const bit of [1, 2, 4]) {
+      const j = i | bit;
+      if (j === i || !corners[i] || !corners[j]) continue;
+      ctx.moveTo(corners[i][0], corners[i][1]); ctx.lineTo(corners[j][0], corners[j][1]);
+    }
+    ctx.stroke();
+    const top = corners.filter(Boolean).reduce((m, p) => (!m || p[1] < m[1] ? p : m), null);
+    if (top) {
+      const label = S.picked.id + (S.nudge ? "  " + S.nudge.delta.map(v => v.toFixed(3)).join(", ") : "");
+      ctx.font = "12px ui-monospace, Menlo, monospace";
+      const w = ctx.measureText(label).width + 10;
+      ctx.fillStyle = "rgba(0,0,0,.72)"; ctx.fillRect(top[0] - w / 2, top[1] - 24, w, 18);
+      ctx.fillStyle = "#ffd34d"; ctx.textAlign = "center"; ctx.fillText(label, top[0], top[1] - 11);
+    }
+  }
+  const g = gizmo();
+  if (g) {
+    g.tips.forEach((tip, i) => {
+      if (!tip) return;
+      const hot = S.hover === i || (S.drag && S.drag.axis === i);
+      ctx.strokeStyle = ctx.fillStyle = AXIS_COLOR[i]; ctx.lineWidth = hot ? 5 : 3;
+      ctx.beginPath(); ctx.moveTo(g.c[0], g.c[1]); ctx.lineTo(tip[0], tip[1]); ctx.stroke();
+      ctx.beginPath(); ctx.arc(tip[0], tip[1], hot ? 7 : 5, 0, Math.PI * 2); ctx.fill();
+      ctx.font = "bold 11px sans-serif"; ctx.textAlign = "center"; ctx.fillText(AXIS_NAME[i], tip[0] + (tip[0] - g.c[0]) * 0.16, tip[1] + (tip[1] - g.c[1]) * 0.16 + 4);
+    });
+    ctx.fillStyle = "#fff"; ctx.beginPath(); ctx.arc(g.c[0], g.c[1], 3, 0, Math.PI * 2); ctx.fill();
+  }
+  const i = S.info;
+  $("hud").textContent = i ? `${i.profile} ${i.spp_total} spp  ${i.tier}  ${Math.round(i.ms)} ms` +
+    (i.frame_info ? `\nframe ${i.frame_info.frame}  t=${i.frame_info.time.toFixed(3)} s` +
+      (i.frame_info.not_applied.length ? `  not shown: ${i.frame_info.not_applied.join(", ")}` : "") : "") : "";
+}
+
+// ---------------------------------------------------------------- panels
+function renderObjects() {
+  const box = $("objects"); box.textContent = "";
+  for (const o of S.objects) {
+    const row = document.createElement("div");
+    row.textContent = o.id + " ";
+    const dim = document.createElement("span");
+    dim.textContent = `line ${o.line}` + (o.mat ? ` ${o.mat}` : "") + (o.flags ? ` ${o.flags.join(",")}` : "");
+    row.appendChild(dim);
+    if (S.picked && S.picked.id === o.id) row.className = "sel";
+    row.onclick = () => select(o.id);
+    box.appendChild(row);
+  }
+}
+function renderSelection() {
+  const el = $("selection"), o = S.picked;
+  el.textContent = "";
+  if (!o) { el.textContent = "Click an object to pick it."; return; }
+  const f = v => v.map(x => x.toFixed(3)).join(", ");
+  el.append(`${o.id}   IR line ${o.line}` + (o.mat ? `   material ${o.mat}` : "") + "\n");
+  if (o.min) el.append(`min    ${f(o.min)}\nmax    ${f(o.max)}\ncenter ${f(o.center)}\n`);
+  const note = document.createElement("span"), e = o.editable || {};
+  note.className = e.editable ? "ok" : "no";
+  note.textContent = e.editable ? `movable: source line ${e.line}\n${e.call}` : `not movable: ${e.reason || "unknown"}`;
+  el.append(note);
+}
+function showDiff(title, diff, refused) {
+  const note = $("diffNote"), pre = $("diff");
+  note.textContent = title; note.className = refused ? "refused" : "";
+  pre.textContent = "";
+  for (const line of (diff || "").split("\n")) {
+    const span = document.createElement("span");
+    span.className = line.startsWith("+++") || line.startsWith("---") ? "m" : line.startsWith("@@") ? "h" :
+      line.startsWith("+") ? "a" : line.startsWith("-") ? "d" : "";
+    span.textContent = line + "\n";
+    pre.appendChild(span);
+  }
+}
+function showResult(what, reply) {
+  if (reply.ok) {
+    showDiff(reply.unchanged ? `${what}: source already matches` :
+      `${what}: wrote ${reply.file} (${reply.edits} literal edit${reply.edits === 1 ? "" : "s"}, verified by recompiling)`, reply.diff, false);
+  } else {
+    showDiff(`${what} ${reply.unverified ? "could not be verified" : "refused"}: ${reply.reason || reply.error}`,
+      (reply.detail || []).join("\n"), true);
+  }
+  if (reply.ok) S.canUndo = !!reply.can_undo;
+  $("undo").disabled = !S.canUndo;
+}
+
+async function loadState() {
+  const st = await api("/api/state");
+  if (!st.ok) { $("error").textContent = st.error; return false; }
+  S.version = st.version; S.objects = st.objects; S.frames = st.timeline.frames; S.fps = st.timeline.fps;
+  S.home = st.camera;
+  if (!S.cam) S.cam = JSON.parse(JSON.stringify(st.camera));
+  canvas.width = st.size[0]; canvas.height = st.size[1];
+  $("scene").textContent = (st.source || st.scene) + `  ·  ${st.objects.length} objects` +
+    (S.frames ? `  ·  ${S.frames} frames @ ${S.fps} fps` : "  ·  no animate() stream");
+  $("error").textContent = st.compile_error || "";
+  const slider = $("frame");
+  slider.disabled = !S.frames; slider.max = Math.max(0, S.frames - 1);
+  if (S.frame >= S.frames) { S.frame = -1; slider.value = -1; }
+  $("sceneCam").disabled = !st.timeline.animates_camera;
+  S.canUndo = st.can_undo; $("undo").disabled = !st.can_undo;
+  if (st.last_diff && !$("diff").textContent) showDiff(`${st.last_diff.kind} at ${st.last_diff.at}: ${st.last_diff.file}`, st.last_diff.diff, false);
+  if (S.picked) {
+    const again = await api("/api/object?id=" + encodeURIComponent(S.picked.id) + (S.frame >= 0 ? `&frame=${S.frame}` : ""));
+    S.picked = again.ok ? again.object : null;
+  }
+  renderObjects(); renderSelection(); paint();
+  return true;
+}
+async function select(id) {
+  const reply = await api("/api/object?id=" + encodeURIComponent(id) + (S.frame >= 0 ? `&frame=${S.frame}` : ""));
+  S.picked = reply.ok ? reply.object : null;
+  renderObjects(); renderSelection(); paint();
+}
+
+// ---------------------------------------------------------------- interaction
+function mouse(e) {
+  const r = canvas.getBoundingClientRect();
+  return [(e.clientX - r.left) * canvas.width / r.width, (e.clientY - r.top) * canvas.height / r.height];
+}
+function axisAt(p) {
+  const g = gizmo();
+  if (!g) return -1;
+  let best = -1, bestD = 9;
+  g.tips.forEach((tip, i) => {
+    if (!tip) return;
+    const ax = tip[0] - g.c[0], ay = tip[1] - g.c[1], l2 = ax * ax + ay * ay;
+    if (l2 < 16) return;
+    const t = Math.max(0.15, Math.min(1.1, ((p[0] - g.c[0]) * ax + (p[1] - g.c[1]) * ay) / l2));
+    const d = Math.hypot(p[0] - g.c[0] - ax * t, p[1] - g.c[1] - ay * t);
+    if (d < bestD) { bestD = d; best = i; }
+  });
+  return best;
+}
+function orbit(dx, dy) {
+  const off = sub(S.cam.pos, S.cam.target), r = len(off);
+  let yaw = Math.atan2(off[1], off[0]) - dx * 0.006;
+  let pitch = Math.asin(Math.max(-1, Math.min(1, off[2] / r))) + dy * 0.006;
+  pitch = Math.max(-1.52, Math.min(1.52, pitch));
+  S.cam.pos = add(S.cam.target, [r * Math.cos(pitch) * Math.cos(yaw), r * Math.cos(pitch) * Math.sin(yaw), r * Math.sin(pitch)]);
+}
+function pan(dx, dy) {
+  const b = basis(S.cam), dist = len(sub(S.cam.pos, S.cam.target));
+  const perPx = dist * b.tx / (canvas.width / 2);
+  const move = add(mul(b.right, -dx * perPx), mul(b.up, dy * perPx));
+  S.cam.pos = add(S.cam.pos, move); S.cam.target = add(S.cam.target, move);
+}
+function userMovedCamera() { S.followScene = false; $("sceneCam").checked = false; }
+
+canvas.addEventListener("pointerdown", e => {
+  const p = mouse(e), axis = e.button === 0 && !e.shiftKey ? axisAt(p) : -1;
+  canvas.setPointerCapture(e.pointerId);
+  if (axis >= 0) {
+    const g = gizmo();
+    S.drag = { kind: "axis", axis, start: p, c: g.c, tip: g.tips[axis], size: g.size, moved: true };
+    S.nudge = { object: S.picked.id, delta: [0, 0, 0] };
+  } else {
+    S.drag = { kind: e.button === 1 || e.shiftKey ? "pan" : "orbit", last: p, start: p, moved: false };
+  }
+  canvas.classList.add("dragging");
+  e.preventDefault();
+});
+canvas.addEventListener("pointermove", e => {
+  const p = mouse(e), d = S.drag;
+  if (!d) {
+    const hover = axisAt(p);
+    if (hover !== S.hover) { S.hover = hover; canvas.classList.toggle("axis", hover >= 0); paint(); }
+    return;
+  }
+  if (d.kind === "axis") {
+    // world distance along the axis = mouse travel projected on the handle's screen direction
+    const ax = d.tip[0] - d.c[0], ay = d.tip[1] - d.c[1];
+    const amount = ((p[0] - d.start[0]) * ax + (p[1] - d.start[1]) * ay) / (ax * ax + ay * ay) * d.size;
+    const step = e.altKey ? 0.001 : 0.01;
+    S.nudge.delta = AXES[d.axis].map(a => a * Math.round(amount / step) * step);
+    paint(); requestRender();
+    return;
+  }
+  const dx = p[0] - d.last[0], dy = p[1] - d.last[1];
+  if (!d.moved && Math.hypot(p[0] - d.start[0], p[1] - d.start[1]) < 4) return;
+  d.moved = true; d.last = p;
+  userMovedCamera();
+  if (d.kind === "pan") pan(dx, dy); else orbit(dx, dy);
+  paint(); requestRender();
+});
+canvas.addEventListener("pointerup", async e => {
+  const d = S.drag, p = mouse(e);
+  S.drag = null; canvas.classList.remove("dragging");
+  if (!d) return;
+  if (d.kind === "axis") {
+    const nudge = S.nudge;
+    if (!nudge.delta.some(v => Math.abs(v) > 1e-9)) { S.nudge = null; paint(); return; }
+    S.writing = true;
+    showDiff(`moving ${nudge.object} by ${nudge.delta.map(v => v.toFixed(3)).join(", ")} ...`, "", false);
+    let reply;
+    try { reply = await api("/api/move", { object: nudge.object, delta: nudge.delta }); }
+    catch (err) { reply = { ok: false, error: String(err) }; }
+    S.writing = false;
+    showResult(`move ${nudge.object}`, reply);
+    S.nudge = null;
+    if (reply.ok) { S.version = reply.version; S.picked = reply.bounds; await loadState(); }
+    renderSelection(); paint(); requestRender();
+    return;
+  }
+  if (!d.moved) {
+    const reply = await api("/api/pick", { u: p[0] / canvas.width, v: p[1] / canvas.height });
+    S.picked = reply.ok && reply.hit ? reply.object : null;
+    renderObjects(); renderSelection(); paint();
+  }
+});
+canvas.addEventListener("wheel", e => {
+  e.preventDefault();
+  const off = sub(S.cam.pos, S.cam.target), k = Math.exp(Math.max(-60, Math.min(60, e.deltaY)) * 0.004);
+  if (len(off) * k < 0.05) return;
+  userMovedCamera();
+  S.cam.pos = add(S.cam.target, mul(off, k));
+  paint(); requestRender();
+}, { passive: false });
+canvas.addEventListener("contextmenu", e => e.preventDefault());
+canvas.addEventListener("auxclick", e => e.preventDefault());
+
+$("frame").addEventListener("input", e => {
+  S.frame = +e.target.value;
+  $("frameLabel").textContent = S.frame < 0 ? "base scene" : `frame ${S.frame} / ${S.frames - 1}  ${(S.frame / S.fps).toFixed(2)} s`;
+  if (S.picked) select(S.picked.id);
+  requestRender();
+});
+$("sceneCam").addEventListener("change", e => { S.followScene = e.target.checked; requestRender(); });
+$("resetCam").onclick = () => { S.cam = JSON.parse(JSON.stringify(S.home)); paint(); requestRender(); };
+$("saveCam").onclick = async () => {
+  showDiff("writing camera ...", "", false);
+  const reply = await api("/api/camera", { pos: S.cam.pos, target: S.cam.target });
+  showResult("camera", reply);
+  if (reply.ok) { await loadState(); }
+};
+$("undo").onclick = async () => {
+  const reply = await api("/api/undo", {});
+  if (reply.ok) { showDiff(`undo: restored ${reply.file}`, reply.diff, false); S.canUndo = false; $("undo").disabled = true; await loadState(); requestRender(); }
+  else showDiff(`undo refused: ${reply.reason || reply.error}`, "", true);
+};
+
+// Source edited outside the viewport (an editor, an agent): pick it up and re-render.
+setInterval(async () => {
+  if (S.drag || S.writing || document.hidden) return;
+  try {
+    const reply = await api("/api/poll");
+    $("error").textContent = reply.compile_error || "";
+    if (reply.version !== S.version) { await loadState(); requestRender(); }
+  } catch (e) { /* server gone */ }
+}, 1500);
+
+loadState().then(ok => { if (ok) requestRender(); });
+</script>
+</body>
+</html>

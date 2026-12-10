@@ -1,0 +1,217 @@
+package canvas_unit
+import std.*
+import cleverfx.*
+
+private fun expect(out: &mut Out, ok: Bool, name: &Bytes): U64 {
+  if (ok) { out.write(b"  ok   "); out.println(name); return 0u64 }
+  out.write(b"  FAIL "); out.println(name)
+  1u64
+}
+
+private fun note(out: &mut Out, line: &String) { out.write(b"       "); out.println(line.utf8) }
+
+private fun shade(canvas: &Canvas2D, w: U32, h: U32): Buf<U32> {
+  var layer = Buf<U32>()
+  for (i in 0u64 until (w * h).toU64()) { layer.push(0u32) }
+  var none = Buf<U32>()
+  val words = canvas.pack(none)
+  canvasPass(layer, words, w, h)
+  layer
+}
+
+// Sum of alpha over the layer, in pixels.
+private fun coverage(layer: &Buf<U32>): F64 {
+  var sum = 0.0f64
+  for (i in 0u64 until layer.len) { sum += (layer[i] >> 24).toF64() / 255.0f64 }
+  sum
+}
+
+private fun near(a: F64, b: F64, rel: F64): Bool = (a - b).abs() <= rel * b.abs()
+
+// The demo canvas at time t: a card with kinetic type, a bar chart, a line chart and a gauge.
+fun demo(c: &mut Canvas2D, t: F32) {
+  var sales = Buf<F32>()
+  sales.push(3.0f32); sales.push(5.0f32); sales.push(4.0f32); sales.push(7.0f32); sales.push(6.0f32); sales.push(9.0f32)
+  var trend = Buf<F32>()
+  trend.push(2.0f32); trend.push(2.6f32); trend.push(2.2f32); trend.push(3.4f32); trend.push(3.1f32); trend.push(4.6f32); trend.push(5.0f32)
+  val amber = rgb(0.98f32, 0.72f32, 0.2f32)
+  c.panel(70.0f32, 70.0f32, 760.0f32, 430.0f32, rgb(0.03f32, 0.04f32, 0.06f32), 0.78f32, 22.0f32)
+  c.kineticText("CLEVERFX 3.0", 110.0f32, 400.0f32, 92.0f32, t, null, 0.1f32)
+  c.text("CSG + BEVEL + FRACTURE + SCATTER", 112.0f32, 350.0f32, 30.0f32, amber, clampf((t - 0.7f32) * 3.0f32, 0.0f32, 1.0f32), ALIGN_LEFT, 1.5f32)
+  c.barChart(sales, 110.0f32, 110.0f32, 330.0f32, 190.0f32, t, null, amber, 5u64, 0.6f32)
+  c.lineChart(trend, 490.0f32, 120.0f32, 300.0f32, 170.0f32, clampf((t - 0.8f32) / 1.2f32, 0.0f32, 1.0f32))
+  val fill = spring(t - 1.0f32, 90.0f32, 16.0f32) * 0.87f32
+  c.donut(1640.0f32, 240.0f32, 110.0f32, 26.0f32, fill)
+  c.counter(87.0f32, fill / 0.87f32, 1640.0f32, 216.0f32, 68.0f32, null, "%", ALIGN_MIDDLE, 0.5f32)
+  c.text("WATERTIGHT", 1640.0f32, 80.0f32, 28.0f32, null, 0.9f32, ALIGN_MIDDLE, 2.0f32, 0.5f32)
+}
+
+private fun writePpm(fs: &mut Fs, path: &Bytes, layer: &Buf<U32>, w: U32, h: U32) {
+  var bytes = Bytes()
+  val header = "P6\n$w $h\n255\n"
+  bytes.append(header.utf8)
+  for (i in 0u64 until layer.len) {
+    val px = layer[i]
+    val a = (px >> 24).toF32() / 255.0f32
+    val y = (i / w.toU64()).toF32() / h.toF32()
+    val x = (i % w.toU64()).toF32() / w.toF32()
+    // Premultiplied layer over a slate gradient, to judge edges against light and dark.
+    val bgR = 60.0f32 + 110.0f32 * x
+    val bgG = 70.0f32 + 60.0f32 * y
+    val bgB = 96.0f32 + 40.0f32 * (1.0f32 - x)
+    bytes.push((((px >> 16) & 255u32).toF32() + bgR * (1.0f32 - a)).truncU32().truncU8())
+    bytes.push((((px >> 8) & 255u32).toF32() + bgG * (1.0f32 - a)).truncU32().truncU8())
+    bytes.push(((px & 255u32).toF32() + bgB * (1.0f32 - a)).truncU32().truncU8())
+  }
+  val file = fs.open(path, 1u64)
+  if (file != 0u64) { fs.write(file, bytes); fs.close(file) }
+}
+
+fun main(io: Io): U8 {
+  val (sout, _, _, sfs, _, _, _, _) = io
+  var out = sout
+  var fs = sfs
+  out.println(b"canvas2d")
+  // Shapes: analytic areas, at two resolutions.
+  var shapes = newCanvas2D()
+  shapes.rect(100.0f32, 100.0f32, 200.0f32, 100.0f32, rgb(1.0f32, 1.0f32, 1.0f32))
+  val r1080 = coverage(shade(shapes, 1920u32, 1080u32))
+  val r540 = coverage(shade(shapes, 960u32, 540u32))
+  val r4k = coverage(shade(shapes, 3840u32, 2160u32))
+  note(out, "200 x 100 rect coverage: 1080p=${r1080.toStr()} px, 540p=${r540.toStr()}, 2160p=${r4k.toStr()}")
+  var failed = expect(out, near(r1080, 20000.0f64, 0.001f64) && near(r540, 5000.0f64, 0.002f64) && near(r4k, 80000.0f64, 0.001f64), b"rect area is exact and scales with resolution")
+  var disc = newCanvas2D()
+  disc.circle(960.0f32, 540.0f32, 150.0f32, rgb(1.0f32, 0.0f32, 0.0f32))
+  val discArea = coverage(shade(disc, 1920u32, 1080u32))
+  failed += expect(out, near(discArea, 70685.83f64, 0.001f64), b"circle area is pi r^2")
+  var ring = newCanvas2D()
+  ring.arc(960.0f32, 540.0f32, 200.0f32, 40.0f32, 0.0f32, HALF_PI, rgb(1.0f32, 1.0f32, 1.0f32))
+  val ringArea = coverage(shade(ring, 1920u32, 1080u32))
+  // A quarter ring of radius 200 and width 40, plus two round half-caps of radius 20.
+  failed += expect(out, near(ringArea, 200.0f64 * 40.0f64 * 1.5707963f64 + 3.14159265f64 * 400.0f64, 0.003f64), b"arc area: quarter ring plus round caps")
+  var stroke = newCanvas2D()
+  stroke.line(300.0f32, 300.0f32, 700.0f32, 600.0f32, 20.0f32, rgb(1.0f32, 1.0f32, 1.0f32))
+  failed += expect(out, near(coverage(shade(stroke, 1920u32, 1080u32)), 500.0f64 * 20.0f64 + 3.14159265f64 * 100.0f64, 0.003f64), b"line area: length x width plus round caps")
+  var half = newCanvas2D()
+  half.group(0.5f32, 1000.0f32, 0.0f32) { rect(100.0f32, 100.0f32, 200.0f32, 100.0f32, rgb(1.0f32, 1.0f32, 1.0f32)) }
+  val halfLayer = shade(half, 1920u32, 1080u32)
+  val inside = halfLayer[(1080u64 - 150u64) * 1920u64 + 1200u64]
+  failed += expect(out, near(coverage(halfLayer), 10000.0f64, 0.01f64) && (inside >> 24) >= 127u32 && (inside >> 24) <= 128u32 &&
+    (halfLayer[(1080u64 - 150u64) * 1920u64 + 200u64] >> 24) == 0u32, b"group applies alpha and offset; colour is premultiplied")
+  // Typography: the letter E is 72 square units of ink.
+  val atlas = fontAtlas()
+  val (ic, ir) = fontCell(73u8)
+  val stem = atlas[((ir * FONT_CELL + 20u32) * fontAtlasWidth() + ic * FONT_CELL + 8u32).toU64()]
+  val corner = atlas[((ir * FONT_CELL) * fontAtlasWidth() + ic * FONT_CELL + 39u32).toU64()]
+  failed += expect(out, atlas.len == 96000u64 && (stem >> 24) > 140u32 && (corner >> 24) < 60u32, b"atlas: 400 x 240 texels, inside is high, far outside is low")
+  var sizes = Buf<F32>()
+  sizes.push(48.0f32); sizes.push(160.0f32); sizes.push(900.0f32)
+  var inkOk = true
+  var report = Bytes()
+  for (i in 0u64 until sizes.len) {
+    var letter = newCanvas2D()
+    letter.text("E", 300.0f32, 200.0f32, sizes[i])
+    val unit = sizes[i].toF64() * 0.72f64 / 14.0f64
+    val want = 72.0f64 * unit * unit
+    val got = coverage(shade(letter, 1920u32, 1080u32))
+    val piece = " ${sizes[i].toStr()}: ${got.toStr()} of ${want.toStr()}"
+    report.append(piece.utf8)
+    if (!near(got, want, 0.012f64)) { inkOk = false }
+  }
+  out.write(b"       ink area of E by size:"); out.println(report)
+  failed += expect(out, inkOk, b"glyph ink area matches the outline from 48 to 900 units (22x atlas magnification)")
+  // Edge sharpness at 22x magnification: across the stem of a 900-unit I, the transition is about a pixel.
+  var big = newCanvas2D()
+  big.text("I", 300.0f32, 200.0f32, 900.0f32)
+  val bigLayer = shade(big, 1920u32, 1080u32)
+  var soft = 0u32
+  var solid = 0u32
+  val row = (1080u64 - 500u64) * 1920u64
+  for (x in 0u64 until 1920u64) {
+    val a = bigLayer[row + x] >> 24
+    if (a > 12u32 && a < 243u32) { soft += 1u32 }
+    if (a >= 243u32) { solid += 1u32 }
+  }
+  note(out, "scanline through a 900-unit I: $solid solid pixels, $soft partially covered")
+  failed += expect(out, soft <= 4u32 && solid >= 90u32 && solid <= 94u32, b"edges stay one pixel wide at 22x magnification")
+  // A 900-unit L: the inner corner pixel region is square, not rounded.
+  var ell = newCanvas2D()
+  ell.text("L", 300.0f32, 200.0f32, 900.0f32)
+  val ellLayer = shade(ell, 1920u32, 1080u32)
+  val unit = 900.0f32 * 0.72f32 / 14.0f32
+  // Outline 00 a0 a2 22 2e 0e: inner corner at (2, 2) units. One and a half pixels inside each arm, and outside the notch.
+  val cx = 300.0f32 + 2.0f32 * unit
+  val cy = 200.0f32 + 2.0f32 * unit
+  val inArm = ellLayer[((1080.0f32 - (cy - 1.5f32)).truncU64()) * 1920u64 + (cx + 1.5f32).truncU64()] >> 24
+  val inStem = ellLayer[((1080.0f32 - (cy + 1.5f32)).truncU64()) * 1920u64 + (cx - 1.5f32).truncU64()] >> 24
+  val notch = ellLayer[((1080.0f32 - (cy + 1.5f32)).truncU64()) * 1920u64 + (cx + 1.5f32).truncU64()] >> 24
+  note(out, "L inner corner, 1.5 px off: arm=$inArm stem=$inStem notch=$notch (of 255)")
+  failed += expect(out, inArm >= 250u32 && inStem >= 250u32 && notch <= 5u32, b"MSDF keeps the inner corner of L square at 22x")
+  // Motion.
+  var peak = 0.0f32
+  var late = 0.0f32
+  for (k in 0u32 until 400u32) {
+    val v = spring(k.toF32() * 0.01f32)
+    if (v > peak) { peak = v }
+    late = v
+  }
+  val damped = spring(0.5f32, 170.0f32, 40.0f32)
+  failed += expect(out, spring(0.0f32) == 0.0f32 && spring(-1.0f32) == 0.0f32 && peak > 1.02f32 && peak < 1.25f32 &&
+    (late - 1.0f32).abs() < 0.0005f32 && damped > 0.9f32 && damped <= 1.0f32, b"spring: starts at 0, overshoots a little, settles on 1; overdamped never overshoots")
+  var keys = Buf<Key>()
+  keys.push(Key(0.5f32, 10.0f32)); keys.push(Key(1.5f32, 30.0f32)); keys.push(Key(2.0f32, 20.0f32))
+  failed += expect(out, track(keys, 0.0f32) == 10.0f32 && track(keys, 1.0f32, EASE_LINEAR) == 20.0f32 && track(keys, 1.0f32) == 20.0f32 &&
+    track(keys, 1.75f32, EASE_LINEAR) == 25.0f32 && track(keys, 9.0f32) == 20.0f32, b"track: holds, interpolates and eases between keyframes")
+  var label = newCanvas2D()
+  val w1 = label.textWidth("CLEVERFX", 100.0f32)
+  failed += expect(out, w1 > 300.0f32 && w1 < 520.0f32 && textWidth("CLEVERFX", 50.0f32) * 2.0f32 == w1, b"text metrics scale linearly")
+  // Image layers: a 2 x 2 texel layer (red, green / blue, half-transparent white) stretched over a rectangle.
+  var layers = Buf<U32>()
+  layers.push(0u32) // an unrelated word first, so the offset matters
+  layers.push(0xffff0000u32); layers.push(0xff00ff00u32); layers.push(0xff0000ffu32); layers.push(0x80ffffffu32)
+  var picture = newCanvas2D()
+  picture.image(400.0f32, 300.0f32, 400.0f32, 200.0f32, 1u32, 2u32, 2u32)
+  var frame = Buf<U32>()
+  for (i in 0u64 until 1920u64 * 1080u64) { frame.push(0u32) }
+  canvasPass(frame, picture.pack(layers), 1920u32, 1080u32)
+  val topLeft = frame[(1080u64 - 498u64) * 1920u64 + 402u64]
+  val topRight = frame[(1080u64 - 498u64) * 1920u64 + 797u64]
+  val bottomLeft = frame[(1080u64 - 302u64) * 1920u64 + 402u64]
+  val bottomRight = frame[(1080u64 - 302u64) * 1920u64 + 797u64]
+  val centre = frame[(1080u64 - 400u64) * 1920u64 + 600u64]
+  note(out, "image layer taps: ${topLeft} ${topRight} ${bottomLeft} ${bottomRight} centre ${centre}")
+  failed += expect(out, ((topLeft >> 16) & 255u32) > 245u32 && (topLeft & 255u32) < 8u32 && ((topRight >> 8) & 255u32) > 245u32 &&
+    (bottomLeft & 255u32) > 245u32 && (bottomRight >> 24) > 122u32 && (bottomRight >> 24) < 134u32 &&
+    (frame[(1080u64 - 250u64) * 1920u64 + 600u64] >> 24) == 0u32 && (centre >> 24) > 200u32, b"image layer: bilinear taps, per-texel alpha, drawn only inside its rectangle")
+  // The demo, at three times, at 1080p.
+  var c0 = newCanvas2D()
+  demo(c0, 0.35f32)
+  writePpm(fs, b"out/canvas_demo_t035.ppm", shade(c0, 1920u32, 1080u32), 1920u32, 1080u32)
+  var c1 = newCanvas2D()
+  demo(c1, 3.0f32)
+  val settled = shade(c1, 1920u32, 1080u32)
+  writePpm(fs, b"out/canvas_demo_t300.ppm", settled, 1920u32, 1080u32)
+  note(out, "demo canvas: ${c1.itemCount()} items, coverage ${coverage(settled).toStr()} px; wrote out/canvas_demo_t035.ppm and out/canvas_demo_t300.ppm")
+  var hex = Bytes()
+  hex.append(b"#@canvas2d ")
+  val digits = b"0123456789abcdef"
+  for (i in 0u64 until c1.items.len) {
+    for (k in 0u32 until 8u32) { hex.push(digits[((c1.items[i] >> (28u32 - 4u32 * k)) & 15u32).toU64()]) }
+  }
+  hex.push(10u8)
+  val hexFile = fs.open(b"out/canvas_demo_t300.canvas", 1u64)
+  if (hexFile != 0u64) { fs.write(hexFile, hex); fs.close(hexFile) }
+  // The raw layer, for the GPU parity check.
+  var raw = Bytes()
+  for (i in 0u64 until settled.len) {
+    val px = settled[i]
+    raw.push((px & 255u32).truncU8()); raw.push(((px >> 8) & 255u32).truncU8())
+    raw.push(((px >> 16) & 255u32).truncU8()); raw.push((px >> 24).truncU8())
+  }
+  val file = fs.open(b"out/canvas_demo_t300.bgra", 1u64)
+  if (file != 0u64) { fs.write(file, raw); fs.close(file) }
+  failed += expect(out, c1.itemCount() > 60u64 && coverage(settled) > 250000.0f64, b"demo canvas renders")
+  if (failed != 0u64) { out.println(b"canvas2d unit tests FAILED"); return 1u8 }
+  out.println(b"canvas2d unit tests passed")
+  0u8
+}

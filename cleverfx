@@ -9,6 +9,7 @@
 #   ./cleverfx render <scene> [renderer opts] render a scene package dir, a .clvr file, or a .cfx scene
 #   ./cleverfx preview <scene> [opts]         render at 1280x720, 16 spp, fast OIDN, film grade
 #   ./cleverfx session                        warm GPU daemon: JSON render/pick/ask lines on stdin
+#   ./cleverfx viewport <scene> [--port N]    live viewport at http://127.0.0.1:8765 (orbit, pick, move -> source diff)
 #   ./cleverfx ask <scene> "<query>"...       bounds | screen | ray | contact | auto_frame | objects
 #   ./cleverfx mcp                            serve seven agent tools over stdio
 #   ./cleverfx plugin init <name> --kind K    scaffold a plugin: geometry | sim | shader | pass | oracle
@@ -25,7 +26,7 @@ export CLEVER_BIN="$CLEVER"
 die() { echo "cleverfx: $*" >&2; exit 1; }
 
 usage() {
-  sed -n '2,20p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+  sed -n '2,/^set -/ { /^#/ { s/^# *//; p; }; }' "${BASH_SOURCE[0]}"
 }
 
 abspath() { # resolve against the caller's working directory
@@ -195,6 +196,11 @@ case "$sub" in
   inspect|lint) exec python3 "$ROOT/tools/lint.py" "$@" ;;
   mcp)     exec python3 "$ROOT/tools/cleverfx_mcp.py" "$@" ;;
   session) need_runtime; exec python3 "$ROOT/tools/session.py" "$@" ;;
+  viewport)
+    [[ $# -ge 1 ]] || die "usage: cleverfx viewport <scene-dir | scene.clvr | scene.cfx> [--port N]"
+    need_runtime
+    s=$(abspath "$1"); shift
+    exec python3 "$ROOT/viewport/server.py" "$s" "$@" ;;
   ask)     exec python3 "$ROOT/tools/ask.py" "$@" ;;
   render)  cmd_render "$@" ;;
   preview)

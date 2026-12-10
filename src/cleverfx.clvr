@@ -12,3 +12,5 @@ public import self.geo.text3d.*
 
 public import self.modeling.*
 public import self.plugin.*
+public import self.canvas2d.*
+public import self.canvas2d.gpu.*

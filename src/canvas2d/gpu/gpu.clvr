@@ -1,0 +1,220 @@
+package cleverfx
+import std.*
+
+// ============================================================================
+// cleverfx :: canvas2d :: gpu
+// The 2D canvas as one data-parallel kernel. `canvasPass` shades every pixel of a
+// premultiplied BGRA8 layer from a display list: analytic signed distances for vector
+// shapes, a multi-channel signed distance field (MSDF) atlas for glyphs, and bilinear
+// taps for image and video layers. `clever metal` emits it as a Metal compute kernel and
+// `clever wgsl` as a WebGPU/Vulkan one; compiled to C it is the CPU reference renderer.
+//
+// data = [ header (8 words) | items (16 words each) | atlas texels | layer texels ]
+//   header: 0 item count, 1 atlas offset, 2 atlas width, 3 atlas height,
+//           4 atlas distance range in texels (F32), 5 reference height (F32, 1080),
+//           6 layer block offset
+//   item:   0 kind, 1..4 bounds (x0, y0, x1, y1), 5..8 p, 9..12 q, 13 colour 0xAARRGGBB
+//           (straight alpha), 14 softness, 15 r (kind-specific)
+// Item geometry is in canvas units: a 1080-unit-high artboard, origin bottom left, y up.
+// ============================================================================
+
+const CV_HEADER: U32 = 8u32
+const CV_ITEM: U32 = 16u32
+const CV_RECT: U32 = 1u32    // p = centre x, y, half w, half h; q0 = corner radius, q1 = stroke width (0 = filled)
+const CV_CIRCLE: U32 = 2u32  // p = centre x, y, radius; q1 = stroke width (0 = filled)
+const CV_LINE: U32 = 3u32    // p = x0, y0, x1, y1; q0 = half width (round caps)
+const CV_ARC: U32 = 4u32     // p = centre x, y, radius, half width; q = start dir x, y, end dir x, y; r = 1 when the sweep exceeds a half turn
+const CV_GLYPH: U32 = 5u32   // p = quad x0, y0, units per texel; q = atlas cell x, y, w, h (texels)
+const CV_IMAGE: U32 = 6u32   // p = x0, y0, w, h; q0 = corner radius, q1 = offset in the layer block (words), q2 = layer w, q3 = layer h
+const CV_TRI: U32 = 7u32     // p = x0, y0, x1, y1; q = x2, y2
+
+private fun word(d: &Slice<U32>, i: U32): U32 = if (i.toU64() < d.len) { d[i.toU64()] } else { 0u32 }
+private fun real(d: &Slice<U32>, i: U32): F32 = F32.fromBits(word(d, i))
+private fun fmin2(a: F32, b: F32): F32 = if (a < b) { a } else { b }
+private fun fmax2(a: F32, b: F32): F32 = if (a > b) { a } else { b }
+private fun sat(x: F32): F32 = if (x < 0.0f32) { 0.0f32 } else if (x > 1.0f32) { 1.0f32 } else { x }
+private fun median3(a: F32, b: F32, c: F32): F32 = fmax2(fmin2(a, b), fmin2(fmax2(a, b), c))
+private fun chan(x: U32, shift: U32): F32 = ((x >> shift) & 0xffu32).toF32() * 0.003921569f32
+
+// Signed distance to a rounded box centred on the origin.
+private fun sdBox(x: F32, y: F32, hw: F32, hh: F32, r: F32): F32 {
+  val qx = x.abs() - hw + r
+  val qy = y.abs() - hh + r
+  val ox = fmax2(qx, 0.0f32)
+  val oy = fmax2(qy, 0.0f32)
+  (ox * ox + oy * oy).sqrt() + fmin2(fmax2(qx, qy), 0.0f32) - r
+}
+
+private fun sdSegment(x: F32, y: F32, ax: F32, ay: F32, bx: F32, by: F32): F32 {
+  val ex = bx - ax
+  val ey = by - ay
+  val len2 = ex * ex + ey * ey
+  val t = if (len2 > 0.0f32) { sat(((x - ax) * ex + (y - ay) * ey) / len2) } else { 0.0f32 }
+  val dx = x - ax - ex * t
+  val dy = y - ay - ey * t
+  (dx * dx + dy * dy).sqrt()
+}
+
+// One bilinear tap of the atlas: the median of the three distance channels, and the true distance.
+private fun atlasTap(d: &Slice<U32>, base: U32, aw: U32, ah: U32, u: F32, v: F32, trueDistance: Bool): F32 {
+  val fu = fmax2(u - 0.5f32, 0.0f32)
+  val fv = fmax2(v - 0.5f32, 0.0f32)
+  val x0f = fu.truncU32().toF32()
+  val y0f = fv.truncU32().toF32()
+  val tx = fu - x0f
+  val ty = fv - y0f
+  val xm = if (aw > 0u32) { aw - 1u32 } else { 0u32 }
+  val ym = if (ah > 0u32) { ah - 1u32 } else { 0u32 }
+  val x0 = if (x0f < 0.0f32) { 0u32 } else { fmin2(x0f, xm.toF32()).truncU32() }
+  val y0 = if (y0f < 0.0f32) { 0u32 } else { fmin2(y0f, ym.toF32()).truncU32() }
+  val x1 = if (x0 < xm) { x0 + 1u32 } else { xm }
+  val y1 = if (y0 < ym) { y0 + 1u32 } else { ym }
+  val t00 = word(d, base +% y0 *% aw +% x0)
+  val t10 = word(d, base +% y0 *% aw +% x1)
+  val t01 = word(d, base +% y1 *% aw +% x0)
+  val t11 = word(d, base +% y1 *% aw +% x1)
+  val w00 = (1.0f32 - tx) * (1.0f32 - ty)
+  val w10 = tx * (1.0f32 - ty)
+  val w01 = (1.0f32 - tx) * ty
+  val w11 = tx * ty
+  if (trueDistance) {
+    chan(t00, 24u32) * w00 + chan(t10, 24u32) * w10 + chan(t01, 24u32) * w01 + chan(t11, 24u32) * w11
+  } else {
+    val r = chan(t00, 16u32) * w00 + chan(t10, 16u32) * w10 + chan(t01, 16u32) * w01 + chan(t11, 16u32) * w11
+    val g = chan(t00, 8u32) * w00 + chan(t10, 8u32) * w10 + chan(t01, 8u32) * w01 + chan(t11, 8u32) * w11
+    val b = chan(t00, 0u32) * w00 + chan(t10, 0u32) * w10 + chan(t01, 0u32) * w01 + chan(t11, 0u32) * w11
+    median3(r, g, b)
+  }
+}
+
+// The premultiplied BGRA8 colour of the pixel whose centre is (px, py), y down, in a w x h frame.
+fun canvasPixel(d: &Slice<U32>, px: U32, py: U32, w: U32, h: U32): U32 {
+  val count = word(d, 0u32)
+  val atlas = word(d, 1u32)
+  val aw = word(d, 2u32)
+  val ah = word(d, 3u32)
+  val range = real(d, 4u32)
+  val reference = real(d, 5u32)
+  val scale = h.toF32() / (if (reference > 0.0f32) { reference } else { 1080.0f32 })
+  // Canvas units of this pixel centre; the artboard is centred horizontally.
+  val artW = reference * 1.7777778f32
+  val x = ((px.toF32() + 0.5f32) - (w.toF32() - artW * scale) * 0.5f32) / scale
+  val y = (h.toF32() - (py.toF32() + 0.5f32)) / scale
+  var outR = 0.0f32
+  var outG = 0.0f32
+  var outB = 0.0f32
+  var outA = 0.0f32
+  for (k in 0u32 until count) {
+    val at = CV_HEADER +% k *% CV_ITEM
+    if (x >= real(d, at +% 1u32) && y >= real(d, at +% 2u32) && x <= real(d, at +% 3u32) && y <= real(d, at +% 4u32)) {
+      val kind = word(d, at)
+      val p0 = real(d, at +% 5u32)
+      val p1 = real(d, at +% 6u32)
+      val p2 = real(d, at +% 7u32)
+      val p3 = real(d, at +% 8u32)
+      val q0 = real(d, at +% 9u32)
+      val q1 = real(d, at +% 10u32)
+      val q2 = real(d, at +% 11u32)
+      val q3 = real(d, at +% 12u32)
+      val colour = word(d, at +% 13u32)
+      val soft = real(d, at +% 14u32)
+      var cr = chan(colour, 16u32)
+      var cg = chan(colour, 8u32)
+      var cb = chan(colour, 0u32)
+      var ca = chan(colour, 24u32)
+      // Signed distance to the shape in canvas units, negative inside.
+      var dist = 1.0e9f32
+      if (kind == CV_RECT) {
+        dist = sdBox(x - p0, y - p1, p2, p3, fmin2(q0, fmin2(p2, p3)))
+        if (q1 > 0.0f32) { dist = (dist + q1 * 0.5f32).abs() - q1 * 0.5f32 }
+      } else if (kind == CV_CIRCLE) {
+        dist = ((x - p0) * (x - p0) + (y - p1) * (y - p1)).sqrt() - p2
+        if (q1 > 0.0f32) { dist = (dist + q1 * 0.5f32).abs() - q1 * 0.5f32 }
+      } else if (kind == CV_LINE) {
+        dist = sdSegment(x, y, p0, p1, p2, p3) - q0
+      } else if (kind == CV_ARC) {
+        val dx = x - p0
+        val dy = y - p1
+        val afterStart = q0 * dy - q1 * dx >= 0.0f32
+        val beforeEnd = dx * q3 - dy * q2 >= 0.0f32
+        val within = if (real(d, at +% 15u32) > 0.5f32) { afterStart || beforeEnd } else { afterStart && beforeEnd }
+        if (within) {
+          dist = ((dx * dx + dy * dy).sqrt() - p2).abs() - p3
+        } else {
+          val sx = dx - q0 * p2
+          val sy = dy - q1 * p2
+          val ex = dx - q2 * p2
+          val ey = dy - q3 * p2
+          dist = fmin2((sx * sx + sy * sy).sqrt(), (ex * ex + ey * ey).sqrt()) - p3
+        }
+      } else if (kind == CV_GLYPH) {
+        // p2 canvas units per atlas texel; the field stores 0.5 + distance / (2 range).
+        val u = q0 + (x - p0) / p2
+        val v = q1 + q3 - (y - p1) / p2
+        if (u >= q0 && u <= q0 + q2 && v >= q1 && v <= q1 + q3) {
+          val sharp = atlasTap(d, atlas, aw, ah, u, v, false)
+          val exact = atlasTap(d, atlas, aw, ah, u, v, true)
+          // The median is exact near edges and corners; far from them fall back to the true field.
+          val field = if (soft > 0.0f32 || (sharp - exact).abs() > 0.25f32) { exact } else { sharp }
+          dist = (0.5f32 - field) * 2.0f32 * range * p2
+        }
+      } else if (kind == CV_IMAGE) {
+        dist = sdBox(x - (p0 + p2 * 0.5f32), y - (p1 + p3 * 0.5f32), p2 * 0.5f32, p3 * 0.5f32, fmin2(q0, fmin2(p2, p3) * 0.5f32))
+        val lw = q2.truncU32()
+        val lh = q3.truncU32()
+        if (lw > 0u32 && lh > 0u32) {
+          val u = sat((x - p0) / p2) * (lw.toF32() - 1.0f32)
+          val v = sat(1.0f32 - (y - p1) / p3) * (lh.toF32() - 1.0f32)
+          val u0 = u.truncU32()
+          val v0 = v.truncU32()
+          val u1 = if (u0 + 1u32 < lw) { u0 + 1u32 } else { u0 }
+          val v1 = if (v0 + 1u32 < lh) { v0 + 1u32 } else { v0 }
+          val tu = u - u0.toF32()
+          val tv = v - v0.toF32()
+          val base = word(d, 6u32) +% q1.truncU32()
+          val s00 = word(d, base +% v0 *% lw +% u0)
+          val s10 = word(d, base +% v0 *% lw +% u1)
+          val s01 = word(d, base +% v1 *% lw +% u0)
+          val s11 = word(d, base +% v1 *% lw +% u1)
+          val w00 = (1.0f32 - tu) * (1.0f32 - tv)
+          val w10 = tu * (1.0f32 - tv)
+          val w01 = (1.0f32 - tu) * tv
+          val w11 = tu * tv
+          cr = chan(s00, 16u32) * w00 + chan(s10, 16u32) * w10 + chan(s01, 16u32) * w01 + chan(s11, 16u32) * w11
+          cg = chan(s00, 8u32) * w00 + chan(s10, 8u32) * w10 + chan(s01, 8u32) * w01 + chan(s11, 8u32) * w11
+          cb = chan(s00, 0u32) * w00 + chan(s10, 0u32) * w10 + chan(s01, 0u32) * w01 + chan(s11, 0u32) * w11
+          ca = ca * (chan(s00, 24u32) * w00 + chan(s10, 24u32) * w10 + chan(s01, 24u32) * w01 + chan(s11, 24u32) * w11)
+        }
+      } else if (kind == CV_TRI) {
+        val e0 = (p2 - p0) * (y - p1) - (p3 - p1) * (x - p0)
+        val e1 = (q0 - p2) * (y - p3) - (q1 - p3) * (x - p2)
+        val e2 = (p0 - q0) * (y - q1) - (p1 - q1) * (x - q0)
+        val inside = (e0 >= 0.0f32 && e1 >= 0.0f32 && e2 >= 0.0f32) || (e0 <= 0.0f32 && e1 <= 0.0f32 && e2 <= 0.0f32)
+        val edge = fmin2(sdSegment(x, y, p0, p1, p2, p3), fmin2(sdSegment(x, y, p2, p3, q0, q1), sdSegment(x, y, q0, q1, p0, p1)))
+        dist = if (inside) { -edge } else { edge }
+      }
+      // One pixel of antialiasing, widened by `soft` canvas units for shadows and glows.
+      val ramp = 0.5f32 + soft * scale
+      val t = sat(0.5f32 - dist * scale / (2.0f32 * ramp))
+      val cover = if (soft > 0.0f32) { t * t * (3.0f32 - 2.0f32 * t) } else { t }
+      val a = ca * cover
+      if (a > 0.0f32) {
+        outR = cr * a + outR * (1.0f32 - a)
+        outG = cg * a + outG * (1.0f32 - a)
+        outB = cb * a + outB * (1.0f32 - a)
+        outA = a + outA * (1.0f32 - a)
+      }
+    }
+  }
+  ((sat(outA) * 255.0f32 + 0.5f32).truncU32() << 24) | ((sat(outR) * 255.0f32 + 0.5f32).truncU32() << 16) |
+    ((sat(outG) * 255.0f32 + 0.5f32).truncU32() << 8) | (sat(outB) * 255.0f32 + 0.5f32).truncU32()
+}
+
+// Shade the whole layer: one thread per pixel on the GPU, a plain loop on the CPU.
+export fun canvasPass(layer: &mut Slice<U32>, list: &Slice<U32>, w: U32, h: U32) {
+  par(gpu) for (i, px in layer.chunksExact(1)) {
+    val x = (i % w.toU64()).truncU32()
+    val y = (i / w.toU64()).truncU32()
+    if (y < h) { px[0] = canvasPixel(list, x, y, w, h) }
+  }
+}

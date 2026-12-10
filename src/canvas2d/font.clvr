@@ -1,0 +1,204 @@
+package cleverfx
+import std.*
+import self.geo.text3d.*
+import self.math.*
+
+// ============================================================================
+// cleverfx :: canvas2d :: font
+// The built-in geometric face (the outlines `text3d` extrudes, plus a few signs) as a
+// multi-channel signed distance field atlas, generated here with no platform text API.
+// Each glyph owns one cell; red, green and blue hold signed pseudo-distances to edges of
+// alternating colours, so their median reconstructs sharp corners at any size, and alpha
+// holds the true distance for soft shadows and glows.
+// ============================================================================
+
+const FONT_CELL: U32 = 40u32          // texels per atlas cell
+const FONT_COLUMNS: U32 = 10u32
+const FONT_ROWS: U32 = 6u32
+const FONT_PAD: F32 = 6.0f32          // texels between the cell edge and the glyph origin
+const FONT_TEXELS_PER_UNIT: F32 = 2.0f32
+const FONT_RANGE: F32 = 4.0f32        // distance in texels that maps to 0 or 1
+const FONT_CAP_UNITS: F32 = 14.0f32   // cap height in glyph units
+const FONT_FIRST: U8 = 32u8           // the atlas covers ' ' through 'Z'
+
+// Outline of a character on the 14-unit grid: hex XY pairs, `/` opens a counter, `|` a new solid.
+fun fontOutline(raw: U8): Bytes {
+  val c = if (raw >= 97u8 && raw <= 122u8) { raw - 32u8 } else { raw }
+  when (c) {
+    58u8 -> b"01 21 23 03 | 07 27 29 09"                                  // :
+    37u8 -> b"10 30 9e 7e | 0a 3a 3e 0e | 70 a0 a4 74"                    // %
+    43u8 -> b"42 62 66 a6 a8 68 6c 4c 48 08 06 46"                        // +
+    44u8 -> b"00 20 22 02"                                                // ,
+    62u8 -> b"02 22 87 2c 0c 67"                                          // >
+    35u8 -> b"20 40 4e 2e | 70 90 9e 7e | 03 b3 b5 05 | 09 b9 bb 0b"      // #
+    else -> glyphOutline(c)
+  }
+}
+
+private fun hexDigit(c: U8): F32 = if (c <= 57u8) { (c - 48u8).toF32() } else { (c - 87u8).toF32() }
+
+// Advance width of a character in glyph units.
+fun fontAdvance(raw: U8): F32 {
+  val outline = fontOutline(raw)
+  if (outline.len == 0u64) { return 5.6f32 }
+  var width = 0.0f32
+  var isX = true
+  for (i in 0u64 until outline.len) {
+    val c = outline[i]
+    if (c != 47u8 && c != 124u8 && c != 32u8) {
+      if (isX && hexDigit(c) > width) { width = hexDigit(c) }
+      isX = !isX
+    }
+  }
+  width + 2.0f32
+}
+
+fun fontHasGlyph(raw: U8): Bool = fontOutline(raw).len > 0u64
+
+// Atlas cell of a character: column, row.
+fun fontCell(raw: U8): (U32, U32) {
+  val c = if (raw >= 97u8 && raw <= 122u8) { raw - 32u8 } else { raw }
+  val index = if (c >= FONT_FIRST && c <= 90u8) { (c - FONT_FIRST).toU32() } else { 0u32 }
+  (index % FONT_COLUMNS, index / FONT_COLUMNS)
+}
+
+private data FontEdges(
+  val ax: Buf<F32>, val ay: Buf<F32>, val bx: Buf<F32>, val by: Buf<F32>, val mask: Buf<U32>)
+
+private fun contourEdges(xs: &Buf<F32>, ys: &Buf<F32>, first: U64, end: U64, hole: Bool, edges: &mut FontEdges) {
+  val n = end - first
+  if (n < 3u64) { return }
+  var twice = 0.0f32
+  for (i in 0u64 until n) {
+    val j = (i + 1u64) % n
+    twice += xs[first + i] * ys[first + j] - xs[first + j] * ys[first + i]
+  }
+  // Solids run counter-clockwise and counters clockwise, so the inside is always on the left.
+  val reverse = (twice < 0.0f32) != hole
+  val colours = [3u32, 6u32, 5u32] // yellow, cyan, magenta: any two share exactly one channel
+  for (i in 0u64 until n) {
+    val a = if (reverse) { first + (n - 1u64 - i) } else { first + i }
+    val b = if (reverse) { first + (2u64 * n - 2u64 - i) % n } else { first + (i + 1u64) % n }
+    var colour = colours[i % 3u64]
+    if (i == n - 1u64 && n % 3u64 == 1u64) { colour = colours[1u64] }
+    edges.ax.push(xs[a]); edges.ay.push(ys[a]); edges.bx.push(xs[b]); edges.by.push(ys[b]); edges.mask.push(colour)
+  }
+}
+
+private fun insideContour(xs: &Buf<F32>, ys: &Buf<F32>, first: U64, end: U64, px: F32, py: F32): Bool {
+  var inside = false
+  val n = end - first
+  for (i in 0u64 until n) {
+    val j = (i + n - 1u64) % n
+    val xi = xs[first + i]
+    val yi = ys[first + i]
+    val xj = xs[first + j]
+    val yj = ys[first + j]
+    if ((yi > py) != (yj > py) && px < (xj - xi) * (py - yi) / (yj - yi) + xi) { inside = !inside }
+  }
+  inside
+}
+
+private fun glyphEdges(outline: &Bytes): FontEdges {
+  var edges = FontEdges(Buf<F32>(), Buf<F32>(), Buf<F32>(), Buf<F32>(), Buf<U32>())
+  var xs = Buf<F32>()
+  var ys = Buf<F32>()
+  var starts = Buf<U64>()
+  starts.push(0u64)
+  var x = 0.0f32
+  var isX = true
+  for (i in 0u64 until outline.len) {
+    val c = outline[i]
+    if (c == 47u8 || c == 124u8) { starts.push(xs.len) }
+    else if (c != 32u8) {
+      if (isX) { x = hexDigit(c) } else { xs.push(x); ys.push(hexDigit(c)) }
+      isX = !isX
+    }
+  }
+  starts.push(xs.len)
+  for (k in 0u64 until starts.len - 1u64) {
+    val first = starts[k]
+    val end = starts[k + 1u64]
+    if (end >= first + 3u64) {
+      // A contour nested an odd number of times is a counter.
+      val mx = (xs[first] + xs[first + 1u64]) * 0.5f32
+      val my = (ys[first] + ys[first + 1u64]) * 0.5f32
+      var depth = 0u32
+      for (o in 0u64 until starts.len - 1u64) {
+        if (o != k && insideContour(xs, ys, starts[o], starts[o + 1u64], mx, my)) { depth += 1u32 }
+      }
+      contourEdges(xs, ys, first, end, depth % 2u32 == 1u32, edges)
+    }
+  }
+  edges
+}
+
+private fun toByte(field: F32): U32 = (clampf(field, 0.0f32, 1.0f32) * 255.0f32 + 0.5f32).truncU32()
+
+// Fill one cell of the atlas with the field of a glyph.
+private fun glyphField(edges: &FontEdges, atlas: &mut Buf<U32>, width: U32, cellX: U32, cellY: U32) {
+  for (j in 0u32 until FONT_CELL) {
+    for (i in 0u32 until FONT_CELL) {
+      val px = (i.toF32() + 0.5f32 - FONT_PAD) / FONT_TEXELS_PER_UNIT
+      val py = (FONT_CELL.toF32() - (j.toF32() + 0.5f32) - FONT_PAD) / FONT_TEXELS_PER_UNIT
+      var best = [1.0e9f32, 1.0e9f32, 1.0e9f32, 1.0e9f32]   // nearest distance: red, green, blue, any
+      var ortho = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+      var value = [-1.0e9f32, -1.0e9f32, -1.0e9f32, -1.0e9f32]
+      for (e in 0u64 until edges.mask.len) {
+        val ax = edges.ax[e]
+        val ay = edges.ay[e]
+        val ex = edges.bx[e] - ax
+        val ey = edges.by[e] - ay
+        val length = (ex * ex + ey * ey).sqrt()
+        if (length > 0.0f32) {
+          val ux = ex / length
+          val uy = ey / length
+          val along = clampf(((px - ax) * ux + (py - ay) * uy) / length, 0.0f32, 1.0f32)
+          val dx = px - ax - ex * along
+          val dy = py - ay - ey * along
+          val dist = (dx * dx + dy * dy).sqrt()
+          // Signed perpendicular distance to the edge's line: positive on the inside (left).
+          val pseudo = ux * (py - ay) - uy * (px - ax)
+          val square = if (dist > 0.0f32) { (ux * dy - uy * dx).abs() / dist } else { 1.0f32 }
+          for (ch in 0u64 until 4u64) {
+            val wanted = ch == 3u64 || ((edges.mask[e] >> ch.truncU32()) & 1u32) == 1u32
+            if (wanted && (dist < best[ch] - 0.00001f32 || (dist < best[ch] + 0.00001f32 && square > ortho[ch]))) {
+              best[ch] = dist
+              ortho[ch] = square
+              value[ch] = if (ch == 3u64) { if (pseudo >= 0.0f32) { dist } else { -dist } } else { pseudo }
+            }
+          }
+        }
+      }
+      val scale = FONT_TEXELS_PER_UNIT / (2.0f32 * FONT_RANGE)
+      // Bits 0..2 of an edge mask are red, green, blue.
+      val r = toByte(0.5f32 + value[0u64] * scale)
+      val g = toByte(0.5f32 + value[1u64] * scale)
+      val b = toByte(0.5f32 + value[2u64] * scale)
+      val a = toByte(0.5f32 + value[3u64] * scale)
+      val at = ((cellY * FONT_CELL + j) * width + cellX * FONT_CELL + i).toU64()
+      atlas[at] = (a << 24) | (r << 16) | (g << 8) | b
+    }
+  }
+}
+
+fun fontAtlasWidth(): U32 = FONT_CELL * FONT_COLUMNS
+fun fontAtlasHeight(): U32 = FONT_CELL * FONT_ROWS
+
+// The whole atlas: fontAtlasWidth() x fontAtlasHeight() texels, 0xAARRGGBB each.
+fun fontAtlas(): Buf<U32> {
+  val width = fontAtlasWidth()
+  var atlas = Buf<U32>()
+  val empty = 0u32
+  for (i in 0u64 until (width * fontAtlasHeight()).toU64()) { atlas.push(empty) }
+  for (code in 33u32 until 91u32) {
+    val c = code.truncU8()
+    val outline = fontOutline(c)
+    if (outline.len > 0u64) {
+      val (column, row) = fontCell(c)
+      val edges = glyphEdges(outline)
+      glyphField(edges, atlas, width, column, row)
+    }
+  }
+  atlas
+}
