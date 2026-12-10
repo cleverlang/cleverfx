@@ -1,0 +1,229 @@
+package cleverfx_gpu
+// Lane 1 adapters. The v3 shader profile (gpu-graphics-stages compiler) has no sin/cos/atan/exp/log,
+// cross/length, integer division, bitcasts, atomics, motion-time or masked ray queries. Each helper
+// below stands in for one intrinsic that cfx3-compiler-ray will add, with the same signature the
+// kernels call today, so the swap is local to this file. Status tags:
+//   EXACT   the same value as the intrinsic (up to normal float rounding)
+//   APPROX  a polynomial or iterative fallback with the stated error bound
+//   NO-OP   an argument is accepted and ignored: a functional gap until the intrinsic lands
+
+// ------------------------------------------------------------------ trigonometry (APPROX)
+// sin and cos of a in [-pi/2, pi/2]: rt.clvr / math.clvr Taylor-minimax polynomials, |err| < 2e-7.
+@gpu fun sinHalf(a: F32): F32 {
+  val a2 = a * a
+  a * (1.0 + a2 * (-0.16666667 + a2 * (0.008333331 + a2 * (-0.00019840874 + a2 * (0.0000027525562 - a2 * 0.000000023889859)))))
+}
+@gpu fun cosHalf(a: F32): F32 {
+  val a2 = a * a
+  1.0 + a2 * (-0.5 + a2 * (0.041666638 + a2 * (-0.0013888378 + a2 * (0.000024760495 - a2 * 0.00000025940146))))
+}
+// (cos, sin) of 2 pi u for u in [0, 1): math.clvr cosSin2Pi. PENDING: cos(), sin().
+@gpu fun cosSin2Pi(u: F32): Float2 {
+  val pi = 3.14159265
+  val a = (u + u - 1.0) * pi
+  var b = a
+  var cs = -1.0
+  if (a > pi * 0.5) {
+    b = pi - a
+    cs = 1.0
+  }
+  if (a < -pi * 0.5) {
+    b = -pi - a
+    cs = 1.0
+  }
+  Float2(cs * cosHalf(b), -sinHalf(b))
+}
+// cos and sin of any finite angle in radians (range-reduced through fract).
+@gpu fun cosF(x: F32): F32 { cosSin2Pi(fract(x * 0.15915494)).x }
+@gpu fun sinF(x: F32): F32 { cosSin2Pi(fract(x * 0.15915494)).y }
+
+// atan on [0, 1]: odd minimax polynomial, |err| < 1.1e-5 rad. PENDING: atan(), atan2(), acos().
+@gpu fun atanUnit(x: F32): F32 {
+  val x2 = x * x
+  x * (0.99997726 + x2 * (-0.33262347 + x2 * (0.19354346 + x2 * (-0.11643287 + x2 * (0.05265332 - x2 * 0.0117212)))))
+}
+@gpu fun atan2F(y: F32, x: F32): F32 {
+  val ax = abs(x)
+  val ay = abs(y)
+  val r0 = atanUnit(min(ax, ay) / max(max(ax, ay), 1.0e-30))
+  var r = r0
+  if (ay > ax) { r = 1.5707964 - r0 }
+  var r2 = r
+  if (x < 0.0) { r2 = 3.1415927 - r }
+  var r3 = r2
+  if (y < 0.0) { r3 = -r2 }
+  r3
+}
+@gpu fun acosF(c: F32): F32 { atan2F(sqrt(max(1.0 - c * c, 0.0)), c) }
+
+// ------------------------------------------------------------------ exp / log family (EXACT via exp2/log2)
+// PENDING: exp(), log(), tanh(), atanh(), cosh(), isnan().
+@gpu fun expF(x: F32): F32 { exp2(x * 1.442695) }
+@gpu fun expV(x: Float3): Float3 { exp2(x * 1.442695) }
+@gpu fun lnF(x: F32): F32 { log2(x) * 0.6931472 }
+@gpu fun coshF(x: F32): F32 { 0.5 * (expF(x) + expF(-x)) }
+@gpu fun atanhF(x: F32): F32 { 0.5 * lnF((1.0 + x) / (1.0 - x)) }
+@gpu fun tanhF(x: F32): F32 {
+  val e = expF(-2.0 * abs(x))
+  val t = (1.0 - e) / (1.0 + e)
+  var r = t
+  if (x < 0.0) { r = -t }
+  r
+}
+// A value is finite when it equals itself and its magnitude is below FLT_MAX.
+@gpu fun finiteF(x: F32): Bool { x == x && abs(x) < 3.4e38 }
+@gpu fun finite3(v: Float3): Bool { finiteF(v.x) && finiteF(v.y) && finiteF(v.z) }
+
+// ------------------------------------------------------------------ vector helpers (EXACT)
+// PENDING: cross(), length(), reflect(), select(), fma().
+@gpu fun cross3(a: Float3, b: Float3): Float3 { a.yzx * b.zxy - a.zxy * b.yzx }
+@gpu fun len3(v: Float3): F32 { sqrt(dot(v, v)) }
+@gpu fun reflect3(d: Float3, n: Float3): Float3 { d - (2.0 * dot(d, n)) * n }
+@gpu fun unitOr(v: Float3, fallback: Float3): Float3 {
+  val l = dot(v, v)
+  var r = fallback
+  if (l > 1.0e-30) { r = v * (1.0 / sqrt(l)) }
+  r
+}
+@gpu fun max3(v: Float3): F32 { max(v.x, max(v.y, v.z)) }
+@gpu fun sum3(v: Float3): F32 { v.x + v.y + v.z }
+@gpu fun luminance(v: Float3): F32 { dot(v, Float3(0.2126, 0.7152, 0.0722)) }
+@gpu fun sgnF(x: F32): F32 {
+  var s = 1.0
+  if (x < 0.0) { s = -1.0 }
+  s
+}
+@gpu fun selF(c: Bool, a: F32, b: F32): F32 {
+  var r = b
+  if (c) { r = a }
+  r
+}
+@gpu fun sel3(c: Bool, a: Float3, b: Float3): Float3 {
+  var r = b
+  if (c) { r = a }
+  r
+}
+@gpu fun selU(c: Bool, a: U32, b: U32): U32 {
+  var r = b
+  if (c) { r = a }
+  r
+}
+@gpu fun minU(a: U32, b: U32): U32 { selU(a < b, a, b) }
+@gpu fun maxU(a: U32, b: U32): U32 { selU(a > b, a, b) }
+@gpu fun bitU(c: Bool): U32 { selU(c, 1u32, 0u32) }
+// Orthonormal basis around n (Duff et al. 2017): math.clvr basisT/basisB, t x b = n.
+@gpu fun basisT(n: Float3): Float3 {
+  val s = sgnF(n.z)
+  val a = -1.0 / (s + n.z)
+  val b = n.x * n.y * a
+  Float3(1.0 + s * n.x * n.x * a, s * b, -s * n.x)
+}
+@gpu fun basisB(n: Float3): Float3 {
+  val s = sgnF(n.z)
+  val a = -1.0 / (s + n.z)
+  val b = n.x * n.y * a
+  Float3(b, s + n.y * n.y * a, -n.y)
+}
+@gpu fun toWorld(l: Float3, t: Float3, b: Float3, n: Float3): Float3 { t * l.x + b * l.y + n * l.z }
+
+// ------------------------------------------------------------------ integer division (EXACT, bounded)
+// U32 has no `/` or `%` in the profile. The float quotient is corrected by one step in each
+// direction, which is exact while the quotient stays below 2^22. PENDING: U32 `/`, `%`.
+@gpu fun udiv(a: U32, b: U32): U32 {
+  var q = U32(F32(a) / F32(b))
+  if (q *% b > a) { q = q -% 1u32 }
+  if ((q +% 1u32) *% b <= a) { q = q +% 1u32 }
+  q
+}
+@gpu fun umod(a: U32, b: U32): U32 { a -% udiv(a, b) *% b }
+
+// ------------------------------------------------------------------ bit reinterpretation (EXACT)
+// PENDING: as_type / bitcast. IEEE binary16 decoded arithmetically (subnormals, inf -> 65504).
+@gpu fun f16ToF32(h: U32): F32 {
+  val e = (h >> 10u32) & 31u32
+  val m = F32(h & 1023u32)
+  var v = m * 0.000000059604645
+  if (e > 0u32) { v = (1.0 + m * 0.0009765625) * exp2(F32(e) - 15.0) }
+  val infinite = e == 31u32
+  if (infinite) { v = 65504.0 }
+  var r = v
+  val negative = ((h >> 15u32) & 1u32) == 1u32
+  if (negative) { r = -v }
+  r
+}
+// sRGB-encoded 8-bit channel to linear.
+@gpu fun srgbToLinear(c: F32): F32 {
+  var r = pow((c + 0.055) * 0.94786733, 2.4)
+  if (c <= 0.04045) { r = c * 0.07739938 }
+  r
+}
+// Packed 0xRRGGBBAA (sRGB) to linear RGB (hwrt_mesh.metal mesh_albedo).
+@gpu fun unpackRgba8Linear(p: U32): Float3 {
+  val k = 0.003921569
+  Float3(srgbToLinear(F32(p >> 24u32) * k), srgbToLinear(F32((p >> 16u32) & 255u32) * k),
+         srgbToLinear(F32((p >> 8u32) & 255u32) * k))
+}
+// Linear [0, 1] channel to an 8-bit code with round-to-nearest.
+@gpu fun toByte(c: F32): U32 { U32(clamp(c, 0.0, 1.0) * 255.0 + 0.5) }
+// BGRA8 little-endian word: B in the low byte (MTLPixelFormatBGRA8Unorm / kCVPixelFormatType_32BGRA).
+@gpu fun packBgra8(c: Float3): U32 {
+  toByte(c.z) | (toByte(c.y) << 8u32) | (toByte(c.x) << 16u32) | (255u32 << 24u32)
+}
+
+// ------------------------------------------------------------------ ray queries (NO-OP time, mask)
+// Closest opaque triangle. `time` (shutter position in [0, 1]) and `mask` (instance visibility,
+// legacy 0xB camera / 0xF secondary) are accepted but ignored: rayQueryTrace uses mask 0xff and
+// a static TLAS. PENDING: rayQueryTraceMotion(scene, o, tmin, d, tmax, time, mask).
+// Until it lands, object motion blur is integrated by TakeShutter sub-frame TLAS builds.
+@gpu data TraceHit(val hit: U32, val t: F32, val instance: U32, val prim: U32, val u: F32, val v: F32)
+@gpu fun traceScene(scene: AccelStruct, o: Float3, tmin: F32, d: Float3, tmax: F32, time: F32, mask: U32): TraceHit {
+  val q: RayQuery = rayQueryTrace(scene, o, tmin, d, tmax)
+  var h = TraceHit(0u32, tmax, 0xffffffffu32, 0xffffffffu32, 0.0, 0.0)
+  if (rayQueryCommittedHit(q)) {
+    val b = rayQueryCommittedBary(q)
+    h = TraceHit(1u32, rayQueryCommittedT(q), rayQueryCommittedInstanceId(q), rayQueryCommittedPrimId(q), b.x, b.y)
+  }
+  h
+}
+// Any-hit visibility for shadow rays. PENDING: accept_any_intersection / gl_RayFlagsTerminateOnFirstHit.
+// The closest-hit query returns the same visibility, only slower.
+@gpu fun occluded(scene: AccelStruct, o: Float3, d: Float3, tmax: F32, time: F32, mask: U32): Bool {
+  traceScene(scene, o, 0.0, d, tmax, time, mask).hit == 1u32
+}
+
+// ------------------------------------------------------------------ self test
+// Evaluates each adapter at fixed points; references in the comments (tools/gpu_exec_test.m
+// compares them with libm on the GPU).
+@ray @compute @workgroup_size(64)
+fun adapterSelfTest(@builtin(global_invocation_id) gid: UInt3, @binding(0) out: &mut Array<F32, 4096>,
+    @binding(1) outU: &mut Array<U32, 4096>, @binding(2) scene: AccelStruct) {
+  val i = gid.x
+  if (i < 1024u32) {
+    // Sweep: x in [-8 pi, 8 pi) for cos/sin, [-1, 1) for acos, and atan2 around the circle.
+    val t = F32(i) * 0.0009765625
+    val x = (t - 0.5) * 50.265484
+    out[i *% 4u32] = cosF(x)
+    out[i *% 4u32 +% 1u32] = sinF(x)
+    out[i *% 4u32 +% 2u32] = atan2F(sinF(x), cosF(x) * 0.7)
+    out[i *% 4u32 +% 3u32] = acosF(t * 2.0 - 1.0)
+    // udiv / umod on large operands: (i * 2654435 + 17) / (i % 64 + 1)
+    val a = i *% 2654435u32 +% 17u32
+    val b = (i & 63u32) +% 1u32
+    outU[i *% 4u32] = udiv(a, b)
+    outU[i *% 4u32 +% 1u32] = umod(a, b)
+    // f16 decode of every 64th half pattern, packBgra8 of a ramp.
+    outU[i *% 4u32 +% 2u32] = U32(f16ToF32(i *% 64u32) * 4096.0 + 1048576.0)
+    outU[i *% 4u32 +% 3u32] = packBgra8(Float3(t, 1.0 - t, 0.5))
+  }
+  val leader = i == 0u32
+  if (leader) {
+    out[4096u32 -% 8u32] = expF(1.0)
+    out[4096u32 -% 7u32] = lnF(10.0)
+    out[4096u32 -% 6u32] = tanhF(0.5)
+    out[4096u32 -% 5u32] = atanhF(0.5)
+    out[4096u32 -% 4u32] = len3(cross3(Float3(1.0, 0.0, 0.0), Float3(0.0, 1.0, 0.0)))
+    out[4096u32 -% 3u32] = luminance(unpackRgba8Linear(0x80ff40ffu32))
+    out[4096u32 -% 2u32] = selF(finiteF(1.0 / 0.0000000000000000000000000000000000001), 1.0, 0.0)
+    out[4096u32 -% 1u32] = traceScene(scene, Float3(0.0), 0.0, Float3(0.0, 0.0, 1.0), 10.0, 0.5, 255u32).t
+  }
+}

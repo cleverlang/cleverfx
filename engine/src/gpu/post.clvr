@@ -1,0 +1,661 @@
+package cleverfx_gpu
+// Post kernels: replaces runtime/fx_bridge.metal.
+//   OIDN / XYZ packing, MetalFX staging, adaptive tile variance + deterministic compaction,
+//   temporal stabilizer, AgX / ACES tonemaps, glare (bloom + anamorphic streak), film grade
+//   (vignette, saturation, triangular grain), sRGB BGRA8 output, pick IDs, firefly exchange,
+//   energy audit and XYZ -> Rec.709.
+// Differences from the Metal original, all forced by the portable profile:
+//   * outputs go to buffers (packed BGRA8 words, float staging), never to written textures;
+//     the HAL blits staging buffers into MetalFX / IOSurface textures;
+//   * atomics are replaced by workgroup scans: tile compaction is a single-workgroup ordered
+//     scan (deterministic tile order), sample sums are per-group partials plus a reduction;
+//   * SIMD-group reductions over an 8x4 tile use a 32-lane workgroup and @shared memory.
+// Per-pixel arrays are declared with 2^23 entries (a 4096 x 2048 frame); the declared size is
+// the index clamp bound, not a size the host must allocate.
+
+// ------------------------------------------------------------------ tile layout and colour
+// Pixel (x, y) to its slot in CleverLang's 8x4 tiled accumulation (rt.clvr pixelToTile).
+@gpu fun tileIndex(x: U32, y: U32, w: U32, h: U32): U32 {
+  var r = y *% w +% x
+  if ((w & 7u32) == 0u32 && (h & 3u32) == 0u32) {
+    r = (((y >> 2u32) *% (w >> 3u32) +% (x >> 3u32)) << 5u32) +% ((y & 3u32) << 3u32) +% (x & 7u32)
+  }
+  r
+}
+
+// sRGB OETF (exact piecewise curve).
+@gpu fun srgbEncode(a: F32): F32 {
+  var r = 1.055 * pow(max(a, 0.0), 0.41666667) - 0.055
+  if (a <= 0.0031308) { r = a * 12.92 }
+  r
+}
+@gpu fun srgbEncode3(c: Float3): Float3 { Float3(srgbEncode(c.x), srgbEncode(c.y), srgbEncode(c.z)) }
+
+// ACES filmic (Narkowicz) followed by the sRGB transfer (fx_bridge aces_srgb).
+@gpu fun acesSrgb(x0: Float3): Float3 {
+  val x = max(x0, Float3(0.0))
+  val num = x * (x * 2.51 + Float3(0.03))
+  val den = x * (x * 2.43 + Float3(0.59)) + Float3(0.14)
+  srgbEncode3(clamp(num / den, Float3(0.0), Float3(1.0)))
+}
+
+// AgX Rec.709 base: inset, log2 encoding over 16.5 stops, sigmoid fit, outset. The output is
+// display-encoded, so it is written to an 8-bit buffer without a further transfer function.
+@gpu fun agxCurve(x: Float3): Float3 {
+  val x2 = x * x
+  val x4 = x2 * x2
+  x4 * x2 * 15.5 - x4 * x * 40.14 + x4 * 31.96 - x2 * x * 6.868 + x2 * 0.4298 + x * 0.1191 - Float3(0.00232)
+}
+@gpu fun agxDisplay(rgb: Float3): Float3 {
+  val inset = Float3(dot(rgb, Float3(0.842479, 0.078434, 0.079224)),
+                     dot(rgb, Float3(0.042328, 0.878469, 0.079166)),
+                     dot(rgb, Float3(0.042376, 0.078434, 0.879143)))
+  val encoded = clamp((log2(max(inset, Float3(0.000001))) + Float3(12.47393)) * 0.060606062, Float3(0.0), Float3(1.0))
+  val c = agxCurve(encoded)
+  val outset = Float3(dot(c, Float3(1.196879, -0.09802, -0.09903)),
+                      dot(c, Float3(-0.052896, 1.151903, -0.098962)),
+                      dot(c, Float3(-0.052972, -0.098043, 1.151074)))
+  clamp(outset, Float3(0.0), Float3(1.0))
+}
+// tonemap 0 ACES + sRGB, 1 AgX.
+@gpu fun displayEncode(c: Float3, tonemap: U32): Float3 {
+  var r = acesSrgb(c)
+  val agx = tonemap == 1u32
+  if (agx) { r = agxDisplay(c) }
+  r
+}
+
+// White-normalized CIE XYZ <-> linear Rec.709 (fx_bridge REC709_TO_XYZN / XYZN_TO_REC709, rows).
+@gpu fun rec709ToXyzN(c: Float3): Float3 {
+  Float3(dot(c, Float3(0.43395275, 0.37621388, 0.18982959)), dot(c, Float3(0.2126729, 0.7151522, 0.072175)),
+         dot(c, Float3(0.01775657, 0.10946999, 0.87277282)))
+}
+@gpu fun xyzNToRec709(c: Float3): Float3 {
+  Float3(dot(c, Float3(3.08566447, -1.5371385, -0.54281335)), dot(c, Float3(-0.92125882, 1.8760108, 0.04524722)),
+         dot(c, Float3(0.05288754, -0.2040259, 1.15111093)))
+}
+
+@gpu fun rgbToYcocg(c: Float3): Float3 {
+  Float3(0.25 * c.x + 0.5 * c.y + 0.25 * c.z, 0.5 * c.x - 0.5 * c.z, -0.25 * c.x + 0.5 * c.y - 0.25 * c.z)
+}
+@gpu fun ycocgToRgb(y: Float3): Float3 { Float3(y.x + y.y - y.z, y.x + y.z, y.x - y.y - y.z) }
+// Karis reversible HDR compression.
+@gpu fun karisFwd(c: Float3): Float3 { c * (1.0 / (1.0 + max(max3(c), 0.0))) }
+@gpu fun karisInv(c: Float3): Float3 { c * (1.0 / (1.0 - clamp(max3(c), 0.0, 0.9999))) }
+
+@gpu fun accumRgb(a: AccumRgb): Float3 { Float3(a.r, a.g, a.b) }
+@gpu fun toAccum(c: Float3): AccumRgb { AccumRgb(c.x, c.y, c.z) }
+// Clamped neighbour coordinate (x + dx) for dx in {-n..n} passed as an unsigned offset k - n.
+@gpu fun clampCoord(x: U32, k: U32, n: U32, size: U32): U32 {
+  var r = x +% k
+  if (r < n) { r = n }
+  r = r -% n
+  if (r >= size) { r = size -% 1u32 }
+  r
+}
+
+@gpu fun gradeRand(x0: U32): F32 {
+  var x = x0
+  x = x ^ (x >> 16u32)
+  x = x *% 0x7feb352du32
+  x = x ^ (x >> 15u32)
+  x = x *% 0x846ca68bu32
+  x = x ^ (x >> 16u32)
+  F32(x >> 8u32) * 0.000000059604645
+}
+
+// ------------------------------------------------------------------ OIDN / MetalFX packing
+
+// cleverfx_unpack_oidn and cleverfx_unpack_oidn_xyz: tiled radiance + G-buffer -> linear OIDN
+// colour, albedo and normal buffers. params.xyz hands OIDN white-normalized CIE XYZ.
+@compute @workgroup_size(8, 8)
+fun packOidn(@builtin(global_invocation_id) gid: UInt3, @binding(0) tiledAcc: &Array<AccumRgb, 8388608>,
+    @binding(1) gbuf: &Array<GBufferTexel, 8388608>, @binding(2) outCol: &mut Array<AccumRgb, 8388608>,
+    @binding(3) outAlb: &mut Array<AccumRgb, 8388608>, @binding(4) outNrm: &mut Array<AccumRgb, 8388608>,
+    @binding(5) p: &PackParams) {
+  if (gid.x < p.w && gid.y < p.h) {
+    val pix = gid.y *% p.w +% gid.x
+    var src = pix
+    if (p.tiled != 0u32) { src = tileIndex(gid.x, gid.y, p.w, p.h) }
+    val col = accumRgb(tiledAcc[src]) * p.invSpp
+    val g = gbuf[pix]
+    val alb = clamp(Float3(g.dr + g.sr, g.dg + g.sg, g.db + g.sb), Float3(0.0), Float3(1.0))
+    var c = max(col, Float3(0.0))
+    var a = alb
+    if (p.xyz != 0u32) {
+      // NaN guard only; every physical spectrum is non-negative in XYZ.
+      val x = rec709ToXyzN(col)
+      c = Float3(selF(finiteF(x.x), max(x.x, 0.0), 0.0), selF(finiteF(x.y), max(x.y, 0.0), 0.0),
+                 selF(finiteF(x.z), max(x.z, 0.0), 0.0))
+      a = clamp(rec709ToXyzN(alb), Float3(0.0), Float3(1.0))
+    }
+    outCol[pix] = toAccum(c)
+    outAlb[pix] = toAccum(a)
+    outNrm[pix] = AccumRgb(g.nx, g.ny, g.nz)
+  }
+}
+
+// cleverfx_pack_mfx: MetalFX temporal-denoised-scaler inputs as float staging buffers
+// (colour RGBA, reverse-Z depth, motion, diffuse/specular albedo, normal, roughness, reactive).
+@compute @workgroup_size(8, 8)
+fun packMetalFx(@builtin(global_invocation_id) gid: UInt3, @binding(0) tiledAcc: &Array<AccumRgb, 8388608>,
+    @binding(1) gbuf: &Array<GBufferTexel, 8388608>, @binding(2) p: &PackParams,
+    @binding(3) texColor: &mut Array<Float4, 8388608>, @binding(4) texDepth: &mut Array<F32, 8388608>,
+    @binding(5) texMotion: &mut Array<Float2, 8388608>, @binding(6) texDiffAlb: &mut Array<Float4, 8388608>,
+    @binding(7) texSpecAlb: &mut Array<Float4, 8388608>, @binding(8) texNormal: &mut Array<Float4, 8388608>,
+    @binding(9) texRough: &mut Array<F32, 8388608>, @binding(10) texReact: &mut Array<F32, 8388608>) {
+  if (gid.x < p.w && gid.y < p.h) {
+    val pix = gid.y *% p.w +% gid.x
+    val col = clamp(accumRgb(tiledAcc[tileIndex(gid.x, gid.y, p.w, p.h)]) * p.invSpp, Float3(0.0), Float3(60000.0))
+    texColor[pix] = Float4(col, 1.0)
+    val g = gbuf[pix]
+    var revZ = 0.0
+    if (g.hit > 0.5 && g.depth > 0.0001) { revZ = clamp(p.nearPlane / g.depth, 0.0, 1.0) }
+    texDepth[pix] = revZ
+    texMotion[pix] = Float2(g.mvx, g.mvy)
+    texDiffAlb[pix] = Float4(clamp(Float3(g.dr, g.dg, g.db), Float3(0.0), Float3(1.0)), 1.0)
+    texSpecAlb[pix] = Float4(clamp(Float3(g.sr, g.sg, g.sb), Float3(0.0), Float3(1.0)), 1.0)
+    texNormal[pix] = Float4(g.nx, g.ny, g.nz, 1.0)
+    texRough[pix] = clamp(g.rough, 0.0, 1.0)
+    texReact[pix] = clamp(g.reactive, 0.0, 1.0)
+  }
+}
+
+// cleverfx_xyz_to_rec709: in place after OIDN (unclamped).
+@compute @workgroup_size(8, 8)
+fun xyzToRec709(@builtin(global_invocation_id) gid: UInt3, @binding(0) rgb: &mut Array<AccumRgb, 8388608>,
+    @binding(1) p: &PackParams) {
+  if (gid.x < p.w && gid.y < p.h) {
+    val o = gid.y *% p.w +% gid.x
+    rgb[o] = toAccum(xyzNToRec709(accumRgb(rgb[o])))
+  }
+}
+
+// cleverfx_tonemap_buf_bgra: linear RGB * exposure -> tonemap -> BGRA8 words.
+@compute @workgroup_size(8, 8)
+fun tonemapBgra(@builtin(global_invocation_id) gid: UInt3, @binding(0) inRgb: &Array<AccumRgb, 8388608>,
+    @binding(1) outBgra: &mut Array<Bgra8, 8388608>, @binding(2) p: &GradeParams) {
+  if (gid.x < p.w && gid.y < p.h) {
+    val o = gid.y *% p.w +% gid.x
+    outBgra[o] = Bgra8(packBgra8(displayEncode(accumRgb(inRgb[o]) * p.exposure, p.tonemap)))
+  }
+}
+
+// cleverfx_temporal_tonemap: motion-compensated, YCoCg variance-clamped temporal stabilizer.
+// p.bloom carries the history weight alpha (0 on the first frame).
+@compute @workgroup_size(8, 8)
+fun temporalTonemap(@builtin(global_invocation_id) gid: UInt3, @binding(0) curRgb: &Array<AccumRgb, 8388608>,
+    @binding(1) prevRgb: &Array<AccumRgb, 8388608>, @binding(2) gbuf: &Array<GBufferTexel, 8388608>,
+    @binding(3) outRgb: &mut Array<AccumRgb, 8388608>, @binding(4) outBgra: &mut Array<Bgra8, 8388608>,
+    @binding(5) p: &GradeParams) {
+  if (gid.x < p.w && gid.y < p.h) {
+    val pix = gid.y *% p.w +% gid.x
+    val cur = max(accumRgb(curRgb[pix]), Float3(0.0))
+    var result = cur
+    val alpha = p.bloom
+    if (alpha > 0.001) {
+      val g = gbuf[pix]
+      val px = F32(gid.x) + g.mvx
+      val py = F32(gid.y) + g.mvy
+      if (px >= 0.0 && px <= F32(p.w -% 1u32) && py >= 0.0 && py <= F32(p.h -% 1u32)) {
+        val x0 = U32(floor(px))
+        val y0 = U32(floor(py))
+        val fx = px - floor(px)
+        val fy = py - floor(py)
+        val x1 = minU(x0 +% 1u32, p.w -% 1u32)
+        val y1 = minU(y0 +% 1u32, p.h -% 1u32)
+        val h00 = karisFwd(max(accumRgb(prevRgb[y0 *% p.w +% x0]), Float3(0.0)))
+        val h10 = karisFwd(max(accumRgb(prevRgb[y0 *% p.w +% x1]), Float3(0.0)))
+        val h01 = karisFwd(max(accumRgb(prevRgb[y1 *% p.w +% x0]), Float3(0.0)))
+        val h11 = karisFwd(max(accumRgb(prevRgb[y1 *% p.w +% x1]), Float3(0.0)))
+        val histY = rgbToYcocg(mix(mix(h00, h10, fx), mix(h01, h11, fx), fy))
+        // 3x3 neighbourhood mean and variance in Karis-YCoCg (Salvi 2016).
+        var m1 = Float3(0.0)
+        var m2 = Float3(0.0)
+        for (ky in 0u32 until 3u32) {
+          for (kx in 0u32 until 3u32) {
+            val sx = clampCoord(gid.x, kx, 1u32, p.w)
+            val sy = clampCoord(gid.y, ky, 1u32, p.h)
+            val sY = rgbToYcocg(karisFwd(max(accumRgb(curRgb[sy *% p.w +% sx]), Float3(0.0))))
+            m1 = m1 + sY
+            m2 = m2 + sY * sY
+          }
+        }
+        val mu = m1 * 0.11111111
+        val sig = sqrt(max(m2 * 0.11111111 - mu * mu, Float3(0.0)))
+        val clampedY = clamp(histY, mu - sig * 1.5, mu + sig * 1.5)
+        val curY = rgbToYcocg(karisFwd(cur))
+        result = karisInv(max(ycocgToRgb(mix(curY, clampedY, alpha)), Float3(0.0)))
+      }
+    }
+    outRgb[pix] = toAccum(result)
+    outBgra[pix] = Bgra8(packBgra8(displayEncode(result * p.exposure, p.tonemap)))
+  }
+}
+
+// ------------------------------------------------------------------ adaptive sampling
+// Even/odd Monte Carlo error per 8x4 tile, 3x3 tile dilation, ordered compaction.
+
+// cleverfx_adapt_init (sample-sum reset moves to adaptSumSamples, which overwrites).
+@compute @workgroup_size(64)
+fun adaptInit(@builtin(global_invocation_id) gid: UInt3, @binding(0) bufOdd: &mut Array<AccumRgb, 8388608>,
+    @binding(1) bufCounts: &mut Array<UInt2, 8388608>, @binding(2) p: &AdaptParams) {
+  if (gid.x < p.w *% p.h) {
+    bufOdd[gid.x] = AccumRgb(0.0, 0.0, 0.0)
+    bufCounts[gid.x] = UInt2(p.nextN, p.nextN)
+  }
+}
+
+// cleverfx_adapt_eval_tiles: one 32-lane workgroup per 8x4 tile (pixels are in tiled order).
+// Perceptual (tonemapped) half-difference plus a dark-aware relative term; the tile needs more
+// samples when max(RMS, 0.35 * peak) exceeds the threshold.
+@compute @workgroup_size(32)
+fun adaptEvalTiles(@builtin(global_invocation_id) gid: UInt3, @builtin(local_invocation_index) lane: U32,
+    @builtin(workgroup_id) group: UInt3, @binding(0) bufEven: &Array<AccumRgb, 8388608>,
+    @binding(1) bufOdd: &Array<AccumRgb, 8388608>, @binding(2) bufCounts: &Array<UInt2, 8388608>,
+    @binding(3) tileFlags: &mut Array<U32, 262144>, @binding(4) p: &AdaptParams) {
+  @shared var sq: Array<F32, 32>
+  @shared var peak: Array<F32, 32>
+  val npix = p.w *% p.h
+  var e = 0.0
+  if (gid.x < npix) {
+    val cnt = bufCounts[gid.x]
+    val me = accumRgb(bufEven[gid.x]) * (1.0 / max(F32(cnt.x), 1.0))
+    val mo = accumRgb(bufOdd[gid.x]) * (1.0 / max(F32(cnt.y), 1.0))
+    val eSrgb = max3(abs(acesSrgb(me * p.exposure) - acesSrgb(mo * p.exposure))) * 0.5
+    val diffLin = abs(me - mo) * p.exposure
+    val avgLin = (me + mo) * (0.5 * p.exposure)
+    val eRel = (max3(diffLin) * 0.25) / sqrt(max(max3(avgLin), 0.0) + 0.002)
+    e = max(eSrgb, eRel)
+  }
+  sq[lane] = e * e
+  peak[lane] = e
+  workgroupBarrier()
+  var stride = 16u32
+  for (step in 0u32 until 5u32) {
+    var s = 0.0
+    var m = 0.0
+    if (lane < stride) {
+      s = sq[lane] + sq[lane +% stride]
+      m = max(peak[lane], peak[lane +% stride])
+    }
+    workgroupBarrier()
+    if (lane < stride) {
+      sq[lane] = s
+      peak[lane] = m
+    }
+    workgroupBarrier()
+    stride = stride >> 1u32
+  }
+  if (lane == 0u32 && gid.x < npix) {
+    val score = max(sqrt(sq[0u32] * 0.03125), peak[0u32] * 0.35)
+    tileFlags[group.x] = bitU(score > p.threshold)
+  }
+}
+
+// cleverfx_adapt_compact_tiles, part 1: a pixel's tile stays active when it or any of its eight
+// neighbours needs samples; active pixels add nextN to the even or odd count. Thread 0 of each
+// tile writes keep[tile].
+@compute @workgroup_size(64)
+fun adaptDilateTiles(@builtin(global_invocation_id) gid: UInt3, @binding(0) tileFlags: &Array<U32, 262144>,
+    @binding(1) bufCounts: &mut Array<UInt2, 8388608>, @binding(2) keepTiles: &mut Array<U32, 262144>,
+    @binding(3) p: &AdaptParams) {
+  if (gid.x < p.w *% p.h) {
+    val tile = gid.x >> 5u32
+    var keep = tileFlags[tile]
+    if ((p.w & 7u32) == 0u32 && (p.h & 3u32) == 0u32) {
+      val tw = p.w >> 3u32
+      val th = p.h >> 2u32
+      val ty = udiv(tile, tw)
+      val tx = tile -% ty *% tw
+      var any = 0u32
+      for (dy in 0u32 until 3u32) {
+        for (dx in 0u32 until 3u32) {
+          any = any | tileFlags[clampCoord(ty, dy, 1u32, th) *% tw +% clampCoord(tx, dx, 1u32, tw)]
+        }
+      }
+      keep = any
+    }
+    val leader = (gid.x & 31u32) == 0u32
+    if (leader) { keepTiles[tile] = bitU(keep != 0u32) }
+    if (keep != 0u32) {
+      val cnt = bufCounts[gid.x]
+      var next = UInt2(cnt.x, cnt.y +% p.nextN)
+      if (p.nextIsEven != 0u32) { next = UInt2(cnt.x +% p.nextN, cnt.y) }
+      bufCounts[gid.x] = next
+    }
+  }
+}
+
+// Part 2: one 256-lane workgroup scans keep[] in order and scatters the active tile list, then
+// writes the indirect dispatch arguments (threadgroups, 1, 1, thread count). Replaces the
+// atomic slot counter with a deterministic, ordered compaction.
+@compute @workgroup_size(256)
+fun adaptCompactTiles(@builtin(local_invocation_index) lane: U32, @binding(0) keepTiles: &Array<U32, 262144>,
+    @binding(1) activeTiles: &mut Array<U32, 262144>, @binding(2) indirect: &mut Array<DispatchArgs, 1>,
+    @binding(3) p: &AdaptParams) {
+  @shared var scan: Array<U32, 256>
+  val tiles = (p.w *% p.h +% 31u32) >> 5u32
+  var carry = 0u32
+  for (chunk in 0u32 until 1024u32) {
+    val t = (chunk << 8u32) +% lane
+    var k = 0u32
+    if (t < tiles) { k = keepTiles[t] }
+    scan[lane] = k
+    workgroupBarrier()
+    var offset = 1u32
+    for (step in 0u32 until 8u32) {
+      var add = 0u32
+      if (lane >= offset) { add = scan[lane -% offset] }
+      workgroupBarrier()
+      scan[lane] = scan[lane] +% add
+      workgroupBarrier()
+      offset = offset << 1u32
+    }
+    if (k != 0u32) { activeTiles[carry +% scan[lane] -% 1u32] = t }
+    carry = carry +% scan[255u32]
+    workgroupBarrier()
+  }
+  val leader = lane == 0u32
+  if (leader) {
+    val threads = carry << 5u32
+    indirect[0u32] = DispatchArgs(udiv(threads +% p.tpg -% 1u32, maxU(p.tpg, 1u32)), 1u32, 1u32, threads)
+  }
+}
+
+// cleverfx_adapt_set_indirect for the non-adaptive passes (nextIsEven != 2): an empty grid
+// with the full sample count.
+@compute @workgroup_size(1)
+fun adaptSetIndirect(@binding(0) indirect: &mut Array<DispatchArgs, 1>, @binding(1) p: &AdaptParams) {
+  indirect[0u32] = DispatchArgs(0u32, 1u32, 1u32, p.nextN)
+}
+
+// cleverfx_adapt_resolve: per-pixel adaptive average into bufEven; per-workgroup sample sums
+// (reduced by adaptSumSamples instead of an atomic add).
+@compute @workgroup_size(256)
+fun adaptResolve(@builtin(global_invocation_id) gid: UInt3, @builtin(local_invocation_index) lane: U32,
+    @builtin(workgroup_id) group: UInt3, @binding(0) bufEven: &mut Array<AccumRgb, 8388608>,
+    @binding(1) bufOdd: &Array<AccumRgb, 8388608>, @binding(2) bufCounts: &Array<UInt2, 8388608>,
+    @binding(3) partial: &mut Array<U32, 32768>, @binding(4) p: &AdaptParams) {
+  @shared var sums: Array<U32, 256>
+  var csum = 0u32
+  if (gid.x < p.w *% p.h) {
+    val cnt = bufCounts[gid.x]
+    csum = cnt.x +% cnt.y
+    val inv = 1.0 / max(F32(csum), 1.0)
+    bufEven[gid.x] = toAccum((accumRgb(bufEven[gid.x]) + accumRgb(bufOdd[gid.x])) * inv)
+  }
+  sums[lane] = csum
+  workgroupBarrier()
+  var stride = 128u32
+  for (step in 0u32 until 8u32) {
+    var s = 0u32
+    if (lane < stride) { s = sums[lane] +% sums[lane +% stride] }
+    workgroupBarrier()
+    if (lane < stride) { sums[lane] = s }
+    workgroupBarrier()
+    stride = stride >> 1u32
+  }
+  val leader = lane == 0u32
+  if (leader) { partial[group.x] = sums[0u32] }
+}
+
+// Sum of the per-group partials (count entries) into total[0].
+@compute @workgroup_size(256)
+fun adaptSumSamples(@builtin(local_invocation_index) lane: U32, @binding(0) partial: &Array<U32, 32768>,
+    @binding(1) total: &mut Array<U32, 1>, @binding(2) p: &AdaptParams) {
+  @shared var sums: Array<U32, 256>
+  val groups = (p.w *% p.h +% 255u32) >> 8u32
+  var acc = 0u32
+  for (k in 0u32 until 128u32) {
+    val i = (k << 8u32) +% lane
+    if (i < groups) { acc = acc +% partial[i] }
+  }
+  sums[lane] = acc
+  workgroupBarrier()
+  var stride = 128u32
+  for (step in 0u32 until 8u32) {
+    var s = 0u32
+    if (lane < stride) { s = sums[lane] +% sums[lane +% stride] }
+    workgroupBarrier()
+    if (lane < stride) { sums[lane] = s }
+    workgroupBarrier()
+    stride = stride >> 1u32
+  }
+  val leader = lane == 0u32
+  if (leader) { total[0u32] = sums[0u32] }
+}
+
+// ------------------------------------------------------------------ glare and film grade
+
+// cleverfx_glare_down: 4x4 box downsample of exposed highlights above 1.1.
+@compute @workgroup_size(8, 8)
+fun glareDown(@builtin(global_invocation_id) gid: UInt3, @binding(0) rgb: &Array<AccumRgb, 8388608>,
+    @binding(1) outQ: &mut Array<AccumRgb, 524288>, @binding(2) p: &GradeParams) {
+  if (gid.x < p.w4 && gid.y < p.h4) {
+    var s = Float3(0.0)
+    for (dy in 0u32 until 4u32) {
+      for (dx in 0u32 until 4u32) {
+        s = s + accumRgb(rgb[((gid.y << 2u32) +% dy) *% p.w +% (gid.x << 2u32) +% dx])
+      }
+    }
+    val a = s * (p.exposure * 0.0625)
+    val m = max3(a)
+    var k = 0.0
+    if (m > 1.1) { k = min((m - 1.1) / m, 1.0) }
+    outQ[gid.y *% p.w4 +% gid.x] = toAccum(a * k)
+  }
+}
+
+// cleverfx_box_blur: one clamped box blur of radius r along x (horizontal) or y.
+@compute @workgroup_size(8, 8)
+fun boxBlur(@builtin(global_invocation_id) gid: UInt3, @binding(0) src: &Array<AccumRgb, 524288>,
+    @binding(1) dst: &mut Array<AccumRgb, 524288>, @binding(2) p: &GradeParams) {
+  if (gid.x < p.w4 && gid.y < p.h4) {
+    var s = Float3(0.0)
+    val taps = p.radius *% 2u32 +% 1u32
+    for (t in 0u32 until taps) {
+      var x = gid.x
+      var y = clampCoord(gid.y, t, p.radius, p.h4)
+      if (p.horizontal != 0u32) {
+        x = clampCoord(gid.x, t, p.radius, p.w4)
+        y = gid.y
+      }
+      s = s + accumRgb(src[y *% p.w4 +% x])
+    }
+    dst[gid.y *% p.w4 +% gid.x] = toAccum(s * (1.0 / F32(taps)))
+  }
+}
+
+// cleverfx_grade_film: bloom + anamorphic streak, vignette, saturation, tonemap (ACES or AgX),
+// triangular grain, BGRA8. Weights default to the film profile (0.22, 0.14, 0.42, 1.06, 0.022).
+@compute @workgroup_size(8, 8)
+fun gradeFilm(@builtin(global_invocation_id) gid: UInt3, @binding(0) rgb: &Array<AccumRgb, 8388608>,
+    @binding(1) bloom: &Array<AccumRgb, 524288>, @binding(2) streak: &Array<AccumRgb, 524288>,
+    @binding(3) outBgra: &mut Array<Bgra8, 8388608>, @binding(4) p: &GradeParams) {
+  if (gid.x < p.w && gid.y < p.h) {
+    val o = gid.y *% p.w +% gid.x
+    val g = minU(gid.y >> 2u32, p.h4 -% 1u32) *% p.w4 +% minU(gid.x >> 2u32, p.w4 -% 1u32)
+    val qx = F32(gid.x) / F32(p.w) - 0.5
+    val qy = F32(gid.y) / F32(p.h) - 0.5
+    val vig = 1.0 - p.vignette * (qx * qx + qy * qy) * 1.6
+    var c = accumRgb(rgb[o]) * p.exposure + accumRgb(bloom[g]) * p.bloom + accumRgb(streak[g]) * p.streak
+    c = c * vig
+    val l = luminance(c)
+    c = Float3(l) + (c - Float3(l)) * p.saturation
+    val h = (o *% 2u32) +% p.seed *% 0x9e3779b9u32
+    val n = (gradeRand(h) + gradeRand(h +% 1u32) - 1.0) * p.grain
+    outBgra[o] = Bgra8(packBgra8(clamp(displayEncode(c, p.tonemap) + Float3(n), Float3(0.0), Float3(1.0))))
+  }
+}
+
+// ------------------------------------------------------------------ pick IDs and firefly exchange
+
+@gpu data PickParams(val posX: F32, val posY: F32, val posZ: F32, val tx: F32,
+    val rightX: F32, val rightY: F32, val rightZ: F32, val ty: F32,
+    val upX: F32, val upY: F32, val upZ: F32, val shiftX: F32,
+    val fwdX: F32, val fwdY: F32, val fwdZ: F32, val shiftY: F32,
+    val w: U32, val h: U32, val mask: U32, val step: U32,
+    val sigmaNormal: F32, val roughTol: F32, val sigmaPlane: F32, val sigmaAlbedo: F32,
+    val sigmaLum: F32, val specLo: F32, val specHi: F32, val outlierRatio: F32)
+
+@gpu fun pickDir(p: PickParams, x: U32, y: U32): Float3 {
+  val ndx = ((F32(x) + 0.5) / F32(p.w)) * 2.0 - 1.0
+  val ndy = 1.0 - ((F32(y) + 0.5) / F32(p.h)) * 2.0
+  normalize(Float3(p.fwdX, p.fwdY, p.fwdZ) + Float3(p.rightX, p.rightY, p.rightZ) * ((ndx + p.shiftX) * p.tx) +
+            Float3(p.upX, p.upY, p.upZ) * ((ndy + p.shiftY) * p.ty))
+}
+
+// cleverfx_pick_ids: one pinhole ray per pixel centre against the live TLAS. Instance index
+// (0xFFFF sky) and hit distance (-1 sky) feed pick(x, y) and the exchange's ID gate.
+@ray @compute @workgroup_size(8, 8)
+fun pickIds(@builtin(global_invocation_id) gid: UInt3, @binding(0) accel: AccelStruct,
+    @binding(1) p: &PickParams, @binding(2) ids: &mut Array<U32, 8388608>, @binding(3) hitT: &mut Array<F32, 8388608>) {
+  if (gid.x < p.w && gid.y < p.h) {
+    val h = traceScene(accel, Float3(p.posX, p.posY, p.posZ), 0.0, pickDir(p, gid.x, gid.y), 3.0e38, 1.0, p.mask)
+    val pix = gid.y *% p.w +% gid.x
+    ids[pix] = selU(h.hit == 1u32, minU(h.instance, 65534u32), 65535u32)
+    hitT[pix] = selF(h.hit == 1u32, h.t, -1.0)
+  }
+}
+
+// cleverfx_firefly_excess: the part of a pixel above outlierRatio x the second-brightest of its
+// eight neighbours at this level's step, with its hue kept.
+@compute @workgroup_size(8, 8)
+fun fireflyExcess(@builtin(global_invocation_id) gid: UInt3, @binding(0) src: &Array<AccumRgb, 8388608>,
+    @binding(1) excess: &mut Array<AccumRgb, 8388608>, @binding(2) p: &PickParams) {
+  if (gid.x < p.w && gid.y < p.h) {
+    val o = gid.y *% p.w +% gid.x
+    val c = accumRgb(src[o])
+    val lp = luminance(c)
+    var first = 0.0
+    var second = 0.0
+    var seen = 0u32
+    for (ky in 0u32 until 3u32) {
+      for (kx in 0u32 until 3u32) {
+        // q = g + (k - 1) * step, skipped when outside the frame or at the centre.
+        val qx = gid.x +% kx *% p.step
+        val qy = gid.y +% ky *% p.step
+        val inside = qx >= p.step && qy >= p.step && qx -% p.step < p.w && qy -% p.step < p.h
+        if (inside && !(kx == 1u32 && ky == 1u32)) {
+          val lq = luminance(accumRgb(src[(qy -% p.step) *% p.w +% qx -% p.step]))
+          seen = seen +% 1u32
+          if (lq > first) {
+            second = first
+            first = lq
+          } else {
+            if (lq > second) { second = lq }
+          }
+        }
+      }
+    }
+    val bound = max(p.outlierRatio * second, 0.02)
+    var e = Float3(0.0)
+    if (seen >= 3u32 && lp > bound) { e = c * (1.0 - bound / lp) }
+    excess[o] = toAccum(e)
+  }
+}
+
+@gpu data Guide(val n: Float3, val alb: Float3, val pos: Float3, val rough: F32, val lum: F32,
+    val z: F32, val react: F32, val id: U32, val hit: U32)
+
+@gpu fun makeGuide(p: PickParams, g: GBufferTexel, id: U32, t: F32, col: Float3, x: U32, y: U32): Guide {
+  val n = Float3(g.nx, g.ny, g.nz)
+  val nl = len3(n)
+  var nn = Float3(0.0)
+  if (nl > 0.000001) { nn = n * (1.0 / nl) }
+  val eye = Float3(p.posX, p.posY, p.posZ)
+  val pos = eye + pickDir(p, x, y) * max(t, 0.0)
+  Guide(nn, Float3(g.dr + g.sr, g.dg + g.sg, g.db + g.sb), pos, g.rough, luminance(col),
+        max(dot(pos - eye, Float3(p.fwdX, p.fwdY, p.fwdZ)), 0.0001), g.reactive, id, bitU(t > 0.0))
+}
+
+// Symmetric pair gate (fx_bridge pair_gate): every term is invariant under swapping a and b.
+@gpu fun pairGate(a: Guide, b: Guide, p: PickParams): F32 {
+  var w = 0.0
+  if (a.id == b.id && a.hit == b.hit && a.hit == 1u32 && a.react <= 0.0 && b.react <= 0.0 &&
+      abs(a.rough - b.rough) <= p.roughTol) {
+    val spec = smoothstep(p.specLo, p.specHi, a.rough) * smoothstep(p.specLo, p.specHi, b.rough)
+    if (spec > 0.0) {
+      val dP = b.pos - a.pos
+      val plane = abs(dot(a.n, dP)) + abs(dot(b.n, dP))
+      val footprint = (a.z + b.z) * p.tx / F32(p.w) * F32(p.step)
+      val da = abs(a.alb - b.alb)
+      w = spec * pow(clamp(dot(a.n, b.n), 0.0, 1.0), p.sigmaNormal) *
+          expF(-plane / (p.sigmaPlane * footprint + 0.000001)) * expF(-sum3(da) / p.sigmaAlbedo)
+      if (p.sigmaLum > 0.0) { w = w * expF(-abs(a.lum - b.lum) / (p.sigmaLum * (a.lum + b.lum) + 0.0001)) }
+    }
+  }
+  w
+}
+
+@gpu fun b3Weight(k: U32): F32 {
+  var h = 0.0625
+  if (k == 1u32 || k == 3u32) { h = 0.25 }
+  val centre = k == 2u32
+  if (centre) { h = 0.375 }
+  h
+}
+
+// cleverfx_atrous_exchange: out_p = c_p + sum_q k(q - p) g(p, q) (e_q - e_p). Energy preserving:
+// the B3 kernel without its centre sums below one and the gate is symmetric.
+@compute @workgroup_size(8, 8)
+fun atrousExchange(@builtin(global_invocation_id) gid: UInt3, @binding(0) src: &Array<AccumRgb, 8388608>,
+    @binding(1) dst: &mut Array<AccumRgb, 8388608>, @binding(2) gbuf: &Array<GBufferTexel, 8388608>,
+    @binding(3) ids: &Array<U32, 8388608>, @binding(4) hitT: &Array<F32, 8388608>,
+    @binding(5) p: &PickParams, @binding(6) excess: &Array<AccumRgb, 8388608>) {
+  if (gid.x < p.w && gid.y < p.h) {
+    val o = gid.y *% p.w +% gid.x
+    val cp = accumRgb(src[o])
+    val ep = accumRgb(excess[o])
+    val hasP = max3(ep) > 0.0
+    val gp = makeGuide(p, gbuf[o], ids[o], hitT[o], cp, gid.x, gid.y)
+    var flow = Float3(0.0)
+    val reach = p.step *% 2u32
+    for (ky in 0u32 until 5u32) {
+      for (kx in 0u32 until 5u32) {
+        val qx = gid.x +% kx *% p.step
+        val qy = gid.y +% ky *% p.step
+        val inside = qx >= reach && qy >= reach && qx -% reach < p.w && qy -% reach < p.h
+        if (inside && !(kx == 2u32 && ky == 2u32)) {
+          val ox = qx -% reach
+          val oy = qy -% reach
+          val oq = oy *% p.w +% ox
+          val eq = accumRgb(excess[oq])
+          if (hasP || max3(eq) > 0.0) {
+            val gq = makeGuide(p, gbuf[oq], ids[oq], hitT[oq], accumRgb(src[oq]), ox, oy)
+            // Canonical pair order so both sides evaluate identical bits.
+            val pFirst = gid.y < oy || (gid.y == oy && gid.x < ox)
+            var g = pairGate(gq, gp, p)
+            if (pFirst) { g = pairGate(gp, gq, p) }
+            flow = flow + (eq - ep) * (b3Weight(kx) * b3Weight(ky) * g)
+          }
+        }
+      }
+    }
+    dst[o] = toAccum(cp + flow)
+  }
+}
+
+// cleverfx_sum_rgb: per-workgroup partial sums of all channels (energy audit).
+@compute @workgroup_size(256)
+fun sumRgb(@builtin(global_invocation_id) gid: UInt3, @builtin(local_invocation_index) lane: U32,
+    @builtin(workgroup_id) group: UInt3, @binding(0) src: &Array<AccumRgb, 8388608>,
+    @binding(1) partial: &mut Array<F32, 32768>, @binding(2) p: &PackParams) {
+  @shared var scratch: Array<F32, 256>
+  var s = 0.0
+  if (gid.x < p.w *% p.h) { s = sum3(accumRgb(src[gid.x])) }
+  scratch[lane] = s
+  workgroupBarrier()
+  var stride = 128u32
+  for (step in 0u32 until 8u32) {
+    var v = 0.0
+    if (lane < stride) { v = scratch[lane] + scratch[lane +% stride] }
+    workgroupBarrier()
+    if (lane < stride) { scratch[lane] = v }
+    workgroupBarrier()
+    stride = stride >> 1u32
+  }
+  val leader = lane == 0u32
+  if (leader) { partial[group.x] = scratch[0u32] }
+}

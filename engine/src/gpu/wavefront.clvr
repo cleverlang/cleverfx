@@ -1,0 +1,721 @@
+package cleverfx_gpu
+// CleverFX v3 wavefront path tracer: replaces runtime/wavefront.metal (and the hwrt_xform.py /
+// mesh_variant.py MSL patching that produced its helpers). Hardware ray queries through
+// traceScene (adapters.clvr), triangle meshes only (the host tessellates analytic primitives).
+//
+// One bounce is a fixed sequence of dispatches over the active queue:
+//   wfIntersect      closest hit per active path -> HitGpu with a material-ID sort key
+//   wfSortCount      per 128-lane group: @shared prefix sum of 16 packed 8-bit bucket counters,
+//                    each path's rank inside its bucket, group histograms (bucket-major)
+//   wfSortScan       one 256-lane group: ordered exclusive scan of all histograms -> offsets,
+//                    bucket starts/counts, live count and the shading dispatch arguments
+//   wfSortScatter    path -> sorted slot (material-coherent, deterministic, no atomics)
+//   wfShade          sky / emitters / dielectrics (dispersion, films, water) / opaque BSDFs
+//                    (GGX, plastic, clay, leaf, mesh PBR, triplanar terrain); RIS area-light
+//                    NEE and sun NEE as two deferred shadow rays; continuation ray + roulette
+//   wfTraceShadow    visibility (+ haze transmittance) of both shadow slots of a path
+//   wfAdvance        the sorted queue becomes the next active queue (host ping-pongs buffers)
+// wfBegin / wfGenerate start a wave of tiles x samples; wfResolve accumulates finished paths.
+// Dead paths sort into bucket 16 and drop out, so compaction is part of the sort.
+//
+// Binding table (shared by every kernel so the host binds once):
+//   0 frame  1 sky  2 paths  3 queue  4 hits  5 control  6 ranks  7 groupCounts  8 sortedQueue
+//   9 sortedHits  10 shadows  11 accel  12 instances  13 xforms  14 tris  15 sampler  16 materials
+//   17 lights  18 accum  19 adaptiveTiles  20 adaptiveArgs  21 blueNoise  22 albedoAtlas
+//   23 normalAtlas  24 ormAtlas  25 hdri  26 verts  27 gbuf
+// control words: 0 active count, 1 groups, 2 live (sorted) count, 3 bounce,
+//   4..7 active dispatch args, 8..11 shade dispatch args, 12..15 resolve dispatch args,
+//   16..31 bucket starts, 32..47 bucket counts.
+// Capacity: 524288 paths a wave (4096 sort groups), 16 lights, 64 materials, 65536 instances.
+
+// ------------------------------------------------------------------ helpers
+@gpu fun dispatch128(count: U32): U32 { (count +% 127u32) >> 7u32 }
+
+// One-hot 8-bit counter for a bucket key: word key >> 2, byte key & 3 (zero for key >= 16).
+@gpu fun oneHot(key: U32): UInt4 {
+  val sub = key & 3u32
+  var unit = 1u32
+  if (sub > 0u32) { unit = 256u32 }
+  if (sub > 1u32) { unit = 65536u32 }
+  if (sub > 2u32) { unit = 16777216u32 }
+  val w = key >> 2u32
+  var r = UInt4(selU(w < 1u32, unit, 0u32), selU(w > 0u32 && w < 2u32, unit, 0u32),
+                selU(w > 1u32 && w < 3u32, unit, 0u32), selU(w > 2u32 && w < 4u32, unit, 0u32))
+  if (key > 15u32) { r = UInt4(0u32) }
+  r
+}
+// The 8-bit counter for bucket key in a packed UInt4.
+@gpu fun byteOf(v: UInt4, key: U32): U32 {
+  val w = key >> 2u32
+  var word = v.x
+  if (w > 0u32) { word = v.y }
+  if (w > 1u32) { word = v.z }
+  if (w > 2u32) { word = v.w }
+  val sub = key & 3u32
+  var r = word & 255u32
+  if (sub > 0u32) { r = (word >> 8u32) & 255u32 }
+  if (sub > 1u32) { r = (word >> 16u32) & 255u32 }
+  if (sub > 2u32) { r = word >> 24u32 }
+  selU(key < 16u32, r, 0u32)
+}
+
+@gpu fun pathO(p: PathState): Float3 { Float3(p.ox, p.oy, p.oz) }
+@gpu fun pathD(p: PathState): Float3 { Float3(p.dx, p.dy, p.dz) }
+@gpu fun pathT(p: PathState): Float3 { Float3(p.tr, p.tg, p.tb) }
+@gpu fun pathL(p: PathState): Float3 { Float3(p.lr, p.lg, p.lb) }
+@gpu fun pathRng(f: FrameUniforms, p: PathState): PathRng {
+  PathRng(p.pixel & 0xffffu32, p.pixel >> 16u32, hash32(f.seed +% 0x5bd1e995u32), p.sample)
+}
+@gpu fun withRadiance(p: PathState, l: Float3): PathState {
+  PathState(p.ox, p.oy, p.oz, p.time, p.dx, p.dy, p.dz, p.lambda, p.tr, p.tg, p.tb, p.prevPdf, l.x, l.y, l.z,
+            p.lightSum, p.ppx, p.ppy, p.ppz, p.pnx, p.pny, p.pnz, p.flags, p.pixel, p.sample, p.alive)
+}
+@gpu fun emptyShadow(): ShadowGpu { ShadowGpu(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0u32, 0.0, 0.0, 0.0, 0.0) }
+@gpu fun vertP(v: MeshVert): Float3 { Float3(v.px, v.py, v.pz) }
+@gpu fun vertN(v: MeshVert): Float3 { Float3(v.nx, v.ny, v.nz) }
+
+// Ray-mask stand-in: legacy camera rays skip F_NOCAM instances with mask 0xB.
+@gpu fun rayMask(flags: U32): U32 { selU(pathDepth(flags) < 1u32, 11u32, 15u32) }
+
+// Bounce budget per lobe family (wavefront.metal main_limit).
+@gpu fun overBudget(f: FrameUniforms, flags: U32): Bool {
+  val nd = (flags >> 5u32) & 31u32
+  val ng = (flags >> 10u32) & 31u32
+  val nt = (flags >> 15u32) & 31u32
+  nd > f.maxDiffuse || ng > f.maxGlossy || nt > f.maxTransmit || nd +% ng +% nt > f.maxDepth
+}
+// Russian roulette past rrDepth: survive with q = min(sqrt(max throughput), 1). w = 0 kills.
+@gpu fun rouletteWeight(f: FrameUniforms, depth: U32, thr: Float3, u: F32): F32 {
+  var w = 1.0
+  if (depth >= f.rrDepth) {
+    val q = min(sqrt(max3(thr)), 1.0)
+    if (q < 1.0) { w = selF(u < q, 1.0 / q, 0.0) }
+  }
+  w
+}
+
+// Surface at a mesh hit, in world space. geom and n face outward (the triangle winding).
+@gpu data HitSurface(val point: Float3, val geom: Float3, val n: Float3, val uv: Float2, val tangent: Float4, val leafKey: F32)
+@gpu fun normalToWorld(x: HwRtInstance, v: Float3): Float3 { x.nrm0 * v.x + x.nrm1 * v.y + x.nrm2 * v.z }
+// Object -> world linear part from the normal matrix N: L = N^-T = cof(N) / det(N).
+@gpu fun tangentToWorld(x: HwRtInstance, v: Float3): Float3 {
+  val det = dot(x.nrm0, cross3(x.nrm1, x.nrm2))
+  (cross3(x.nrm1, x.nrm2) * v.x + cross3(x.nrm2, x.nrm0) * v.y + cross3(x.nrm0, x.nrm1) * v.z) * (1.0 / det)
+}
+@gpu fun resolveSurface(h: HitGpu, o: Float3, d: Float3, a: MeshVert, b: MeshVert, c: MeshVert,
+    x: HwRtInstance, smooth: Bool, surfaceWord: U32): HitSurface {
+  val w = 1.0 - h.u - h.v
+  val geomObj = unitOr(cross3(vertP(b) - vertP(a), vertP(c) - vertP(a)), vertN(a))
+  var nObj = geomObj
+  if (smooth) {
+    val s = unitOr(vertN(a) * w + vertN(b) * h.u + vertN(c) * h.v, geomObj)
+    nObj = sel3(dot(s, geomObj) < 0.0, s * -1.0, s)
+  }
+  val tangent = Float4(a.tx, a.ty, a.tz, a.tw) * w + Float4(b.tx, b.ty, b.tz, b.tw) * h.u + Float4(c.tx, c.ty, c.tz, c.tw) * h.v
+  val geom = unitOr(normalToWorld(x, geomObj), Float3(0.0, 0.0, 1.0))
+  HitSurface(o + d * h.t, geom, unitOr(normalToWorld(x, nObj), geom),
+             Float2(a.u, a.v) * w + Float2(b.u, b.v) * h.u + Float2(c.u, c.v) * h.v,
+             Float4(tangentToWorld(x, tangent.xyz), tangent.w), F32(surfaceWord >> 16u32) * 0.0000152587890625)
+}
+// Shading normal on the ray's side of the oriented geometric normal (hwrt_mesh mesh_face_normal).
+@gpu fun faceNormal(n: Float3, geom: Float3, orientedGeom: Float3, d: Float3): Float3 {
+  val m = sel3(dot(orientedGeom, geom) < 0.0, n * -1.0, n)
+  sel3(dot(m, d) < 0.0 && dot(m, orientedGeom) > 0.0, m, orientedGeom)
+}
+
+// ------------------------------------------------------------------ wave setup
+
+@compute @workgroup_size(1)
+fun wfBegin(@binding(0) frame: &FrameUniforms, @binding(5) control: &mut Array<U32, 64>,
+    @binding(20) adaptiveArgs: &Array<DispatchArgs, 1>) {
+  var total = (frame.width *% frame.height +% 31u32) >> 5u32
+  val adaptive = (frame.flags & 1u32) != 0u32
+  if (adaptive) { total = adaptiveArgs[0u32].count >> 5u32 }
+  var included = 0u32
+  if (total > frame.firstTile) { included = minU(total -% frame.firstTile, frame.tilesPerWave) }
+  val n = minU(included *% 32u32 *% frame.samples, 524288u32)
+  control[0u32] = n
+  control[1u32] = dispatch128(n)
+  control[2u32] = 0u32
+  control[3u32] = 0u32
+  control[4u32] = dispatch128(n)
+  control[5u32] = 1u32
+  control[6u32] = 1u32
+  control[7u32] = n
+  control[8u32] = 0u32
+  control[9u32] = 1u32
+  control[10u32] = 1u32
+  control[11u32] = 0u32
+  val pixels = included *% 32u32
+  control[12u32] = (pixels +% 63u32) >> 6u32
+  control[13u32] = 1u32
+  control[14u32] = 1u32
+  control[15u32] = pixels
+}
+
+// Primary rays: path j = (tile * samples + s) * 32 + lane; lanes walk an 8x4 tile in Morton
+// order (wavefront.metal pixel_at), adaptive passes remap tiles through the active list.
+@compute @workgroup_size(128)
+fun wfGenerate(@builtin(global_invocation_id) gid: UInt3, @binding(0) frame: &FrameUniforms,
+    @binding(2) paths: &mut Array<PathState, 524288>, @binding(3) queue: &mut Array<U32, 524288>,
+    @binding(5) control: &Array<U32, 64>, @binding(19) adaptiveTiles: &Array<U32, 262144>,
+    @binding(21) blueNoise: Texture2DF32) {
+  val j = gid.x
+  if (j < control[0u32]) {
+    val lane = j & 31u32
+    val tileLocal = j >> 5u32
+    val group = udiv(tileLocal, frame.samples)
+    val sampleK = tileLocal -% group *% frame.samples
+    var tile = frame.firstTile +% group
+    val adaptive = (frame.flags & 1u32) != 0u32
+    if (adaptive) { tile = adaptiveTiles[tile] }
+    val tiled = (frame.width & 7u32) == 0u32 && (frame.height & 3u32) == 0u32
+    val pix = (tile << 5u32) +% lane
+    var y = udiv(pix, frame.width)
+    var x = pix -% y *% frame.width
+    if (tiled) {
+      val ty = udiv(tile, frame.tilesX)
+      val tx = tile -% ty *% frame.tilesX
+      x = (tx << 3u32) +% ((lane & 1u32) | ((lane >> 1u32) & 2u32) | ((lane >> 2u32) & 4u32))
+      y = (ty << 2u32) +% (((lane >> 1u32) & 1u32) | ((lane >> 2u32) & 2u32))
+    }
+    val valid = x < frame.width && y < frame.height
+    val sample = frame.first +% sampleK
+    val rng = PathRng(x, y, hash32(frame.seed +% 0x5bd1e995u32), sample)
+    var time = 1.0
+    if (frame.shutter > 0.0) { time = shutterTime(blueNoise, rng, frame.shutter) }
+    val ray = cameraRay(frame, x, y, sample2(blueNoise, rng, 0u32), sample2(blueNoise, rng, 1u32), time)
+    paths[j] = PathState(ray.o.x, ray.o.y, ray.o.z, time, ray.d.x, ray.d.y, ray.d.z, 0.0,
+                         1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+                         fStraight() | fSpecular(), x | (y << 16u32), sample, bitU(valid))
+    queue[j] = j
+  }
+}
+
+// ------------------------------------------------------------------ intersection
+
+@ray @compute @workgroup_size(128)
+fun wfIntersect(@builtin(global_invocation_id) gid: UInt3, @binding(2) paths: &Array<PathState, 524288>,
+    @binding(3) queue: &Array<U32, 524288>, @binding(4) hits: &mut Array<HitGpu, 524288>,
+    @binding(5) control: &Array<U32, 64>, @binding(11) accel: AccelStruct,
+    @binding(12) instances: &Array<InstanceShade, 65536>) {
+  val j = gid.x
+  if (j < control[0u32]) {
+    val p = paths[queue[j]]
+    var hit = HitGpu(0.0, kMiss(), kMiss(), 0.0, 0.0, kKeyDead())
+    if (p.alive != 0u32) {
+      val th = traceScene(accel, pathO(p), 0.00001, pathD(p), 1.0e30, p.time, rayMask(p.flags))
+      var key = kKeySky()
+      if (th.hit != 0u32) { key = minU(instances[th.instance].materialId, 14u32) }
+      hit = HitGpu(th.t, th.instance, th.prim, th.u, th.v, key)
+    }
+    hits[j] = hit
+  }
+}
+
+// ------------------------------------------------------------------ material-ID counting sort
+
+@compute @workgroup_size(128)
+fun wfSortCount(@builtin(global_invocation_id) gid: UInt3, @builtin(local_invocation_index) lane: U32,
+    @builtin(workgroup_id) group: UInt3, @binding(4) hits: &Array<HitGpu, 524288>,
+    @binding(5) control: &Array<U32, 64>, @binding(6) ranks: &mut Array<U32, 524288>,
+    @binding(7) groupCounts: &mut Array<U32, 65536>) {
+  @shared var scan: Array<UInt4, 128>
+  val j = gid.x
+  val n = control[0u32]
+  var key = kKeyDead()
+  if (j < n) { key = hits[j].key }
+  val mine = oneHot(key)
+  scan[lane] = mine
+  workgroupBarrier()
+  // Hillis-Steele inclusive scan of 16 packed 8-bit counters (at most 128 per bucket).
+  var offset = 1u32
+  for (step in 0u32 until 7u32) {
+    var add = UInt4(0u32)
+    if (lane >= offset) { add = scan[lane -% offset] }
+    workgroupBarrier()
+    scan[lane] = scan[lane] +% add
+    workgroupBarrier()
+    offset = offset << 1u32
+  }
+  if (j < n) { ranks[j] = byteOf(scan[lane] -% mine, key) }
+  if (lane < 16u32) { groupCounts[lane *% control[1u32] +% group.x] = byteOf(scan[127u32], lane) }
+}
+
+@compute @workgroup_size(256)
+fun wfSortScan(@builtin(local_invocation_index) lane: U32, @binding(5) control: &mut Array<U32, 64>,
+    @binding(7) groupCounts: &mut Array<U32, 65536>) {
+  @shared var scan: Array<U32, 256>
+  @shared var starts: Array<U32, 16>
+  val groups = control[1u32]
+  val entries = groups << 4u32
+  var carry = 0u32
+  for (chunk in 0u32 until 256u32) {
+    val idx = (chunk << 8u32) +% lane
+    var v = 0u32
+    if (idx < entries) { v = groupCounts[idx] }
+    scan[lane] = v
+    workgroupBarrier()
+    var offset = 1u32
+    for (step in 0u32 until 8u32) {
+      var add = 0u32
+      if (lane >= offset) { add = scan[lane -% offset] }
+      workgroupBarrier()
+      scan[lane] = scan[lane] +% add
+      workgroupBarrier()
+      offset = offset << 1u32
+    }
+    val excl = carry +% scan[lane] -% v
+    if (idx < entries) {
+      groupCounts[idx] = excl
+      val bucket = udiv(idx, groups)
+      val first = idx -% bucket *% groups
+      if (first < 1u32) { starts[bucket] = excl }
+    }
+    carry = carry +% scan[255u32]
+    workgroupBarrier()
+  }
+  if (lane < 16u32) {
+    val start = starts[lane]
+    var end = carry
+    if (lane < 15u32) { end = starts[lane +% 1u32] }
+    control[16u32 +% lane] = start
+    control[32u32 +% lane] = end -% start
+  }
+  val leader = lane == 0u32
+  if (leader) {
+    control[2u32] = carry
+    control[8u32] = dispatch128(carry)
+    control[9u32] = 1u32
+    control[10u32] = 1u32
+    control[11u32] = carry
+  }
+}
+
+@compute @workgroup_size(128)
+fun wfSortScatter(@builtin(global_invocation_id) gid: UInt3, @binding(3) queue: &Array<U32, 524288>,
+    @binding(4) hits: &Array<HitGpu, 524288>, @binding(5) control: &Array<U32, 64>,
+    @binding(6) ranks: &Array<U32, 524288>, @binding(7) groupCounts: &Array<U32, 65536>,
+    @binding(8) sortedQueue: &mut Array<U32, 524288>, @binding(9) sortedHits: &mut Array<HitGpu, 524288>) {
+  val j = gid.x
+  if (j < control[0u32]) {
+    val h = hits[j]
+    if (h.key < 16u32) {
+      val dst = groupCounts[h.key *% control[1u32] +% (j >> 7u32)] +% ranks[j]
+      sortedQueue[dst] = queue[j]
+      sortedHits[dst] = h
+    }
+  }
+}
+
+// ------------------------------------------------------------------ shading
+
+@compute @workgroup_size(128)
+fun wfShade(@builtin(global_invocation_id) gid: UInt3, @binding(0) frame: &FrameUniforms,
+    @binding(1) sky: &SkyUniforms, @binding(2) paths: &mut Array<PathState, 524288>,
+    @binding(5) control: &Array<U32, 64>, @binding(8) sortedQueue: &Array<U32, 524288>,
+    @binding(9) sortedHits: &Array<HitGpu, 524288>, @binding(10) shadows: &mut Array<ShadowGpu, 1048576>,
+    @binding(12) instances: &Array<InstanceShade, 65536>, @binding(13) xforms: &Array<HwRtInstance, 65536>,
+    @binding(14) tris: &Array<MeshTri, 4194304>, @binding(15) smp: Sampler,
+    @binding(16) materials: &Array<MaterialGpu, 64>, @binding(17) lights: &Array<LightGpu, 16>,
+    @binding(21) blueNoise: Texture2DF32, @binding(22) albedoAtlas: Texture2DF32,
+    @binding(23) normalAtlas: Texture2DF32, @binding(24) ormAtlas: Texture2DF32,
+    @binding(25) hdri: Texture2DF32, @binding(26) verts: &Array<MeshVert, 4194304>) {
+  val k = gid.x
+  if (k < control[2u32]) {
+    val pathIndex = sortedQueue[k]
+    val h = sortedHits[k]
+    val ps = paths[pathIndex]
+    val rng = pathRng(frame, ps)
+    val d = pathD(ps)
+    val o = pathO(ps)
+    var flags = ps.flags
+    val depth = pathDepth(flags)
+    val off = max(frame.rayOffset, 0.0001)
+    var limit = 0.0
+    if (depth >= 2u32) { limit = frame.clampLimit }
+    val isSky = h.key > 14u32
+
+    // Height haze over the segment to the hit (or to the haze limit for the sky).
+    val haze = hazeSegment(sky, o, d, selF(isSky, 1.0e30, h.t))
+    var rad = pathL(ps) + pathT(ps) * haze.scatter
+    var thr = pathT(ps) * haze.transmittance
+
+    var alive = false
+    var no = o
+    var nd = d
+    var lambda = ps.lambda
+    var prevPdf = ps.prevPdf
+    var lightSum = ps.lightSum
+    var pp = Float3(ps.ppx, ps.ppy, ps.ppz)
+    var pn = Float3(ps.pnx, ps.pny, ps.pnz)
+    var shadowA = emptyShadow()
+    var shadowB = emptyShadow()
+
+    if (isSky) {
+      var pdf = ps.prevPdf
+      if ((flags & fSpecular()) != 0u32) { pdf = 0.0 }
+      rad = rad + clampSum(thr * environment(sky, hdri, smp, d, pdf, frame.animTime), limit)
+    } else {
+      val inst = instances[h.instance]
+      val xf = xforms[h.instance]
+      val tri = tris[inst.triOffset +% h.prim]
+      val surf = resolveSurface(h, o, d, verts[inst.vertOffset +% tri.i0], verts[inst.vertOffset +% tri.i1],
+                                verts[inst.vertOffset +% tri.i2], xf, (inst.flags & meshSmooth()) != 0u32, tri.surface)
+      val mg = materials[inst.materialId]
+      var mat = matFromGpu(mg)
+      if ((inst.tintRgba & 255u32) != 0u32) { mat = matTextured(mat, unpackRgba8Linear(inst.tintRgba), 1.0, -1.0) }
+      val entering = dot(d, surf.geom) < 0.0
+      val orientedGeom = sel3(entering, surf.geom, surf.geom * -1.0)
+      var shadeN = surf.n
+      val terrain = mg.kind == 9u32 || (inst.flags & meshTerrain()) != 0u32
+      if (terrain) {
+        val ts = terrainSurface(albedoAtlas, normalAtlas, ormAtlas, smp, surf.point, surf.n, mg, 0.0)
+        mat = matTextured(mat, ts.col * ts.ao, ts.rough, ts.metal)
+        shadeN = ts.n
+      }
+      if (!terrain && mg.texMode != 0u32) {
+        val ms = meshPbrSurface(albedoAtlas, normalAtlas, ormAtlas, smp, surf.uv * mg.texScale,
+                                Float4(mg.rectAx, mg.rectAy, mg.rectAw, mg.rectAh), surf.n, surf.tangent,
+                                mg.normalScale, (inst.flags & meshRoughRed()) != 0u32, 0.0)
+        mat = matTextured(mat, ms.col, ms.rough, ms.metal)
+        shadeN = ms.n
+      }
+      mat = leafVary(mat, surf.leafKey)
+      val kind = mat.ty
+      val emitter = kind == 4u32 || kind == 5u32
+      val glass = kind == 2u32
+      val last = (flags & fLast()) != 0u32
+
+      if (emitter) {
+        // Emission with power-heuristic MIS against the light NEE of the previous vertex.
+        var e = mat.aux * max(mg.emitScale, 0.0)
+        if (kind == 5u32) { e = mat.aux * brandColor(surf.uv.x * 2.0 - 1.0, surf.uv.y * 2.0 - 1.0) }
+        var weight = 1.0
+        val light = inst.lightIndex
+        val hasLight = light < minU(frame.lightCount, 16u32)
+        var skip = false
+        if (hasLight) {
+          val l = lights[light]
+          skip = behindOneSided(l, d) ||
+                 ((flags & fGlassAfterRough()) != 0u32 && (mg.flags & 32u32) == 0u32)
+          if ((flags & fSpecular()) == 0u32) {
+            val selection = lightWeight(l, pp, pn) / max(ps.lightSum, 0.0000000001)
+            weight = misPower2(ps.prevPdf, selection * lightPdf(l, pp, d, h.t))
+          }
+        }
+        if (!skip) { rad = rad + clampSum(thr * e * weight, limit) }
+      }
+
+      if (glass && !last) {
+        // Dielectric interface: water waves, absorption, hero-wavelength dispersion, Airy film.
+        var nrm = faceNormal(shadeN, surf.geom, surf.geom, d * -1.0)
+        nrm = waterNormal(mg.waveAmp, mg.waveScale, mg.flowSpeed, frame.animTime, surf.point, nrm, d)
+        if (!entering) { thr = thr * glassAttenuation(mat.aux, h.t) }
+        var ior = mat.ior
+        if (mg.abbe > 0.0) {
+          if (lambda <= 0.0) { lambda = specWavelength(rand1(blueNoise, rng, 223u32)) }
+          ior = specCauchy(ior, mg.abbe, lambda)
+        }
+        val eta = selF(entering, 1.0 / ior, ior)
+        val n = sel3(entering, nrm, nrm * -1.0)
+        val dim = 2u32 +% depth *% 4u32
+        var reflected = false
+        var dir = d
+        var weight = Float3(1.0)
+        var ok = true
+        if (mat.rough > 0.001) {
+          val u = sample2(blueNoise, rng, dim +% 2u32)
+          val gs = sampleFrostedGlass(d, n, eta, max(mat.rough * mat.rough, 0.000001), u.x, u.y, rand1(blueNoise, rng, dim +% 3u32))
+          ok = gs.weight > 0.0
+          reflected = gs.reflected != 0u32
+          dir = gs.dir
+          weight = Float3(gs.weight)
+          flags = flags & (0xffffffffu32 ^ fStraight())
+        } else {
+          val c = clamp(abs(dot(d, n)), 0.0, 1.0)
+          val fres = glassFresnel(eta, c)
+          var fr = fres.x
+          val noRefl = (mg.flags & 8u32) != 0u32
+          if (fr < 1.0 && noRefl) { fr = 0.0 }
+          val coin = rand1(blueNoise, rng, dim +% 3u32)
+          reflected = coin < fr
+          if (mg.filmNm > 0.0 && fres.x < 1.0) {
+            // Lossless coating: T = 1 - R per channel; one averaged choice, the weights carry hue.
+            val thick = filmThickness(mg.filmNm, mg.filmVar, surf.point)
+            var film = airyDielectric(max(c, 0.0001), selF(entering, 1.0, ior), selF(mg.filmIor > 0.0, mg.filmIor, 1.38),
+                                      selF(entering, ior, 1.0), thick)
+            if (noRefl) { film = Float3(0.0) }
+            val pr = clamp(sum3(film) * 0.33333334, 0.02, 0.98)
+            reflected = coin < pr
+            weight = sel3(reflected, film * (1.0 / pr), (Float3(1.0) - film) * (1.0 / (1.0 - pr)))
+          }
+          dir = sel3(reflected, d + n * (2.0 * c), normalize(d * eta + n * (eta * c - fres.y)))
+          if (reflected) { flags = flags & (0xffffffffu32 ^ fStraight()) }
+        }
+        if (ok) {
+          thr = thr * weight
+          if (!reflected) {
+            thr = thr * mat.col
+            // The first dispersive transmission commits the path to its hero wavelength.
+            if (lambda > 0.0 && (flags & fSpectral()) == 0u32) {
+              thr = thr * specWeight(lambda)
+              flags = flags | fSpectral()
+            }
+          }
+          if ((flags & fRough()) != 0u32) { flags = flags | fGlassAfterRough() }
+          flags = (flags | fSpecular()) +% selU(reflected, fGlossy(), fTransmit())
+          if (overBudget(frame, flags)) { flags = flags | fLast() }
+          no = surf.point + orientedGeom * selF(reflected, off, -off)
+          nd = dir
+          val rr = rouletteWeight(frame, depth, thr, rand1(blueNoise, rng, 128u32 +% depth))
+          thr = thr * rr
+          alive = rr > 0.0 && depth < 31u32
+        }
+      }
+
+      if (!emitter && !glass && !last) {
+        // Opaque BSDFs: shading frame, RIS over area lights, sun NEE, BSDF continuation.
+        val geomN = orientedGeom
+        val n = shadingNormal(mat, faceNormal(shadeN, surf.geom, geomN, d), surf.point, d)
+        val tb = basisT(n)
+        val bb = basisB(n)
+        val wi = Float3(-dot(d, tb), -dot(d, bb), -dot(d, n))
+        val leaf = kind == 8u32
+        val nLights = minU(frame.lightCount, 16u32)
+        var wsum = 0.0
+        for (l in 0u32 until nLights) { wsum = wsum + lightWeight2(lights[l], surf.point, n, leaf) }
+        val dim = 2u32 +% depth *% 4u32
+        var candidates = 1u32
+        if (depth <= 1u32) { candidates = minU(maxU(frame.risCandidates, 1u32), 8u32) }
+        var rWsum = 0.0
+        var rPhat = 0.0
+        var rDir = Float3(0.0, 0.0, 1.0)
+        var rDist = 0.0
+        var rContrib = Float3(0.0)
+        if (wsum > 0.0) {
+          for (ci in 0u32 until candidates) {
+            val cd = dim +% ci *% 7u32
+            var pick = rand1(blueNoise, rng, cd) * wsum
+            var chosen = 0u32
+            var wl = 0.0
+            var found = false
+            for (l in 0u32 until nLights) {
+              val wt = lightWeight2(lights[l], surf.point, n, leaf)
+              if (!found) {
+                chosen = l
+                wl = wt
+                if (pick < wt) { found = true } else { pick = pick - wt }
+              }
+            }
+            val u = sample2(blueNoise, rng, cd +% 1u32)
+            val ls = lightSample(lights[chosen], surf.point, u.x, u.y)
+            val cosl = dot(ls.dir, n)
+            val facing = selF(leaf, abs(cosl), cosl)
+            // Meshes reject light below the geometric plane; thin-sheet leaves take either side.
+            val rejected = ls.pdf <= 0.0 || facing <= 0.0 || (!leaf && dot(ls.dir, geomN) <= 0.0)
+            if (!rejected) {
+              val f = bsdfEval(mat, wi, Float3(dot(ls.dir, tb), dot(ls.dir, bb), cosl))
+              if (max3(f.f) > 0.0) {
+                val lp = wl / wsum * ls.pdf
+                val contrib = f.f * ls.rad * misPower2(lp, f.pdf)
+                val phat = luminance(contrib)
+                val w = phat / max(lp, 0.0000000001)
+                rWsum = rWsum + w
+                val take = ci < 1u32 || rand1(blueNoise, rng, cd +% 51u32) * rWsum < w
+                if (take) {
+                  rPhat = phat
+                  rDir = ls.dir
+                  rDist = ls.dist * 0.999
+                  rContrib = contrib
+                }
+              }
+            }
+          }
+        }
+        if (rPhat > 0.0 && rWsum > 0.0) {
+          val so = surf.point + geomN * selF(dot(rDir, geomN) < 0.0, -off, off)
+          val c = thr * rContrib * (rWsum / F32(candidates) / rPhat)
+          shadowA = ShadowGpu(so.x, so.y, so.z, rDist, rDir.x, rDir.y, rDir.z, pathIndex, c.x, c.y, c.z, limit)
+        }
+        val sunOn = (sky.flags & skySun()) != 0u32
+        if (sunOn) {
+          val es = sunSample(sky, sample2(blueNoise, rng, 160u32 +% depth *% 2u32), frame.animTime)
+          val cosl = dot(es.dir, n)
+          val facing = selF(leaf, abs(cosl), cosl)
+          if (max3(es.light) > 0.0 && facing > 0.0) {
+            val f = bsdfEval(mat, wi, Float3(dot(es.dir, tb), dot(es.dir, bb), cosl))
+            val c = thr * f.f * es.light * (misPower2(es.pdf, f.pdf) / es.pdf)
+            if (max3(c) > 0.0) {
+              val so = surf.point + geomN * selF(dot(es.dir, geomN) < 0.0, -off, off)
+              shadowB = ShadowGpu(so.x, so.y, so.z, 1.0e30, es.dir.x, es.dir.y, es.dir.z, pathIndex, c.x, c.y, c.z, limit)
+            }
+          }
+        }
+        // Continuation.
+        val u = sample2(blueNoise, rng, dim +% 2u32)
+        val wo = bsdfSampleDir(mat, wi, rand1(blueNoise, rng, dim +% 3u32), u.x, u.y)
+        val f = bsdfEval(mat, wi, wo)
+        val dir = tb * wo.x + bb * wo.y + n * wo.z
+        val transmitted = leaf && wo.z < 0.0
+        // Shading-normal directions that leave on the wrong side of the true surface are dropped.
+        val wrongSide = (!transmitted && dot(dir, geomN) <= 0.0) || (transmitted && dot(dir, geomN) >= 0.0)
+        if (f.pdf > 0.0 && !wrongSide && depth < 31u32) {
+          thr = thr * f.f * (1.0 / f.pdf)
+          val glossy = kind == 1u32 || (kind == 3u32 && mat.a < 0.5) || ((kind == 7u32 || kind == 9u32) && mat.a < 0.25)
+          flags = ((flags & (0xffffffffu32 ^ (fStraight() | fSpecular()))) | fRough()) +% selU(glossy, fGlossy(), fDiffuse())
+          if (overBudget(frame, flags)) { flags = flags | fLast() }
+          val rr = rouletteWeight(frame, depth, thr, rand1(blueNoise, rng, 128u32 +% depth))
+          thr = thr * rr
+          alive = rr > 0.0
+          pp = surf.point
+          pn = n
+          prevPdf = f.pdf
+          lightSum = wsum
+          no = surf.point + geomN * selF(transmitted, -off, off)
+          nd = dir
+        }
+      }
+    }
+    paths[pathIndex] = PathState(no.x, no.y, no.z, ps.time, nd.x, nd.y, nd.z, lambda, thr.x, thr.y, thr.z, prevPdf,
+                                 rad.x, rad.y, rad.z, lightSum, pp.x, pp.y, pp.z, pn.x, pn.y, pn.z,
+                                 flags +% bitU(alive), ps.pixel, ps.sample, bitU(alive))
+    shadows[k *% 2u32] = shadowA
+    shadows[k *% 2u32 +% 1u32] = shadowB
+  }
+}
+
+// Visibility of both deferred shadow rays of one path, attenuated by haze; one thread per path
+// so the radiance update has a single writer.
+@ray @compute @workgroup_size(128)
+fun wfTraceShadow(@builtin(global_invocation_id) gid: UInt3, @binding(1) sky: &SkyUniforms,
+    @binding(2) paths: &mut Array<PathState, 524288>, @binding(5) control: &Array<U32, 64>,
+    @binding(10) shadows: &Array<ShadowGpu, 1048576>, @binding(11) accel: AccelStruct) {
+  val k = gid.x
+  if (k < control[2u32]) {
+    val a = shadows[k *% 2u32]
+    val b = shadows[k *% 2u32 +% 1u32]
+    var add = Float3(0.0)
+    var target = a.path
+    if (a.tmax > 0.0) {
+      val o = Float3(a.ox, a.oy, a.oz)
+      val d = Float3(a.dx, a.dy, a.dz)
+      // Shadow rays leave at the shutter instant of the frame pose (time 1) until motion queries land.
+      if (!occluded(accel, o, d, a.tmax, 1.0, 15u32)) {
+        add = add + clampSum(Float3(a.cr, a.cg, a.cb) * expF(-hazeDepth(sky, o, d, a.tmax)), a.limit)
+      }
+    }
+    if (b.tmax > 0.0) {
+      target = b.path
+      val o = Float3(b.ox, b.oy, b.oz)
+      val d = Float3(b.dx, b.dy, b.dz)
+      if (!occluded(accel, o, d, b.tmax, 1.0, 15u32)) {
+        add = add + clampSum(Float3(b.cr, b.cg, b.cb) * expF(-hazeDepth(sky, o, d, b.tmax)), b.limit)
+      }
+    }
+    if (max3(add) > 0.0) {
+      val p = paths[target]
+      paths[target] = withRadiance(p, pathL(p) + add)
+    }
+  }
+}
+
+@compute @workgroup_size(1)
+fun wfAdvance(@binding(5) control: &mut Array<U32, 64>) {
+  val n = control[2u32]
+  control[0u32] = n
+  control[1u32] = dispatch128(n)
+  control[3u32] = control[3u32] +% 1u32
+  control[4u32] = dispatch128(n)
+  control[5u32] = 1u32
+  control[6u32] = 1u32
+  control[7u32] = n
+}
+
+// ------------------------------------------------------------------ resolve and G-buffer
+
+// Sum each pixel's samples of this wave into the (tiled) accumulation; non-finite or absurd
+// samples are dropped (wavefront.metal wf_resolve). frame.flags bit 1 resets the accumulator.
+@compute @workgroup_size(64)
+fun wfResolve(@builtin(global_invocation_id) gid: UInt3, @binding(0) frame: &FrameUniforms,
+    @binding(2) paths: &Array<PathState, 524288>, @binding(5) control: &Array<U32, 64>,
+    @binding(18) accum: &mut Array<AccumRgb, 8388608>) {
+  val i = gid.x
+  if (i < control[15u32]) {
+    val first = (i >> 5u32) *% frame.samples *% 32u32 +% (i & 31u32)
+    val p0 = paths[first]
+    val x = p0.pixel & 0xffffu32
+    val y = p0.pixel >> 16u32
+    if (x < frame.width && y < frame.height) {
+      var sum = Float3(0.0)
+      for (s in 0u32 until frame.samples) {
+        val c = pathL(paths[first +% s *% 32u32])
+        if (finite3(c) && sum3(c) < 1.0e20) { sum = sum + c }
+      }
+      val idx = tileIndex(x, y, frame.width, frame.height)
+      val reset = (frame.flags & 2u32) != 0u32
+      if (!reset) { sum = sum + accumRgb(accum[idx]) }
+      accum[idx] = toAccum(sum)
+    }
+  }
+}
+
+// Previous-camera pixel of a world point, for motion vectors (pinhole, lens shift).
+@gpu fun prevPixel(f: FrameUniforms, p: Float3): Float2 {
+  val v = p - Float3(f.pPosX, f.pPosY, f.pPosZ)
+  val z = max(dot(v, Float3(f.pFwdX, f.pFwdY, f.pFwdZ)), 0.000001)
+  val sx = dot(v, Float3(f.pRightX, f.pRightY, f.pRightZ)) / (z * f.pTanX) - f.pShiftX
+  val sy = dot(v, Float3(f.pUpX, f.pUpY, f.pUpZ)) / (z * f.pTanY) - f.pShiftY
+  Float2((sx + 1.0) * 0.5 * F32(f.width), (1.0 - sy) * 0.5 * F32(f.height))
+}
+
+// Primary G-buffer at the frame pose (rt.clvr renderPrimaryGbuf): albedos, normal, roughness,
+// view depth, motion to the previous frame, reactive mask (dielectrics) and hit flag. Feeds
+// OIDN / MetalFX packing (post.clvr) and the firefly exchange guides.
+@ray @compute @workgroup_size(8, 8)
+fun wfPrimaryGbuf(@builtin(global_invocation_id) gid: UInt3, @binding(0) frame: &FrameUniforms,
+    @binding(11) accel: AccelStruct, @binding(12) instances: &Array<InstanceShade, 65536>,
+    @binding(13) xforms: &Array<HwRtInstance, 65536>, @binding(14) tris: &Array<MeshTri, 4194304>,
+    @binding(15) smp: Sampler, @binding(16) materials: &Array<MaterialGpu, 64>,
+    @binding(22) albedoAtlas: Texture2DF32, @binding(23) normalAtlas: Texture2DF32,
+    @binding(24) ormAtlas: Texture2DF32, @binding(26) verts: &Array<MeshVert, 4194304>,
+    @binding(27) gbuf: &mut Array<GBufferTexel, 8388608>) {
+  if (gid.x < frame.width && gid.y < frame.height) {
+    val ray = cameraRay(frame, gid.x, gid.y, Float2(0.5), Float2(0.0), 1.0)
+    val th = traceScene(accel, ray.o, 0.00001, ray.d, 1.0e30, 1.0, 11u32)
+    var g = GBufferTexel(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+    if (th.hit != 0u32) {
+      val inst = instances[th.instance]
+      val tri = tris[inst.triOffset +% th.prim]
+      val h = HitGpu(th.t, th.instance, th.prim, th.u, th.v, 0u32)
+      val surf = resolveSurface(h, ray.o, ray.d, verts[inst.vertOffset +% tri.i0], verts[inst.vertOffset +% tri.i1],
+                                verts[inst.vertOffset +% tri.i2], xforms[th.instance], (inst.flags & meshSmooth()) != 0u32, tri.surface)
+      val mg = materials[inst.materialId]
+      var mat = matFromGpu(mg)
+      if ((inst.tintRgba & 255u32) != 0u32) { mat = matTextured(mat, unpackRgba8Linear(inst.tintRgba), 1.0, -1.0) }
+      var n = surf.n
+      val terrain = mg.kind == 9u32 || (inst.flags & meshTerrain()) != 0u32
+      if (terrain) {
+        val ts = terrainSurface(albedoAtlas, normalAtlas, ormAtlas, smp, surf.point, surf.n, mg, 0.0)
+        mat = matTextured(mat, ts.col * ts.ao, ts.rough, ts.metal)
+        n = ts.n
+      }
+      if (!terrain && mg.texMode != 0u32) {
+        val ms = meshPbrSurface(albedoAtlas, normalAtlas, ormAtlas, smp, surf.uv * mg.texScale,
+                                Float4(mg.rectAx, mg.rectAy, mg.rectAw, mg.rectAh), surf.n, surf.tangent,
+                                mg.normalScale, (inst.flags & meshRoughRed()) != 0u32, 0.0)
+        mat = matTextured(mat, ms.col, ms.rough, ms.metal)
+        n = ms.n
+      }
+      n = sel3(dot(n, ray.d) > 0.0, n * -1.0, n)
+      val metal = selF(mat.ty == 1u32, 1.0, selF(mat.ty == 7u32 || mat.ty == 9u32, mat.metal, 0.0))
+      val diffuse = mat.col * (1.0 - metal)
+      val spec = mix(Float3(0.04), mat.col, metal)
+      val depth = dot(surf.point - Float3(frame.posX, frame.posY, frame.posZ), Float3(frame.fwdX, frame.fwdY, frame.fwdZ))
+      val mv = prevPixel(frame, surf.point) - Float2(F32(gid.x) + 0.5, F32(gid.y) + 0.5)
+      g = GBufferTexel(diffuse.x, diffuse.y, diffuse.z, spec.x, spec.y, spec.z, n.x, n.y, n.z, mat.rough, depth,
+                       mv.x, mv.y, 0.0, selF(mat.ty == 2u32, 1.0, 0.0), 1.0)
+    }
+    gbuf[gid.y *% frame.width +% gid.x] = g
+  }
+}
