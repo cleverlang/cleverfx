@@ -1,0 +1,225 @@
+package cleverfx
+import std.*
+
+// CGEO0001 (.cgeo): GPU-native meshlet and fracture geometry, frozen by clever-world SPEC.md
+// section 1 and CLEVERFX_V3_CONTRACT.md section 1.A. Little-endian, exact offsets:
+//
+//   header   64 B   magic, version, flags, vertex/tri/meshlet/part/bond counts, AABB
+//   vertices 32 B   px py pz  nx ny nz  u v                       (16-byte aligned section)
+//   tris     12 B   i0 i1 i2
+//   meshlets 48 B   vert/tri ranges, bounding sphere, cone, part id, lod
+//   parts    64 B   vert/tri ranges, centre of mass, mass, inertia, volume, aabb min, material
+//   bonds    32 B   part a/b, anchor, area, impulse threshold, flags
+//
+// The reader is zero-copy: `cgeoOpen` validates the header, every section range and every
+// part's index interpretation against the mapped bytes and returns the section offsets;
+// the accessors then read fields in place.
+
+const CGEO_HEADER: U64 = 64u64
+const CGEO_VERTEX: U64 = 32u64
+const CGEO_TRI: U64 = 12u64
+const CGEO_MESHLET: U64 = 48u64
+const CGEO_PART: U64 = 64u64
+const CGEO_BOND: U64 = 32u64
+
+const CGEO_HAS_MESHLETS: U32 = 1u32
+const CGEO_HAS_HULLS: U32 = 2u32
+const CGEO_HAS_BONDS: U32 = 4u32
+const CGEO_HAS_UVS: U32 = 8u32
+
+data CgeoFile(
+  val flags: U32, val vertexCount: U32, val triCount: U32, val meshletCount: U32,
+  // parts as the renderer sees them: a file without a part table is one part over the mesh
+  val partCount: U32, val filePartCount: U32, val bondCount: U32,
+  val aabbMin: Vec3f, val aabbMax: Vec3f,
+  val vertsAt: U64, val trisAt: U64, val meshletsAt: U64, val partsAt: U64, val bondsAt: U64,
+  // triangle indices count from the part's vert_offset instead of from vertex 0
+  val relative: Bool
+)
+
+data CgeoVertex(val p: Vec3f, val n: Vec3f, val u: F32, val v: F32)
+
+data CgeoPart(
+  val vertOffset: U32, val vertCount: U32, val triOffset: U32, val triCount: U32,
+  val com: Vec3f, val mass: F32, val inertia: Vec3f, val volume: F32, val aabbMin: Vec3f,
+  val materialId: U32
+)
+
+data CgeoMeshlet(
+  val vertOffset: U32, val vertCount: U32, val triOffset: U32, val triCount: U32,
+  val center: Vec3f, val radius: F32, val coneAxis: Vec3f, val coneCutoff: F32,
+  val partId: U32, val lodLevel: U32
+)
+
+data CgeoBond(val partA: U32, val partB: U32, val anchor: Vec3f, val area: F32,
+  val impulseThreshold: F32, val flagsF: F32)
+
+private fun cgeoReadPart(b: &Bytes, at: U64): CgeoPart =
+  CgeoPart(
+    leU32(b, at), leU32(b, at + 4u64), leU32(b, at + 8u64), leU32(b, at + 12u64),
+    leVec3(b, at + 16u64), leF32(b, at + 28u64), leVec3(b, at + 32u64), leF32(b, at + 44u64),
+    leVec3(b, at + 48u64), leU32(b, at + 60u64)
+  )
+
+// Validate a mapped .cgeo and locate its sections.
+fun cgeoOpen(b: &Bytes): Result<CgeoFile, String> {
+  if (b.len < CGEO_HEADER) { return Err("file is shorter than its 64-byte header") }
+  if (!hasMagic(b, 0u64, b"CGEO0001") || leU32(b, 8u64) != 1u32) {
+    return Err("not a CGEO0001 version 1 file")
+  }
+  val flags = leU32(b, 12u64)
+  val nv = leU32(b, 16u64)
+  val nt = leU32(b, 20u64)
+  val nm = leU32(b, 24u64)
+  val np = leU32(b, 28u64)
+  val nb = leU32(b, 32u64)
+  val size = b.len
+  val vertsAt = align16(CGEO_HEADER)
+  if (nv == 0u32 || nt == 0u32 || !inRange(vertsAt, nv.toU64(), CGEO_VERTEX, size)) {
+    return Err("vertex section is empty or outside the file")
+  }
+  val trisAt = align16(vertsAt + nv.toU64() * CGEO_VERTEX)
+  if (!inRange(trisAt, nt.toU64(), CGEO_TRI, size)) { return Err("triangle section is outside the file") }
+  val meshletsAt = align16(trisAt + nt.toU64() * CGEO_TRI)
+  if (!inRange(meshletsAt, nm.toU64(), CGEO_MESHLET, size)) {
+    return Err("meshlet section is outside the file")
+  }
+  val partsAt = align16(meshletsAt + nm.toU64() * CGEO_MESHLET)
+  if (!inRange(partsAt, np.toU64(), CGEO_PART, size)) { return Err("part section is outside the file") }
+  val bondsAt = align16(partsAt + np.toU64() * CGEO_PART)
+  if (!inRange(bondsAt, nb.toU64(), CGEO_BOND, size)) { return Err("bond section is outside the file") }
+  val lo = leVec3(b, 40u64)
+  val hi = leVec3(b, 52u64)
+  var g = CgeoFile(flags, nv, nt, nm, if (np == 0u32) 1u32 else np, np, nb, lo, hi,
+    vertsAt, trisAt, meshletsAt, partsAt, bondsAt, false)
+  // Indices are global by default. A file whose parts index from their own vertex range is
+  // accepted when every index fits that interpretation and not the global one.
+  var global = true
+  var relative = true
+  for (p in 0u32 until g.partCount) {
+    val part = cgeoPart(b, g, p)
+    if (part.vertOffset.toU64() + part.vertCount.toU64() > nv.toU64() ||
+        part.triOffset.toU64() + part.triCount.toU64() > nt.toU64() || part.triCount == 0u32) {
+      return Err("part $p range is outside the mesh or empty")
+    }
+    val first = 3u64 * part.triOffset.toU64()
+    val last = 3u64 * (part.triOffset.toU64() + part.triCount.toU64())
+    val vEnd = part.vertOffset.toU64() + part.vertCount.toU64()
+    for (k in first until last) {
+      val i = leU32(b, trisAt + k * 4u64)
+      if (i < part.vertOffset || i.toU64() >= vEnd) { global = false }
+      if (i >= part.vertCount) { relative = false }
+    }
+  }
+  if (!global && !relative) { return Err("triangle indices fall outside their part's vertices") }
+  g = g.copy(relative = !global)
+  Ok(g)
+}
+
+fun cgeoVertex(b: &Bytes, g: &CgeoFile, i: U32): CgeoVertex {
+  val at = g.vertsAt + i.toU64() * CGEO_VERTEX
+  CgeoVertex(leVec3(b, at), leVec3(b, at + 12u64), leF32(b, at + 24u64), leF32(b, at + 28u64))
+}
+
+fun cgeoPosition(b: &Bytes, g: &CgeoFile, i: U32): Vec3f = leVec3(b, g.vertsAt + i.toU64() * CGEO_VERTEX)
+
+// corner `k` (0..2) of triangle `t`, as stored
+fun cgeoIndex(b: &Bytes, g: &CgeoFile, t: U32, k: U32): U32 =
+  leU32(b, g.trisAt + (t.toU64() * 3u64 + k.toU64()) * 4u64)
+
+// Part `p`; a file with no part table answers one part centred on the mesh bounds with unit
+// mass, exactly as the renderer treats it.
+fun cgeoPart(b: &Bytes, g: &CgeoFile, p: U32): CgeoPart {
+  if (g.filePartCount == 0u32) {
+    val c = Vec3f(0.5f32 * (g.aabbMin.x + g.aabbMax.x), 0.5f32 * (g.aabbMin.y + g.aabbMax.y),
+      0.5f32 * (g.aabbMin.z + g.aabbMax.z))
+    return CgeoPart(0u32, g.vertexCount, 0u32, g.triCount, c, 1.0f32, Vec3f(0.0f32, 0.0f32, 0.0f32),
+      0.0f32, Vec3f(0.0f32, 0.0f32, 0.0f32), 0u32)
+  }
+  cgeoReadPart(b, g.partsAt + p.toU64() * CGEO_PART)
+}
+
+// the global vertex a triangle corner of part `part` refers to
+fun cgeoPartVertex(b: &Bytes, g: &CgeoFile, part: &CgeoPart, t: U32, k: U32): U32 {
+  val i = cgeoIndex(b, g, part.triOffset + t, k)
+  if (g.relative) part.vertOffset + i else i
+}
+
+fun cgeoMeshlet(b: &Bytes, g: &CgeoFile, m: U32): CgeoMeshlet {
+  val at = g.meshletsAt + m.toU64() * CGEO_MESHLET
+  val ax = b[at + 32u64].truncI8().toF32() / 127.0f32
+  val ay = b[at + 33u64].truncI8().toF32() / 127.0f32
+  val az = b[at + 34u64].truncI8().toF32() / 127.0f32
+  val cut = b[at + 35u64].truncI8().toF32() / 127.0f32
+  CgeoMeshlet(leU32(b, at), leU32(b, at + 4u64), leU32(b, at + 8u64), leU32(b, at + 12u64),
+    leVec3(b, at + 16u64), leF32(b, at + 28u64), Vec3f(ax, ay, az), cut, leU32(b, at + 36u64),
+    leU32(b, at + 40u64))
+}
+
+fun cgeoBond(b: &Bytes, g: &CgeoFile, i: U32): CgeoBond {
+  val at = g.bondsAt + i.toU64() * CGEO_BOND
+  CgeoBond(leU32(b, at), leU32(b, at + 4u64), leVec3(b, at + 8u64), leF32(b, at + 20u64),
+    leF32(b, at + 24u64), leF32(b, at + 28u64))
+}
+
+// ---- writer -------------------------------------------------------------------------------
+
+// A mesh to serialize: `verts` holds 8 floats a vertex (px py pz nx ny nz u v), `tris` three
+// global indices a triangle. Meshlets and bonds are written empty.
+data CgeoSource(val verts: Buf<F32>, val tris: Buf<U32>, val parts: Buf<CgeoPart>)
+
+fun cgeoWrite(out: &mut Buf<U8>, src: &CgeoSource, flags: U32): Result<U64, String> {
+  if (src.verts.len == 0u64 || src.verts.len % 8u64 != 0u64) { return Err("vertices must be 8 floats each") }
+  if (src.tris.len == 0u64 || src.tris.len % 3u64 != 0u64) { return Err("triangles must be 3 indices each") }
+  val nv = src.verts.len / 8u64
+  val nt = src.tris.len / 3u64
+  if (nv > 0xffffffffu64 || nt > 0xffffffffu64 || src.parts.len > 0xffffffffu64) {
+    return Err("mesh is too large for CGEO0001")
+  }
+  var lo = Vec3f(src.verts[0u64], src.verts[1u64], src.verts[2u64])
+  var hi = lo
+  for (i in 0u64 until nv) {
+    val x = src.verts[i * 8u64]
+    val y = src.verts[i * 8u64 + 1u64]
+    val z = src.verts[i * 8u64 + 2u64]
+    lo = Vec3f(if (x < lo.x) x else lo.x, if (y < lo.y) y else lo.y, if (z < lo.z) z else lo.z)
+    hi = Vec3f(if (x > hi.x) x else hi.x, if (y > hi.y) y else hi.y, if (z > hi.z) z else hi.z)
+  }
+  for (i in 0u64 until src.tris.len) {
+    if (src.tris[i].toU64() >= nv) { return Err("triangle index is outside the vertices") }
+  }
+  val start = out.len
+  out.append(b"CGEO0001")
+  putU32(out, 1u32)
+  putU32(out, flags)
+  putU32(out, nv.truncU32())
+  putU32(out, nt.truncU32())
+  putU32(out, 0u32)
+  putU32(out, src.parts.len.truncU32())
+  putU32(out, 0u32)
+  putU32(out, 0u32)
+  putVec3(out, lo)
+  putVec3(out, hi)
+  padTo16(out)
+  for (i in 0u64 until src.verts.len) { putF32(out, src.verts[i]) }
+  padTo16(out)
+  for (i in 0u64 until src.tris.len) { putU32(out, src.tris[i]) }
+  padTo16(out)
+  // no meshlets
+  padTo16(out)
+  for (i in 0u64 until src.parts.len) {
+    val p = src.parts[i]
+    putU32(out, p.vertOffset)
+    putU32(out, p.vertCount)
+    putU32(out, p.triOffset)
+    putU32(out, p.triCount)
+    putVec3(out, p.com)
+    putF32(out, p.mass)
+    putVec3(out, p.inertia)
+    putF32(out, p.volume)
+    putVec3(out, p.aabbMin)
+    putU32(out, p.materialId)
+  }
+  padTo16(out)
+  Ok(out.len - start)
+}
