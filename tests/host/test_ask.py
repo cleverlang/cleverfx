@@ -11,7 +11,7 @@ import json
 import sys
 from pathlib import Path
 
-from common import diff, fixtures, run_cli, timed
+from common import ROOT, diff, fixtures, run_cli, timed
 
 import ask  # noqa: E402  (tools/)
 from scene_input import STREAM_MARKER  # noqa: E402
@@ -42,6 +42,57 @@ def queries_for(scene, limit=6):
            {"op": "ray", "origin": "1 2", "dir": "0 0 1"}, {"op": "contact", "a": "all", "b": 0},
            {"op": "auto_frame", "object": 0, "fill": 3}, {"op": "frobnicate"}, {"op": "bounds", "object": 99999}]
     return qs
+
+
+def glb_scene(work):
+    """A static GLB (node hierarchy, matrix and TRS nodes, three materials, u8/u16/no indices,
+    a line primitive) and the rigged test tube, placed in a scene with `#part` selectors."""
+    import struct
+    import subprocess
+    work.mkdir(exist_ok=True)
+    subprocess.run([sys.executable, ROOT / "tools/gen_test_rig.py", work / "rig.glb"], check=True, stdout=subprocess.DEVNULL)
+    pos, idx = [(0, 0, 0), (1, 0, 0), (0, 1, 0), (0, 0, 1)], [0, 2, 1, 0, 1, 3, 0, 3, 2, 1, 2, 3]
+    blob = b"".join(struct.pack("<3f", *p) for p in pos) + struct.pack("<12H", *idx) + struct.pack("<12B", *idx)
+    doc = {"asset": {"version": "2.0"}, "scene": 0, "scenes": [{"nodes": [0, 3]}],
+           "nodes": [{"translation": [1, 2, 3], "rotation": [0, 0.5, 0, 1.0], "scale": [2, 1, 0.5], "children": [1, 2], "mesh": 0},
+                     {"matrix": [1, 0, 0, 0, 0, 0, 1, 0, 0, -1, 0, 0, 4, 5, 6, 1], "mesh": 1},
+                     {"translation": [-3, 0, 1]}, {"mesh": 0, "scale": [0.5, 0.5, 0.5]}],
+           "materials": [{"name": "Body_Paint"}, {"name": "glass"}, {}],
+           "meshes": [{"primitives": [{"attributes": {"POSITION": 0}, "indices": 1, "material": 0}]},
+                      {"primitives": [{"attributes": {"POSITION": 0}, "indices": 2, "material": 1},
+                                      {"attributes": {"POSITION": 0}, "material": 2}, {"attributes": {"POSITION": 0}, "mode": 1}]}],
+           "buffers": [{"byteLength": len(blob)}],
+           "bufferViews": [{"buffer": 0, "byteOffset": 0, "byteLength": 48}, {"buffer": 0, "byteOffset": 48, "byteLength": 24},
+                           {"buffer": 0, "byteOffset": 72, "byteLength": 12}],
+           "accessors": [{"bufferView": 0, "componentType": 5126, "count": 4, "type": "VEC3"},
+                         {"bufferView": 1, "componentType": 5123, "count": 12, "type": "SCALAR"},
+                         {"bufferView": 2, "componentType": 5121, "count": 12, "type": "SCALAR"}]}
+    text = json.dumps(doc).encode()
+    text += b" " * (-len(text) % 4)
+    (work / "static.glb").write_bytes(struct.pack("<III", 0x46546C67, 2, 28 + len(text) + len(blob)) + struct.pack("<II", len(text), 0x4E4F534A)
+                                      + text + struct.pack("<II", len(blob), 0x004E4942) + blob)
+    scene = work / "scene.cfx"
+    scene.write_text("""camera pos 6 -14 6 target 2 0 2 lens 35
+material m plastic col 1 1 1
+box c 0 0 -0.05 size 30 30 0.1 mat m
+mesh path "static.glb" mat m pos 0 0 0.5
+mesh path "static.glb#paint" mat m pos 6 0 0 rot 0.3 0.2 0.1 scale 1.5 1 2
+mesh path "static.glb#!*paint" mat m pos -4 2 0
+mesh path "rig.glb" mat m pos 3 -4 0 # name: tube
+""")
+    qs = [{"op": "objects"}] + [q for i in range(1, 5) for q in (
+        {"op": "bounds", "object": i}, {"op": "screen", "object": i}, {"op": "auto_frame", "object": i})]
+    qs += [{"op": "contact", "a": 1, "b": 0}, {"op": "contact", "a": "tube", "b": 0}, {"op": "contact", "a": 2, "b": 1},
+           {"op": "contact", "a": 3, "b": "tube"}, {"op": "ray", "origin": "3 -4 9", "dir": "0 0 -1"},
+           {"op": "ray", "origin": [6, -14, 6], "dir": [-4, 14, -4]}]
+    want = json.loads(json.dumps(ask.ask(scene, qs)))
+    got = json.loads(run_cli("ask", scene, "--batch", "-", stdin=json.dumps(qs)).stdout)
+    bad = [f"{json.dumps(w['query'])}: " + "; ".join(d[:3]) for w, g in zip(want, got) if (d := diff(w, g, tol=TOL))]
+    print(f"{'ok  ' if not bad and len(want) == len(got) else 'FAIL'} ask GLB meshes: node hierarchy, #part selectors, rigged tube "
+          f"({len(want)} answers, {sum(a['ok'] for a in want)} ok)")
+    for line in bad[:6]:
+        print("     ", line[:500])
+    return len(bad) + (len(want) != len(got)), len(want)
 
 
 def main():
@@ -99,6 +150,11 @@ def main():
               f"   cli {ms:8.1f} ms   python {py_ms:9.1f} ms")
         for line in bad[:8]:
             print("     ", line[:600])
+
+    if not only:
+        bad, n = glb_scene(directory / "glb")
+        failures += bad
+        total += n
 
     # the CLI query syntax and exit statuses
     studio = next(i for i in fixtures(directory) if i["name"] == "door7_shot_cfx")

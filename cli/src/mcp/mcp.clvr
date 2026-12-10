@@ -255,15 +255,18 @@ partial fun Mcp.film(&mut this, name: &String, args: &JsonValue, clock: &mut Clo
   val t0 = clock.now()
   val stamp = hex64(clock.wallNow())
   val work = "${paths.repo}/out/mcp/${name}-${stamp}"
-  makeDirs(fs, paths, work)
   val outArg = jStr(args, "out")
   val output = if (outArg == null) "${work}/${name}.mp4" else absFrom(paths.repo, outArg)
+  if (outArg == null) { makeDirs(fs, paths, work) }
   val low = lower(output)
   val still = low.endsWith(".png") || low.endsWith(".jpg") || low.endsWith(".jpeg") || low.endsWith(".ppm")
   if (!still && !low.endsWith(".mp4")) { return Err("out must end in .mp4, .png, .jpg, .jpeg or .ppm") }
-  val logOut = "${work}/stdout.txt"
-  val logErr = "${work}/stderr.txt"
-  val movie = if (still) "${work}/still.mp4" else output.share()
+  // logs and a still's intermediate movie stay out of the output directory
+  val logs = "${paths.repo}/out/mcp/logs"
+  makeDirs(fs, paths, logs)
+  val logOut = "${logs}/${name}-${stamp}.stdout.txt"
+  val logErr = "${logs}/${name}-${stamp}.stderr.txt"
+  val movie = if (still) "${logs}/${name}-${stamp}.still.mp4" else output.share()
   var line = "run\t${logOut}\t${logErr}\t${name}\t${scene}\t--out\t${movie}\t--strict"
   val frames = (jNum(args, "frames") ?: 0.0f64).truncU64()
   if (frames > 0u64) {

@@ -163,6 +163,28 @@ def test_session(work):
     print(f"session PASS ({json.dumps(stats['tiers'])})")
 
 
+def test_gpu_tiers(work):
+    """The IR-level tier the front half plans must be the tier the GPU daemon then needs."""
+    scene = work / "gpu.cfx"
+    s = Peer("session")
+    check(s.read().get("gpu") is True, "helper not offered")
+    moved = BASE.replace("sphere c 0 0 1", "sphere c 1 1 1")
+    steps = (("first load", BASE, "reloaded"), ("unchanged", BASE, "reused"),
+             ("camera only", BASE.replace("pos 0 -6 2", "pos 1 -7 3"), "reused"),
+             ("material", BASE.replace("col 0.8 0.2 0.2", "col 0.1 0.9 0.2"), "updated"),
+             ("moved object", moved, "rebuilt_tlas"),
+             ("new shape", moved.replace("r 1 mat m #", "r 1.25 mat m #"), "reloaded"),
+             ("cached shapes", BASE, "rebuilt_tlas"))
+    for rid, (name, text, tier) in enumerate(steps, 1):
+        time.sleep(0.01)
+        scene.write_text(text)
+        reply, ms = s.ask({"id": rid, "op": "render", "scene": str(scene), "profile": "fast", "out": str(work / "tier.png")}, 600)
+        check(reply.get("ok") and reply["tier"] == tier and reply["front_tier"] == tier, f"{name}: {reply}")
+        print(f"gpu tier {tier:<13} ({name}): front plan agrees with the daemon; {ms:6.0f} ms, BLAS built {reply.get('blas_built', 0)}")
+    s.send({"id": 99, "op": "quit"})
+    check(s.proc.wait(timeout=30) == 0, "session did not exit on quit")
+
+
 def test_mcp(work):
     m = Peer("mcp")
     rid = 0
@@ -260,6 +282,8 @@ def test_mcp(work):
 def main():
     with tempfile.TemporaryDirectory(dir=os.path.realpath(ROOT / "out")) as work:
         test_session(Path(work))
+        if GPU:
+            test_gpu_tiers(Path(work))
         test_mcp(Path(work))
     print(f"PASS: {checks} checks" + ("" if GPU else " (GPU daemon not built: render/pick paths skipped)"))
 
