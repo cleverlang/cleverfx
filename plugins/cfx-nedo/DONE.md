@@ -85,9 +85,10 @@ caches.
 GPU time per step (15 iterations) is 4–40 ms. Above ~3k vertices with layered contact, CPU
 detection and pair upload dominate, which makes GPU detection the next speed-up.
 
-Rendering the showcase at 1920×1080, 64 spp (adaptive, 57.5 average), HW-RT + OIDN + film grade:
-1.57 s/frame, 284 s for 180 frames. Deform playback costs 1.5 ms CPU per frame (interpolation
-and normals for 36.7k vertices), 0.13 ms GPU skinning and a 4.0 ms median BLAS rebuild.
+Rendering the showcase at 1920×1080, 64 spp (adaptive, 57.2 average), HW-RT + OIDN + film grade:
+2.45 s/frame, 441 s for 180 frames (an earlier framing rendered at 1.57 s/frame). Deform
+playback costs 1.4 ms CPU per frame (interpolation and normals for 36.7k vertices), 0.16 ms GPU
+skinning and a 3.3 ms median BLAS rebuild.
 
 ## Integration
 
@@ -115,7 +116,7 @@ and normals for 36.7k vertices), 0.13 ms GPU skinning and a 4.0 ms median BLAS r
   none. The audit still measures against the exact, uninflated shape, and the rendered
   collider mesh is 1 mm inside it.
 
-## Visual QA (1080p keyframes 0, 15, 30, 45, 75, 100, 130, 160, 179)
+## Visual QA (1080p keyframes 0, 8, 15, 30, 45, 75, 100, 130, 160, 179)
 
 - Three distinct layers (crimson 1.1 m, gold 0.86 m, ivory 0.62 m) fall, settle over the glass
   orb and brass pedestal, and fold on the floor. When the pedestal turns 270° (2.3–4.8 s),
