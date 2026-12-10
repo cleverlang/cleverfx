@@ -10,9 +10,8 @@ now run instead of the Python tools.
 Works, tested end to end:
 
 - `./cleverfx lint`, `inspect`, `ask`: answered by `out/cleverfx-cli`. `lint` reports equal
-  `tools/lint.py` on all 18 scenes; `ask` answers equal `tools/ask.py` on the 13 scenes the
-  Python oracle can finish, plus a GLB scene. On the four largest scenes `ask` runs but was not
-  compared (see Tests).
+  `tools/lint.py` on all 18 scenes; `ask` answers equal `tools/ask.py` on 14 scenes plus a
+  GLB scene. On the three largest scenes `ask` runs but was not compared (see Tests).
 - `./cleverfx session`: JSON-lines warm session with the dirty-tier cache
   (`reused` / `updated` / `rebuilt_tlas` / `reloaded`), scene cache, `ask`, `pick` naming and
   `stats`. Renders go to the GPU daemon and come back with the same tier the front half planned.
@@ -143,7 +142,7 @@ and the image and GLB suites.
 | `./cleverfx check` (DSL, engine, examples) | ok, unchanged |
 | `test_loaders.py` | PASS, 1,649 checks |
 | `test_lint.py` | 0 failures: 18 scenes, `--frames`, 15 error messages, `--strict` |
-| `test_ask.py` | every scene run agrees (below) |
+| `test_ask.py` | 0 failures in 1,256 checks: 14 scenes and a GLB scene agree, 3 scenes CLI only |
 | `test_launcher.py` (through `./cleverfx`) | 0 failures in 24 checks |
 | `test_session_mcp.py` | PASS, 199 checks, GPU included |
 | `tools/test_mcp.py` (the repository's own, unmodified) | MCP end-to-end PASS |
@@ -178,28 +177,34 @@ is one whose flipped bit lands in payload or an unchecked field.
 `test_ask.py` (same query batch at two cameras; numbers compared to 2e-4):
 
 ```
-ok   ask studio_cfx                  74 answers (58 ok, 16 errors)   cli     73.2 ms   python   31887.2 ms
-ok   ask door7_shot_cfx              98 answers (82 ok, 16 errors)   cli    278.0 ms   python  153628.9 ms
-ok   ask optics_showcase             98 answers (82 ok, 16 errors)   cli    130.0 ms   python  160836.8 ms
-ok   ask kinetic_vault               98 answers (82 ok, 16 errors)   cli     86.5 ms   python   54376.8 ms
-ok   ask mesh_showcase               96 answers (44 ok, 52 errors)   cli     70.7 ms   python    3855.6 ms
-ok   ask confession_room_tv          98 answers (72 ok, 26 errors)   cli     85.7 ms   python   11322.9 ms
-ok   ask cleverfx_studio             98 answers (82 ok, 16 errors)   cli    180.1 ms   python   96304.0 ms
-ok   ask spectral_prism_studio       98 answers (82 ok, 16 errors)   cli     64.6 ms   python   51583.0 ms
-ok   ask motion_graphics_showcase    98 answers (82 ok, 16 errors)   cli     77.1 ms   python   46672.8 ms
-ok   ask v2_release_hero             98 answers (82 ok, 16 errors)   cli     56.2 ms   python   32526.6 ms
-ok   ask take_bench_domino10k        38 answers (22 ok, 16 errors)   cli     37.3 ms   python   10342.7 ms
-ok   ask take_bench_rocks1000        38 answers (22 ok, 16 errors)   cli     23.1 ms   python    2104.8 ms
-ok   ask domino_sunrise_10k          98 answers (80 ok, 18 errors)   cli    503.3 ms   python  354092.6 ms
+ok   ask botanical_hero             cli only (51 MB of IR): 6 answers in 7756 ms, exit 0; not compared with Python
+ok   ask cleverfx_studio             98 answers (82 ok, 16 errors)   cli    218.3 ms   python  115954.7 ms
+ok   ask confession_room_tv          98 answers (72 ok, 26 errors)   cli     37.8 ms   python    6390.1 ms
+ok   ask domino_sunrise_10k          98 answers (80 ok, 18 errors)   cli    685.7 ms   python  160097.4 ms
+ok   ask kinetic_vault               98 answers (82 ok, 16 errors)   cli    140.0 ms   python   71936.5 ms
+ok   ask mesh_showcase               96 answers (44 ok, 52 errors)   cli   2821.3 ms   python    8501.6 ms
+ok   ask motion_graphics_showcase    98 answers (82 ok, 16 errors)   cli     61.6 ms   python   30539.8 ms
+ok   ask optics_showcase             98 answers (82 ok, 16 errors)   cli    355.7 ms   python  123956.9 ms
+ok   ask rockfall_avalanche         cli only (17 MB of IR): 6 answers in 3302 ms, exit 0; not compared with Python
+ok   ask spectral_prism_studio       98 answers (82 ok, 16 errors)   cli    445.8 ms   python   21418.4 ms
+ok   ask take_bench_domino10k        38 answers (22 ok, 16 errors)   cli     32.4 ms   python    8676.8 ms
+ok   ask take_bench_rocks1000        38 answers (22 ok, 16 errors)   cli    174.2 ms   python    9199.0 ms
+ok   ask v2_release_hero             98 answers (82 ok, 16 errors)   cli    162.0 ms   python   27260.5 ms
+ok   ask waterpark_pov               98 answers (82 ok, 16 errors)   cli   7094.6 ms   python 1060996.3 ms
+ok   ask waterpark_pov_v2           cli only (37 MB of IR): 6 answers in 8288 ms, exit 0; not compared with Python
+ok   ask door7_shot_cfx              98 answers (82 ok, 16 errors)   cli    142.1 ms   python   77014.1 ms
+ok   ask studio_cfx                  74 answers (58 ok, 16 errors)   cli     35.2 ms   python    9559.8 ms
 ok   ask GLB meshes: node hierarchy, #part selectors, rigged tube (19 answers, 19 ok)
+ask: 0 failure(s) in 1256 checks
 ```
 
 Sixteen of the errors in each batch are deliberate bad queries, checked for the same message.
 The other errors in `mesh_showcase` and `confession_room_tv` are mesh files this checkout does
-not have; both tools report them identically. Four scenes were not compared: `botanical_hero`,
-`rockfall_avalanche`, `waterpark_pov` and `waterpark_pov_v2` carry 17 to 50 MB of embedded
-meshes and the Python oracle did not finish them in the time I gave it (25 minutes for the
-whole first run). `lint` parity does cover all four.
+not have; both tools report them identically. Three scenes are not compared: `botanical_hero`, `rockfall_avalanche` and
+`waterpark_pov_v2` carry 17 to 51 MB of IR with embedded meshes, and the Python oracle needs
+too long on them (`waterpark_pov`, at under 8 MB, took it 17.7 minutes). There the CLI alone
+answers six queries and must exit cleanly with valid answers; `--all` compares them too, which
+I did not run. `lint` parity covers all three. This table is one run of the final binary.
 
 `test_session_mcp.py`, GPU part:
 
