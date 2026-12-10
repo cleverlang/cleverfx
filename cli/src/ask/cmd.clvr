@@ -1,0 +1,198 @@
+package cleverfx_cli
+import std.*
+import self.util.*
+import self.ir.*
+
+// `cleverfx-cli ask SCENE ["bounds mesh#0" ...] [--batch JSON|FILE|-] [--view JSON]
+//                         [--w N] [--h N] [--asset-dir DIR]`
+
+// a CLI query ("contact 3 floor") as the JSON object the batch form takes
+fun askCliQuery(text: &String): Result<String, String> {
+  val words = shlexSplit(text, false)?
+  if (words.len == 0u64) { return Err("empty query") }
+  val op = words[0u64].share()
+  var keys = Buf<String>()
+  if (op == "objects") {
+  } else if (op == "bounds" || op == "screen") {
+    keys.push("object")
+  } else if (op == "ray") {
+    keys.push("origin")
+    keys.push("dir")
+  } else if (op == "contact") {
+    keys.push("a")
+    keys.push("b")
+  } else if (op == "auto_frame") {
+    keys.push("object")
+    keys.push("fill")
+  } else {
+    return Err("unknown query ${pyQuote(op)}; expected one of objects, bounds, screen, ray, contact, auto_frame")
+  }
+  val rest = words.len - 1u64
+  val least = if (op == "auto_frame") keys.len - 1u64 else keys.len
+  if (rest > keys.len || rest < least) {
+    var usage = "usage: ${op}"
+    for (i in 0u64 until keys.len) { usage = "${usage} <${keys[i]}>" }
+    // Python joins with one space after the op even when there are no keys
+    if (keys.len == 0u64) { usage = "${usage} " }
+    return Err(usage)
+  }
+  var j = jsonWriter()
+  j.beginObj()
+  j.kStr("op", op)
+  for (i in 0u64 until rest) { j.kStr(keys[i], words[i + 1u64]) }
+  j.endObj()
+  Ok(j.text())
+}
+
+// Answer `queries` (JSON values) on a loaded scene; returns the answers array text and
+// whether every query succeeded. A single query answers with its object, not an array.
+data AskOut(val text: String, val allOk: Bool)
+
+partial fun askBatch(scene: &mut AskScene, queries: &Buf<JsonValue>, cam: &Camera, single: Bool, fs: &mut Fs, paths: &Paths): AskOut {
+  var j = jsonWriter()
+  var allOk = true
+  val one = single && queries.len == 1u64
+  if (!one) { j.beginArr() }
+  for (i in 0u64 until queries.len) {
+    if (!askAnswer(j, scene, queries[i], cam, fs, paths)) { allOk = false }
+  }
+  if (!one) { j.endArr() }
+  AskOut(j.text(), allOk)
+}
+
+// --batch: `-` for stdin, a file path, or the JSON itself
+private partial fun batchJson(batch: &String, inp: &mut In, fs: &mut Fs, paths: &Paths): Result<JsonValue, String> {
+  if (batch == "-") {
+    val raw = readStdin(inp)
+    val r = parseJsonBytes(raw)
+    return when (r) {
+      is Ok -> Ok(r.value.share())
+      is Err -> Err("--batch is not valid JSON")
+    }
+  }
+  if (isFile(fs, paths, paths.abs(batch))) {
+    val raw = readFile(fs, paths, paths.abs(batch))?
+    val r = parseJsonBytes(raw)
+    return when (r) {
+      is Ok -> Ok(r.value.share())
+      is Err -> Err("--batch is not valid JSON")
+    }
+  }
+  val r = parseJson(batch)
+  when (r) {
+    is Ok -> Ok(r.value.share())
+    is Err -> Err("--batch is not valid JSON")
+  }
+}
+
+private fun askFail(eout: &mut Out, msg: &String): U8 {
+  puts(eout, "cleverfx ask: ${msg}")
+  2u8
+}
+
+partial fun askMain(out: &mut Out, eout: &mut Out, inp: &mut In, fs: &mut Fs, paths: &Paths, args: &Buf<String>): U8 {
+  var scenePath = ""
+  var texts = Buf<String>()
+  var batch = ""
+  var hasBatch = false
+  var view = ""
+  var assetDir = ""
+  var w = 1920u64
+  var h = 1080u64
+  var i = 0u64
+  while (i < args.len) {
+    val a = args[i].share()
+    if (a == "--batch" || a == "--view" || a == "--w" || a == "--h" || a == "--asset-dir") {
+      if (i + 1u64 >= args.len) { return askFail(eout, "${a} needs a value") }
+      i = i + 1u64
+      val v = args[i].share()
+      if (a == "--batch") {
+        batch = v
+        hasBatch = true
+      } else if (a == "--view") {
+        view = v
+      } else if (a == "--asset-dir") {
+        assetDir = v
+      } else {
+        val n = toUint(v) ?: 0u64
+        if (n == 0u64) { return askFail(eout, "${a} must be a positive integer") }
+        if (a == "--w") { w = n } else { h = n }
+      }
+    } else if (a.startsWith("--")) {
+      return askFail(eout, "unknown option ${a}")
+    } else if (scenePath.utf8.len == 0u64) {
+      scenePath = a
+    } else {
+      texts.push(a)
+    }
+    i = i + 1u64
+  }
+  if (scenePath.utf8.len == 0u64) {
+    puts(eout, "usage: cleverfx ask SCENE [QUERY ...] [--batch JSON|FILE|-] [--view JSON] [--w N] [--h N]")
+    return 2u8
+  }
+  var queries = Buf<JsonValue>()
+  for (k in 0u64 until texts.len) {
+    val q = askCliQuery(texts[k])
+    when (q) {
+      is Ok -> {
+        val parsed = parseJson(q.value)
+        when (parsed) {
+          is Ok -> queries.push(parsed.value.share())
+          is Err -> return askFail(eout, "invalid query")
+        }
+      }
+      is Err -> return askFail(eout, q.error)
+    }
+  }
+  if (hasBatch && batch.utf8.len > 0u64) {
+    val parsed = batchJson(batch, inp, fs, paths)
+    when (parsed) {
+      is Ok -> {
+        val v = parsed.value.share()
+        if (jIsArr(v)) {
+          for (k in 0u64 until v.size()) {
+            val e = v.at(k)
+            if (e != null) { queries.push(e.share()) }
+          }
+        } else {
+          queries.push(v)
+        }
+      }
+      is Err -> return askFail(eout, parsed.error)
+    }
+  }
+  if (queries.len == 0u64) {
+    val parsed = parseJson("{\"op\":\"objects\"}")
+    when (parsed) {
+      is Ok -> queries.push(parsed.value.share())
+      is Err -> return askFail(eout, "internal error")
+    }
+  }
+  val hasView = view.utf8.len > 0u64
+  val viewParsed = parseJson(if (hasView) view else "{}")
+  val viewValue = when (viewParsed) {
+    is Ok -> viewParsed.value.share()
+    is Err -> return askFail(eout, "--view is not valid JSON")
+  }
+  val loaded = loadScene(fs, paths, scenePath, assetDir)
+  val sc = when (loaded) {
+    is Ok -> loaded.value.share()
+    is Err -> return askFail(eout, loaded.error)
+  }
+  val sceneAssets = IrAssets(sc.assets.ids.share(), sc.assets.texts.share())
+  val parsedScene = askParse(sc.ir, sceneAssets, sc.assetRoot)
+  val opened = when (parsedScene) {
+    is Ok -> parsedScene.value.share()
+    is Err -> return askFail(eout, parsedScene.error)
+  }
+  var scene = opened
+  val camera = askCamera(scene, viewValue, hasView, w.toF64(), h.toF64())
+  val cam = when (camera) {
+    is Ok -> camera.value
+    is Err -> return askFail(eout, camera.error)
+  }
+  val res = askBatch(scene, queries, cam, true, fs, paths)
+  puts(out, res.text)
+  if (res.allOk) 0u8 else 1u8
+}

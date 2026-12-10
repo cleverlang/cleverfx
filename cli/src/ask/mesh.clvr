@@ -1,0 +1,317 @@
+package cleverfx_cli
+import std.*
+import self.util.*
+
+// A world-space triangle mesh with a median-split BVH (class Mesh of tools/ask.py). The
+// build order, leaf size and traversal order are the Python ones, so nearest hits, closest
+// points and the inside test agree with it on ties as well.
+
+const MESH_LEAF: U64 = 8u64
+
+data MeshShape(
+  val verts: Buf<V3>, val tris: Buf<U32>,
+  // triangle order under the BVH, and per node: bounds, [start, end) into `order`, children
+  // (-1 for a leaf)
+  val order: Buf<U32>, val nlo: Buf<V3>, val nhi: Buf<V3>, val nstart: Buf<U32>, val nend: Buf<U32>,
+  val nleft: Buf<I32>, val nright: Buf<I32>
+)
+
+data Hit(val ok: Bool, val t: F64, val n: V3)
+
+fun noHit(): Hit = Hit(false, 0.0f64, vzero())
+
+fun MeshShape.triVert(&this, tri: U32, k: U64): V3 = this.verts[this.tris[tri.toU64() * 3u64 + k].toU64()]
+
+data BuildTask(val start: U64, val end: U64, val parent: I64, val left: Bool)
+
+// Every index must name a vertex; triangles are 3 indices each.
+partial fun meshBuild(verts: Buf<V3>, tris: Buf<U32>): Result<MeshShape, String> {
+  val nt = tris.len / 3u64
+  for (i in 0u64 until tris.len) {
+    if (tris[i].toU64() >= verts.len) { return Err("mesh triangle index is outside its vertices") }
+  }
+  var m = MeshShape(verts, tris, Buf<U32>(), Buf<V3>(), Buf<V3>(), Buf<U32>(), Buf<U32>(), Buf<I32>(), Buf<I32>())
+  if (nt == 0u64) { return Ok(m) }
+  var order = Buf<U32>()
+  var cents = Buf<V3>()
+  for (t in 0u64 until nt) {
+    order.push(t.truncU32())
+    val a = m.triVert(t.truncU32(), 0u64)
+    val b = m.triVert(t.truncU32(), 1u64)
+    val c = m.triVert(t.truncU32(), 2u64)
+    cents.push(vmul(vadd(vadd(a, b), c), 1.0f64 / 3.0f64))
+  }
+  var nlo = Buf<V3>()
+  var nhi = Buf<V3>()
+  var nstart = Buf<U32>()
+  var nend = Buf<U32>()
+  var nleft = Buf<I32>()
+  var nright = Buf<I32>()
+  // pre-order, left subtree first: the node numbering of the recursive Python build
+  var stack = Buf<BuildTask>()
+  stack.push(BuildTask(0u64, nt, -1i64, false))
+  while (stack.len > 0u64) {
+    val task = stack.pop() ?: BuildTask(0u64, 0u64, -1i64, false)
+    var lo = V3(INF, INF, INF)
+    var hi = V3(0.0f64 - INF, 0.0f64 - INF, 0.0f64 - INF)
+    for (k in task.start until task.end) {
+      val t = order[k]
+      for (c in 0u64 until 3u64) {
+        val p = m.triVert(t, c)
+        lo = vmin(lo, p)
+        hi = vmax(hi, p)
+      }
+    }
+    val index = nlo.len
+    nlo.push(lo)
+    nhi.push(hi)
+    nstart.push(task.start.truncU32())
+    nend.push(task.end.truncU32())
+    nleft.push(-1i32)
+    nright.push(-1i32)
+    if (task.parent >= 0i64) {
+      val pi = task.parent.truncU64()
+      if (task.left) { nleft[pi] = index.truncU32().truncI32() } else { nright[pi] = index.truncU32().truncI32() }
+    }
+    if (task.end - task.start > MESH_LEAF) {
+      val ext = vsub(hi, lo)
+      // the first largest extent
+      var axis = 0u32
+      if (ext.y > ext.x) { axis = 1u32 }
+      if (ext.z > vget(ext, axis)) { axis = 2u32 }
+      var part = Buf<U32>()
+      for (k in task.start until task.end) { part.push(order[k]) }
+      part.sortBy { a, b -> vget(cents[a.toU64()], axis) < vget(cents[b.toU64()], axis) }
+      for (k in 0u64 until part.len) { order[task.start + k] = part[k] }
+      val mid = (task.start + task.end) / 2u64
+      stack.push(BuildTask(mid, task.end, index.truncI64(), false))
+      stack.push(BuildTask(task.start, mid, index.truncI64(), true))
+    }
+  }
+  Ok(m.copy(order = order, nlo = nlo, nhi = nhi, nstart = nstart, nend = nend, nleft = nleft, nright = nright))
+}
+
+fun MeshShape.empty(&this): Bool = this.nlo.len == 0u64
+
+// Moller-Trumbore with the Python tolerances; the normal is the geometric one.
+private fun hitTri(m: &MeshShape, tri: U32, o: V3, d: V3): Hit {
+  val a = m.triVert(tri, 0u64)
+  val b = m.triVert(tri, 1u64)
+  val c = m.triVert(tri, 2u64)
+  val e1 = vsub(b, a)
+  val e2 = vsub(c, a)
+  val pv = vcross(d, e2)
+  val det = vdot(e1, pv)
+  if (det.abs() < 1.0e-18f64) { return noHit() }
+  val inv = 1.0f64 / det
+  val tv = vsub(o, a)
+  val u = vdot(tv, pv) * inv
+  if (u < -1.0e-12f64 || u > 1.0f64 + 1.0e-12f64) { return noHit() }
+  val qv = vcross(tv, e1)
+  val v = vdot(d, qv) * inv
+  if (v < -1.0e-12f64 || u + v > 1.0f64 + 1.0e-12f64) { return noHit() }
+  val t = vdot(e2, qv) * inv
+  if (t >= 0.0f64) Hit(true, t, vnorm(vcross(e1, e2))) else noHit()
+}
+
+private fun invDir(x: F64): F64 =
+  if (x.abs() > 1.0e-15f64) 1.0f64 / x else if (x < 0.0f64) -1.0e15f64 else 1.0e15f64
+
+// nearest hit with t <= tmax; the normal faces the ray origin
+partial fun meshIntersect(m: &MeshShape, o: V3, d: V3, tmax: F64): Hit {
+  var best = noHit()
+  val inv = V3(invDir(d.x), invDir(d.y), invDir(d.z))
+  var stack = Buf<U32>()
+  if (!m.empty()) { stack.push(0u32) }
+  while (stack.len > 0u64) {
+    val node = (stack.pop() ?: 0u32).toU64()
+    var t0 = 0.0f64
+    var t1 = if (best.ok) best.t else tmax
+    var hit = true
+    for (j in 0u32 until 3u32) {
+      if (hit) {
+        var a = (vget(m.nlo[node], j) - vget(o, j)) * vget(inv, j)
+        var b = (vget(m.nhi[node], j) - vget(o, j)) * vget(inv, j)
+        if (a > b) {
+          val s = a
+          a = b
+          b = s
+        }
+        t0 = fmax(t0, a)
+        t1 = fmin(t1, b)
+        if (t0 > t1) { hit = false }
+      }
+    }
+    if (hit) {
+      if (m.nleft[node] < 0i32) {
+        for (k in m.nstart[node].toU64() until m.nend[node].toU64()) {
+          val r = hitTri(m, m.order[k], o, d)
+          if (r.ok && r.t <= (if (best.ok) best.t else tmax)) { best = r }
+        }
+      } else {
+        stack.push(m.nleft[node].truncU32())
+        stack.push(m.nright[node].truncU32())
+      }
+    }
+  }
+  if (!best.ok) { return best }
+  Hit(true, best.t, if (vdot(best.n, d) <= 0.0f64) best.n else vmul(best.n, -1.0f64))
+}
+
+fun closestOnTri(p: V3, a: V3, b: V3, c: V3): V3 {
+  val ab = vsub(b, a)
+  val ac = vsub(c, a)
+  val ap = vsub(p, a)
+  val d1 = vdot(ab, ap)
+  val d2 = vdot(ac, ap)
+  if (d1 <= 0.0f64 && d2 <= 0.0f64) { return a }
+  val bp = vsub(p, b)
+  val d3 = vdot(ab, bp)
+  val d4 = vdot(ac, bp)
+  if (d3 >= 0.0f64 && d4 <= d3) { return b }
+  val vc = d1 * d4 - d3 * d2
+  if (vc <= 0.0f64 && d1 >= 0.0f64 && d3 <= 0.0f64) { return vadd(a, vmul(ab, d1 / (d1 - d3))) }
+  val cp = vsub(p, c)
+  val d5 = vdot(ab, cp)
+  val d6 = vdot(ac, cp)
+  if (d6 >= 0.0f64 && d5 <= d6) { return c }
+  val vb = d5 * d2 - d1 * d6
+  if (vb <= 0.0f64 && d2 >= 0.0f64 && d6 <= 0.0f64) { return vadd(a, vmul(ac, d2 / (d2 - d6))) }
+  val va = d3 * d6 - d5 * d4
+  if (va <= 0.0f64 && (d4 - d3) >= 0.0f64 && (d5 - d6) >= 0.0f64) {
+    return vadd(b, vmul(vsub(c, b), (d4 - d3) / ((d4 - d3) + (d5 - d6))))
+  }
+  val denom = 1.0f64 / (va + vb + vc)
+  vadd(a, vadd(vmul(ab, vb * denom), vmul(ac, vc * denom)))
+}
+
+// closest surface point (the mesh must not be empty)
+partial fun meshClosest(m: &MeshShape, p: V3): V3 {
+  var best = p
+  var bestD = INF
+  var stack = Buf<U32>()
+  if (!m.empty()) { stack.push(0u32) }
+  while (stack.len > 0u64) {
+    val node = (stack.pop() ?: 0u32).toU64()
+    val lo = m.nlo[node]
+    val hi = m.nhi[node]
+    val dx = fmax(lo.x - p.x, fmax(0.0f64, p.x - hi.x))
+    val dy = fmax(lo.y - p.y, fmax(0.0f64, p.y - hi.y))
+    val dz = fmax(lo.z - p.z, fmax(0.0f64, p.z - hi.z))
+    if (!(dx * dx + dy * dy + dz * dz >= bestD)) {
+      if (m.nleft[node] < 0i32) {
+        for (k in m.nstart[node].toU64() until m.nend[node].toU64()) {
+          val t = m.order[k]
+          val q = closestOnTri(p, m.triVert(t, 0u64), m.triVert(t, 1u64), m.triVert(t, 2u64))
+          val dd = vdot(vsub(p, q), vsub(p, q))
+          if (dd < bestD) {
+            best = q
+            bestD = dd
+          }
+        }
+      } else {
+        stack.push(m.nleft[node].truncU32())
+        stack.push(m.nright[node].truncU32())
+      }
+    }
+  }
+  best
+}
+
+// Majority parity vote along three skewed directions (robust for closed meshes).
+partial fun meshInside(m: &MeshShape, p: V3): Bool {
+  var votes = 0u64
+  for (k in 0u32 until 3u32) {
+    val raw = if (k == 0u32) V3(0.0123f64, 0.0217f64, 1.0f64)
+      else if (k == 1u32) V3(1.0f64, 0.0331f64, 0.0147f64) else V3(0.0271f64, 1.0f64, 0.0113f64)
+    val d = vnorm(raw)
+    var count = 0u64
+    var o = p
+    var go = true
+    while (go) {
+      val r = meshIntersect(m, o, d, INF)
+      if (!r.ok) {
+        go = false
+      } else {
+        count = count + 1u64
+        o = vadd(o, vmul(d, r.t + 1.0e-7f64))
+        if (count > 512u64) { go = false }
+      }
+    }
+    votes = votes + (count & 1u64)
+  }
+  votes >= 2u64
+}
+
+partial fun meshSdf(m: &MeshShape, p: V3): F64 {
+  val q = meshClosest(m, p)
+  val d = vlen(vsub(p, q))
+  if (meshInside(m, p)) 0.0f64 - d else d
+}
+
+// every `step`-th vertex, about 6000 in all
+fun meshSamples(m: &MeshShape, out: &mut Buf<V3>) {
+  val step = if (m.verts.len / 6000u64 > 1u64) m.verts.len / 6000u64 else 1u64
+  var i = 0u64
+  while (i < m.verts.len) decreases (m.verts.len - i) {
+    out.push(m.verts[i])
+    i = i + step
+  }
+}
+
+// ---- OBJ, as the oracle reads it --------------------------------------------------------------
+
+// `v x y z` and `f a/b/c ...` lines only: raw positions in file order (no per-corner
+// de-duplication), polygons as fans, negative indices from the end (load_obj of tools/ask.py).
+fun askLoadObj(text: &Bytes, verts: &mut Buf<V3>, tris: &mut Buf<U32>): Result<Bool, String> {
+  var start = 0u64
+  while (start < text.len) decreases (text.len - start) {
+    var end = start
+    while (end < text.len && text[end] != 10u8 && text[end] != 13u8) decreases (text.len - end) { end = end + 1u64 }
+    if (end - start >= 2u64 && text[start + 1u64] == 32u8 && (text[start] == 118u8 || text[start] == 102u8)) {
+      // whitespace-separated tokens after the tag
+      var toks = Buf<String>()
+      var i = start + 2u64
+      while (i < end) decreases (end - i) {
+        while (i < end && (text[i] == 32u8 || text[i] == 9u8)) decreases (end - i) { i = i + 1u64 }
+        var j = i
+        while (j < end && text[j] != 32u8 && text[j] != 9u8) decreases (end - j) { j = j + 1u64 }
+        if (j > i) { toks.push(strRange(text, i, j)) }
+        i = if (j > i) j else i + 1u64
+      }
+      if (text[start] == 118u8) {
+        if (toks.len < 3u64) { return Err("OBJ vertex needs three numbers") }
+        val x = pyFloat(toks[0u64]) ?: return Err("could not convert string to float: ${pyQuote(toks[0u64])}")
+        val y = pyFloat(toks[1u64]) ?: return Err("could not convert string to float: ${pyQuote(toks[1u64])}")
+        val z = pyFloat(toks[2u64]) ?: return Err("could not convert string to float: ${pyQuote(toks[2u64])}")
+        verts.push(V3(x, y, z))
+      } else {
+        var idx = Buf<U32>()
+        for (k in 0u64 until toks.len) {
+          val tok = toks[k].share()
+          val slash = tok.find("/")
+          val head = if (slash == null) tok.share() else strRange(tok.utf8, 0u64, slash)
+          val neg = head.startsWith("-")
+          val digits = if (neg) strRange(head.utf8, 1u64, head.utf8.len) else head.share()
+          val n = toUint(digits) ?: return Err("invalid literal for int() with base 10: ${pyQuote(head)}")
+          if (neg) {
+            if (n > verts.len) { return Err("OBJ face index is outside the vertices") }
+            idx.push((verts.len - n).truncU32())
+          } else {
+            if (n == 0u64 || n > verts.len) { return Err("OBJ face index is outside the vertices") }
+            idx.push((n - 1u64).truncU32())
+          }
+        }
+        if (idx.len >= 3u64) {
+          for (k in 1u64 until idx.len - 1u64) {
+            tris.push(idx[0u64])
+            tris.push(idx[k])
+            tris.push(idx[k + 1u64])
+          }
+        }
+      }
+    }
+    start = end + 1u64
+  }
+  Ok(true)
+}

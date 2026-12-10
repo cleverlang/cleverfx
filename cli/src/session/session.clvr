@@ -1,0 +1,453 @@
+package cleverfx_cli
+import std.*
+import self.util.*
+import self.ir.*
+import self.ask.*
+
+// The warm session: a scene cache (parsed once per source change), the dirty-tier cache, the
+// ask oracle and pick naming. Rendering pixels is the GPU daemon's job (out/cleverfx-rt
+// --session); requests reach it through the launcher's helper.
+//
+// Requests, one JSON object per line (`id` is echoed):
+//   {"id":1,"op":"render","scene":"examples/x","profile":"final","spp":4,"view":{..},"out":"a.png"}
+//   {"id":2,"op":"plan","scene":"scene.cfx"}     the tier a render would need, without the GPU
+//   {"id":3,"op":"pick","x":960,"y":540}
+//   {"id":4,"op":"ask","scene":"scene.cfx","queries":[{"op":"screen","object":"mesh#0"}]}
+//   {"id":5,"op":"stats"}     {"id":6,"op":"quit"}
+
+data Session(
+  // scene cache, by absolute source path
+  val keys: Buf<String>, val stamps: Buf<String>, val cfx: Buf<String>, val assetDirs: Buf<String>,
+  val irs: Buf<Bytes>, val scenes: Buf<AskScene>,
+  val tiers: TierCache,
+  // [0] current scene + 1, [1] renders, [2] frame counter, [3] scene compiles, [4] cache hits,
+  // [5] the tier cache's scene + 1
+  val n: Buf<U64>,
+  val bridge: Bridge
+)
+
+fun sessionNew(args: &Args): Session {
+  var n = Buf<U64>()
+  for (i in 0u32 until 6u32) { n.push(0u64) }
+  Session(Buf<String>(), Buf<String>(), Buf<String>(), Buf<String>(), Buf<Bytes>(), Buf<AskScene>(),
+    tierCache(), n, bridgeOf(args))
+}
+
+data Resolved(val index: U64, val hit: Bool, val compileMs: F64)
+
+private fun bytesEq(a: &Bytes, b: &Bytes): Bool {
+  if (a.len != b.len) { return false }
+  for (i in 0u64 until a.len) {
+    if (a[i] != b[i]) { return false }
+  }
+  true
+}
+
+private fun writeIfChanged(fs: &mut Fs, paths: &Paths, abs: &String, buf: &Bytes): Result<Bool, String> {
+  if (isFile(fs, paths, abs)) {
+    val old = readFile(fs, paths, abs)
+    when (old) {
+      is Ok -> {
+        if (bytesEq(old.value, buf)) { return Ok(false) }
+      }
+      is Err -> {}
+    }
+  }
+  writeFile(fs, paths, abs, buf)?
+  Ok(true)
+}
+
+// Scene IR for the GPU daemon: embedded meshes written to a stable directory (only when their
+// bytes change, so unchanged geometry keeps its BLAS key) and their references resolved.
+private fun materialize(fs: &mut Fs, paths: &Paths, work: &String, ir: &Bytes, assets: &IrAssets): Result<Bytes, String> {
+  if (assets.ids.len == 0u64) {
+    var same = Bytes()
+    same.append(ir)
+    return Ok(same)
+  }
+  for (i in 0u64 until assets.ids.len) {
+    val id = assets.ids[i].share()
+    writeIfChanged(fs, paths, "${work}/geometry/${id}.obj", assets.texts[i])?
+  }
+  val needle = b"\"@cleverfx-obj/"
+  var out = Bytes()
+  var from = 0u64
+  var go = true
+  while (go) decreases (ir.len - from) {
+    val at = bytesFind(ir, needle, from)
+    if (at == null) {
+      go = false
+    } else {
+      var end = at + needle.len
+      while (end < ir.len && ir[end] >= 48u8 && ir[end] <= 57u8) decreases (ir.len - end) { end = end + 1u64 }
+      val id = strRange(ir, at + needle.len, end)
+      val closes = bytesAt(ir, end, b".obj\"")
+      out.append(ir.sub(from, at - from))
+      if (closes && assets.find(id) != null) {
+        val target = "\"${work}/geometry/${id}.obj\""
+        out.append(target.utf8)
+        from = end + 5u64
+      } else {
+        out.append(ir.sub(at, end - at))
+        from = end
+      }
+      if (from >= ir.len) { go = false }
+    }
+  }
+  if (from < ir.len) { out.append(ir.sub(from, ir.len - from)) }
+  Ok(out)
+}
+
+// Resolve a scene (package directory, .clvr program or .cfx IR; relative to the checkout).
+partial fun Session.resolve(&mut this, scene: &String, clock: &mut Clock, net: &mut Net, fs: &mut Fs, paths: &Paths): Result<Resolved, String> {
+  val t0 = clock.now()
+  var abs = absFrom(paths.repo, scene)
+  val key = abs.share()
+  val assetRoot = sceneAssetDir(fs, paths, abs)
+  var compiled = false
+  if (isDir(fs, paths, abs)) { abs = pathJoin(abs, "src/main.clvr") }
+  if (!isFile(fs, paths, abs)) { return Err("no such scene: ${key}") }
+  var source = abs.share()
+  if (abs.endsWith(".clvr")) {
+    if (!this.bridge.available()) { return Err(noHelper("compiling ${key}")) }
+    val reply = tabFields(this.bridge.call(net, "ir\t${abs}")?)
+    if (reply.len < 3u64 || reply[0u64] != "ok") {
+      return Err(if (reply.len > 1u64) reply[1u64].share() else "scene compilation failed")
+    }
+    source = reply[1u64].share()
+    compiled = reply[2u64] == "compiled"
+  }
+  val st = fileStamp(fs, paths, source) ?: return Err("cannot read scene: ${source}")
+  val stamp = "${source}|${st.size}|${st.mtime}"
+  var index = this.keys.len
+  for (i in 0u64 until this.keys.len) {
+    if (this.keys[i] == key) { index = i }
+  }
+  if (index < this.keys.len && this.stamps[index] == stamp && !compiled) {
+    this.n[4u64] = this.n[4u64] + 1u64
+    return Ok(Resolved(index, true, 0.0f64))
+  }
+  val raw = readFile(fs, paths, source)?
+  val parts = splitStream(raw)
+  if (isBlank(parts.ir)) { return Err("no scene IR emitted by ${key}") }
+  val split = splitAssets(parts.ir)?
+  val work = "${paths.repo}/out/session/${hex64(fnv64(key.utf8))}"
+  val text = materialize(fs, paths, work, split.ir, split.assets)?
+  val cfx = "${work}/scene.cfx"
+  writeIfChanged(fs, paths, cfx, text)?
+  val sceneAssets = IrAssets(split.assets.ids.share(), split.assets.texts.share())
+  val parsed = askParse(split.ir, sceneAssets, assetRoot)?
+  if (index == this.keys.len) {
+    this.keys.push(key)
+    this.stamps.push(stamp)
+    this.cfx.push(cfx)
+    this.assetDirs.push(assetRoot)
+    this.irs.push(raw)
+    this.scenes.push(parsed)
+  } else {
+    this.stamps[index] = stamp
+    this.cfx[index] = cfx
+    this.assetDirs[index] = assetRoot
+    this.irs[index] = raw
+    this.scenes[index] = parsed
+    // the tier cache compared against this scene's old text
+    if (this.n[5u64] == index + 1u64) { this.n[5u64] = 0u64 }
+  }
+  this.n[3u64] = this.n[3u64] + 1u64
+  Ok(Resolved(index, false, (clock.now() - t0).toF64() / 1.0e6f64))
+}
+
+private fun idOf(j: &mut Json, req: &JsonValue) {
+  j.key("id")
+  val id = req.get("id")
+  if (id == null) { j.nil() } else { j.value(id) }
+}
+
+fun sessionError(req: &JsonValue, msg: &String): String {
+  var j = jsonWriter()
+  j.beginObj()
+  if (jIsObj(req)) { idOf(j, req) } else {
+    j.key("id")
+    j.nil()
+  }
+  j.kBool("ok", false)
+  j.kStr("error", msg)
+  j.endObj()
+  j.text()
+}
+
+private fun planJson(j: &mut Json, p: TierPlan) {
+  j.kStr("tier", tierName(p.tier))
+  j.kUint("blas_built", p.built)
+  j.kUint("blas_reused", p.reused)
+  j.kBool("tlas_rebuilt", p.tlas)
+  j.kUint("primitives", p.prims)
+}
+
+// The tier the scene needs, committed to the cache (what a render does before any GPU work).
+fun Session.planScene(&mut this, index: U64, hit: Bool, fs: &mut Fs, paths: &Paths): Result<TierPlan, String> {
+  val parts = splitStream(this.irs[index])
+  val split = splitAssets(parts.ir)?
+  val same = hit && this.n[5u64] == index + 1u64
+  val root = this.assetDirs[index].share()
+  val plan = this.tiers.plan(split.ir, split.assets, root, same, fs, paths)?
+  this.n[5u64] = index + 1u64
+  Ok(plan)
+}
+
+// `render` and `plan`. A render forwards to the GPU daemon with the scene materialized and
+// the output path resolved; the reply is the daemon's, with the front half's timings added.
+partial fun Session.render(&mut this, req: &JsonValue, dry: Bool, clock: &mut Clock, net: &mut Net, fs: &mut Fs, paths: &Paths): Result<String, String> {
+  val t0 = clock.now()
+  val sceneArg = req.get("scene")
+  var index = this.keys.len
+  var hit = true
+  var compileMs = 0.0f64
+  if (sceneArg != null) {
+    val scene = sceneArg.asStr() ?: return Err("scene must be a string")
+    val r = this.resolve(scene, clock, net, fs, paths)?
+    index = r.index
+    hit = r.hit
+    compileMs = r.compileMs
+    this.n[0u64] = index + 1u64
+  } else if (this.n[0u64] > 0u64) {
+    index = this.n[0u64] - 1u64
+  } else {
+    return Err("render needs a scene")
+  }
+  val plan = this.planScene(index, hit, fs, paths)?
+  val frontMs = (clock.now() - t0).toF64() / 1.0e6f64
+  if (dry) {
+    var j = jsonWriter()
+    j.beginObj()
+    idOf(j, req)
+    j.kBool("ok", true)
+    planJson(j, plan)
+    j.kRnd("front_ms", frontMs, 2u32)
+    j.kBool("compiled", !hit)
+    j.endObj()
+    return Ok(j.text())
+  }
+  if (!this.bridge.available()) {
+    var j = jsonWriter()
+    j.beginObj()
+    idOf(j, req)
+    j.kBool("ok", false)
+    j.kStr("error", noHelper("rendering (the GPU daemon out/cleverfx-rt --session)"))
+    planJson(j, plan)
+    j.endObj()
+    return Ok(j.text())
+  }
+  this.n[1u64] = this.n[1u64] + 1u64
+  this.n[2u64] = this.n[2u64] + 1u64
+  var out = "${paths.repo}/out/session/frames/frame-${this.n[2u64]}.png"
+  val outArg = req.get("out")
+  if (outArg != null) {
+    val o = outArg.asStr() ?: ""
+    if (o.utf8.len > 0u64) { out = absFrom(paths.repo, o) }
+  }
+  val parent = pathParent(out)
+  if (parent != null) { makeDirs(fs, paths, parent) }
+  var g = jsonWriter()
+  g.beginObj()
+  for (i in 0u64 until req.size()) {
+    val k = req.keyAt(i) ?: ""
+    val v = req.at(i)
+    if (v != null && !k.startsWith("_") && k != "scene" && k != "out" && k != "asset_dir") {
+      g.key(k)
+      g.value(v)
+    }
+  }
+  if (sceneArg != null) {
+    g.kStr("scene", this.cfx[index])
+    val ad = req.get("asset_dir")
+    val given = if (ad == null) "" else (ad.asStr() ?: "")
+    g.kStr("asset_dir", if (given.utf8.len > 0u64) absFrom(paths.repo, given) else this.assetDirs[index].share())
+  }
+  g.kStr("out", out)
+  g.endObj()
+  val reply = this.bridge.call(net, "gpu\t${g.text()}")?
+  val parsed = parseJson(reply)
+  val gpu = when (parsed) {
+    is Ok -> parsed.value.share()
+    is Err -> return Err("the GPU daemon sent an invalid reply: ${reply}")
+  }
+  if (!(jBool(gpu, "ok") ?: false)) { return Ok(reply) }
+  var j = jsonWriter()
+  j.beginObj()
+  for (i in 0u64 until gpu.size()) {
+    val k = gpu.keyAt(i) ?: ""
+    val v = gpu.at(i)
+    if (v != null) {
+      j.key(k)
+      j.value(v)
+    }
+  }
+  j.kRnd("front_ms", frontMs, 2u32)
+  j.kStr("front_tier", tierName(plan.tier))
+  if (sceneArg != null) {
+    j.kBool("compiled", !hit)
+    if (!hit) { j.kRnd("compile_ms", compileMs, 1u32) }
+  }
+  j.endObj()
+  Ok(j.text())
+}
+
+// `pick`: the daemon's hit, named from the current scene (`kind#n`, IR line, material).
+partial fun Session.pick(&mut this, req: &JsonValue, net: &mut Net): Result<String, String> {
+  var g = jsonWriter()
+  g.value(req)
+  val reply = this.bridge.call(net, "gpu\t${g.text()}")?
+  val parsed = parseJson(reply)
+  val gpu = when (parsed) {
+    is Ok -> parsed.value.share()
+    is Err -> return Err("the GPU daemon sent an invalid reply: ${reply}")
+  }
+  val named = (jBool(gpu, "ok") ?: false) && (jBool(gpu, "hit") ?: false) && this.n[0u64] > 0u64
+  val at = jNum(gpu, "object_index") ?: -1.0f64
+  if (!named || at < 0.0f64 || at != at.floor()) { return Ok(reply) }
+  val scene = this.n[0u64] - 1u64
+  val i = at.truncU64()
+  if (i >= this.scenes[scene].objects.len) { return Ok(reply) }
+  var j = jsonWriter()
+  j.beginObj()
+  for (k in 0u64 until gpu.size()) {
+    val name = gpu.keyAt(k) ?: ""
+    val v = gpu.at(k)
+    if (v != null) {
+      j.key(name)
+      j.value(v)
+    }
+  }
+  j.key("object")
+  describe(j, this.scenes[scene].objects[i])
+  j.endObj()
+  Ok(j.text())
+}
+
+// `ask`: queries (objects or CLI strings) against a cached parsed scene.
+partial fun Session.ask(&mut this, req: &JsonValue, clock: &mut Clock, net: &mut Net, fs: &mut Fs, paths: &Paths): Result<String, String> {
+  val sceneArg = req.get("scene")
+  var index = 0u64
+  val sceneText = if (sceneArg == null) "" else (sceneArg.asStr() ?: "")
+  if (sceneText.utf8.len > 0u64) {
+    val scene = sceneText.share()
+    val found = this.resolve(scene, clock, net, fs, paths)?
+    index = found.index
+  } else if (this.n[0u64] > 0u64) {
+    index = this.n[0u64] - 1u64
+  } else {
+    return Err("ask needs a scene (or a previous render)")
+  }
+  val view = req.get("view")
+  val w = jNum(req, "w") ?: 1920.0f64
+  val h = jNum(req, "h") ?: 1080.0f64
+  val empty = parseJson("{}")
+  val noView = when (empty) {
+    is Ok -> empty.value.share()
+    is Err -> return Err("internal error")
+  }
+  val cam = if (view == null) askCamera(this.scenes[index], noView, false, w.floor(), h.floor())?
+    else askCamera(this.scenes[index], view, true, w.floor(), h.floor())?
+  var queries = Buf<JsonValue>()
+  val list = req.get("queries")
+  if (list != null && jIsArr(list)) {
+    for (i in 0u64 until list.size()) {
+      val q = list.at(i)
+      if (q != null) {
+        if (jIsStr(q)) {
+          val text = askCliQuery(q.asStr() ?: "")?
+          val parsed = parseJson(text)
+          when (parsed) {
+            is Ok -> queries.push(parsed.value.share())
+            is Err -> return Err("invalid query")
+          }
+        } else {
+          queries.push(q.share())
+        }
+      }
+    }
+  }
+  if (queries.len == 0u64) {
+    val parsed = parseJson("{\"op\":\"objects\"}")
+    when (parsed) {
+      is Ok -> queries.push(parsed.value.share())
+      is Err -> return Err("internal error")
+    }
+  }
+  val res = askBatch(this.scenes[index], queries, cam, false, fs, paths)
+  var j = jsonWriter()
+  j.beginObj()
+  idOf(j, req)
+  j.kBool("ok", res.allOk)
+  j.key("answers")
+  j.raw(res.text.utf8)
+  j.endObj()
+  Ok(j.text())
+}
+
+fun Session.stats(&this, req: &JsonValue): String {
+  var j = jsonWriter()
+  j.beginObj()
+  idOf(j, req)
+  j.kBool("ok", true)
+  j.kUint("scenes", this.keys.len)
+  j.kUint("scene_loads", this.n[3u64])
+  j.kUint("scene_hits", this.n[4u64])
+  j.kUint("renders", this.n[1u64])
+  j.kUint("blas_cached", this.tiers.blas.len)
+  j.kUint("blas_built", this.tiers.n[1u64])
+  j.kUint("blas_reused", this.tiers.n[2u64])
+  j.kUint("tlas_builds", this.tiers.n[3u64])
+  j.key("tiers")
+  j.beginObj()
+  for (t in 0u32 until 4u32) { j.kUint(tierName(t), this.tiers.n[4u64 + t.toU64()]) }
+  j.endObj()
+  j.kBool("gpu", this.bridge.available())
+  j.endObj()
+  j.text()
+}
+
+// One request line to one reply line. `quit` answers with an empty string.
+partial fun Session.handle(&mut this, line: &String, clock: &mut Clock, net: &mut Net, fs: &mut Fs, paths: &Paths): String {
+  val parsed = parseJson(line)
+  val req = when (parsed) {
+    is Ok -> parsed.value.share()
+    is Err -> return "{\"id\":null,\"ok\":false,\"error\":\"request is not valid JSON\"}"
+  }
+  if (!jIsObj(req)) { return "{\"id\":null,\"ok\":false,\"error\":\"request must be a JSON object\"}" }
+  val op = jStr(req, "op") ?: ""
+  if (op == "quit") { return "" }
+  val r = if (op == "render") this.render(req, jBool(req, "dry") ?: false, clock, net, fs, paths)
+    else if (op == "plan") this.render(req, true, clock, net, fs, paths)
+    else if (op == "ask") this.ask(req, clock, net, fs, paths)
+    else if (op == "pick") this.pick(req, net)
+    else if (op == "stats") Ok(this.stats(req))
+    else Err("unknown op ${pyQuote(op)}; expected render, plan, pick, ask, stats or quit")
+  when (r) {
+    is Ok -> r.value.share()
+    is Err -> sessionError(req, r.error)
+  }
+}
+
+// `cleverfx-cli session`: requests on standard input, replies on the reply stream.
+partial fun sessionMain(reply: &mut Out, inp: &mut In, clock: &mut Clock, net: &mut Net, fs: &mut Fs, paths: &Paths, args: &Args): U8 {
+  var session = sessionNew(args)
+  var hello = jsonWriter()
+  hello.beginObj()
+  hello.kBool("ready", true)
+  hello.kStr("server", "cleverfx-cli")
+  hello.kBool("gpu", session.bridge.available())
+  hello.endObj()
+  puts(reply, hello.text())
+  var line = Buf<U8>()
+  while (readLine(inp, line)) {
+    val text = str(line).trim()
+    if (text.utf8.len > 0u64) {
+      val answer = session.handle(text, clock, net, fs, paths)
+      if (answer.utf8.len == 0u64) { return 0u8 }
+      puts(reply, answer)
+    }
+  }
+  0u8
+}

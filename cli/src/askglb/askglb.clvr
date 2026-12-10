@@ -1,0 +1,8 @@
+package cleverfx_cli
+import std.*
+import self.util.*
+
+// GLB geometry for the ask oracle, in the vertex order of tools/ask.py load_glb.
+// (Wired to cleverfx.host.loaders once the GLB loader lands.)
+fun askLoadGlb(bytes: &Bytes, part: &String, hasPart: Bool, verts: &mut Buf<V3>, tris: &mut Buf<U32>): Result<Bool, String> =
+  Err("GLB meshes are not wired yet")
