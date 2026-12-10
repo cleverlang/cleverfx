@@ -27,6 +27,7 @@ cleverfx = { path = "../.." }
 #: query = "wave.stability"
 #: doc = "courant: c*dt/dx of the last step, limit: 0.7071, stable: courant <= limit"
 #:
+#: # A pinned asset, to show the mechanism: the file is committed and the URL is a placeholder.
 #: [[cleverfx.plugin.assets]]
 #: path = "assets/ripple_profile.bin"
 #: url = "https://example.invalid/cfx-example-wave/ripple_profile.bin"

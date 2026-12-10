@@ -9,6 +9,7 @@ import sys
 import tempfile
 import time
 
+from plugin_discover import spec as plugin_spec
 from scene_input import ROOT, write_package
 from session import Session
 
@@ -32,7 +33,7 @@ def tool(name, description, properties=None):
 
 
 TOOLS = [
-    tool("spec", "DSL and CLI reference"),
+    tool("spec", "DSL and CLI reference; with a scene, its plugins too", SCENE),
     tool("inspect", "Lint a repo-relative path or .clvr source", {**SCENE, "stream": STRING}),
     tool("preview", "720p preview and oracle (default one frame)", {**SCENE, "frames": INTEGER}),
     tool("render", "1080p MP4 or still with oracle", {
@@ -44,7 +45,7 @@ TOOLS = [
         "w": INTEGER, "h": INTEGER, "out": STRING, "continue": BOOLEAN,
     }),
     tool("pick", "Object at pixel x,y of the last render_view", {"x": INTEGER, "y": INTEGER}),
-    tool("ask", "Geometry oracle: bounds|screen|ray|contact|auto_frame", {**SCENE, "queries": QUERIES, "view": OBJECT}),
+    tool("ask", "Geometry oracle: bounds|screen|ray|contact|auto_frame|plugin", {**SCENE, "queries": QUERIES, "view": OBJECT}),
 ]
 BY_NAME = {item["name"]: item for item in TOOLS}
 
@@ -171,7 +172,14 @@ def call_tool(name, args):
     try:
         validate(name, args)
         if name == "spec":
-            return result((ROOT / "SPEC.md").read_text(encoding="utf-8"))
+            if not args:
+                return result((ROOT / "SPEC.md").read_text(encoding="utf-8"))
+            if "source" in args:
+                # An inline source depends on CleverFX alone, so it has no plugins to discover.
+                if "path" in args:
+                    raise ValueError("provide exactly one of path or source")
+                return result(plugin_spec())
+            return result(plugin_spec((ROOT / args["path"]).resolve()))
         if name == "pick":
             return session_tool(name, args)
         if name in ("render_view", "ask"):

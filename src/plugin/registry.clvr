@@ -4,6 +4,7 @@ import self.math.*
 import self.types.*
 import self.scene.*
 import self.geo.mesh.*
+import self.modeling.*
 
 // ============================================================================
 // cleverfx :: plugin :: registry
@@ -129,7 +130,7 @@ impl PluginRegistry {
     if (info.name.utf8.len == 0u64) { return Err(RegistryError.EmptyName) }
     val at = this.find(info.name)
     if (at != null) {
-      val old = this.entries[at]
+      val old = this.entries[at].share()
       if (old.version != info.version) { return Err(RegistryError.VersionClash) }
       this.entries[at] = PluginEntry(old.name.share(), old.version.share(), old.kinds | kind, old.slotBase, old.slotCount)
       return Ok(at)
@@ -143,7 +144,7 @@ impl PluginRegistry {
     val slot = this.nextSlot[0u64]
     if (slot >= SHADER_SLOT_LIMIT) { return Err(RegistryError.SlotsExhausted) }
     val at = this.register(info, KIND_SHADER)?
-    val old = this.entries[at]
+    val old = this.entries[at].share()
     val base = if (old.slotCount == 0u32) slot else old.slotBase
     this.entries[at] = PluginEntry(old.name.share(), old.version.share(), old.kinds, base, old.slotCount + 1u32)
     this.nextSlot[0u64] = slot + 1u32
@@ -285,7 +286,7 @@ impl Scene {
       fg.stage[0u64] = STAGE_AFTER_TONEMAP
       pass.afterTonemap(fg)
       for (i in 0u64 until fg.passes.len) {
-        val node = fg.passes[i]
+        val node = fg.passes[i].share()
         recOpen(this.ir, b"pass", info)
         recBytes(this.ir, if (node.stage == STAGE_AFTER_TONEMAP) b",\"stage\":\"afterTonemap\"" else b",\"stage\":\"beforeTonemap\"")
         recKeyU32(this.ir, b"order", this.meta[META_PASSES])

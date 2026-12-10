@@ -62,6 +62,8 @@ For example, `part = "*-leaf"` with `foliage` and `part = "!*-leaf"` with bark s
 
 `animate(frames,fps) { f,t -> ... }` passes the frame index and time in seconds. Update with `camera`, `exposure`, `set(obj,Pose(pos,rot,scale,col,em,rough))` or `setHollow`. Positions offset the original pivot. Omitted fields persist.
 
+Plugins are CleverLang packages with a `[cleverfx.plugin]` block in `clever.toml`. Add one under `[deps]` with `caps = []`, import it, and hand its value to the hook for its kind: `simulate(sim, frames, fps) { s, f, t -> .. }` (a solver: `init`, then `step` and `syncAccel` per frame; author the camera in the body), `addGeometry(builder, mat)`, `useMaterialShader(shader)` (returns `Mat`), `useVolumeShader(shader, lo, hi)`, `addPostPass(pass)`, and `oracle(plugin)` / `askOracle(plugin, "query args")`. `./cleverfx spec SCENE` appends each plugin's signatures, docstrings and `ask` queries; `./cleverfx ask SCENE "plugin QUERY"` reads a baked answer; `./cleverfx plugin list SCENE` checks manifests, asset pins and the sandbox; `./cleverfx plugin init NAME --kind sim` scaffolds one. [Plugin SDK](src/plugin/DONE.md)
+
 `./cleverfx inspect|lint SCENE [--json] [--stream NDJSON] [--strict]` checks scene and primitive clearance without a GPU. `render|preview SCENE --out FILE.mp4 --frames N --spp N --fps N --grade film` supports `--wavefront`, repeatable `--dump-frame N FILE.png`, and the `--strict` pixel oracle. Preview is 720p/16 spp. Render defaults to 1080p. SCENE accepts a package, `.clvr`, or `.cfx`.
 
 Budget 65,568 GPU words including 2,080 reserved, up to 16 sampled local lights. Mesh vertices and texturing live in separate GPU buffers. `./cleverfx mcp` serves `spec`, `inspect`, `preview`, and `render`.

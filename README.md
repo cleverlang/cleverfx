@@ -143,6 +143,19 @@ Add the following to a client's stdio MCP configuration, with the absolute path 
 
 Run `python3 tools/test_mcp.py` to check the stdio workflow after building. Run `python3 tools/test_session.py` for the session, ask and profile tests.
 
+## Plugins
+
+A plugin is a CleverLang package that implements one of five traits (`GeometryPlugin`, `SimPlugin`, `ShaderPlugin`, `PassPlugin`, `OraclePlugin`) and declares itself in a `[cleverfx.plugin]` block of its `clever.toml`. A scene lists it under `[deps]` with `caps = []` and hands its value to a hook such as `simulate(sim, frames, fps) { s, f, t -> .. }`.
+
+```sh
+./cleverfx plugin init my-solver --kind sim            # scaffold a plugin and an example scene
+./cleverfx plugin list plugins/cfx-example-wave/example # manifest, asset pins, sandbox
+./cleverfx spec plugins/cfx-example-wave/example        # the agent reference with the plugin appended
+./cleverfx ask plugins/cfx-example-wave/example "plugin wave.energy"
+```
+
+`plugins/cfx-example-wave` is the reference plugin. [Plugin SDK](src/plugin/DONE.md) has the five-minute guide, the trait signatures and what each kind does today. Run `python3 tools/test_plugin_sdk.py` for its tests (no GPU needed).
+
 ## Benchmarks
 
 See [MORNING_REPORT.md](MORNING_REPORT.md) for the 1080p M5 Max release measurements, and [the v0.2 comparison](benchmarks/V02_BENCHMARK.md) for the original Door 7 Cycles figures and timing context.

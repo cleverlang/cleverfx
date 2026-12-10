@@ -8,6 +8,7 @@ Answers questions about a scene before it is rendered, without the GPU:
   contact <objA> <objB>        signed surface gap in meters (negative = penetration depth)
   auto_frame <object> [fill]   camera pos/target that frames the object at a target fill (default 0.6)
   objects                      the selectable objects
+  plugin [query]               what the scene's OraclePlugins baked: one answer, or every fact and finding
 
 Objects are selected by source index (`3` or `#3`), `kind#n` (`mesh#0`, `rbox#2`), IR line
 (`line:14`), an IR trailing comment `# name: hero` (`hero`), a material name (`m0`, every
@@ -25,6 +26,7 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from lint import ALLOWED, PRIMITIVES, fields, rotation  # noqa: E402
 from mesh_assets import split_assets  # noqa: E402
+from plugin_discover import answer_query, plugin_records  # noqa: E402
 from scene_input import asset_directory, read_scene  # noqa: E402
 
 
@@ -701,6 +703,7 @@ class Camera:
 
 class Scene:
     def __init__(self, ir, asset_root):
+        self.plugin_records = plugin_records(ir)
         ir, assets = split_assets(ir)
         self.objects, self.camera = [], {"pos": (0.0, -5.0, 1.0), "target": (0.0, 0.0, 1.0), "lens": 50.0}
         counts, takes = {}, {}
@@ -977,6 +980,8 @@ def run_query(scene, query, cam):
         return q_contact(scene, query)
     if op == "auto_frame":
         return q_auto_frame(scene, query, cam)
+    if op == "plugin":
+        return answer_query(scene.plugin_records, query.get("name"))
     raise ValueError(f"unknown query {op!r}")
 
 
@@ -986,11 +991,13 @@ def parse_cli_query(text):
         raise ValueError("empty query")
     op, rest = words[0], words[1:]
     shapes = {"objects": [], "bounds": ["object"], "screen": ["object"], "ray": ["origin", "dir"],
-              "contact": ["a", "b"], "auto_frame": ["object", "fill"]}
+              "contact": ["a", "b"], "auto_frame": ["object", "fill"], "plugin": ["name"]}
     if op not in shapes:
         raise ValueError(f"unknown query {op!r}; expected one of {', '.join(shapes)}")
     keys = shapes[op]
-    if len(rest) > len(keys) or len(rest) < len(keys) - (op == "auto_frame"):
+    if op == "plugin" and len(rest) > 1:
+        rest = [" ".join(rest)]  # a baked query with arguments: plugin wave.height 5 5
+    if len(rest) > len(keys) or len(rest) < len(keys) - (op in ("auto_frame", "plugin")):
         raise ValueError(f"usage: {op} {' '.join('<' + k + '>' for k in keys)}")
     return {"op": op, **dict(zip(keys, rest))}
 
