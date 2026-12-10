@@ -1,0 +1,8 @@
+{"version": 1, "target": "msl", "requiresRaytracing": true,
+ "entryPoints": [{"stage": "compute", "sourceName": "halProbe", "name": "hal_probe", "workgroupSize": [8, 8, 1], "workgroupStorageBytes": 0, "inputs": [], "outputs": [],
+  "bindings": [{"name": "scene", "kind": "acceleration_structure", "binding": 0, "type": "AccelStruct", "access": "read"},
+               {"name": "volume", "kind": "texture", "binding": 1, "type": "Texture3D<f16>", "access": "read"},
+               {"name": "smp", "kind": "sampler", "binding": 2, "type": "Sampler", "access": "read"},
+               {"name": "params", "kind": "buffer", "binding": 3, "minBindingSize": 16, "access": "read"},
+               {"name": "image", "kind": "buffer", "binding": 4, "minBindingSize": 16, "access": "read_write"},
+               {"name": "ids", "kind": "buffer", "binding": 5, "minBindingSize": 4, "access": "read_write"}]}]}

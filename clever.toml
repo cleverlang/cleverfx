@@ -1,2 +1,7 @@
 [package]
 name = "cleverfx"
+
+[deps]
+# CleverFX v3 HAL frame-graph integration (src/hal/gpu_hal.clvr); absolute so the main
+# checkout and lane worktrees resolve the same package.
+clevergpu = { path = "/Users/betterclever/projects/clever/clever-world/packages/clever-gpu" }

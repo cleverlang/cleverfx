@@ -11,3 +11,10 @@ __pycache__/
 
 .worktrees/
 .overnight/
+
+# CleverFX v3 HAL build products
+hal/build/
+hal/out/
+hal/tests/test_hal_metal
+hal/tests/test_hal_vulkan
+hal/tests/*.dSYM

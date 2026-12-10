@@ -1,0 +1,23 @@
+device: vulkan|llvmpipe (LLVM 21.1.8, 128 bits)|Vulkan 1.4.363 llvmpipe Mesa 26.3.0-devel (LLVM 21.1.8)
+  ray_query=1 motion=0 metalfx=0 software=1 max_buffer=4095 MB
+buffers:
+  [ok] 4 KiB write/read round trip; out-of-range write rejected
+ray query (CleverLang shadowQuery, compiler reflection):
+  [ok] initial build: 64/64 lanes match (48 hits at distance 2, instance 1, primitive 1, barycentrics; 16 misses)
+  [ok] after in-place BLAS refit: 64/64 lanes match (48 hits at distance 3, instance 1, primitive 1, barycentrics; 16 misses)
+probe (motion TLAS, user ids, 3D f16 volume):
+  [ok] 32x32x32 R16F volume: upload/download is bit exact
+  [ok] shutter 0: user ids 100..103 cover 9216/9216/9216/9216 px (expect 9216 each), 225280 misses; instance 0 at key0
+  [ok] volume transmittance vs CPU trilinear reference: max |err| 1.79e-07 over 262144 px (limit 5e-3); miss-pixel colour max |err| 1.79e-07
+  wrote out/hal_vulkan_val.png
+  [ok] shutter 1: user ids 100..103 cover 9216/9216/9216/9216 px (expect 9216 each), 225280 misses; instance 0 at key0
+  shutter 1 dispatch 512x512: GPU 39.793 ms, wall 53.502 ms
+render pass (CleverLang fullscreen+tinted):
+  [ok] 64x64 RGBA8 target = texture x tint at every pixel, max error 0 code (limit 1)
+post and delivery:
+  [skip] MetalFX upscale: not available on this backend
+  [ok] OIDN RT filter 512x512: 1044.6 ms warm (2261 ms first call incl. device setup), MSE 7.50e-03 -> 6.96e-05
+  [ok] video: 24 frames 512x512 -> out/hal_vulkan_val.mp4 (393346 bytes)
+teardown:
+  [ok] 1 live handle(s) before shutdown (the device)
+PASSED: 0 failure(s)

@@ -40,7 +40,7 @@ cmd_check() {
   [[ -x "$CLEVER" ]] || die "CleverLang compiler not found at $CLEVER (set CLEVER_BIN)"
   local fail=0 f
   cd "$ROOT"
-  for f in src/cleverfx.clvr engine/src/main.clvr examples/*/src/main.clvr; do
+  for f in src/cleverfx.clvr src/hal/gpu_hal.clvr engine/src/main.clvr examples/*/src/main.clvr; do
     [[ -f "$f" ]] || continue
     printf '%-40s ' "$f"
     if out=$("$CLEVER" check "$f" 2>&1); then

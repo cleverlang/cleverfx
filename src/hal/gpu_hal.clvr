@@ -1,0 +1,318 @@
+package cleverfx
+import clevergpu.*
+
+// ============================================================================
+// cleverfx :: hal :: gpu_hal
+// CleverLang face of the thin GPU HAL (hal/include/cfx_hal.h). Two capabilities carry all
+// GPU authority: GpuDevice (resources, pipelines, delivery) and GpuEncoder (command
+// recording). Each extern binds one cfx_hal_* C symbol with its exact ABI: handles are U64,
+// byte strings are &Bytes (ptr, len), and the capability receiver is implicit. Built with
+// `clever c --caps=host` the calls reach libcfx_hal_metal.a or libcfx_hal_vulkan.a; in model
+// mode they run the reference models below, so `clever test` exercises the bookkeeping
+// without a GPU. The frame-graph section executes a compiled clevergpu GraphPlan through the
+// HAL: one aliased heap buffer for every transient, passes in plan order, a barrier between.
+// ============================================================================
+
+// ---- constants mirrored from cfx_hal.h ----
+const GPU_BACKEND_AUTO: U32 = 0u32
+const GPU_BACKEND_METAL: U32 = 1u32
+const GPU_BACKEND_VULKAN: U32 = 2u32
+const GPU_INFO_BACKEND: U32 = 1u32
+const GPU_INFO_RAY_QUERY: U32 = 2u32
+const GPU_INFO_MOTION: U32 = 3u32
+const GPU_INFO_METALFX: U32 = 4u32
+const GPU_INFO_LAST_GPU_NS: U32 = 7u32
+const GPU_INFO_LIVE_OBJECTS: U32 = 8u32
+const GPU_FMT_RGBA8: U32 = 1u32
+const GPU_FMT_RGBA16F: U32 = 2u32
+const GPU_FMT_RGBA32F: U32 = 3u32
+const GPU_FMT_R16F: U32 = 4u32
+const GPU_FMT_R32F: U32 = 5u32
+const GPU_TEX_SAMPLED: U32 = 1u32
+const GPU_TEX_RENDER: U32 = 2u32
+const GPU_TEX_STORAGE: U32 = 4u32
+const GPU_BLAS_REFIT: U32 = 1u32
+const GPU_TLAS_MOTION: U32 = 1u32
+const GPU_INSTANCE_BYTES: U64 = 112u64
+const GPU_BIND_ALIGN: U64 = 256u64
+
+// ---- typed handles: plain values; only the capabilities can act on them ----
+data Gpu(val dev: U64)
+data GpuBuffer(val id: U64, val bytes: U64)
+data GpuTexture(val id: U64, val width: U32, val height: U32, val depth: U32, val format: U32)
+data GpuBlas(val id: U64)
+data GpuTlas(val id: U64)
+data GpuPipeline(val id: U64)
+data GpuCommands(val id: U64)
+
+// ---- reference models (model mode): handle issue, live count, argument rules ----
+data HalModel(val next: U64, val live: U64)
+fun HalModel.issue(&mut this, ok: Bool): U64 {
+  if (!ok) { return 0u64 }
+  this = HalModel(this.next + 1u64, this.live + 1u64)
+  this.next
+}
+fun HalModel.drop(&mut this, h: U64) {
+  if (h != 0u64 && this.live > 0u64) { this = HalModel(this.next, this.live - 1u64) }
+}
+fun HalModel.init(&mut this, backend: U32): U64 = this.issue(backend <= GPU_BACKEND_VULKAN)
+fun HalModel.shutdown(&mut this, dev: U64) { this.drop(dev) }
+fun HalModel.info(&this, dev: U64, key: U32): U64 =
+  if (dev != 0u64 && key == GPU_INFO_LIVE_OBJECTS) { this.live } else { 0u64 }
+fun HalModel.describe(&this, dev: U64, out: &mut Bytes): U64 {
+  out.fill(0u8)
+  0u64
+}
+fun HalModel.lastError(&this, out: &mut Bytes): U64 {
+  out.fill(0u8)
+  0u64
+}
+fun HalModel.bufferCreate(&mut this, dev: U64, bytes: U64): U64 = this.issue(dev != 0u64 && bytes > 0u64)
+fun HalModel.bufferDestroy(&mut this, buf: U64) { this.drop(buf) }
+fun HalModel.bufferWrite(&mut this, buf: U64, offset: U64, src: &Bytes): Bool = buf != 0u64
+fun HalModel.bufferRead(&mut this, buf: U64, offset: U64, dst: &mut Bytes): Bool {
+  dst.fill(0u8)
+  buf != 0u64
+}
+fun HalModel.texCreate(&mut this, dev: U64, w: U32, h: U32, d: U32, format: U32, usage: U32): U64 =
+  this.issue(dev != 0u64 && w > 0u32 && h > 0u32 && d > 0u32 && format >= GPU_FMT_RGBA8 && format <= GPU_FMT_R32F)
+fun HalModel.texUpload(&mut this, tex: U64, src: &Bytes): Bool = tex != 0u64
+fun HalModel.texDownload(&mut this, tex: U64, dst: &mut Bytes): Bool {
+  dst.fill(0u8)
+  tex != 0u64
+}
+fun HalModel.texDestroy(&mut this, tex: U64) { this.drop(tex) }
+fun HalModel.pipelineLoad(&mut this, dev: U64, binary: &Bytes, reflection: &Bytes, entry: &Bytes): U64 =
+  this.issue(dev != 0u64 && binary.len > 0u64 && reflection.len > 0u64)
+fun HalModel.bind(&mut this, pipe: U64, name: &Bytes, resource: U64, offset: U64): Bool =
+  pipe != 0u64 && resource != 0u64 && name.len > 0u64 && offset % GPU_BIND_ALIGN == 0u64
+fun HalModel.workgroup(&this, pipe: U64, axis: U32): U32 = if (pipe != 0u64 && axis < 3u32) { 1u32 } else { 0u32 }
+fun HalModel.release(&mut this, handle: U64) { this.drop(handle) }
+fun HalModel.denoise(&mut this, dev: U64, color: U64, albedo: U64, normal: U64, out: U64,
+    w: U32, h: U32, quality: U32): Bool = dev != 0u64 && color != 0u64 && out != 0u64
+fun HalModel.videoOpen(&mut this, dev: U64, path: &Bytes, w: U32, h: U32, fps: U32, flags: U32): U64 =
+  this.issue(dev != 0u64 && path.len > 0u64 && w % 2u32 == 0u32 && h % 2u32 == 0u32 && fps > 0u32)
+fun HalModel.videoWriteFrame(&mut this, video: U64, rgba8: U64): Bool = video != 0u64 && rgba8 != 0u64
+fun HalModel.videoClose(&mut this, video: U64): Bool {
+  this.drop(video)
+  video != 0u64
+}
+
+data EncoderModel(val next: U64, val open: U64, val dispatches: U64)
+fun EncoderModel.issue(&mut this, ok: Bool): U64 {
+  if (!ok) { return 0u64 }
+  this = EncoderModel(this.next + 1u64, this.open, this.dispatches)
+  this.next
+}
+fun EncoderModel.count(&mut this, ok: Bool): Bool {
+  if (ok) { this = EncoderModel(this.next, this.open, this.dispatches + 1u64) }
+  ok
+}
+fun EncoderModel.begin(&mut this, dev: U64): U64 {
+  val c = this.issue(dev != 0u64)
+  if (c != 0u64) { this = EncoderModel(this.next, this.open + 1u64, this.dispatches) }
+  c
+}
+fun EncoderModel.blasBuild(&mut this, cmd: U64, vertices: U64, vertexCount: U32, stride: U32,
+    indices: U64, triangles: U32, flags: U32): U64 =
+  this.issue(cmd != 0u64 && vertices != 0u64 && stride >= 12u32 && triangles > 0u32)
+fun EncoderModel.blasRefit(&mut this, cmd: U64, blas: U64): Bool = cmd != 0u64 && blas != 0u64
+fun EncoderModel.tlasBuild(&mut this, cmd: U64, instances: &Bytes, flags: U32): U64 =
+  this.issue(cmd != 0u64 && instances.len > 0u64 && instances.len % GPU_INSTANCE_BYTES == 0u64)
+fun EncoderModel.dispatch(&mut this, cmd: U64, pipe: U64, x: U32, y: U32, z: U32): Bool =
+  this.count(cmd != 0u64 && pipe != 0u64)
+fun EncoderModel.renderPass(&mut this, cmd: U64, pipe: U64, color: U64, vertices: U32, clear: U32): Bool =
+  this.count(cmd != 0u64 && pipe != 0u64 && color != 0u64)
+fun EncoderModel.barrier(&mut this, cmd: U64) {}
+fun EncoderModel.upscale(&mut this, cmd: U64, src: U64, dst: U64): Bool = false
+fun EncoderModel.submitWait(&mut this, cmd: U64): Bool {
+  if (cmd == 0u64 || this.open == 0u64) { return false }
+  this = EncoderModel(this.next, this.open - 1u64, this.dispatches)
+  true
+}
+
+// ---- capabilities ----
+// Every cfx_hal_* function is bound except cfx_hal_buffer_map, whose raw host pointer has no
+// CleverLang type: CleverLang code moves bytes with bufferWrite / bufferRead instead.
+cap class GpuDevice models HalModel {
+  @symbol("cfx_hal_init") extern fun init(&mut this, backend: U32): U64
+  @symbol("cfx_hal_shutdown") extern fun shutdown(&mut this, dev: U64)
+  @symbol("cfx_hal_info") extern fun info(&this, dev: U64, key: U32): U64
+  @symbol("cfx_hal_describe") extern fun describe(&this, dev: U64, out: &mut Bytes): U64
+  @symbol("cfx_hal_last_error") extern fun lastError(&this, out: &mut Bytes): U64
+  @symbol("cfx_hal_buffer_create") extern fun bufferCreate(&mut this, dev: U64, bytes: U64): U64
+  @symbol("cfx_hal_buffer_destroy") extern fun bufferDestroy(&mut this, buf: U64)
+  @symbol("cfx_hal_buffer_write") extern fun bufferWrite(&mut this, buf: U64, offset: U64, src: &Bytes): Bool
+  @symbol("cfx_hal_buffer_read") extern fun bufferRead(&mut this, buf: U64, offset: U64, dst: &mut Bytes): Bool
+  @symbol("cfx_hal_tex_create") extern fun texCreate(&mut this, dev: U64, w: U32, h: U32, d: U32, format: U32, usage: U32): U64
+  @symbol("cfx_hal_tex_upload") extern fun texUpload(&mut this, tex: U64, src: &Bytes): Bool
+  @symbol("cfx_hal_tex_download") extern fun texDownload(&mut this, tex: U64, dst: &mut Bytes): Bool
+  @symbol("cfx_hal_tex_destroy") extern fun texDestroy(&mut this, tex: U64)
+  @symbol("cfx_hal_pipeline_load") extern fun pipelineLoad(&mut this, dev: U64, binary: &Bytes, reflection: &Bytes, entry: &Bytes): U64
+  @symbol("cfx_hal_bind") extern fun bind(&mut this, pipe: U64, name: &Bytes, resource: U64, offset: U64): Bool
+  @symbol("cfx_hal_workgroup") extern fun workgroup(&this, pipe: U64, axis: U32): U32
+  @symbol("cfx_hal_release") extern fun release(&mut this, handle: U64)
+  @symbol("cfx_hal_oidn_denoise") extern fun denoise(&mut this, dev: U64, color: U64, albedo: U64, normal: U64, out: U64, w: U32, h: U32, quality: U32): Bool
+  @symbol("cfx_hal_video_open") extern fun videoOpen(&mut this, dev: U64, path: &Bytes, w: U32, h: U32, fps: U32, flags: U32): U64
+  @symbol("cfx_hal_video_write_frame") extern fun videoWriteFrame(&mut this, video: U64, rgba8: U64): Bool
+  @symbol("cfx_hal_video_close") extern fun videoClose(&mut this, video: U64): Bool
+}
+
+cap class GpuEncoder models EncoderModel {
+  @symbol("cfx_hal_cmd_begin") extern fun begin(&mut this, dev: U64): U64
+  @symbol("cfx_hal_blas_build") extern fun blasBuild(&mut this, cmd: U64, vertices: U64, vertexCount: U32, stride: U32, indices: U64, triangles: U32, flags: U32): U64
+  @symbol("cfx_hal_blas_refit") extern fun blasRefit(&mut this, cmd: U64, blas: U64): Bool
+  @symbol("cfx_hal_tlas_build") extern fun tlasBuild(&mut this, cmd: U64, instances: &Bytes, flags: U32): U64
+  @symbol("cfx_hal_dispatch") extern fun dispatch(&mut this, cmd: U64, pipe: U64, x: U32, y: U32, z: U32): Bool
+  @symbol("cfx_hal_render_pass") extern fun renderPass(&mut this, cmd: U64, pipe: U64, color: U64, vertices: U32, clear: U32): Bool
+  @symbol("cfx_hal_barrier") extern fun barrier(&mut this, cmd: U64)
+  @symbol("cfx_hal_upscale") extern fun upscale(&mut this, cmd: U64, src: U64, dst: U64): Bool
+  @symbol("cfx_hal_submit_wait") extern fun submitWait(&mut this, cmd: U64): Bool
+}
+
+// ---- typed wrappers ----
+fun gpuOpen(hal: &mut GpuDevice, backend: U32): Gpu = Gpu(hal.init(backend))
+fun gpuReady(g: Gpu): Bool = g.dev != 0u64
+fun gpuHasRayQuery(hal: &GpuDevice, g: Gpu): Bool = hal.info(g.dev, GPU_INFO_RAY_QUERY) == 1u64
+fun gpuBuffer(hal: &mut GpuDevice, g: Gpu, bytes: U64): GpuBuffer = GpuBuffer(hal.bufferCreate(g.dev, bytes), bytes)
+fun gpuTexture2D(hal: &mut GpuDevice, g: Gpu, w: U32, h: U32, format: U32, usage: U32): GpuTexture =
+  GpuTexture(hal.texCreate(g.dev, w, h, 1u32, format, usage), w, h, 1u32, format)
+
+// A CFXV0001 density volume (contract section 1.B): an R16F 3D texture, X fastest.
+fun gpuVolume(hal: &mut GpuDevice, g: Gpu, nx: U32, ny: U32, nz: U32): GpuTexture =
+  GpuTexture(hal.texCreate(g.dev, nx, ny, nz, GPU_FMT_R16F, GPU_TEX_SAMPLED), nx, ny, nz, GPU_FMT_R16F)
+fun cfxvFrameBytes(nx: U32, ny: U32, nz: U32): U64 = nx.toU64() * ny.toU64() * nz.toU64() * 2u64
+const CFXV_MAGIC: U64 = 0x3130303056584643u64 // "CFXV0001" read little-endian
+// Header check for a density-only CFXV0001 archive whose grid matches the volume texture:
+// magic, version 1, flags bit 0 (f16 density) without bit 1 (interleaved temperature).
+fun cfxvMatches(vol: GpuTexture, archive: &Bytes): Bool =
+  archive.len >= 64u64 && archive.loadLe64(0u64) == CFXV_MAGIC && archive.loadLe32(8u64) == 1u32 &&
+  (archive.loadLe32(12u64) & 3u32) == 1u32 && archive.loadLe32(16u64) == vol.width &&
+  archive.loadLe32(20u64) == vol.height && archive.loadLe32(24u64) == vol.depth
+// Uploads frame f (payload at 64 + f * nx*ny*nz*2, X fastest) into an R16F volume texture.
+fun gpuUploadCfxvFrame(hal: &mut GpuDevice, vol: GpuTexture, archive: &Bytes, frame: U64): Bool {
+  val bytes = cfxvFrameBytes(vol.width, vol.height, vol.depth)
+  if (vol.format != GPU_FMT_R16F || !cfxvMatches(vol, archive)) { return false }
+  if (frame >= archive.loadLe32(28u64).toU64() || (archive.len - 64u64) / bytes <= frame) { return false }
+  hal.texUpload(vol.id, archive.sub(64u64 + frame * bytes, bytes))
+}
+
+fun gpuPipeline(hal: &mut GpuDevice, g: Gpu, binary: &Bytes, reflection: &Bytes, entry: &Bytes): GpuPipeline =
+  GpuPipeline(hal.pipelineLoad(g.dev, binary, reflection, entry))
+fun gpuBindBuffer(hal: &mut GpuDevice, p: GpuPipeline, name: &Bytes, b: GpuBuffer, offset: U64): Bool =
+  offset % GPU_BIND_ALIGN == 0u64 && offset <= b.bytes && hal.bind(p.id, name, b.id, offset)
+fun gpuBindTexture(hal: &mut GpuDevice, p: GpuPipeline, name: &Bytes, t: GpuTexture): Bool = hal.bind(p.id, name, t.id, 0u64)
+fun gpuBindTlas(hal: &mut GpuDevice, p: GpuPipeline, name: &Bytes, t: GpuTlas): Bool = hal.bind(p.id, name, t.id, 0u64)
+
+fun gpuBegin(enc: &mut GpuEncoder, g: Gpu): GpuCommands = GpuCommands(enc.begin(g.dev))
+fun gpuBlas(enc: &mut GpuEncoder, c: GpuCommands, vertices: GpuBuffer, vertexCount: U32,
+    indices: GpuBuffer, triangles: U32, refit: Bool): GpuBlas =
+  GpuBlas(enc.blasBuild(c.id, vertices.id, vertexCount, 12u32, indices.id, triangles,
+                        if (refit) { GPU_BLAS_REFIT } else { 0u32 }))
+fun gpuTlas(enc: &mut GpuEncoder, c: GpuCommands, records: &Bytes, motion: Bool): GpuTlas =
+  GpuTlas(enc.tlasBuild(c.id, records, if (motion) { GPU_TLAS_MOTION } else { 0u32 }))
+fun gpuDispatch(enc: &mut GpuEncoder, c: GpuCommands, p: GpuPipeline, x: U32, y: U32, z: U32): Bool =
+  enc.dispatch(c.id, p.id, x, y, z)
+fun gpuSubmit(enc: &mut GpuEncoder, c: GpuCommands): Bool = enc.submitWait(c.id)
+
+// One 112-byte cfx_instance record: blas, user id, mask, then key0 and key1 as row-major 3x4
+// object-to-world matrices. `pose` holds 24 floats (key0 then key1).
+fun gpuWriteInstance(out: &mut Bytes, index: U64, blas: GpuBlas, userId: U32, mask: U32,
+    pose: &Array<F32, 24>): Bool {
+  if (index >= out.len / GPU_INSTANCE_BYTES) { return false }
+  val at = index * GPU_INSTANCE_BYTES
+  out.storeLe64(at, blas.id)
+  out.storeLe32(at + 8u64, userId)
+  out.storeLe32(at + 12u64, mask)
+  for (i in 0u64 until 24u64) { out.storeLe32(at + 16u64 + i * 4u64, pose[i].toBits()) }
+  true
+}
+
+// ---- frame-graph integration (clever-world/packages/clever-gpu/src/frame_graph.clvr) ----
+// The HAL binds buffers at 256-byte offsets, so a plan is executable when every placed
+// transient offset is a multiple of GPU_BIND_ALIGN.
+fun planHalAligned(plan: &GraphPlan): Bool {
+  if (plan.status != 0u32) { return false }
+  for (r in 0u64 until plan.offset.len) {
+    val off = plan.offset[r]
+    if (off != UNUSED && off % GPU_BIND_ALIGN != 0u64) { return false }
+  }
+  true
+}
+// One aliased heap buffer holds every transient of the plan (plan.heapBytes, not the
+// unaliased sum): resources whose lifetimes do not overlap share bytes.
+fun gpuTransientHeap(hal: &mut GpuDevice, g: Gpu, plan: &GraphPlan): GpuBuffer {
+  if (!planHalAligned(plan) || plan.heapBytes == 0u64) { return GpuBuffer(0u64, 0u64) }
+  gpuBuffer(hal, g, plan.heapBytes)
+}
+fun gpuBindTransient(hal: &mut GpuDevice, p: GpuPipeline, name: &Bytes, heap: GpuBuffer,
+    plan: &GraphPlan, resource: U64): Bool {
+  if (resource >= plan.offset.len || plan.offset[resource] == UNUSED) { return false }
+  gpuBindBuffer(hal, p, name, heap, plan.offset[resource])
+}
+// Records the surviving passes in dependency order, with a barrier between consecutive
+// passes. pipes[p] is pass p's bound compute pipeline; sizes[3p..3p+2] its invocation counts.
+// Culled passes never reach the GPU. Returns the number of dispatches, or UNUSED on failure.
+fun gpuEncodeGraph(enc: &mut GpuEncoder, c: GpuCommands, plan: &GraphPlan, pipes: &Slice<U64>,
+    sizes: &Slice<U32>): U64 {
+  if (plan.status != 0u32) { return UNUSED }
+  var n = 0u64
+  for (k in 0u64 until plan.order.len) {
+    val p = plan.order[k]
+    if (p >= pipes.len || p >= sizes.len / 3u64) { return UNUSED }
+    if (n > 0u64) { enc.barrier(c.id) }
+    if (!enc.dispatch(c.id, pipes[p], sizes[3u64 * p], sizes[3u64 * p + 1u64], sizes[3u64 * p + 2u64])) { return UNUSED }
+    n = n + 1u64
+  }
+  n
+}
+
+// ---- host smoke entry (linked against libcfx_hal_*.a by hal/tests/clever_link.c) ----
+// Opens the device, round-trips a buffer, uploads frame 1 of a two-frame 4x4x4 CFXV0001
+// archive into a 3D R16F volume and reads it back, plans a two-pass graph and allocates its
+// aliased transient heap, and checks the live-handle count after cleanup. Returns 0 on
+// success or the number of the failing step.
+export fun gpuHalSmoke(hal: &mut GpuDevice, backend: U32): U32 {
+  val g = gpuOpen(hal, backend)
+  if (!gpuReady(g)) { return 1u32 }
+  val base = hal.info(g.dev, GPU_INFO_LIVE_OBJECTS)
+  val b = gpuBuffer(hal, g, 1024u64)
+  var src = Buf<U8>.zeros(1024u64)
+  for (i in 0u64 until 1024u64) { src[i] = (i * 7u64 + 3u64).truncU8() }
+  var dst = Buf<U8>.zeros(1024u64)
+  if (!hal.bufferWrite(b.id, 0u64, src) || !hal.bufferRead(b.id, 0u64, dst) || dst != src) { return 2u32 }
+  val vol = gpuVolume(hal, g, 4u32, 4u32, 4u32)
+  var cfxv = Buf<U8>.zeros(64u64 + 2u64 * 128u64)
+  cfxv.storeLe64(0u64, CFXV_MAGIC)
+  cfxv.storeLe32(8u64, 1u32)
+  cfxv.storeLe32(12u64, 1u32)
+  for (i in 0u64 until 3u64) { cfxv.storeLe32(16u64 + 4u64 * i, 4u32) }
+  cfxv.storeLe32(28u64, 2u32)
+  for (i in 0u64 until 128u64) { cfxv.storeLe16(64u64 + 2u64 * i, (0x3c00u64 + i).truncU16()) }
+  var voxels = Buf<U8>.zeros(128u64)
+  if (vol.id == 0u64 || !gpuUploadCfxvFrame(hal, vol, cfxv, 1u64) || !hal.texDownload(vol.id, voxels)) { return 5u32 }
+  for (i in 0u64 until 128u64) { if (voxels[i] != cfxv[192u64 + i]) { return 6u32 } }
+  if (gpuUploadCfxvFrame(hal, vol, cfxv, 2u64)) { return 7u32 }
+  hal.texDestroy(vol.id)
+  var graph = frameGraph()
+  val a = addPass(graph, false)
+  val e = addPass(graph, true)
+  val t = createTransientTexture(graph, 4096u64, GPU_BIND_ALIGN)
+  val out = createTransientTexture(graph, 4096u64, GPU_BIND_ALIGN)
+  write(graph, a, t)
+  read(graph, e, t)
+  write(graph, e, out)
+  exportResource(graph, out)
+  val plan = compile(graph)
+  val heap = gpuTransientHeap(hal, g, plan)
+  if (heap.id == 0u64 || plan.order.len != 2u64) { return 3u32 }
+  hal.bufferDestroy(heap.id)
+  hal.bufferDestroy(b.id)
+  if (hal.info(g.dev, GPU_INFO_LIVE_OBJECTS) != base) { return 4u32 }
+  hal.shutdown(g.dev)
+  0u32
+}
+
+// ---- laws (checked by `clever test` against the reference model) ----
+law cfxvFrameIsTwoBytesPerVoxel(n: U32): n > 1024u32 || cfxvFrameBytes(n, 1u32, 1u32) == n.toU64() * 2u64
+law bindAlignIsPowerOfTwo(x: U64): (GPU_BIND_ALIGN & (GPU_BIND_ALIGN - 1u64)) == 0u64
