@@ -1,0 +1,585 @@
+package cfx_nedo_gpu
+// NeDO incremental potential and its analytical gradient (port of nedo/energy/{kernels,
+// contact,tet}.py, Apache-2.0).
+//
+//   E(x) = sum_i m_i |x_i - x~_i|^2 / (2 dt^2) + g m_i y_i                     inertia, gravity
+//        + sum_f A_f [mu/2 (|F|^2 - 2J) + bulk/2 (J - 1)^2]                     cloth membrane
+//        + sum_h w_h theta_h^2 / 2                                             dihedral bending
+//        + sum_t V_t [mu/2 (I_C - 3) + lam/2 (J - 1 - mu/lam)^2 - mu^2/(2 lam)] Stable Neo-Hookean
+//        + body contact + friction against analytic colliders (one plane per collider per
+//          vertex, fixed at the start of the step, as upstream's closest-point planes)
+//        + cloth self-contact + friction on the vertex-triangle / edge-edge candidate pairs
+//
+// Gradients are gathered, never scattered: each vertex walks its incidence list (packed
+// kind << 30 | corner << 28 | element) and re-evaluates the elements it belongs to, and contact
+// pairs write one force per corner slot that each vertex sums over its slot list. The result is
+// deterministic and needs no atomics.
+
+@gpu data Stretch(val value: F32, val g1: Float3, val g2: Float3)
+@gpu data Bend(val value: F32, val gi: Float3, val gj: Float3, val gk: Float3, val gl: Float3)
+@gpu data Tet(val value: F32, val gj: Float3, val gk: Float3, val gl: Float3)
+@gpu data Contact(val value: F32, val load: F32)
+@gpu data Friction(val value: F32, val grad: Float3)
+@gpu data Plane(val point: Float3, val normal: Float3, val motion: Float3)
+@gpu data Closest(val point: Float3, val bary: Float3)
+@gpu data Pair(val active: U32, val value: F32, val force: Float3, val i0: U32, val i1: U32, val i2: U32,
+               val i3: U32, val weights: Float4)
+@gpu data Body(val value: F32, val grad: Float3)
+
+// ------------------------------------------------------------------ element energies
+
+// Membrane with J clamped at 1e-10 and a linear-in-det extension below det = 1e-20 (C^1).
+// d = (D00, D01, D10, D11) = dm_inverse[f].
+@gpu fun stretching(a: Float3, b: Float3, d: Float4, area: F32, mu: F32, bulk: F32, slope: F32): Stretch {
+  val f0 = a * d.x + b * d.z
+  val f1 = a * d.y + b * d.w
+  val c = cross3(f0, f1)
+  val det = dot(c, c)
+  val ratio = sqrt(max(det, 1.0e-20))
+  val invariant = dot(f0, f0) + dot(f1, f1)
+  var density = 0.5 * mu * (invariant - 2.0 * ratio) + 0.5 * bulk * (ratio - 1.0) * (ratio - 1.0)
+  var derivative = (bulk * (ratio - 1.0) - mu) / (2.0 * ratio)
+  if (det < 1.0e-20) {
+    density = density + slope * (det - 1.0e-20)
+    derivative = slope
+  }
+  val p0 = (f0 * mu + cross3(f1, c) * (2.0 * derivative)) * area
+  val p1 = (f1 * mu + cross3(c, f0) * (2.0 * derivative)) * area
+  Stretch(area * density, p0 * d.x + p1 * d.y, p0 * d.z + p1 * d.w)
+}
+
+@gpu fun normalDerivative(n: Float3, length: F32, g: Float3): Float3 { (g - n * dot(n, g)) * (1.0 / length) }
+
+// Hinge (x0, x1 opposite vertices; x2, x3 the shared edge).
+@gpu fun bending(x0: Float3, x1: Float3, x2: Float3, x3: Float3, weight: F32): Bend {
+  val a = x2 - x0
+  val b = x3 - x0
+  val c = x3 - x1
+  val d = x2 - x1
+  val first = cross3(a, b)
+  val second = cross3(c, d)
+  val edge = x3 - x2
+  val al = len3(first)
+  val bl = len3(second)
+  val el = len3(edge)
+  var value = 0.0
+  var gi = Float3(0.0)
+  var gj = Float3(0.0)
+  var gk = Float3(0.0)
+  var gl = Float3(0.0)
+  if (al >= 0.000001 && bl >= 0.000001 && el >= 0.000001) {
+    val n1 = first * (1.0 / al)
+    val n2 = second * (1.0 / bl)
+    val tangent = edge * (1.0 / el)
+    val cr = cross3(n1, n2)
+    val cosine = dot(n1, n2)
+    val sine = dot(tangent, cr)
+    val angle = atan2F(sine, cosine)
+    value = 0.5 * weight * angle * angle
+    val scale = weight * angle / (cosine * cosine + sine * sine)
+    val dc = -sine * scale
+    val ds = cosine * scale
+    val g1 = normalDerivative(n1, al, n2 * dc + cross3(n2, tangent) * ds)
+    val g2 = normalDerivative(n2, bl, n1 * dc + cross3(tangent, n1) * ds)
+    val ge = normalDerivative(tangent, el, cr * ds)
+    val ga = cross3(b, g1)
+    val gb = cross3(g1, a)
+    val gc = cross3(d, g2)
+    val gd = cross3(g2, c)
+    gi = -ga - gb
+    gj = -gc - gd
+    gk = ga + gd - ge
+    gl = gb + gc + ge
+  }
+  Bend(value, gi, gj, gk, gl)
+}
+
+// Stable Neo-Hookean tetrahedron; c0..c2 are the columns of dm_inverse, vol the (scaled) volume.
+@gpu fun tetElastic(e1: Float3, e2: Float3, e3: Float3, c0: Float3, c1: Float3, c2: Float3, vol: F32,
+    mu: F32, lam: F32): Tet {
+  val f0 = e1 * c0.x + e2 * c0.y + e3 * c0.z
+  val f1 = e1 * c1.x + e2 * c1.y + e3 * c1.z
+  val f2 = e1 * c2.x + e2 * c2.y + e3 * c2.z
+  val k0 = cross3(f1, f2)
+  val k1 = cross3(f2, f0)
+  val k2 = cross3(f0, f1)
+  val stretch = dot(f0, k0) - 1.0 - mu / lam
+  val invariant = dot(f0, f0) + dot(f1, f1) + dot(f2, f2)
+  val value = vol * (0.5 * mu * (invariant - 3.0) + 0.5 * lam * stretch * stretch - 0.5 * mu * mu / lam)
+  val pressure = lam * stretch
+  val s0 = f0 * mu + k0 * pressure
+  val s1 = f1 * mu + k1 * pressure
+  val s2 = f2 * mu + k2 * pressure
+  // h = vol * P * dm_inverse^T: column k is sum_c P_c * dm_inverse[k][c].
+  Tet(value, (s0 * c0.x + s1 * c1.x + s2 * c2.x) * vol, (s0 * c0.y + s1 * c1.y + s2 * c2.y) * vol,
+      (s0 * c0.z + s1 * c1.z + s2 * c2.z) * vol)
+}
+
+// ------------------------------------------------------------------ contact
+
+@gpu fun contactPotential(distance: F32, radius: F32, stiffness: F32): Contact {
+  val penetration = max(radius - distance, 0.0)
+  val load = stiffness * (penetration / radius) * penetration
+  Contact(load * penetration / 3.0, load)
+}
+
+// Smoothed Coulomb friction work over the tangential slip of one contact.
+@gpu fun frictionWork(relative: Float3, normal: Float3, load: F32, epsilon: F32): Friction {
+  val tangent = relative - normal * dot(relative, normal)
+  val distance = len3(tangent)
+  val ratio = min(distance / epsilon, 1.0)
+  var value = load * (distance - epsilon / 3.0)
+  var derivative = load
+  if (distance < epsilon) {
+    value = load * distance * ratio * (1.0 - ratio / 3.0)
+    derivative = load * ratio * (2.0 - ratio)
+  }
+  var g = Float3(0.0)
+  if (distance > 0.0) {
+    val g0 = tangent * (derivative / distance)
+    g = g0 - normal * dot(g0, normal)
+  }
+  Friction(value, g)
+}
+
+// Body contact against one plane (upstream _body_contact_terms, one shape).
+@gpu fun bodyTerm(x: Float3, cur: Float3, pl: Plane, radius: F32, stiffness: F32, friction: F32, eps: F32): Body {
+  val gap = dot(x - pl.point, pl.normal)
+  val c = contactPotential(gap, radius, stiffness)
+  var value = 0.0
+  var g = Float3(0.0)
+  if (c.load > 0.0) {
+    val fr = frictionWork(x - cur - pl.motion, pl.normal, friction * c.load, eps)
+    value = c.value + fr.value
+    g = fr.grad - pl.normal * c.load
+  }
+  Body(value, g)
+}
+
+// Closest point of triangle (a, b, c) to p, with barycentric weights (warp/upstream body.py).
+@gpu fun triangleClosest(a: Float3, b: Float3, c: Float3, p: Float3): Closest {
+  val ab = b - a
+  val ac = c - a
+  val normal = cross3(ab, ac)
+  val areaSq = dot(normal, normal)
+  var inside = false
+  var point = a
+  var bary = Float3(1.0, 0.0, 0.0)
+  if (areaSq > 0.0) {
+    val v = dot(cross3(p - a, ac), normal) / areaSq
+    val w = dot(cross3(ab, p - a), normal) / areaSq
+    val u = 1.0 - v - w
+    if (min(u, min(v, w)) >= 0.0) {
+      inside = true
+      point = a + ab * v + ac * w
+      bary = Float3(u, v, w)
+    }
+  }
+  if (!inside) {
+    var best = lenSq3(p - a)
+    // edge a-b
+    val l0 = dot(ab, ab)
+    if (l0 > 0.0) {
+      val t = clamp(dot(p - a, ab) / l0, 0.0, 1.0)
+      val q = a + ab * t
+      val d = lenSq3(p - q)
+      if (d < best) {
+        best = d
+        point = q
+        bary = Float3(1.0 - t, t, 0.0)
+      }
+    }
+    // edge b-c
+    val bc = c - b
+    val l1 = dot(bc, bc)
+    if (l1 > 0.0) {
+      val t = clamp(dot(p - b, bc) / l1, 0.0, 1.0)
+      val q = b + bc * t
+      val d = lenSq3(p - q)
+      if (d < best) {
+        best = d
+        point = q
+        bary = Float3(0.0, 1.0 - t, t)
+      }
+    }
+    // edge c-a
+    val ca = a - c
+    val l2 = dot(ca, ca)
+    if (l2 > 0.0) {
+      val t = clamp(dot(p - c, ca) / l2, 0.0, 1.0)
+      val q = c + ca * t
+      val d = lenSq3(p - q)
+      if (d < best) {
+        best = d
+        point = q
+        bary = Float3(t, 0.0, 1.0 - t)
+      }
+    }
+  }
+  Closest(point, bary)
+}
+
+// warp closest_point_edge_edge: (s, t, distance). diff_product is evaluated without fma.
+@gpu fun edgeEdge(p1: Float3, q1: Float3, p2: Float3, q2: Float3, epsilon: F32): Float3 {
+  val d1 = q1 - p1
+  val d2 = q2 - p2
+  val r = p1 - p2
+  val a = dot(d1, d1)
+  val e = dot(d2, d2)
+  val f = dot(d2, r)
+  var s = 0.0
+  var t = 0.0
+  val degen1 = a <= epsilon
+  val degen2 = e <= epsilon
+  if (degen1 && !degen2) { t = clamp(f / e, 0.0, 1.0) }
+  if (degen2 && !degen1) { s = clamp(-dot(d1, r) / a, 0.0, 1.0) }
+  if (!degen1 && !degen2) {
+    val c = dot(d1, r)
+    val b = dot(d1, d2)
+    val denom = a * e - b * b
+    var sInit = 0.0
+    if (denom > 0.0) { sInit = clamp((b * f - c * e) / denom, 0.0, 1.0) }
+    val tInit = (b * sInit + f) / e
+    s = sInit
+    t = tInit
+    if (tInit < 0.0) {
+      s = clamp(-c / a, 0.0, 1.0)
+      t = 0.0
+    }
+    if (tInit > 1.0) {
+      s = clamp((b - c) / a, 0.0, 1.0)
+      t = 1.0
+    }
+  }
+  Float3(s, t, len3((p2 + d2 * t) - (p1 + d1 * s)))
+}
+
+// One cloth contact pair: separation, corner weights and (when within the contact radius) the
+// barrier energy + friction work and the force shared by the four corners.
+@gpu fun clothPair(isVT: Bool, i0: U32, i1: U32, i2: U32, i3: U32, x0: Float3, x1: Float3, x2: Float3, x3: Float3,
+    s0: Float3, s1: Float3, s2: Float3, s3: Float3, radius: F32, stiffness: F32, friction: F32,
+    eps: F32, edgeEps: F32): Pair {
+  var sep = Float3(0.0)
+  var wts = Float4(0.0)
+  if (isVT) {
+    val cl = triangleClosest(x1, x2, x3, x0)
+    sep = x0 - cl.point
+    wts = Float4(1.0, -cl.bary.x, -cl.bary.y, -cl.bary.z)
+  } else {
+    val st = edgeEdge(x0, x1, x2, x3, edgeEps)
+    sep = (x0 + (x1 - x0) * st.x) - (x2 + (x3 - x2) * st.y)
+    wts = Float4(1.0 - st.x, st.x, st.y - 1.0, -st.y)
+  }
+  val distance = len3(sep)
+  var active = false
+  var value = 0.0
+  var force = Float3(0.0)
+  if (finiteF(distance) && distance < radius) {
+    active = true
+    val c = contactPotential(distance, radius, stiffness)
+    var load = c.load
+    var normal = Float3(0.0)
+    if (distance > 0.0) { normal = sep * (1.0 / distance) } else { load = 0.0 }
+    val relative = s0 * wts.x + s1 * wts.y + s2 * wts.z + s3 * wts.w
+    val fr = frictionWork(relative, normal, friction * load, eps)
+    value = c.value + fr.value
+    force = fr.grad - normal * load
+  }
+  Pair(bitU(active), value, force, i0, i1, i2, i3, wts)
+}
+
+// ------------------------------------------------------------------ analytic colliders
+
+@gpu fun rowsMul(r0: Float4, r1: Float4, r2: Float4, v: Float3): Float3 {
+  Float3(dot(xyz(r0), v), dot(xyz(r1), v), dot(xyz(r2), v))
+}
+@gpu fun rowsMulT(r0: Float4, r1: Float4, r2: Float4, v: Float3): Float3 {
+  xyz(r0) * v.x + xyz(r1) * v.y + xyz(r2) * v.z
+}
+
+// Closest surface point and outward normal of a collider in its local frame.
+@gpu data LocalHit(val point: Float3, val normal: Float3)
+@gpu fun colliderLocal(kind: U32, dims: Float4, q: Float3): LocalHit {
+  var point = Float3(q.x, 0.0, q.z)
+  var normal = Float3(0.0, 1.0, 0.0)
+  if (kind == 1u32) {
+    val l = len3(q)
+    if (l > 1.0e-9) { normal = q * (1.0 / l) }
+    point = normal * dims.x
+  }
+  if (kind == 2u32) {
+    val r = dims.w
+    val h = Float3(dims.x - r, dims.y - r, dims.z - r)
+    val inner = clamp(q, h * -1.0, h)
+    val diff = q - inner
+    val l = len3(diff)
+    if (l > 1.0e-9) {
+      normal = diff * (1.0 / l)
+      point = inner + normal * r
+    } else {
+      val over = abs(q) - h
+      var axis = 0u32
+      if (over.y > over.x && over.y >= over.z) { axis = 1u32 }
+      if (over.z > over.x && over.z > over.y) { axis = 2u32 }
+      val sx = selF(q.x < 0.0, -1.0, 1.0)
+      val sy = selF(q.y < 0.0, -1.0, 1.0)
+      val sz = selF(q.z < 0.0, -1.0, 1.0)
+      normal = Float3(sx, 0.0, 0.0)
+      point = Float3(sx * (h.x + r), q.y, q.z)
+      if (axis == 1u32) {
+        normal = Float3(0.0, sy, 0.0)
+        point = Float3(q.x, sy * (h.y + r), q.z)
+      }
+      if (axis == 2u32) {
+        normal = Float3(0.0, 0.0, sz)
+        point = Float3(q.x, q.y, sz * (h.z + r))
+      }
+    }
+  }
+  if (kind == 3u32) {
+    val radial = Float3(q.x, 0.0, q.z)
+    val rl = len3(radial)
+    var dir = Float3(1.0, 0.0, 0.0)
+    if (rl > 1.0e-9) { dir = radial * (1.0 / rl) }
+    val ring = dir * dims.x
+    val d = q - ring
+    val l = len3(d)
+    normal = dir
+    if (l > 1.0e-9) { normal = d * (1.0 / l) }
+    point = ring + normal * dims.y
+  }
+  if (kind == 4u32) {
+    val c = Float3(0.0, clamp(q.y, -dims.y, dims.y), 0.0)
+    val d = q - c
+    val l = len3(d)
+    normal = Float3(1.0, 0.0, 0.0)
+    if (l > 1.0e-9) { normal = d * (1.0 / l) }
+    point = c + normal * dims.x
+  }
+  LocalHit(point, normal)
+}
+
+// The contact plane of vertex x against collider c: closest point and normal at the end of the
+// step, and the motion of that surface point over the step (for friction).
+@gpu fun colliderPlane(c: Collider, x: Float3): Plane {
+  val q = rowsMulT(c.nextR0, c.nextR1, c.nextR2, x - xyz(c.nextT))
+  val hit = colliderLocal(c.kind, c.dims, q)
+  val point = rowsMul(c.nextR0, c.nextR1, c.nextR2, hit.point) + xyz(c.nextT)
+  val before = rowsMul(c.curR0, c.curR1, c.curR2, hit.point) + xyz(c.curT)
+  Plane(point, rowsMul(c.nextR0, c.nextR1, c.nextR2, hit.normal), point - before)
+}
+
+// ------------------------------------------------------------------ step kernels
+
+// Per vertex: inertial target x~ = x + dt v (pinned: the pin target) and the initial iterate.
+// mode 1 (adaptive) lowers the start by the gravity drop the velocity has not absorbed yet.
+@compute @workgroup_size(64)
+fun nedoPredict(@builtin(global_invocation_id) gid: UInt3, @binding(0) p: &SimParams,
+    @binding(1) flags: &Array<U32, 16777216>, @binding(2) cur: &Array<Float4, 16777216>,
+    @binding(3) vel: &Array<Float4, 16777216>, @binding(4) prevVel: &Array<Float4, 16777216>,
+    @binding(5) pinTarget: &Array<Float4, 16777216>, @binding(6) inertial: &mut Array<Float4, 16777216>,
+    @binding(7) prop: &mut Array<Float4, 16777216>, @binding(8) x: &mut Array<Float4, 16777216>) {
+  val i = gid.x
+  if (i < p.n) {
+    val v = xyz(vel[i])
+    val inert = xyz(cur[i]) + v * p.velScale
+    val gstep = p.gravity * p.dt * p.dt
+    var target = inert
+    if (p.mode == 2u32) { target = inert - Float3(0.0, gstep, 0.0) }
+    if (p.mode == 1u32) {
+      val dy = clamp((prevVel[i].y - v.y) * p.dt, 0.0, gstep)
+      target = inert - Float3(0.0, dy, 0.0)
+    }
+    var inertOut = inert
+    if ((flags[i] & 1u32) != 0u32) {
+      inertOut = xyz(pinTarget[i])
+      target = inertOut
+    }
+    inertial[i] = f4(inertOut)
+    prop[i] = f4(target)
+    x[i] = cur[i]
+  }
+}
+
+// Per vertex and collider: the contact planes for this step (from the positions at its start).
+@compute @workgroup_size(64)
+fun nedoBodyPlanes(@builtin(global_invocation_id) gid: UInt3, @binding(0) p: &SimParams,
+    @binding(2) cur: &Array<Float4, 16777216>, @binding(9) colliders: &Array<Collider, 8>,
+    @binding(10) planes: &mut Array<Float4, 67108864>) {
+  val i = gid.x
+  if (i < p.n) {
+    val x = xyz(cur[i])
+    for (c in 0u32 until 4u32) {
+      if (c < p.nColliders) {
+        val pl = colliderPlane(colliders[c], x)
+        val at = (i *% 4u32 +% c) *% 3u32
+        planes[at] = f4(pl.point)
+        planes[at +% 1u32] = f4(pl.normal)
+        planes[at +% 2u32] = f4(pl.motion)
+      }
+    }
+  }
+}
+
+// Per contact pair: corner forces into pairForce[4 * pair + corner] and the pair energy.
+@compute @workgroup_size(64)
+fun nedoContactPairs(@builtin(global_invocation_id) gid: UInt3, @binding(0) p: &SimParams,
+    @binding(2) cur: &Array<Float4, 16777216>, @binding(8) x: &Array<Float4, 16777216>,
+    @binding(11) pairs: &Array<UInt4, 16777216>, @binding(12) pairForce: &mut Array<Float4, 67108864>,
+    @binding(13) pairEnergy: &mut Array<F32, 16777216>) {
+  val k = gid.x
+  if (k < p.nPairs) {
+    val pr = pairs[k]
+    val q = clothPair(k < p.nVT, pr.x, pr.y, pr.z, pr.w, xyz(x[pr.x]), xyz(x[pr.y]), xyz(x[pr.z]), xyz(x[pr.w]),
+      xyz(x[pr.x]) - xyz(cur[pr.x]), xyz(x[pr.y]) - xyz(cur[pr.y]), xyz(x[pr.z]) - xyz(cur[pr.z]),
+      xyz(x[pr.w]) - xyz(cur[pr.w]), p.clothRadius, p.clothK, p.clothFriction, p.frictionEps, p.edgeEps)
+    var f = Float3(0.0)
+    var e = 0.0
+    if (q.active != 0u32 && p.clothK != 0.0) {
+      f = q.force
+      e = q.value
+    }
+    val at = k *% 4u32
+    pairForce[at] = f4(f * q.weights.x)
+    pairForce[at +% 1u32] = f4(f * q.weights.y)
+    pairForce[at +% 2u32] = f4(f * q.weights.z)
+    pairForce[at +% 3u32] = f4(f * q.weights.w)
+    pairEnergy[k] = e
+  }
+}
+
+// Per vertex: total gradient (want = 0: energy terms only), or with want = 1 also its energy
+// share (elements counted once, by their corner 0) into vertexEnergy.
+@compute @workgroup_size(64)
+fun nedoGradient(@builtin(global_invocation_id) gid: UInt3, @binding(0) p: &SimParams,
+    @binding(2) cur: &Array<Float4, 16777216>, @binding(8) x: &Array<Float4, 16777216>,
+    @binding(10) planes: &Array<Float4, 67108864>, @binding(12) pairForce: &Array<Float4, 67108864>,
+    @binding(14) inertial: &Array<Float4, 16777216>, @binding(15) mass: &Array<F32, 16777216>,
+    @binding(16) faces: &Array<UInt4, 16777216>, @binding(17) faceDm: &Array<Float4, 16777216>,
+    @binding(18) faceArea: &Array<F32, 16777216>, @binding(19) hinges: &Array<UInt4, 16777216>,
+    @binding(20) hingeWeight: &Array<F32, 16777216>, @binding(21) tets: &Array<UInt4, 16777216>,
+    @binding(22) tetDm: &Array<Float4, 67108864>, @binding(23) incOffsets: &Array<U32, 16777216>,
+    @binding(24) incList: &Array<U32, 67108864>, @binding(25) slotOffsets: &Array<U32, 16777216>,
+    @binding(26) slotList: &Array<U32, 67108864>, @binding(27) grad: &mut Array<Float4, 16777216>,
+    @binding(28) vertexEnergy: &mut Array<F32, 16777216>, @binding(29) ctl: &Array<U32, 64>) {
+  val i = gid.x
+  if (i < p.n) {
+    val xi = xyz(x[i])
+    val ci = xyz(cur[i])
+    val m = mass[i]
+    val disp = xi - xyz(inertial[i])
+    val inv = 1.0 / (p.dt * p.dt)
+    var g = disp * (m * inv) + Float3(0.0, p.gravity * m, 0.0)
+    var e = 0.5 * m * dot(disp, disp) * inv + p.gravity * m * xi.y
+    for (c in 0u32 until 4u32) {
+      if (c < p.nColliders) {
+        val at = (i *% 4u32 +% c) *% 3u32
+        val bt = bodyTerm(xi, ci, Plane(xyz(planes[at]), xyz(planes[at +% 1u32]), xyz(planes[at +% 2u32])),
+          p.bodyRadius, p.bodyK, p.bodyFriction, p.frictionEps)
+        g = g + bt.grad
+        e = e + bt.value
+      }
+    }
+    for (k in incOffsets[i] until incOffsets[i +% 1u32]) {
+      val code = incList[k]
+      val kind = code >> 30u32
+      val corner = (code >> 28u32) & 3u32
+      val el = code & 268435455u32
+      if (kind == 0u32) {
+        val f = faces[el]
+        val x0 = xyz(x[f.x])
+        val s = stretching(xyz(x[f.y]) - x0, xyz(x[f.z]) - x0, faceDm[el], faceArea[el], p.mu, p.bulk, p.slope)
+        var gc = s.g2
+        if (corner == 0u32) {
+          gc = (s.g1 + s.g2) * -1.0
+          e = e + s.value
+        }
+        if (corner == 1u32) { gc = s.g1 }
+        g = g + gc
+      }
+      if (kind == 1u32) {
+        val h = hinges[el]
+        val b = bending(xyz(x[h.x]), xyz(x[h.y]), xyz(x[h.z]), xyz(x[h.w]), hingeWeight[el])
+        var gc = b.gl
+        if (corner == 0u32) {
+          gc = b.gi
+          e = e + b.value
+        }
+        if (corner == 1u32) { gc = b.gj }
+        if (corner == 2u32) { gc = b.gk }
+        g = g + gc
+      }
+      if (kind == 2u32) {
+        val t = tets[el]
+        val x0 = xyz(x[t.x])
+        val d0 = tetDm[el *% 3u32]
+        val tt = tetElastic(xyz(x[t.y]) - x0, xyz(x[t.z]) - x0, xyz(x[t.w]) - x0, xyz(d0),
+          xyz(tetDm[el *% 3u32 +% 1u32]), xyz(tetDm[el *% 3u32 +% 2u32]), d0.w, p.tetMu, p.tetLam)
+        var gc = tt.gl
+        if (corner == 0u32) {
+          gc = (tt.gj + tt.gk + tt.gl) * -1.0
+          e = e + tt.value
+        }
+        if (corner == 1u32) { gc = tt.gj }
+        if (corner == 2u32) { gc = tt.gk }
+        g = g + gc
+      }
+    }
+    for (k in slotOffsets[i] until slotOffsets[i +% 1u32]) { g = g + xyz(pairForce[slotList[k]]) }
+    grad[i] = f4(g)
+    if (ctl[0u32] != 0u32) { vertexEnergy[i] = e }
+  }
+}
+
+// Partial sums of the vertex and pair energies (one partial per 256-thread workgroup).
+@compute @workgroup_size(256)
+fun nedoEnergyReduce(@builtin(global_invocation_id) gid: UInt3, @builtin(local_invocation_index) lane: U32,
+    @builtin(workgroup_id) group: UInt3, @binding(0) p: &SimParams, @binding(13) pairEnergy: &Array<F32, 16777216>,
+    @binding(28) vertexEnergy: &Array<F32, 16777216>, @binding(30) energyPart: &mut Array<F32, 1048576>) {
+  @shared var s: Array<F32, 256>
+  var e = 0.0
+  if (gid.x < p.n) { e = vertexEnergy[gid.x] }
+  if (gid.x < p.nPairs) { e = e + pairEnergy[gid.x] }
+  s[lane] = e
+  workgroupBarrier()
+  var stride = 128u32
+  for (step in 0u32 until 8u32) {
+    var q = 0.0
+    if (lane < stride) { q = s[lane] + s[lane +% stride] }
+    workgroupBarrier()
+    if (lane < stride) { s[lane] = q }
+    workgroupBarrier()
+    stride = stride >> 1u32
+  }
+  if (lane == 0u32) { energyPart[group.x] = s[0u32] }
+}
+
+// Keep this iteration's energy partials (the host sums them in double after the command
+// buffer): energyHist[ctl[3]][part]; nedoIterAdvance then moves to the next row.
+@compute @workgroup_size(256)
+fun nedoEnergyCopy(@builtin(global_invocation_id) gid: UInt3, @binding(0) p: &SimParams,
+    @binding(29) ctl: &Array<U32, 64>, @binding(30) energyPart: &Array<F32, 1048576>,
+    @binding(1) energyHist: &mut Array<F32, 67108864>) {
+  val i = gid.x
+  if (i < p.nEnergyParts) {
+    energyHist[minU(ctl[3u32], 63u32) *% p.nEnergyParts +% i] = energyPart[i]
+  }
+}
+
+@compute @workgroup_size(32)
+fun nedoIterAdvance(@builtin(global_invocation_id) gid: UInt3, @binding(29) ctl: &mut Array<U32, 64>) {
+  if (gid.x == 0u32) { ctl[3u32] = ctl[3u32] +% 1u32 }
+}
+
+// End of step: v = (x - x_prev) / dt, remember the previous velocity, advance the positions.
+@compute @workgroup_size(64)
+fun nedoFinish(@builtin(global_invocation_id) gid: UInt3, @binding(0) p: &SimParams,
+    @binding(2) cur: &mut Array<Float4, 16777216>, @binding(3) vel: &mut Array<Float4, 16777216>,
+    @binding(4) prevVel: &mut Array<Float4, 16777216>, @binding(8) x: &Array<Float4, 16777216>) {
+  val i = gid.x
+  if (i < p.n) {
+    prevVel[i] = vel[i]
+    vel[i] = f4((xyz(x[i]) - xyz(cur[i])) * (1.0 / p.dt))
+    cur[i] = x[i]
+  }
+}

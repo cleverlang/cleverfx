@@ -286,12 +286,15 @@ static MTLAccelerationStructureTriangleGeometryDescriptor *mesh_geometry(
     NSString *file = hash.location == NSNotFound ? path : [path substringToIndex:hash.location];
     ext = file.pathExtension.lowercaseString;
     BOOL gltf = [ext isEqualToString:@"glb"];
-    if (rig && !gltf) mesh_error(path, @"characters (skinned or animated meshes) must be glTF .glb files");
+    BOOL deform = rig && [ext isEqualToString:@"cfxdeform"];
+    if (rig && !gltf && !deform)
+        mesh_error(path, @"characters (skinned or animated meshes) must be glTF .glb files (or .cfxdeform caches)");
     if (rig && part) mesh_error(path, @"a character cannot also take a '#part' selector");
     PenMesh mesh = {0};
     NSDictionary *json = nil;
     NSData *bin = nil;
-    BOOL loaded = rig ? pen_load_glb_hooked(file.fileSystemRepresentation, &mesh, &json, &bin, skin_hook, (__bridge void *)rig)
+    if (deform) deform_open(rig, file, &mesh);
+    BOOL loaded = deform ? YES : rig ? pen_load_glb_hooked(file.fileSystemRepresentation, &mesh, &json, &bin, skin_hook, (__bridge void *)rig)
         : gltf ? pen_load_glb_assets(file.fileSystemRepresentation, &mesh, &json, &bin)
         : [ext isEqualToString:@"obj"] && pen_load_obj(file.fileSystemRepresentation, &mesh);
     if (!loaded || !mesh.nTris) mesh_error(path, @"could not load mesh geometry (.obj or .glb)");
@@ -299,7 +302,7 @@ static MTLAccelerationStructureTriangleGeometryDescriptor *mesh_geometry(
         if (!gltf) mesh_error(path, @"a '#part' selector needs a .glb with named materials");
         mesh_select_part(&mesh, json, path, part);
     }
-    if (rig) skin_rig_finish(rig, json, bin, mesh.nVerts);
+    if (rig && !deform) skin_rig_finish(rig, json, bin, mesh.nVerts);
     uint16_t *componentKeys = mesh_component_keys(&mesh);
 
     size_t vertOffset = upload->vertices.length / sizeof(MeshVert);
@@ -331,7 +334,7 @@ static MTLAccelerationStructureTriangleGeometryDescriptor *mesh_geometry(
     mesh_tangents(&mesh, vertices);
     if (rig) {
         rig->vertOffset = (uint32_t)vertOffset;
-        skin_set_tangents(rig, &vertices[0].tangent, sizeof(MeshVert));
+        if (!deform) skin_set_tangents(rig, &vertices[0].tangent, sizeof(MeshVert));
         if (rigOut) *rigOut = rig;
     }
 

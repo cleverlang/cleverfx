@@ -1,0 +1,125 @@
+package cfx_nedo_gpu
+// Scalar and vector helpers for the NeDO kernels.
+//
+// The CleverLang GPU subset has exp2/log2/sqrt/pow but no exp, tanh, erf, atan2, cross or fma,
+// so they are written here. Accuracy targets are those of the PyTorch / Warp reference in f32:
+// tanh and erf are within a few ulp-scale absolute errors, atan within 2e-8 rad.
+
+@gpu fun expF(x: F32): F32 { exp2(x * 1.4426950408889634) }
+
+// tanh: Lambert continued fraction (7th order Pade) near zero keeps the relative error small for
+// tiny inputs; 1 - 2/(exp(2x) + 1) elsewhere. |error| < 2e-7 everywhere.
+@gpu fun tanhF(x: F32): F32 {
+  val a = abs(x)
+  val a2 = a * a
+  val pade = a * (135135.0 + a2 * (17325.0 + a2 * (378.0 + a2))) /
+    (135135.0 + a2 * (62370.0 + a2 * (3150.0 + a2 * 28.0)))
+  val e = exp2(min(a, 20.0) * -2.8853900817779268)
+  val far = (1.0 - e) / (1.0 + e)
+  var t = far
+  if (a < 0.625) { t = pade }
+  var r = t
+  if (x < 0.0) { r = -t }
+  r
+}
+
+// NeDO soft_clip: 10 * tanh(x / 10).
+@gpu fun softClip(x: F32): F32 { 10.0 * tanhF(x * 0.1) }
+
+// erf: Abramowitz & Stegun 7.1.26, |error| < 1.5e-7.
+@gpu fun erfF(x: F32): F32 {
+  val a = abs(x)
+  val t = 1.0 / (1.0 + 0.3275911 * a)
+  val poly = t * (0.254829592 + t * (-0.284496736 + t * (1.421413741 + t * (-1.453152027 + t * 1.061405429))))
+  val y = 1.0 - poly * expF(-a * a)
+  var r = y
+  if (x < 0.0) { r = -y }
+  r
+}
+
+// torch.nn.GELU() (exact, erf form) and SiLU.
+@gpu fun geluF(x: F32): F32 { 0.5 * x * (1.0 + erfF(x * 0.7071067811865476)) }
+@gpu fun siluF(x: F32): F32 { x / (1.0 + expF(-x)) }
+@gpu fun gelu4(x: Float4): Float4 { Float4(geluF(x.x), geluF(x.y), geluF(x.z), geluF(x.w)) }
+@gpu fun silu4(x: Float4): Float4 { Float4(siluF(x.x), siluF(x.y), siluF(x.z), siluF(x.w)) }
+
+// atan on |t| <= tan(pi/8) by its odd series to t^15 (truncation < 2e-8), reduced from [0, inf).
+@gpu fun atanSmall(t: F32): F32 {
+  val t2 = t * t
+  t * (1.0 + t2 * (-0.3333333333 + t2 * (0.2 + t2 * (-0.1428571429 + t2 * (0.1111111111 +
+    t2 * (-0.0909090909 + t2 * (0.0769230769 - t2 * 0.0666666667)))))))
+}
+@gpu fun atanPos(x: F32): F32 {
+  // x >= 0. Fold x > 1 to 1/x, then x > tan(pi/8) to (x - 1) / (x + 1) around pi/4.
+  var u = x
+  var big = false
+  if (x > 1.0) {
+    u = 1.0 / x
+    big = true
+  }
+  var r = atanSmall(u)
+  if (u > 0.41421356237) { r = 0.7853981633974483 + atanSmall((u - 1.0) / (u + 1.0)) }
+  var out = r
+  if (big) { out = 1.5707963267948966 - r }
+  out
+}
+@gpu fun atan2F(y: F32, x: F32): F32 {
+  val ax = abs(x)
+  val ay = abs(y)
+  var r = 0.0
+  if (ax > 0.0 || ay > 0.0) {
+    if (ay <= ax) { r = atanPos(ay / ax) } else { r = 1.5707963267948966 - atanPos(ax / ay) }
+  }
+  var r2 = r
+  if (x < 0.0) { r2 = 3.141592653589793 - r }
+  var r3 = r2
+  if (y < 0.0) { r3 = -r2 }
+  r3
+}
+
+@gpu fun cross3(a: Float3, b: Float3): Float3 { a.yzx * b.zxy - a.zxy * b.yzx }
+@gpu fun len3(v: Float3): F32 { sqrt(dot(v, v)) }
+@gpu fun lenSq3(v: Float3): F32 { dot(v, v) }
+@gpu fun max3(v: Float3): F32 { max(v.x, max(v.y, v.z)) }
+@gpu fun maxAbs3(v: Float3): F32 { max3(abs(v)) }
+@gpu fun finiteF(x: F32): Bool { x == x && abs(x) < 3.4e38 }
+@gpu fun selF(c: Bool, a: F32, b: F32): F32 {
+  var r = b
+  if (c) { r = a }
+  r
+}
+@gpu fun selV(c: Bool, a: Float3, b: Float3): Float3 {
+  var r = b
+  if (c) { r = a }
+  r
+}
+@gpu fun bitU(c: Bool): U32 {
+  var r = 0u32
+  if (c) { r = 1u32 }
+  r
+}
+@gpu fun xyz(v: Float4): Float3 { Float3(v.x, v.y, v.z) }
+@gpu fun f4(v: Float3): Float4 { Float4(v.x, v.y, v.z, 0.0) }
+@gpu fun compF(v: Float3, i: U32): F32 {
+  var r = v.x
+  if (i == 1u32) { r = v.y }
+  if (i == 2u32) { r = v.z }
+  r
+}
+@gpu fun lane4(v: Float4, i: U32): F32 {
+  var r = v.x
+  if (i == 1u32) { r = v.y }
+  if (i == 2u32) { r = v.z }
+  if (i == 3u32) { r = v.w }
+  r
+}
+@gpu fun minU(a: U32, b: U32): U32 {
+  var r = a
+  if (b < a) { r = b }
+  r
+}
+@gpu fun maxU(a: U32, b: U32): U32 {
+  var r = a
+  if (b > a) { r = b }
+  r
+}

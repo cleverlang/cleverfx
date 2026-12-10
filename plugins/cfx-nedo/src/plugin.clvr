@@ -1,0 +1,309 @@
+package cfx_nedo
+import std.*
+import cleverfx.*
+
+// ============================================================================
+// cfx_nedo :: NeDO (Neural Deformable Optimizer) cloth and soft bodies for CleverFX.
+//
+// A provisional CleverFX v3 `SimPlugin` (kind "sim"): the scene declares a simulation, the
+// plugin's baker (`out/nedo_sim`, CleverLang + Metal) runs it before rendering, and its bodies
+// render as deforming meshes through the renderer's per-frame deform path (skin_deform + BLAS
+// refit), with path tracing, shadows and every material the scene defines.
+//
+//   runScene(out) {
+//     val sim = nedoSim("drape", frames = 150u32)
+//     nedoCollider(sim, NedoCollider(name = "orb", kind = "sphere", radius = 0.2f32,
+//                                    pos = v3(0.0f32, 0.0f32, 0.2f32)), mat = brass)
+//     nedoCloth(sim, NedoCloth(name = "silk"))
+//     nedoSheet(sim, NedoSheet(name = "crimson", center = v3(0.0f32, 0.0f32, 0.5f32)), mat = silk)
+//     nedoBake(sim)
+//     animate(150u32, 30u32) { f, t -> camera(...) }
+//   }
+//
+// SimPlugin wire format (what `tools/scene_input.py` hands to the plugin): one IR comment line
+//   #@cleverfx-sim <plugin> <sim-id> <spec JSON>
+// and, per rendered body, a mesh line whose path is `@cleverfx-sim/<sim-id>/<body>.cfxdeform?deform=1`.
+// The baker writes `<body>.cfxdeform` (CFXD0001, see plugins/cfx-nedo/host/nedo_scene.h) and
+// the path is rewritten to the baked file. Units: metres, CleverFX world (+Z up), degrees.
+// ============================================================================
+
+// A rigid collider the cloth and soft bodies rest on. kind: "floor" (the plane z = 0),
+// "sphere" (radius), "box" (halfExtents, round = edge radius), "torus" (major, minor; axis +Z),
+// "capsule" (radius, halfHeight; axis +Z). Over [moveStart, moveEnd] seconds it eases (quintic
+// smootherstep) from pos/rot to posEnd/rotEnd while spinning `spin` degrees about +Z.
+data NedoCollider(
+  val name: String,
+  val kind: String,
+  val radius: F32 = 0.2f32,
+  val halfExtents: Vec3? = null,
+  val round: F32 = 0.01f32,
+  val major: F32 = 0.2f32,
+  val minor: F32 = 0.05f32,
+  val halfHeight: F32 = 0.1f32,
+  val pos: Vec3? = null,
+  val rot: Vec3? = null,
+  val posEnd: Vec3? = null,
+  val rotEnd: Vec3? = null,
+  val spin: F32 = 0.0f32,
+  val moveStart: F32 = 0.0f32,
+  val moveEnd: F32 = 0.0f32
+)
+
+// A cloth solver group: every sheet added after it (until the next group) shares one NeDO
+// model, so its layers collide with each other (DAT keeps them intersection-free).
+// Defaults: upstream's cloth (examples/configs/sphere.yaml).
+data NedoCloth(
+  val name: String,
+  val density: F32 = 0.4f32,     // kg / m^2
+  val stretch: F32 = 20.0f32,    // tri_ke (N/m)
+  val area: F32 = 40.0f32,       // tri_ka (N/m)
+  val bend: F32 = 0.003f32,      // edge_ke
+  val friction: F32 = 0.6f32,
+  val iterations: U32 = 15u32,
+  val queryRadius: F32 = 0.02f32,
+  val contactRadius: F32 = 0.002f32,      // collider contact band (m); upstream default
+  val contactStiffness: F32 = 1000.0f32,  // collider contact stiffness; upstream default
+  val selfRadius: F32 = 0.002f32,         // cloth-cloth contact band (m)
+  val selfStiffness: F32 = 1000.0f32
+)
+
+// A square-gridded sheet, horizontal at `center`, rotated `angle` degrees about +Z.
+// pins: "none", "corners", "twoCorners" (the +Y corners) or "edge" (the +Y edge).
+data NedoSheet(
+  val name: String,
+  val size: F32 = 1.0f32,
+  val sizeY: F32 = 0.0f32,       // 0: square
+  val res: U32 = 48u32,          // vertices along X
+  val resY: U32 = 0u32,          // vertices along Y (0: res)
+  val center: Vec3? = null,
+  val angle: F32 = 0.0f32,
+  val pins: String = "none",
+  val velocity: Vec3? = null
+)
+
+// A volumetric soft ball (Stable Neo-Hookean tetrahedra). Defaults: upstream's squishy ball.
+data NedoSoftBody(
+  val name: String,
+  val radius: F32 = 0.15f32,
+  val res: U32 = 10u32,          // lattice cells across the diameter
+  val center: Vec3? = null,
+  val tilt: Vec3? = null,        // degrees
+  val velocity: Vec3? = null,
+  val density: F32 = 1000.0f32,
+  val young: F32 = 100000.0f32,
+  val poisson: F32 = 0.4f32,
+  val friction: F32 = 0.6f32,
+  val iterations: U32 = 15u32,
+  val queryRadius: F32 = 0.005f32,
+  val contactRadius: F32 = 0.002f32,      // collider contact band (m); upstream default
+  val contactStiffness: F32 = 1000.0f32   // raise it (and the band) for fast drops
+)
+
+// meta: [0] frames, [1] fps, [2] substeps, [3] colliders written, [4] groups written,
+//       [5] bodies in the open group (0 = no open group), [6] baked
+data NedoSim(val id: String, val colliders: Buf<U8>, val groups: Buf<U8>, val meta: Buf<U32>)
+
+private fun nedoBytes(b: &mut Buf<U8>, s: &Bytes) {
+  for (i in 0u64 until s.len) { b.push(s[i]) }
+}
+
+private fun nedoStr(b: &mut Buf<U8>, s: &String) {
+  val bs = s.utf8
+  for (i in 0u64 until bs.len) {
+    val ch = bs[i]
+    if (ch == 34u8 || ch == 92u8) { b.push(92u8) }
+    b.push(ch)
+  }
+}
+
+private fun nedoQuoted(b: &mut Buf<U8>, s: &String) {
+  b.push(34u8); nedoStr(b, s); b.push(34u8)
+}
+
+private fun nedoNum(b: &mut Buf<U8>, x: F32) {
+  val s = x.toFixed(6u32)
+  val bs = s.utf8
+  for (i in 0u64 until bs.len) { b.push(bs[i]) }
+}
+
+private fun nedoUInt(b: &mut Buf<U8>, x: U32) { nedoNum(b, x.toF32()) }
+
+private fun nedoVec(b: &mut Buf<U8>, v: Vec3) {
+  b.push(91u8); nedoNum(b, v.x); b.push(44u8); nedoNum(b, v.y); b.push(44u8); nedoNum(b, v.z); b.push(93u8)
+}
+
+// `"key":` (with a leading comma unless first)
+private fun nedoKey(b: &mut Buf<U8>, key: &Bytes, first: Bool) {
+  if (!first) { b.push(44u8) }
+  b.push(34u8); nedoBytes(b, key); b.push(34u8); b.push(58u8)
+}
+
+private fun nedoCloseGroup(sim: &mut NedoSim) {
+  if (sim.meta[5u64] != 0u32) {
+    nedoBytes(sim.groups, b"]}")
+    sim.meta[5u64] = 0u32
+  }
+}
+
+private fun nedoOpenGroup(sim: &mut NedoSim) {
+  nedoCloseGroup(sim)
+  if (sim.meta[4u64] != 0u32) { sim.groups.push(44u8) }
+  sim.meta[4u64] = sim.meta[4u64] + 1u32
+  sim.meta[5u64] = 1u32
+}
+
+// The mesh line of a baked body: `mesh path "@cleverfx-sim/<id>/<name>.cfxdeform?deform=1" ...`.
+private fun nedoMesh(sc: &mut Scene, sim: &NedoSim, name: &String, mat: Mat?) {
+  var path = Buf<U8>()
+  nedoBytes(path, b"@cleverfx-sim/"); nedoStr(path, sim.id); path.push(47u8); nedoStr(path, name)
+  nedoBytes(path, b".cfxdeform?deform=1")
+  sc.mesh(Mesh(path = String.fromUtf8(path) ?: "", mat = mat, smooth = true))
+}
+
+fun Scene.nedoSim(&mut this, id: String, frames: U32, fps: U32 = 30u32, substeps: U32 = 10u32): NedoSim {
+  var meta = Buf<U32>()
+  meta.push(frames); meta.push(fps); meta.push(substeps)
+  meta.push(0u32); meta.push(0u32); meta.push(0u32); meta.push(0u32)
+  NedoSim(id, Buf<U8>(), Buf<U8>(), meta)
+}
+
+// Rendered with `mat` (the render surface sits 1 mm inside the contact surface, so resting
+// cloth never shows a gap); without `mat` the collider only acts on the simulation.
+fun Scene.nedoCollider(&mut this, sim: &mut NedoSim, c: NedoCollider, mat: Mat? = null) {
+  if (sim.meta[3u64] != 0u32) { sim.colliders.push(44u8) }
+  sim.meta[3u64] = sim.meta[3u64] + 1u32
+  nedoColliderJson(sim.colliders, c)
+  if (mat != null && !nedoIsFloor(c.kind)) { nedoMesh(this, sim, c.name, mat) }
+}
+
+private fun nedoIsFloor(kind: &String): Bool {
+  val k = kind.utf8
+  k.len == 5u64 && k[0u64] == 102u8 && k[1u64] == 108u8 && k[2u64] == 111u8 && k[3u64] == 111u8 && k[4u64] == 114u8
+}
+
+private fun nedoColliderJson(b: &mut Buf<U8>, c: &NedoCollider) {
+  b.push(123u8)
+  nedoKey(b, b"name", true); nedoQuoted(b, c.name)
+  nedoKey(b, b"kind", false); nedoQuoted(b, c.kind)
+  nedoKey(b, b"radius", false); nedoNum(b, c.radius)
+  nedoKey(b, b"halfExtents", false); nedoVec(b, c.halfExtents ?: Vec3(0.1f32, 0.1f32, 0.1f32))
+  nedoKey(b, b"round", false); nedoNum(b, c.round)
+  nedoKey(b, b"major", false); nedoNum(b, c.major)
+  nedoKey(b, b"minor", false); nedoNum(b, c.minor)
+  nedoKey(b, b"halfHeight", false); nedoNum(b, c.halfHeight)
+  val p0 = c.pos ?: Vec3(0.0f32, 0.0f32, 0.0f32)
+  val r0 = c.rot ?: Vec3(0.0f32, 0.0f32, 0.0f32)
+  nedoKey(b, b"keys", false)
+  nedoBytes(b, b"[{\"t\":"); nedoNum(b, c.moveStart)
+  nedoBytes(b, b",\"pos\":"); nedoVec(b, p0); nedoBytes(b, b",\"rot\":"); nedoVec(b, r0)
+  nedoBytes(b, b",\"spin\":0}")
+  if (c.moveEnd > c.moveStart) {
+    nedoBytes(b, b",{\"t\":"); nedoNum(b, c.moveEnd)
+    nedoBytes(b, b",\"pos\":"); nedoVec(b, c.posEnd ?: p0); nedoBytes(b, b",\"rot\":"); nedoVec(b, c.rotEnd ?: r0)
+    nedoBytes(b, b",\"spin\":"); nedoNum(b, c.spin); b.push(125u8)
+  }
+  nedoBytes(b, b"]}")
+}
+
+fun Scene.nedoCloth(&mut this, sim: &mut NedoSim, c: NedoCloth) {
+  nedoOpenGroup(sim)
+  nedoClothJson(sim.groups, c)
+}
+
+private fun nedoClothJson(b: &mut Buf<U8>, c: &NedoCloth) {
+  b.push(123u8)
+  nedoKey(b, b"name", true); nedoQuoted(b, c.name)
+  nedoKey(b, b"kind", false); nedoBytes(b, b"\"cloth\"")
+  nedoKey(b, b"material", false)
+  nedoBytes(b, b"{\"density\":"); nedoNum(b, c.density)
+  nedoBytes(b, b",\"triKe\":"); nedoNum(b, c.stretch)
+  nedoBytes(b, b",\"triKa\":"); nedoNum(b, c.area)
+  nedoBytes(b, b",\"edgeKe\":"); nedoNum(b, c.bend)
+  nedoBytes(b, b",\"friction\":"); nedoNum(b, c.friction); b.push(125u8)
+  nedoKey(b, b"solver", false)
+  nedoBytes(b, b"{\"iterations\":"); nedoUInt(b, c.iterations)
+  nedoBytes(b, b",\"queryRadius\":"); nedoNum(b, c.queryRadius); b.push(125u8)
+  nedoKey(b, b"physics", false)
+  nedoBytes(b, b"{\"bodyContactRadius\":"); nedoNum(b, c.contactRadius)
+  nedoBytes(b, b",\"bodyContactStiffness\":"); nedoNum(b, c.contactStiffness)
+  nedoBytes(b, b",\"clothContactRadius\":"); nedoNum(b, c.selfRadius)
+  nedoBytes(b, b",\"clothContactStiffness\":"); nedoNum(b, c.selfStiffness); b.push(125u8)
+  nedoKey(b, b"bodies", false); b.push(91u8)
+}
+
+// Sheets join the last nedoCloth group (one is opened with defaults if there is none).
+fun Scene.nedoSheet(&mut this, sim: &mut NedoSim, s: NedoSheet, mat: Mat? = null) {
+  if (sim.meta[5u64] == 0u32) {
+    nedoOpenGroup(sim)
+    nedoClothJson(sim.groups, NedoCloth(name = "cloth"))
+  }
+  if (sim.meta[5u64] > 1u32) { sim.groups.push(44u8) }
+  sim.meta[5u64] = sim.meta[5u64] + 1u32
+  nedoSheetJson(sim.groups, s)
+  nedoMesh(this, sim, s.name, mat)
+}
+
+private fun nedoSheetJson(b: &mut Buf<U8>, s: &NedoSheet) {
+  val sy = if (s.sizeY > 0.0f32) { s.sizeY } else { s.size }
+  val ny = if (s.resY > 0u32) { s.resY } else { s.res }
+  b.push(123u8)
+  nedoKey(b, b"name", true); nedoQuoted(b, s.name)
+  nedoKey(b, b"velocity", false); nedoVec(b, s.velocity ?: Vec3(0.0f32, 0.0f32, 0.0f32))
+  nedoKey(b, b"sheet", false)
+  nedoBytes(b, b"{\"size\":["); nedoNum(b, s.size); b.push(44u8); nedoNum(b, sy)
+  nedoBytes(b, b"],\"res\":["); nedoUInt(b, s.res); b.push(44u8); nedoUInt(b, ny)
+  nedoBytes(b, b"],\"center\":"); nedoVec(b, s.center ?: Vec3(0.0f32, 0.0f32, 0.5f32))
+  nedoBytes(b, b",\"angle\":"); nedoNum(b, s.angle)
+  nedoBytes(b, b",\"pins\":"); nedoQuoted(b, s.pins); nedoBytes(b, b"}}")
+}
+
+fun Scene.nedoSoftBody(&mut this, sim: &mut NedoSim, s: NedoSoftBody, mat: Mat? = null) {
+  nedoOpenGroup(sim)
+  nedoSoftJson(sim.groups, s)
+  sim.meta[5u64] = 2u32
+  nedoMesh(this, sim, s.name, mat)
+}
+
+private fun nedoSoftJson(b: &mut Buf<U8>, s: &NedoSoftBody) {
+  b.push(123u8)
+  nedoKey(b, b"name", true); nedoQuoted(b, s.name)
+  nedoKey(b, b"kind", false); nedoBytes(b, b"\"tet\"")
+  nedoKey(b, b"material", false)
+  nedoBytes(b, b"{\"density\":"); nedoNum(b, s.density)
+  nedoBytes(b, b",\"young\":"); nedoNum(b, s.young)
+  nedoBytes(b, b",\"poisson\":"); nedoNum(b, s.poisson)
+  nedoBytes(b, b",\"friction\":"); nedoNum(b, s.friction); b.push(125u8)
+  nedoKey(b, b"solver", false)
+  nedoBytes(b, b"{\"iterations\":"); nedoUInt(b, s.iterations)
+  nedoBytes(b, b",\"queryRadius\":"); nedoNum(b, s.queryRadius); b.push(125u8)
+  nedoKey(b, b"physics", false)
+  nedoBytes(b, b"{\"bodyContactRadius\":"); nedoNum(b, s.contactRadius)
+  nedoBytes(b, b",\"bodyContactStiffness\":"); nedoNum(b, s.contactStiffness); b.push(125u8)
+  nedoKey(b, b"bodies", false)
+  nedoBytes(b, b"[{\"name\":"); nedoQuoted(b, s.name)
+  nedoBytes(b, b",\"velocity\":"); nedoVec(b, s.velocity ?: Vec3(0.0f32, 0.0f32, 0.0f32))
+  nedoBytes(b, b",\"ball\":{\"radius\":"); nedoNum(b, s.radius)
+  nedoBytes(b, b",\"res\":"); nedoUInt(b, s.res)
+  nedoBytes(b, b",\"center\":"); nedoVec(b, s.center ?: Vec3(0.0f32, 0.0f32, 0.5f32))
+  nedoBytes(b, b",\"tilt\":"); nedoVec(b, s.tilt ?: Vec3(0.0f32, 0.0f32, 0.0f32))
+  nedoBytes(b, b"}}")
+}
+
+// Write the simulation into the scene IR; the bake runs when the scene is rendered.
+fun Scene.nedoBake(&mut this, sim: &mut NedoSim) {
+  nedoCloseGroup(sim)
+  sim.meta[6u64] = sim.meta[6u64] + 1u32
+  nedoSpecLine(this.ir, sim)
+}
+
+private fun nedoSpecLine(b: &mut Buf<U8>, sim: &NedoSim) {
+  nedoBytes(b, b"#@cleverfx-sim nedo "); nedoStr(b, sim.id)
+  nedoBytes(b, b" {\"plugin\":\"cfx-nedo\",\"fps\":"); nedoUInt(b, sim.meta[1u64])
+  nedoBytes(b, b",\"substeps\":"); nedoUInt(b, sim.meta[2u64])
+  nedoBytes(b, b",\"frames\":"); nedoUInt(b, sim.meta[0u64])
+  nedoBytes(b, b",\"colliders\":[")
+  for (i in 0u64 until sim.colliders.len) { b.push(sim.colliders[i]) }
+  nedoBytes(b, b"],\"groups\":[")
+  for (i in 0u64 until sim.groups.len) { b.push(sim.groups[i]) }
+  nedoBytes(b, b"]}\n")
+}

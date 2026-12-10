@@ -1,0 +1,23 @@
+# CleverFX v3 SimPlugin manifest. It sits beside clever.toml because the CleverLang compiler
+# rejects unknown tables there; tools/scene_input.py (prepare_sims) reads it for
+# `#@cleverfx-sim nedo ...` scene lines, verifies the weights and runs the baker.
+[cleverfx.plugin]
+kind = "sim"
+id = "nedo"
+dsl = "src/plugin.clvr"
+kernels = ["src/gpu/network.clvr", "src/gpu/energy.clvr", "src/gpu/collision.clvr"]
+build = "build.sh"
+baker = "out/nedo_sim"
+bake_args = ["sim", "{spec}", "{outdir}"]
+cache = "cfxdeform"
+
+[cleverfx.plugin.weights]
+path = "weights/nedo_weights_v1.f16bin"
+format = "NEDOW001"
+dtype = "f16"
+parameters = 113574
+sha256 = "45f924a21c845341ea1d92f848ac6c3869106277479ac323ee144ff94090da3f"
+data_sha256 = "380ad8bee715d3f0015b99c6d2100a1f2637a79fbf1d4208d2b679d06116352d"
+source = "https://github.com/zhojyu/nedo checkpoints/2026-12-05.pt"
+source_sha256 = "2be06733c735120e89ad008b1a79e216290a3026db9b83d5cb6389e06b3c498f"
+source_commit = "50b39c7"

@@ -1,0 +1,53 @@
+package cfx_nedo_gpu
+// Records shared by the host (host/nedo_gpu.h mirrors them byte for byte) and the NeDO kernels.
+//
+// Everything runs in NeDO's own frame: metres, +Y up, gravity along -Y. The learned optimizer
+// is not rotation-equivariant (its step scale is per axis), so the host converts to CleverFX's
+// Z-up world only when it writes the deform caches.
+
+// One solver group: a cloth model (triangles + hinges) or a volumetric model (tetrahedra).
+@gpu data SimParams(
+  val n: U32,            // vertices
+  val nTiles: U32,       // ceil(n / 8): network tiles of 8 vertices
+  val nParts: U32,       // ceil(n / 256): reduction partials
+  val nColliders: U32,   // analytic colliders (<= 4)
+  val nPairs: U32,       // contact pairs (vertex-triangle first, then edge-edge)
+  val nVT: U32,          // vertex-triangle pairs
+  val useDat: U32,       // 1: Divide and Truncate step clamping
+  val mode: U32,         // initialization: 0 inertial, 1 adaptive, 2 gravity
+  val dt: F32,
+  val velScale: F32,     // dt * exp(-damping_rate * dt)
+  val gravity: F32,
+  val mu: F32,           // cloth membrane: tri_ke
+  val bulk: F32,         // tri_ka + tri_ke
+  val slope: F32,        // C1 extension slope below det = 1e-20
+  val tetMu: F32,        // Stable Neo-Hookean Lame parameters (lambda shifted when lame_shift)
+  val tetLam: F32,
+  val bodyRadius: F32,
+  val bodyK: F32,
+  val bodyFriction: F32,
+  val clothRadius: F32,
+  val clothK: F32,
+  val clothFriction: F32,
+  val frictionEps: F32,  // friction_eps * dt
+  val edgeEps: F32,
+  val datGamma: F32,
+  val datRadius: F32,    // gamma * query_radius / 2: ball each vertex may move from the snapshot
+  val maxLogScale: F32,  // log(0.5 * gamma * query_radius) with DAT, +inf otherwise
+  val minLogScale: F32,  // -20
+  val time: F32,         // simulation time at the start of the step (s)
+  val nEnergyParts: U32, // ceil(max(n, nPairs) / 256): energy reduction partials
+  val pad1: F32,
+  val pad2: F32
+)
+
+// An analytic rigid collider. Its pose at the start (cur) and end (next) of the step is
+// x_world = R * x_local + t with R given by rows. kind: 0 half-space y <= 0, 1 sphere (a = r),
+// 2 rounded box (a, b, c = half extents, d = rounding), 3 torus about local y (a = major,
+// b = minor), 4 capsule along local y (a = radius, b = half length).
+@gpu data Collider(
+  val kind: U32, val flags: U32, val pad0: U32, val pad1: U32,
+  val dims: Float4,
+  val curR0: Float4, val curR1: Float4, val curR2: Float4, val curT: Float4,
+  val nextR0: Float4, val nextR1: Float4, val nextR2: Float4, val nextT: Float4
+)

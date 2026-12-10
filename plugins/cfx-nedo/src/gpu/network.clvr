@@ -1,0 +1,499 @@
+package cfx_nedo_gpu
+// NeDO learned optimizer (LearnedOptimizer, width 96, depth 1) for one solver iteration.
+//
+//   nedoStatsPartial / nedoStatsFinal   free_rms of the pinned-masked gradient
+//   nedoEncode                          node_features -> Linear(9,96) -> SiLU -> Linear(96,96) = h0,
+//                                       norm1(h0) = v
+//   nedoBlock                           MeanGraphBlock: h0 + projection(neighbor_mean(v)),
+//                                       + MLP(norm2(.)) with GELU, output_norm, direction head,
+//                                       per-tile sums of the normalized hidden state
+//   nedoScaleHead                       mean pool -> scale_head -> per-axis log step scale
+//
+// Network tiles: a 96-thread workgroup owns 8 vertices; thread `lane` computes channel `lane` of
+// all 8, carrying vertices 0-3 and 4-7 in two Float4 lanes. Activations of the tile live in
+// workgroup memory as [channel][vertex] (index channel * 8 + vertex). No atomics: reductions are
+// workgroup trees and per-tile partials.
+//
+// Weights: one f32 buffer, every Linear stored transposed ([in][out], so lane-consecutive reads
+// coalesce), at the fixed offsets below (host/nedo_gpu.h packs them from nedo_weights_v1.f16bin).
+
+@gpu fun wE0(): U32 { 0u32 }          // input_encoder.0  9 x 96
+@gpu fun bE0(): U32 { 864u32 }
+@gpu fun wE2(): U32 { 960u32 }        // input_encoder.2  96 x 96
+@gpu fun bE2(): U32 { 10176u32 }
+@gpu fun n1G(): U32 { 10272u32 }      // blocks.0.norm1
+@gpu fun n1B(): U32 { 10368u32 }
+@gpu fun wP(): U32 { 10464u32 }       // blocks.0.projection 96 x 96
+@gpu fun bP(): U32 { 19680u32 }
+@gpu fun n2G(): U32 { 19776u32 }      // blocks.0.norm2
+@gpu fun n2B(): U32 { 19872u32 }
+@gpu fun w3(): U32 { 19968u32 }       // blocks.0.mlp.0  96 x 384
+@gpu fun b3(): U32 { 56832u32 }
+@gpu fun w4(): U32 { 57216u32 }       // blocks.0.mlp.2  384 x 96
+@gpu fun b4(): U32 { 94080u32 }
+@gpu fun onG(): U32 { 94176u32 }      // output_norm
+@gpu fun onB(): U32 { 94272u32 }
+@gpu fun wD1(): U32 { 94368u32 }      // direction_head.0 96 x 96
+@gpu fun bD1(): U32 { 103584u32 }
+@gpu fun wD2(): U32 { 103680u32 }     // direction_head.2 96 x 4 (column 3 is zero)
+@gpu fun bD2(): U32 { 104064u32 }
+@gpu fun wS1(): U32 { 104068u32 }     // scale_head.0 96 x 96
+@gpu fun bS1(): U32 { 113284u32 }
+@gpu fun wS2(): U32 { 113380u32 }     // scale_head.2 96 x 4
+@gpu fun bS2(): U32 { 113764u32 }     // total 113768 floats
+
+@gpu fun tinyF(): F32 { 1.1754943508222875e-38 }
+@gpu fun lnEps(): F32 { 0.00001 }
+
+// ------------------------------------------------------------------ free_rms
+
+@compute @workgroup_size(256)
+fun nedoStatsPartial(@builtin(global_invocation_id) gid: UInt3, @builtin(local_invocation_index) lane: U32,
+    @builtin(workgroup_id) group: UInt3, @binding(0) grad: &Array<Float4, 16777216>,
+    @binding(1) flags: &Array<U32, 16777216>, @binding(2) part: &mut Array<F32, 1048576>,
+    @binding(3) p: &SimParams) {
+  @shared var sm: Array<F32, 256>
+  @shared var ss: Array<F32, 256>
+  @shared var sf: Array<F32, 256>
+  var g = Float3(0.0)
+  var free = 0.0
+  if (gid.x < p.n) {
+    if ((flags[gid.x] & 1u32) == 0u32) {
+      g = xyz(grad[gid.x])
+      free = 1.0
+    }
+  }
+  sm[lane] = maxAbs3(g)
+  sf[lane] = free
+  workgroupBarrier()
+  var stride = 128u32
+  for (step in 0u32 until 8u32) {
+    var m = 0.0
+    var f = 0.0
+    if (lane < stride) {
+      m = max(sm[lane], sm[lane +% stride])
+      f = sf[lane] + sf[lane +% stride]
+    }
+    workgroupBarrier()
+    if (lane < stride) {
+      sm[lane] = m
+      sf[lane] = f
+    }
+    workgroupBarrier()
+    stride = stride >> 1u32
+  }
+  val peak = sm[0u32]
+  val s = g * selF(peak > 0.0, 1.0 / peak, 1.0)
+  ss[lane] = dot(s, s)
+  workgroupBarrier()
+  stride = 128u32
+  for (step in 0u32 until 8u32) {
+    var q = 0.0
+    if (lane < stride) { q = ss[lane] + ss[lane +% stride] }
+    workgroupBarrier()
+    if (lane < stride) { ss[lane] = q }
+    workgroupBarrier()
+    stride = stride >> 1u32
+  }
+  if (lane == 0u32) {
+    part[group.x *% 4u32] = peak
+    part[group.x *% 4u32 +% 1u32] = ss[0u32]
+    part[group.x *% 4u32 +% 2u32] = sf[0u32]
+  }
+}
+
+@compute @workgroup_size(256)
+fun nedoStatsFinal(@builtin(local_invocation_index) lane: U32, @binding(2) part: &Array<F32, 1048576>,
+    @binding(3) p: &SimParams, @binding(4) stats: &mut Array<F32, 64>) {
+  @shared var sm: Array<F32, 256>
+  @shared var ss: Array<F32, 256>
+  @shared var sf: Array<F32, 256>
+  var m = 0.0
+  for (k in 0u32 until p.nParts) {
+    if ((k & 255u32) == lane) { m = max(m, part[k *% 4u32]) }
+  }
+  sm[lane] = m
+  workgroupBarrier()
+  var stride = 128u32
+  for (step in 0u32 until 8u32) {
+    var mm = 0.0
+    if (lane < stride) { mm = max(sm[lane], sm[lane +% stride]) }
+    workgroupBarrier()
+    if (lane < stride) { sm[lane] = mm }
+    workgroupBarrier()
+    stride = stride >> 1u32
+  }
+  val peak = sm[0u32]
+  var q = 0.0
+  var f = 0.0
+  for (k in 0u32 until p.nParts) {
+    if ((k & 255u32) == lane) {
+      val ratio = selF(peak > 0.0, part[k *% 4u32] / peak, 0.0)
+      q = q + part[k *% 4u32 +% 1u32] * ratio * ratio
+      f = f + part[k *% 4u32 +% 2u32]
+    }
+  }
+  ss[lane] = q
+  sf[lane] = f
+  workgroupBarrier()
+  stride = 128u32
+  for (step in 0u32 until 8u32) {
+    var a = 0.0
+    var b = 0.0
+    if (lane < stride) {
+      a = ss[lane] + ss[lane +% stride]
+      b = sf[lane] + sf[lane +% stride]
+    }
+    workgroupBarrier()
+    if (lane < stride) {
+      ss[lane] = a
+      sf[lane] = b
+    }
+    workgroupBarrier()
+    stride = stride >> 1u32
+  }
+  if (lane == 0u32) {
+    val meanSquare = ss[0u32] / max(3.0 * sf[0u32], 1.0)
+    stats[0u32] = max(peak * sqrt(max(meanSquare, tinyF())), tinyF())
+    stats[1u32] = peak
+    stats[2u32] = sf[0u32]
+  }
+}
+
+// ------------------------------------------------------------------ encoder
+
+@compute @workgroup_size(96)
+fun nedoEncode(@builtin(local_invocation_index) lane: U32, @builtin(workgroup_id) group: UInt3,
+    @binding(0) grad: &Array<Float4, 16777216>, @binding(1) flags: &Array<U32, 16777216>,
+    @binding(3) p: &SimParams, @binding(4) stats: &Array<F32, 64>,
+    @binding(5) lastG: &Array<Float4, 16777216>, @binding(6) lastU: &Array<Float4, 16777216>,
+    @binding(7) logScale: &Array<F32, 64>, @binding(8) w: &Array<F32, 131072>,
+    @binding(9) h0: &mut Array<F32, 268435456>, @binding(10) vn: &mut Array<F32, 268435456>) {
+  @shared var fs: Array<F32, 72>
+  @shared var xs: Array<F32, 768>
+  @shared var st: Array<F32, 16>
+  val v0 = group.x *% 8u32
+  if (lane < 72u32) {
+    val k = lane >> 3u32
+    val v = lane & 7u32
+    val vid = v0 +% v
+    var f = 0.0
+    if (vid < p.n) {
+      if ((flags[vid] & 1u32) == 0u32) {
+        if (k < 3u32) { f = compF(xyz(grad[vid]), k) / stats[0u32] }
+        if (k >= 3u32 && k < 6u32) { f = compF(xyz(lastG[vid]), k -% 3u32) / stats[0u32] }
+        if (k >= 6u32) { f = compF(xyz(lastU[vid]), k -% 6u32) / max(expF(logScale[k -% 6u32]), tinyF()) }
+      }
+    }
+    fs[lane] = softClip(f)
+  }
+  workgroupBarrier()
+  // input_encoder.0 + SiLU
+  var a = Float4(w[bE0() +% lane])
+  var b = a
+  for (k in 0u32 until 9u32) {
+    val wk = w[wE0() +% k *% 96u32 +% lane]
+    val r = k *% 8u32
+    a = a + Float4(fs[r], fs[r +% 1u32], fs[r +% 2u32], fs[r +% 3u32]) * wk
+    b = b + Float4(fs[r +% 4u32], fs[r +% 5u32], fs[r +% 6u32], fs[r +% 7u32]) * wk
+  }
+  a = silu4(a)
+  b = silu4(b)
+  val o = lane *% 8u32
+  xs[o] = a.x
+  xs[o +% 1u32] = a.y
+  xs[o +% 2u32] = a.z
+  xs[o +% 3u32] = a.w
+  xs[o +% 4u32] = b.x
+  xs[o +% 5u32] = b.y
+  xs[o +% 6u32] = b.z
+  xs[o +% 7u32] = b.w
+  workgroupBarrier()
+  // input_encoder.2
+  var ha = Float4(w[bE2() +% lane])
+  var hb = ha
+  for (j in 0u32 until 96u32) {
+    val wj = w[wE2() +% j *% 96u32 +% lane]
+    val r = j *% 8u32
+    ha = ha + Float4(xs[r], xs[r +% 1u32], xs[r +% 2u32], xs[r +% 3u32]) * wj
+    hb = hb + Float4(xs[r +% 4u32], xs[r +% 5u32], xs[r +% 6u32], xs[r +% 7u32]) * wj
+  }
+  for (v in 0u32 until 8u32) {
+    val vid = v0 +% v
+    if (vid < p.n) {
+      var x = lane4(hb, v -% 4u32)
+      if (v < 4u32) { x = lane4(ha, v) }
+      h0[vid *% 96u32 +% lane] = x
+    }
+  }
+  // norm1
+  workgroupBarrier()
+  xs[o] = ha.x
+  xs[o +% 1u32] = ha.y
+  xs[o +% 2u32] = ha.z
+  xs[o +% 3u32] = ha.w
+  xs[o +% 4u32] = hb.x
+  xs[o +% 5u32] = hb.y
+  xs[o +% 6u32] = hb.z
+  xs[o +% 7u32] = hb.w
+  workgroupBarrier()
+  if (lane < 8u32) {
+    var s = 0.0
+    for (j in 0u32 until 96u32) { s = s + xs[j *% 8u32 +% lane] }
+    val mean = s * 0.010416666666666666
+    var q = 0.0
+    for (j in 0u32 until 96u32) {
+      val d = xs[j *% 8u32 +% lane] - mean
+      q = q + d * d
+    }
+    st[lane *% 2u32] = mean
+    st[lane *% 2u32 +% 1u32] = 1.0 / sqrt(q * 0.010416666666666666 + lnEps())
+  }
+  workgroupBarrier()
+  val meanA = Float4(st[0u32], st[2u32], st[4u32], st[6u32])
+  val rstdA = Float4(st[1u32], st[3u32], st[5u32], st[7u32])
+  val meanB = Float4(st[8u32], st[10u32], st[12u32], st[14u32])
+  val rstdB = Float4(st[9u32], st[11u32], st[13u32], st[15u32])
+  val gam = w[n1G() +% lane]
+  val bet = w[n1B() +% lane]
+  val na = (ha - meanA) * rstdA * gam + Float4(bet)
+  val nb = (hb - meanB) * rstdB * gam + Float4(bet)
+  for (v in 0u32 until 8u32) {
+    val vid = v0 +% v
+    if (vid < p.n) {
+      var x = lane4(nb, v -% 4u32)
+      if (v < 4u32) { x = lane4(na, v) }
+      vn[vid *% 96u32 +% lane] = x
+    }
+  }
+}
+
+// ------------------------------------------------------------------ MeanGraphBlock + heads
+
+@compute @workgroup_size(96)
+fun nedoBlock(@builtin(local_invocation_index) lane: U32, @builtin(workgroup_id) group: UInt3,
+    @binding(3) p: &SimParams, @binding(8) w: &Array<F32, 131072>,
+    @binding(9) h0: &Array<F32, 268435456>, @binding(10) vn: &Array<F32, 268435456>,
+    @binding(11) graphOffsets: &Array<U32, 16777216>, @binding(12) graphList: &Array<U32, 67108864>,
+    @binding(13) direction: &mut Array<F32, 67108864>, @binding(14) pool: &mut Array<F32, 16777216>,
+    @binding(15) blockOut: &mut Array<F32, 268435456>, @binding(16) hidden: &mut Array<F32, 268435456>) {
+  @shared var xs: Array<F32, 768>
+  @shared var hs: Array<F32, 768>
+  @shared var st: Array<F32, 16>
+  val v0 = group.x *% 8u32
+  val o = lane *% 8u32
+  // neighbor_mean(norm1(h0)) over the CSR graph (mesh edges both ways + self loops).
+  for (v in 0u32 until 8u32) {
+    val vid = v0 +% v
+    var m = 0.0
+    if (vid < p.n) {
+      val e0 = graphOffsets[vid]
+      val e1 = graphOffsets[vid +% 1u32]
+      var s = 0.0
+      for (e in e0 until e1) { s = s + vn[graphList[e] *% 96u32 +% lane] }
+      m = s / max(F32(e1 -% e0), 1.0)
+    }
+    xs[o +% v] = m
+  }
+  workgroupBarrier()
+  // x = h0 + projection(mean)
+  var ra = Float4(w[bP() +% lane])
+  var rb = ra
+  for (j in 0u32 until 96u32) {
+    val wj = w[wP() +% j *% 96u32 +% lane]
+    val r = j *% 8u32
+    ra = ra + Float4(xs[r], xs[r +% 1u32], xs[r +% 2u32], xs[r +% 3u32]) * wj
+    rb = rb + Float4(xs[r +% 4u32], xs[r +% 5u32], xs[r +% 6u32], xs[r +% 7u32]) * wj
+  }
+  val last = p.n -% 1u32
+  val hA = Float4(h0[minU(v0, last) *% 96u32 +% lane], h0[minU(v0 +% 1u32, last) *% 96u32 +% lane],
+                  h0[minU(v0 +% 2u32, last) *% 96u32 +% lane], h0[minU(v0 +% 3u32, last) *% 96u32 +% lane])
+  val hB = Float4(h0[minU(v0 +% 4u32, last) *% 96u32 +% lane], h0[minU(v0 +% 5u32, last) *% 96u32 +% lane],
+                  h0[minU(v0 +% 6u32, last) *% 96u32 +% lane], h0[minU(v0 +% 7u32, last) *% 96u32 +% lane])
+  ra = ra + hA
+  rb = rb + hB
+  // norm2
+  workgroupBarrier()
+  xs[o] = ra.x
+  xs[o +% 1u32] = ra.y
+  xs[o +% 2u32] = ra.z
+  xs[o +% 3u32] = ra.w
+  xs[o +% 4u32] = rb.x
+  xs[o +% 5u32] = rb.y
+  xs[o +% 6u32] = rb.z
+  xs[o +% 7u32] = rb.w
+  workgroupBarrier()
+  if (lane < 8u32) {
+    var s = 0.0
+    for (j in 0u32 until 96u32) { s = s + xs[j *% 8u32 +% lane] }
+    val mean = s * 0.010416666666666666
+    var q = 0.0
+    for (j in 0u32 until 96u32) {
+      val d = xs[j *% 8u32 +% lane] - mean
+      q = q + d * d
+    }
+    st[lane *% 2u32] = mean
+    st[lane *% 2u32 +% 1u32] = 1.0 / sqrt(q * 0.010416666666666666 + lnEps())
+  }
+  workgroupBarrier()
+  val g2 = w[n2G() +% lane]
+  val b2 = w[n2B() +% lane]
+  val xa = (ra - Float4(st[0u32], st[2u32], st[4u32], st[6u32])) * Float4(st[1u32], st[3u32], st[5u32], st[7u32]) * g2 + Float4(b2)
+  val xb = (rb - Float4(st[8u32], st[10u32], st[12u32], st[14u32])) * Float4(st[9u32], st[11u32], st[13u32], st[15u32]) * g2 + Float4(b2)
+  workgroupBarrier()
+  xs[o] = xa.x
+  xs[o +% 1u32] = xa.y
+  xs[o +% 2u32] = xa.z
+  xs[o +% 3u32] = xa.w
+  xs[o +% 4u32] = xb.x
+  xs[o +% 5u32] = xb.y
+  xs[o +% 6u32] = xb.z
+  xs[o +% 7u32] = xb.w
+  workgroupBarrier()
+  // MLP: Linear(96, 384) -> GELU -> Linear(384, 96), in four chunks of 96 hidden units.
+  var oa = Float4(w[b4() +% lane])
+  var ob = oa
+  for (chunk in 0u32 until 4u32) {
+    val u = chunk *% 96u32 +% lane
+    var ta = Float4(w[b3() +% u])
+    var tb = ta
+    for (j in 0u32 until 96u32) {
+      val wj = w[w3() +% j *% 384u32 +% u]
+      val r = j *% 8u32
+      ta = ta + Float4(xs[r], xs[r +% 1u32], xs[r +% 2u32], xs[r +% 3u32]) * wj
+      tb = tb + Float4(xs[r +% 4u32], xs[r +% 5u32], xs[r +% 6u32], xs[r +% 7u32]) * wj
+    }
+    ta = gelu4(ta)
+    tb = gelu4(tb)
+    hs[o] = ta.x
+    hs[o +% 1u32] = ta.y
+    hs[o +% 2u32] = ta.z
+    hs[o +% 3u32] = ta.w
+    hs[o +% 4u32] = tb.x
+    hs[o +% 5u32] = tb.y
+    hs[o +% 6u32] = tb.z
+    hs[o +% 7u32] = tb.w
+    workgroupBarrier()
+    for (j in 0u32 until 96u32) {
+      val wj = w[w4() +% (chunk *% 96u32 +% j) *% 96u32 +% lane]
+      val r = j *% 8u32
+      oa = oa + Float4(hs[r], hs[r +% 1u32], hs[r +% 2u32], hs[r +% 3u32]) * wj
+      ob = ob + Float4(hs[r +% 4u32], hs[r +% 5u32], hs[r +% 6u32], hs[r +% 7u32]) * wj
+    }
+    workgroupBarrier()
+  }
+  val ya = ra + oa
+  val yb = rb + ob
+  // output_norm
+  xs[o] = ya.x
+  xs[o +% 1u32] = ya.y
+  xs[o +% 2u32] = ya.z
+  xs[o +% 3u32] = ya.w
+  xs[o +% 4u32] = yb.x
+  xs[o +% 5u32] = yb.y
+  xs[o +% 6u32] = yb.z
+  xs[o +% 7u32] = yb.w
+  workgroupBarrier()
+  if (lane < 8u32) {
+    var s = 0.0
+    for (j in 0u32 until 96u32) { s = s + xs[j *% 8u32 +% lane] }
+    val mean = s * 0.010416666666666666
+    var q = 0.0
+    for (j in 0u32 until 96u32) {
+      val d = xs[j *% 8u32 +% lane] - mean
+      q = q + d * d
+    }
+    st[lane *% 2u32] = mean
+    st[lane *% 2u32 +% 1u32] = 1.0 / sqrt(q * 0.010416666666666666 + lnEps())
+  }
+  workgroupBarrier()
+  val og = w[onG() +% lane]
+  val obias = w[onB() +% lane]
+  val na = (ya - Float4(st[0u32], st[2u32], st[4u32], st[6u32])) * Float4(st[1u32], st[3u32], st[5u32], st[7u32]) * og + Float4(obias)
+  val nb = (yb - Float4(st[8u32], st[10u32], st[12u32], st[14u32])) * Float4(st[9u32], st[11u32], st[13u32], st[15u32]) * og + Float4(obias)
+  // Per-tile sum of the normalized hidden state for the mean pool (padding vertices excluded).
+  // blockOut (MeanGraphBlock output) and hidden (output_norm of it) feed the parity tests.
+  var tileSum = 0.0
+  for (v in 0u32 until 8u32) {
+    val vid = v0 +% v
+    if (vid < p.n) {
+      var x = lane4(nb, v -% 4u32)
+      var y = lane4(yb, v -% 4u32)
+      if (v < 4u32) {
+        x = lane4(na, v)
+        y = lane4(ya, v)
+      }
+      tileSum = tileSum + x
+      blockOut[vid *% 96u32 +% lane] = y
+      hidden[vid *% 96u32 +% lane] = x
+    }
+  }
+  pool[group.x *% 96u32 +% lane] = tileSum
+  workgroupBarrier()
+  xs[o] = na.x
+  xs[o +% 1u32] = na.y
+  xs[o +% 2u32] = na.z
+  xs[o +% 3u32] = na.w
+  xs[o +% 4u32] = nb.x
+  xs[o +% 5u32] = nb.y
+  xs[o +% 6u32] = nb.z
+  xs[o +% 7u32] = nb.w
+  workgroupBarrier()
+  // direction_head: Linear(96, 96) -> SiLU -> Linear(96, 3) -> tanh
+  var da = Float4(w[bD1() +% lane])
+  var db = da
+  for (j in 0u32 until 96u32) {
+    val wj = w[wD1() +% j *% 96u32 +% lane]
+    val r = j *% 8u32
+    da = da + Float4(xs[r], xs[r +% 1u32], xs[r +% 2u32], xs[r +% 3u32]) * wj
+    db = db + Float4(xs[r +% 4u32], xs[r +% 5u32], xs[r +% 6u32], xs[r +% 7u32]) * wj
+  }
+  da = silu4(da)
+  db = silu4(db)
+  hs[o] = da.x
+  hs[o +% 1u32] = da.y
+  hs[o +% 2u32] = da.z
+  hs[o +% 3u32] = da.w
+  hs[o +% 4u32] = db.x
+  hs[o +% 5u32] = db.y
+  hs[o +% 6u32] = db.z
+  hs[o +% 7u32] = db.w
+  workgroupBarrier()
+  if (lane < 24u32) {
+    // 24 threads: axis = lane >> 3, vertex = lane & 7.
+    val axis = lane >> 3u32
+    val v = lane & 7u32
+    var z = w[bD2() +% axis]
+    for (j in 0u32 until 96u32) { z = z + w[wD2() +% j *% 4u32 +% axis] * hs[j *% 8u32 +% v] }
+    val vid = v0 +% v
+    if (vid < p.n) { direction[vid *% 4u32 +% axis] = tanhF(z) }
+  }
+}
+
+// Mean pool over all vertices -> scale_head -> controller 2 tanh(z / 2) - 1. Writes the new log
+// scale used for this update (logScale[4..6]) and the history value (logScale[0..2]), which the
+// solver clamps to DAT's single-step radius.
+@compute @workgroup_size(96)
+fun nedoScaleHead(@builtin(local_invocation_index) lane: U32, @binding(3) p: &SimParams,
+    @binding(7) logScale: &mut Array<F32, 64>, @binding(8) w: &Array<F32, 131072>,
+    @binding(14) pool: &Array<F32, 16777216>) {
+  @shared var xs: Array<F32, 96>
+  @shared var hs: Array<F32, 96>
+  var s = 0.0
+  for (t in 0u32 until p.nTiles) { s = s + pool[t *% 96u32 +% lane] }
+  xs[lane] = s / F32(p.n)
+  workgroupBarrier()
+  var y = w[bS1() +% lane]
+  for (j in 0u32 until 96u32) { y = y + w[wS1() +% j *% 96u32 +% lane] * xs[j] }
+  hs[lane] = siluF(y)
+  workgroupBarrier()
+  if (lane < 3u32) {
+    var z = w[bS2() +% lane]
+    for (j in 0u32 until 96u32) { z = z + w[wS2() +% j *% 4u32 +% lane] * hs[j] }
+    val controller = 2.0 * tanhF(z * 0.5) - 1.0
+    val next = max(logScale[lane] + controller, p.minLogScale)
+    logScale[4u32 +% lane] = next
+    logScale[lane] = min(next, p.maxLogScale)
+    logScale[8u32 +% lane] = controller
+  }
+}

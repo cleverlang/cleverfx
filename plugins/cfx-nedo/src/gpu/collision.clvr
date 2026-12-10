@@ -1,0 +1,334 @@
+package cfx_nedo_gpu
+// Applying a NeDO update with Divide and Truncate (DAT) for intersection-free cloth contact.
+// Port of nedo/collision/{dat,separators}.py (Apache-2.0), themselves adapted from Newton
+// (https://github.com/newton-physics/newton, Apache-2.0).
+//
+// For every candidate pair (vertex-triangle or edge-edge, from the last contact snapshot) DAT
+// certifies a separating plane between the two primitives at the current iterate, places a
+// division plane in the gap in proportion to how fast each side approaches it, and truncates
+// each vertex's step at gamma of the way to the plane. A vertex also never leaves the ball of
+// radius gamma * query_radius / 2 around its snapshot position, so pairs that are not in the
+// snapshot (farther than query_radius apart) cannot meet before the next detection. When a
+// vertex reaches that ball, `ctl[1]` asks the host to detect again.
+//
+//   nedoApplyUpdate   proposal = x + exp(log_scale) * direction (pinned: the pin target)
+//   nedoDatPairs      per pair: truncation fractions for its four corners (pairT)
+//   nedoDatApply      per vertex: min fraction, ball clamp, new iterate; with ctl[2] = 1 also
+//                     the history (last update, last gradient)
+
+@gpu data Sep(val valid: U32, val n: Float3, val support: Float3, val gap: F32)
+@gpu data Division(val valid: U32, val n: Float3, val plane: Float3, val eps: F32)
+
+@gpu fun separationEps(scale: F32): F32 { max(0.000001, 4.0 * 1.1920929e-7 * scale) }
+
+@gpu fun expandLo(lo: Float3, hi: Float3, motion: F32): Float3 {
+  val scale = max(1.0, max(maxAbs3(lo), maxAbs3(hi)))
+  val extent = max3(hi - lo)
+  val pad = (motion + 24.0 * separationEps(scale) + 0.01 * extent) * 1.0638297872340425 + 0.00001 * scale
+  lo - Float3(pad)
+}
+@gpu fun expandHi(lo: Float3, hi: Float3, motion: F32): Float3 {
+  val scale = max(1.0, max(maxAbs3(lo), maxAbs3(hi)))
+  val extent = max3(hi - lo)
+  val pad = (motion + 24.0 * separationEps(scale) + 0.01 * extent) * 1.0638297872340425 + 0.00001 * scale
+  hi + Float3(pad)
+}
+@gpu fun separated(lo0: Float3, hi0: Float3, lo1: Float3, hi1: Float3): Bool {
+  hi0.x < lo1.x || hi1.x < lo0.x || hi0.y < lo1.y || hi1.y < lo0.y || hi0.z < lo1.z || hi1.z < lo0.z
+}
+
+// _certify_separator with pos = {v} and neg = {a, b, c} (vertex-triangle).
+@gpu fun certifyVT(raw: Float3, v: Float3, a: Float3, b: Float3, c: Float3): Sep {
+  val length = len3(raw)
+  var out = Sep(0u32, Float3(0.0), a, 0.0)
+  if (length > 0.000000001) {
+    val n = raw * (1.0 / length)
+    val posMin = dot(n, v - a)
+    var negMax = 0.0
+    var support = a
+    val pb = dot(n, b - a)
+    if (pb > negMax) {
+      negMax = pb
+      support = b
+    }
+    val pc = dot(n, c - a)
+    if (pc > negMax) {
+      negMax = pc
+      support = c
+    }
+    val gap = posMin - negMax
+    out = Sep(bitU(gap > 0.0), n, support, gap)
+  }
+  out
+}
+@gpu fun certifyVTu(axis: Float3, v: Float3, a: Float3, b: Float3, c: Float3): Sep {
+  val s = certifyVT(axis, v, a, b, c)
+  var out = s
+  if (s.valid == 0u32) { out = certifyVT(axis * -1.0, v, a, b, c) }
+  out
+}
+// _certify_separator with pos = {a0, a1} and neg = {b0, b1} (edge-edge).
+@gpu fun certifyEE(raw: Float3, a0: Float3, a1: Float3, b0: Float3, b1: Float3): Sep {
+  val length = len3(raw)
+  var out = Sep(0u32, Float3(0.0), b0, 0.0)
+  if (length > 0.000000001) {
+    val n = raw * (1.0 / length)
+    val posMin = min(dot(n, a0 - b0), dot(n, a1 - b0))
+    var negMax = 0.0
+    var support = b0
+    val pb = dot(n, b1 - b0)
+    if (pb > negMax) {
+      negMax = pb
+      support = b1
+    }
+    val gap = posMin - negMax
+    out = Sep(bitU(gap > 0.0), n, support, gap)
+  }
+  out
+}
+@gpu fun certifyEEu(axis: Float3, a0: Float3, a1: Float3, b0: Float3, b1: Float3): Sep {
+  val s = certifyEE(axis, a0, a1, b0, b1)
+  var out = s
+  if (s.valid == 0u32) { out = certifyEE(axis * -1.0, a0, a1, b0, b1) }
+  out
+}
+
+@gpu fun featureCross(u: Float3, v: Float3): Float3 {
+  val u2 = dot(u, u)
+  val v2 = dot(v, v)
+  var out = Float3(0.0)
+  if (u2 > 1.0e-18 && v2 > 1.0e-18) {
+    val c = cross3(u, v)
+    val c2 = dot(c, c)
+    if (c2 > 1.0e-8 * u2 * v2) { out = c * (1.0 / sqrt(c2)) }
+  }
+  out
+}
+
+@gpu fun closestOnSegment(p: Float3, a: Float3, b: Float3): Float3 {
+  val d = b - a
+  val d2 = dot(d, d)
+  var out = a
+  if (d2 > 1.0e-18) {
+    if (lenSq3(p - a) <= lenSq3(p - b)) {
+      out = a + d * clamp(dot(p - a, d) / d2, 0.0, 1.0)
+    } else {
+      out = b - d * clamp(dot(p - b, d * -1.0) / d2, 0.0, 1.0)
+    }
+  }
+  out
+}
+
+@gpu fun better(best: Sep, s: Sep): Sep {
+  var out = best
+  if (s.valid != 0u32 && s.gap > best.gap) { out = s }
+  out
+}
+
+@gpu fun vtSeparator(v: Float3, a: Float3, b: Float3, c: Float3, eps: F32): Sep {
+  val cl = triangleClosest(a, b, c, v)
+  val first = certifyVTu(v - cl.point, v, a, b, c)
+  var best = first
+  if (first.valid == 0u32) { best = Sep(0u32, Float3(0.0), a, 0.0) }
+  if (first.valid == 0u32 || first.gap < 2.0 * eps) {
+    val faceN = featureCross(b - a, c - a)
+    best = better(best, certifyVTu(faceN, v, a, b, c))
+    best = better(best, certifyVTu(cross3(faceN, b - a), v, a, b, c))
+    best = better(best, certifyVTu(cross3(faceN, c - a), v, a, b, c))
+    best = better(best, certifyVTu(cross3(faceN, c - b), v, a, b, c))
+  }
+  best
+}
+
+@gpu fun eeSeparator(a0: Float3, a1: Float3, b0: Float3, b1: Float3, eps: F32): Sep {
+  val da = a1 - a0
+  val db = b1 - b0
+  val st = edgeEdge(a0, a1, b0, b1, 1.0e-18)
+  val axis0 = a0 + da * st.x - b0 - db * st.y
+  val first = certifyEEu(axis0, a0, a1, b0, b1)
+  var best = first
+  if (first.valid == 0u32) { best = Sep(0u32, first.n, first.support, 0.0) }
+  if (first.valid == 0u32 || first.gap < 2.0 * eps) {
+    val da2 = dot(da, da)
+    val db2 = dot(db, db)
+    best = better(best, certifyEEu(featureCross(db, da), a0, a1, b0, b1))
+    best = better(best, certifyEEu(a0 - closestOnSegment(a0, b0, b1), a0, a1, b0, b1))
+    best = better(best, certifyEEu(a1 - closestOnSegment(a1, b0, b1), a0, a1, b0, b1))
+    best = better(best, certifyEEu(closestOnSegment(b0, a0, a1) - b0, a0, a1, b0, b1))
+    best = better(best, certifyEEu(closestOnSegment(b1, a0, a1) - b1, a0, a1, b0, b1))
+    var ax6 = Float3(0.0)
+    if (da2 > 1.0e-18) { ax6 = axis0 - da * (dot(axis0, da) / da2) }
+    best = better(best, certifyEEu(ax6, a0, a1, b0, b1))
+    var ax7 = Float3(0.0)
+    if (db2 > 1.0e-18) { ax7 = axis0 - db * (dot(axis0, db) / db2) }
+    best = better(best, certifyEEu(ax7, a0, a1, b0, b1))
+  }
+  best
+}
+
+@gpu fun divisionPoint(n: Float3, support: Float3, gap: F32, posApproach: F32, negApproach: F32, eps: F32): Float3 {
+  var ratio = 0.5
+  if (gap >= 2.0 * eps) {
+    val total = posApproach + negApproach
+    if (total > 0.0) { ratio = negApproach / total }
+    val lo = max(0.05, eps / gap)
+    ratio = clamp(ratio, lo, 1.0 - lo)
+  }
+  support + n * (ratio * gap)
+}
+
+@gpu fun planeTruncation(v: Float3, dv: Float3, n: Float3, d: Float3, gamma: F32, minDist: F32): F32 {
+  val s0 = dot(n, v - d) - minDist
+  val s1 = s0 + dot(n, dv)
+  var t = 1.0
+  if (s0 < 0.0) {
+    if (s1 < s0) { t = 0.0 }
+  } else {
+    if (s1 < 0.0) { t = clamp(s0 / (s0 - s1) * gamma, 0.0, 1.0) }
+  }
+  t
+}
+
+@gpu fun pairEps(a: Float3, b: Float3, c: Float3, d: Float3): F32 {
+  val first = max(maxAbs3(a), maxAbs3(b))
+  val second = max(maxAbs3(c), maxAbs3(d))
+  separationEps(max(1.0, max(first, second)))
+}
+
+// ------------------------------------------------------------------ kernels
+
+@compute @workgroup_size(64)
+fun nedoApplyUpdate(@builtin(global_invocation_id) gid: UInt3, @binding(0) p: &SimParams,
+    @binding(1) flags: &Array<U32, 16777216>, @binding(5) pinTarget: &Array<Float4, 16777216>,
+    @binding(7) prop: &mut Array<Float4, 16777216>, @binding(8) x: &Array<Float4, 16777216>,
+    @binding(9) direction: &Array<F32, 67108864>, @binding(10) logScale: &Array<F32, 64>) {
+  val i = gid.x
+  if (i < p.n) {
+    val scale = Float3(expF(logScale[4u32]), expF(logScale[5u32]), expF(logScale[6u32]))
+    val d = Float3(direction[i *% 4u32], direction[i *% 4u32 +% 1u32], direction[i *% 4u32 +% 2u32])
+    var next = xyz(x[i]) + scale * d
+    if ((flags[i] & 1u32) != 0u32) { next = xyz(pinTarget[i]) }
+    prop[i] = f4(next)
+  }
+}
+
+// Per pair: DAT truncation fractions of its four corners into pairT[4 * pair + corner]
+// (1 = not clipped). Origin = the current iterate x, displacement = prop - x.
+@compute @workgroup_size(64)
+fun nedoDatPairs(@builtin(global_invocation_id) gid: UInt3, @binding(0) p: &SimParams,
+    @binding(7) prop: &Array<Float4, 16777216>, @binding(8) x: &Array<Float4, 16777216>,
+    @binding(11) pairs: &Array<UInt4, 16777216>, @binding(12) pairT: &mut Array<F32, 67108864>) {
+  val k = gid.x
+  if (k < p.nPairs) {
+    val pr = pairs[k]
+    val p0 = xyz(x[pr.x])
+    val p1 = xyz(x[pr.y])
+    val p2 = xyz(x[pr.z])
+    val p3 = xyz(x[pr.w])
+    val d0 = xyz(prop[pr.x]) - p0
+    val d1 = xyz(prop[pr.y]) - p1
+    val d2 = xyz(prop[pr.z]) - p2
+    val d3 = xyz(prop[pr.w]) - p3
+    var t0 = 1.0
+    var t1 = 1.0
+    var t2 = 1.0
+    var t3 = 1.0
+    val moving = dot(d0, d0) != 0.0 || dot(d1, d1) != 0.0 || dot(d2, d2) != 0.0 || dot(d3, d3) != 0.0
+    if (k < p.nVT) {
+      // vertex p0 against triangle (p1, p2, p3)
+      val m0 = len3(d0)
+      val triLo = min(p1, min(p2, p3))
+      val triHi = max(p1, max(p2, p3))
+      val mt = sqrt(max(dot(d1, d1), max(dot(d2, d2), dot(d3, d3))))
+      val apart = separated(expandLo(p0, p0, m0), expandHi(p0, p0, m0), expandLo(triLo, triHi, mt), expandHi(triLo, triHi, mt))
+      if (!apart && moving) {
+        val eps = pairEps(p0, p1, p2, p3)
+        val s = vtSeparator(p0, p1, p2, p3, eps)
+        if (s.gap > 0.0) {
+          val va = max(-dot(s.n, d0), 0.0)
+          val ta = max(max(dot(s.n, d1), dot(s.n, d2)), max(dot(s.n, d3), 0.0))
+          val plane = divisionPoint(s.n, s.support, s.gap, va, ta, eps)
+          t0 = planeTruncation(p0, d0, s.n, plane, p.datGamma, eps)
+          val nn = s.n * -1.0
+          t1 = planeTruncation(p1, d1, nn, plane, p.datGamma, eps)
+          t2 = planeTruncation(p2, d2, nn, plane, p.datGamma, eps)
+          t3 = planeTruncation(p3, d3, nn, plane, p.datGamma, eps)
+        }
+      }
+    } else {
+      // edge (p0, p1) against edge (p2, p3)
+      val ma = sqrt(max(dot(d0, d0), dot(d1, d1)))
+      val mb = sqrt(max(dot(d2, d2), dot(d3, d3)))
+      val loA = min(p0, p1)
+      val hiA = max(p0, p1)
+      val loB = min(p2, p3)
+      val hiB = max(p2, p3)
+      val apart = separated(expandLo(loA, hiA, ma), expandHi(loA, hiA, ma), expandLo(loB, hiB, mb), expandHi(loB, hiB, mb))
+      if (!apart && moving) {
+        val eps = pairEps(p0, p1, p2, p3)
+        val s = eeSeparator(p0, p1, p2, p3, eps)
+        if (s.gap > 0.0) {
+          val aa = max(max(-dot(s.n, d0), -dot(s.n, d1)), 0.0)
+          val ba = max(max(dot(s.n, d2), dot(s.n, d3)), 0.0)
+          val plane = divisionPoint(s.n, s.support, s.gap, aa, ba, eps)
+          t0 = planeTruncation(p0, d0, s.n, plane, p.datGamma, eps)
+          t1 = planeTruncation(p1, d1, s.n, plane, p.datGamma, eps)
+          val nn = s.n * -1.0
+          t2 = planeTruncation(p2, d2, nn, plane, p.datGamma, eps)
+          t3 = planeTruncation(p3, d3, nn, plane, p.datGamma, eps)
+        }
+      }
+    }
+    val at = k *% 4u32
+    pairT[at] = t0
+    pairT[at +% 1u32] = t1
+    pairT[at +% 2u32] = t2
+    pairT[at +% 3u32] = t3
+  }
+}
+
+// Per vertex: x <- x + budget * fraction * (prop - x). fraction = min over the vertex's pair
+// slots; budget keeps the vertex inside the ball of radius datRadius around ref (its snapshot
+// position). ctl[2] = 1 also records the history; ctl[1] is raised when a vertex reaches the
+// ball (the host then refreshes the contact snapshot).
+@compute @workgroup_size(64)
+fun nedoDatApply(@builtin(global_invocation_id) gid: UInt3, @binding(0) p: &SimParams,
+    @binding(1) flags: &Array<U32, 16777216>, @binding(2) grad: &Array<Float4, 16777216>,
+    @binding(3) lastG: &mut Array<Float4, 16777216>, @binding(4) lastU: &mut Array<Float4, 16777216>,
+    @binding(6) ref: &Array<Float4, 16777216>, @binding(7) prop: &Array<Float4, 16777216>,
+    @binding(8) x: &mut Array<Float4, 16777216>, @binding(12) pairT: &Array<F32, 67108864>,
+    @binding(13) slotOffsets: &Array<U32, 16777216>, @binding(14) slotList: &Array<U32, 67108864>,
+    @binding(15) ctl: &mut Array<U32, 64>) {
+  val i = gid.x
+  if (i < p.n) {
+    val point = xyz(x[i])
+    val disp = xyz(prop[i]) - point
+    var next = point + disp
+    if (p.useDat != 0u32) {
+      var fraction = 1.0
+      for (k in slotOffsets[i] until slotOffsets[i +% 1u32]) { fraction = min(fraction, pairT[slotList[k]]) }
+      val dir = disp * fraction
+      val offset = point - xyz(ref[i])
+      val radius = p.datRadius
+      val a = dot(dir, dir)
+      val b = 2.0 * dot(offset, dir)
+      val c = dot(offset, offset) - radius * radius
+      var budget = 1.0
+      if (len3(offset + dir) > radius && a > 0.0) {
+        val disc = sqrt(max(b * b - 4.0 * a * c, 0.0))
+        var root = (-b + disc) / max(2.0 * a, 1.0e-30)
+        if (b >= 0.0) { root = -2.0 * c / max(b + disc, 1.0e-30) }
+        budget = clamp(root, 0.0, 1.0)
+      }
+      next = point + dir * budget
+      if (budget < 1.0 || len3(next - xyz(ref[i])) >= radius * (1.0 - 0.000001)) { ctl[1u32] = 1u32 }
+    }
+    x[i] = f4(next)
+    if (ctl[2u32] != 0u32) {
+      lastU[i] = f4(next - point)
+      var g = xyz(grad[i])
+      if ((flags[i] & 1u32) != 0u32) { g = Float3(0.0) }
+      lastG[i] = f4(g)
+    }
+  }
+}
