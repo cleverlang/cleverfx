@@ -1,0 +1,874 @@
+package cleverfx
+import std.*
+import self.geo.detail.*
+import self.geo.mesh.*
+import self.geo.spatial.*
+import self.math.*
+
+// ============================================================================
+// cleverfx :: modeling :: cad
+// Watertight CSG booleans on closed triangle meshes.
+//
+// Both operands are welded by exact position, every edge-triangle piercing point is
+// computed once and shared by all the triangles that meet there, each cut triangle is
+// re-triangulated with the cut curve as constrained edges, and whole regions are kept
+// or dropped by flood fill plus one ray cast per region. The result therefore has no
+// T-junctions and is checked with `validate(weldPositions = true)` before it is returned.
+//
+// Inputs must be closed, consistently wound and free of self-intersections. Coincident
+// geometry (coplanar faces, a vertex on a face, crossing edges) is resolved by retrying
+// with operand B inflated along its normals and nudged by a few parts per million of the
+// combined size; `CsgResult.epsilon` reports the amount used (0 for general position).
+// ============================================================================
+
+const CSG_UNION: U8 = 0u8
+const CSG_DIFF: U8 = 1u8
+const CSG_INTERSECT: U8 = 2u8
+
+data CsgResult(val mesh: TriMesh, val ok: Bool, val attempts: U32, val epsilon: F32)
+
+// A mesh welded by exact position. Triangle k keeps the corner order of source triangle src[k].
+internal data CadSoup(
+  val px: Buf<F64>, val py: Buf<F64>, val pz: Buf<F64>,
+  val ta: Buf<U32>, val tb: Buf<U32>, val tc: Buf<U32>, val src: Buf<U32>)
+
+internal data CadP(val x: F64, val y: F64, val z: F64)
+
+internal fun cadSub(a: CadP, b: CadP): CadP = CadP(a.x - b.x, a.y - b.y, a.z - b.z)
+internal fun cadCross(a: CadP, b: CadP): CadP =
+  CadP(a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x)
+internal fun cadDot(a: CadP, b: CadP): F64 = a.x * b.x + a.y * b.y + a.z * b.z
+internal fun cadMinD(a: F64, b: F64): F64 = if (a < b) { a } else { b }
+internal fun cadMaxD(a: F64, b: F64): F64 = if (a > b) { a } else { b }
+internal fun cadRound(x: F64): F64 = x.toF32().toF64()
+
+private fun cadBits(x: F32): U128 = if (x == 0.0f32) { 0u128 } else { x.toBits().toU128() }
+
+internal fun cadPosKey(p: Vec3): U128 = (cadBits(p.x) << 64) | (cadBits(p.y) << 32) | cadBits(p.z)
+
+internal fun cadNewSoup(): CadSoup =
+  CadSoup(Buf<F64>(), Buf<F64>(), Buf<F64>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>())
+
+internal fun cadWeld(mesh: &TriMesh): CadSoup {
+  var s = cadNewSoup()
+  var ids = Buf<U32>()
+  var seen = hashMapOf<U128, U32>()
+  seen.reserve(mesh.vertexCount())
+  for (i in 0u64 until mesh.vertexCount()) {
+    val p = mesh.position(i)
+    val key = cadPosKey(p)
+    val known = seen.get(key) ?: 0xffffffffu32
+    if (known != 0xffffffffu32) {
+      ids.push(known)
+    } else {
+      val id = s.px.len.truncU32()
+      seen.set(key, id)
+      s.px.push(if (p.x == 0.0f32) { 0.0f64 } else { p.x.toF64() })
+      s.py.push(if (p.y == 0.0f32) { 0.0f64 } else { p.y.toF64() })
+      s.pz.push(if (p.z == 0.0f32) { 0.0f64 } else { p.z.toF64() })
+      ids.push(id)
+    }
+  }
+  val nv = mesh.vertexCount()
+  for (i in 0u64 until mesh.triangleCount()) {
+    val ia = mesh.ia[i].toU64()
+    val ib = mesh.ib[i].toU64()
+    val ic = mesh.ic[i].toU64()
+    if (ia < nv && ib < nv && ic < nv) {
+      val a = ids[ia]
+      val b = ids[ib]
+      val c = ids[ic]
+      if (a != b && b != c && c != a) {
+        s.ta.push(a); s.tb.push(b); s.tc.push(c); s.src.push(i.truncU32())
+      }
+    }
+  }
+  s
+}
+
+internal fun cadSoupPoint(s: &CadSoup, i: U32): CadP = CadP(s.px[i.toU64()], s.py[i.toU64()], s.pz[i.toU64()])
+
+// Signed volume by the divergence theorem (positive for outward winding).
+fun meshVolume(mesh: &TriMesh): F64 {
+  var six = 0.0f64
+  for (i in 0u64 until mesh.triangleCount()) {
+    val a = mesh.position(mesh.ia[i].toU64())
+    val b = mesh.position(mesh.ib[i].toU64())
+    val c = mesh.position(mesh.ic[i].toU64())
+    val pa = CadP(a.x.toF64(), a.y.toF64(), a.z.toF64())
+    val pb = CadP(b.x.toF64(), b.y.toF64(), b.z.toF64())
+    val pc = CadP(c.x.toF64(), c.y.toF64(), c.z.toF64())
+    six += cadDot(pa, cadCross(pb, pc))
+  }
+  six / 6.0f64
+}
+
+// ── Primitive solids (closed, outward wound) ────────────────────────────────
+
+private fun cadQuad(m: &mut TriMesh, a: Vec3, b: Vec3, c: Vec3, d: Vec3, n: Vec3) {
+  val i0 = m.addVertex(a, 0.0f32, 0.0f32)
+  val i1 = m.addVertex(b, 1.0f32, 0.0f32)
+  val i2 = m.addVertex(c, 1.0f32, 1.0f32)
+  val i3 = m.addVertex(d, 0.0f32, 1.0f32)
+  m.setNormal(i0.toU64(), n); m.setNormal(i1.toU64(), n)
+  m.setNormal(i2.toU64(), n); m.setNormal(i3.toU64(), n)
+  m.addTriangle(i0, i1, i2)
+  m.addTriangle(i0, i2, i3)
+}
+
+// An axis-aligned box with flat normals (24 vertices, 12 triangles).
+fun boxMesh(center: Vec3, half: Vec3): TriMesh {
+  var m = TriMesh()
+  val lo = center - half
+  val hi = center + half
+  val p000 = Vec3(lo.x, lo.y, lo.z)
+  val p100 = Vec3(hi.x, lo.y, lo.z)
+  val p110 = Vec3(hi.x, hi.y, lo.z)
+  val p010 = Vec3(lo.x, hi.y, lo.z)
+  val p001 = Vec3(lo.x, lo.y, hi.z)
+  val p101 = Vec3(hi.x, lo.y, hi.z)
+  val p111 = Vec3(hi.x, hi.y, hi.z)
+  val p011 = Vec3(lo.x, hi.y, hi.z)
+  cadQuad(m, p000, p010, p110, p100, Vec3(0.0f32, 0.0f32, -1.0f32))
+  cadQuad(m, p001, p101, p111, p011, Vec3(0.0f32, 0.0f32, 1.0f32))
+  cadQuad(m, p000, p100, p101, p001, Vec3(0.0f32, -1.0f32, 0.0f32))
+  cadQuad(m, p010, p011, p111, p110, Vec3(0.0f32, 1.0f32, 0.0f32))
+  cadQuad(m, p000, p001, p011, p010, Vec3(-1.0f32, 0.0f32, 0.0f32))
+  cadQuad(m, p100, p110, p111, p101, Vec3(1.0f32, 0.0f32, 0.0f32))
+  m
+}
+
+// A solid of revolution about +Z through `base`: radius r0 at the bottom and r1 at the top.
+// Side normals are smooth; the caps are flat. r1 < 0 means a cylinder (r1 = r0).
+fun cylinderMesh(base: Vec3, r0: F32, height: F32, segs: U32 = 48u32, r1: F32 = -1.0f32): TriMesh {
+  var m = TriMesh()
+  val n = if (segs < 3u32) { 3u32 } else { segs }
+  val top = if (r1 < 0.0f32) { r0 } else { r1 }
+  val slope = (r0 - top) / height
+  for (k in 0u32 until n) {
+    val a = k.toF32() * TAU / n.toF32()
+    val cx = a.cos()
+    val sy = a.sin()
+    val nrm = Vec3(cx, sy, slope).norm()
+    val u = k.toF32() / n.toF32()
+    val lo = m.addVertex(Vec3(base.x + cx * r0, base.y + sy * r0, base.z), u, 0.0f32)
+    val hi = m.addVertex(Vec3(base.x + cx * top, base.y + sy * top, base.z + height), u, 1.0f32)
+    m.setNormal(lo.toU64(), nrm); m.setNormal(hi.toU64(), nrm)
+  }
+  for (k in 0u32 until n) {
+    val j = (k + 1u32) % n
+    m.addTriangle(2u32 * k, 2u32 * j, 2u32 * j + 1u32)
+    m.addTriangle(2u32 * k, 2u32 * j + 1u32, 2u32 * k + 1u32)
+  }
+  // Caps reuse the rim positions with their own flat normals.
+  val down = Vec3(0.0f32, 0.0f32, -1.0f32)
+  val up = Vec3(0.0f32, 0.0f32, 1.0f32)
+  val b0 = m.vertexCount().truncU32()
+  for (k in 0u32 until n) {
+    val i = m.addVertex(m.position(2u64 * k.toU64()), 0.5f32, 0.5f32)
+    m.setNormal(i.toU64(), down)
+  }
+  val t0 = m.vertexCount().truncU32()
+  for (k in 0u32 until n) {
+    val i = m.addVertex(m.position(2u64 * k.toU64() + 1u64), 0.5f32, 0.5f32)
+    m.setNormal(i.toU64(), up)
+  }
+  for (k in 1u32 until n - 1u32) {
+    m.addTriangle(b0, b0 + k + 1u32, b0 + k)
+    m.addTriangle(t0, t0 + k, t0 + k + 1u32)
+  }
+  m
+}
+
+// ── Boolean engine ──────────────────────────────────────────────────────────
+
+// Everything one attempt shares. Points 0 until nA are A's welded vertices, the next nB are
+// B's, and piercing points follow. Triangles 0 until mA are A's, the rest B's.
+private data CadCut(
+  val gx: Buf<F64>, val gy: Buf<F64>, val gz: Buf<F64>, val gt: Buf<F64>,
+  val pierce: HashMap<U128, U32>,
+  val ptTri: Buf<U32>, val ptId: Buf<U32>, val ptEdge: Buf<U8>, val ptNext: Buf<U64>, val ptHead: Buf<U64>,
+  val sgP: Buf<U32>, val sgQ: Buf<U32>, val sgNext: Buf<U64>, val sgHead: Buf<U64>,
+  val cons: HashMap<U64, Bool>,
+  val flags: Buf<U32>, // [0] = degenerate configuration met
+  val tol: Buf<F64>)   // [0] = orient3 tolerance
+
+private const CAD_MISS: U32 = 0xffffffffu32
+
+private fun cutPoint(c: &CadCut, i: U32): CadP = CadP(c.gx[i.toU64()], c.gy[i.toU64()], c.gz[i.toU64()])
+
+private fun orient3(c: &CadCut, a: U32, b: U32, d: U32, e: U32): F64 {
+  val pa = cutPoint(c, a)
+  cadDot(cadCross(cadSub(cutPoint(c, b), pa), cadSub(cutPoint(c, d), pa)), cadSub(cutPoint(c, e), pa))
+}
+
+// orient3(p, q, a, b) for an edge of A and an edge of B, evaluated in one canonical order.
+private fun edgeEdge(c: &CadCut, p: U32, q: U32, a: U32, b: U32): F64 {
+  val plo = if (p < q) { p } else { q }
+  val phi = if (p < q) { q } else { p }
+  val alo = if (a < b) { a } else { b }
+  val ahi = if (a < b) { b } else { a }
+  // A's points have the smaller ids, so the A edge always comes first.
+  val v = if (plo < alo) { orient3(c, plo, phi, alo, ahi) } else { orient3(c, alo, ahi, plo, phi) }
+  if ((p < q) == (a < b)) { v } else { -v }
+}
+
+// The point where edge (v0, v1) pierces triangle `tri` = (a, b, d) of the other mesh, or CAD_MISS.
+private fun cadPierce(c: &mut CadCut, v0: U32, v1: U32, tri: U32, a: U32, b: U32, d: U32): U32 {
+  val lo = if (v0 < v1) { v0 } else { v1 }
+  val hi = if (v0 < v1) { v1 } else { v0 }
+  val key = (geoEdgeKey(lo, hi).toU128() << 32) | tri.toU128()
+  val known = c.pierce.get(key) ?: 0xfffffffeu32
+  if (known != 0xfffffffeu32) { return known }
+  val tol = c.tol[0u64]
+  val sp = orient3(c, a, b, d, lo)
+  val sq = orient3(c, a, b, d, hi)
+  var hit = CAD_MISS
+  if (sp.abs() <= tol || sq.abs() <= tol) {
+    c.flags[0u64] = 1u32
+  } else if ((sp > 0.0f64) != (sq > 0.0f64)) {
+    val e1 = edgeEdge(c, lo, hi, a, b)
+    val e2 = edgeEdge(c, lo, hi, b, d)
+    val e3 = edgeEdge(c, lo, hi, d, a)
+    val pos = (if (e1 > tol) { 1u32 } else { 0u32 }) + (if (e2 > tol) { 1u32 } else { 0u32 }) +
+      (if (e3 > tol) { 1u32 } else { 0u32 })
+    val neg = (if (e1 < -tol) { 1u32 } else { 0u32 }) + (if (e2 < -tol) { 1u32 } else { 0u32 }) +
+      (if (e3 < -tol) { 1u32 } else { 0u32 })
+    if (pos == 3u32 || neg == 3u32) {
+      val t = sp / (sp - sq)
+      val p = cutPoint(c, lo)
+      val q = cutPoint(c, hi)
+      hit = c.gx.len.truncU32()
+      c.gx.push(cadRound(p.x + (q.x - p.x) * t))
+      c.gy.push(cadRound(p.y + (q.y - p.y) * t))
+      c.gz.push(cadRound(p.z + (q.z - p.z) * t))
+      c.gt.push(t)
+    } else if (pos == 0u32 || neg == 0u32) {
+      // Touches an edge or a corner of the triangle.
+      c.flags[0u64] = 1u32
+    }
+  }
+  c.pierce.set(key, hit)
+  hit
+}
+
+private fun cadAddPoint(c: &mut CadCut, tri: U32, id: U32, edge: U8) {
+  val k = c.ptTri.len
+  c.ptTri.push(tri); c.ptId.push(id); c.ptEdge.push(edge)
+  c.ptNext.push(c.ptHead[tri.toU64()])
+  c.ptHead[tri.toU64()] = k
+}
+
+private fun cadAddSeg(c: &mut CadCut, tri: U32, p: U32, q: U32) {
+  val k = c.sgP.len
+  c.sgP.push(p); c.sgQ.push(q)
+  c.sgNext.push(c.sgHead[tri.toU64()])
+  c.sgHead[tri.toU64()] = k
+}
+
+private fun cadCorner(s: &CadSoup, t: U64, k: U64): U32 =
+  if (k == 0u64) { s.ta[t] } else if (k == 1u64) { s.tb[t] } else { s.tc[t] }
+
+// Intersect triangle ta of A with triangle tb of B (point ids of B are offset by nA).
+private fun cadPair(c: &mut CadCut, a: &CadSoup, b: &CadSoup, ta: U64, tb: U64, nA: U32, mA: U32) {
+  val a0 = a.ta[ta]
+  val a1 = a.tb[ta]
+  val a2 = a.tc[ta]
+  val b0 = b.ta[tb] + nA
+  val b1 = b.tb[tb] + nA
+  val b2 = b.tc[tb] + nA
+  val triA = ta.truncU32()
+  val triB = mA + tb.truncU32()
+  var hits = 0u32
+  var h0 = CAD_MISS
+  var h1 = CAD_MISS
+  for (e in 0u64 until 3u64) {
+    val v0 = cadCorner(a, ta, e)
+    val v1 = cadCorner(a, ta, (e + 1u64) % 3u64)
+    val p = cadPierce(c, v0, v1, triB, b0, b1, b2)
+    if (p != CAD_MISS) {
+      cadAddPoint(c, triA, p, e.truncU8())
+      cadAddPoint(c, triB, p, 3u8)
+      if (hits == 0u32) { h0 = p } else { h1 = p }
+      hits += 1u32
+    }
+  }
+  for (e in 0u64 until 3u64) {
+    val v0 = cadCorner(b, tb, e) + nA
+    val v1 = cadCorner(b, tb, (e + 1u64) % 3u64) + nA
+    val p = cadPierce(c, v0, v1, triA, a0, a1, a2)
+    if (p != CAD_MISS) {
+      cadAddPoint(c, triB, p, e.truncU8())
+      cadAddPoint(c, triA, p, 3u8)
+      if (hits == 0u32) { h0 = p } else { h1 = p }
+      hits += 1u32
+    }
+  }
+  if (hits == 2u32) {
+    cadAddSeg(c, triA, h0, h1)
+    cadAddSeg(c, triB, h0, h1)
+    c.cons.set(geoEdgeKey(h0, h1), true)
+  } else if (hits != 0u32) {
+    c.flags[0u64] = 1u32
+  }
+}
+
+// ── Constrained re-triangulation of one cut triangle ────────────────────────
+
+private data CadLocal(val lv: Buf<U32>, val lx: Buf<F64>, val ly: Buf<F64>, val lt: Buf<U32>)
+
+private fun o2raw(l: &CadLocal, i: U32, j: U32, k: U32): F64 {
+  val xi = l.lx[i.toU64()]
+  val yi = l.ly[i.toU64()]
+  (l.lx[j.toU64()] - xi) * (l.ly[k.toU64()] - yi) - (l.ly[j.toU64()] - yi) * (l.lx[k.toU64()] - xi)
+}
+
+// Twice the signed area of (i, j, k), evaluated in sorted order so every caller agrees on the sign.
+private fun o2(l: &CadLocal, i: U32, j: U32, k: U32): F64 {
+  if (i < j) {
+    if (j < k) { o2raw(l, i, j, k) }
+    else if (i < k) { -o2raw(l, i, k, j) }
+    else { o2raw(l, k, i, j) }
+  } else {
+    if (i < k) { -o2raw(l, j, i, k) }
+    else if (j < k) { o2raw(l, j, k, i) }
+    else { -o2raw(l, k, j, i) }
+  }
+}
+
+// Index of the triangle with directed edge (a, b), times 3, plus the corner where a sits.
+private fun findEdge(l: &CadLocal, a: U32, b: U32): U64 {
+  val n = l.lt.len / 3u64
+  for (t in 0u64 until n) {
+    val p = l.lt[t * 3u64]
+    val q = l.lt[t * 3u64 + 1u64]
+    val r = l.lt[t * 3u64 + 2u64]
+    if (p == a && q == b) { return t * 3u64 }
+    if (q == a && r == b) { return t * 3u64 + 1u64 }
+    if (r == a && p == b) { return t * 3u64 + 2u64 }
+  }
+  GEO_NONE
+}
+
+private fun triThird(l: &CadLocal, slot: U64): U32 = l.lt[(slot / 3u64) * 3u64 + (slot % 3u64 + 2u64) % 3u64]
+
+private fun setTri(l: &mut CadLocal, t: U64, a: U32, b: U32, c: U32) {
+  l.lt[t * 3u64] = a; l.lt[t * 3u64 + 1u64] = b; l.lt[t * 3u64 + 2u64] = c
+}
+
+private fun pushTri(l: &mut CadLocal, a: U32, b: U32, c: U32) {
+  l.lt.push(a); l.lt.push(b); l.lt.push(c)
+}
+
+private fun localIndex(l: &CadLocal, id: U32): U32 {
+  for (i in 0u64 until l.lv.len) {
+    if (l.lv[i] == id) { return i.truncU32() }
+  }
+  CAD_MISS
+}
+
+private fun addLocal(l: &mut CadLocal, c: &CadCut, id: U32, drop: U8, flip: Bool): U32 {
+  val p = cutPoint(c, id)
+  val u = if (drop == 0u8) { p.y } else if (drop == 1u8) { p.z } else { p.x }
+  val v = if (drop == 0u8) { p.z } else if (drop == 1u8) { p.x } else { p.y }
+  val i = l.lv.len.truncU32()
+  l.lv.push(id)
+  if (flip) { l.lx.push(v); l.ly.push(u) } else { l.lx.push(u); l.ly.push(v) }
+  i
+}
+
+private fun strictlyOpposite(a: F64, b: F64): Bool =
+  (a > 0.0f64 && b < 0.0f64) || (a < 0.0f64 && b > 0.0f64)
+
+private fun crosses(l: &CadLocal, a: U32, b: U32, u: U32, v: U32): Bool {
+  if (a == u || a == v || b == u || b == v) { return false }
+  strictlyOpposite(o2(l, u, v, a), o2(l, u, v, b)) && strictlyOpposite(o2(l, a, b, u), o2(l, a, b, v))
+}
+
+private fun recoverEdge(l: &mut CadLocal, u: U32, v: U32): Bool {
+  if (findEdge(l, u, v) != GEO_NONE || findEdge(l, v, u) != GEO_NONE) { return true }
+  var queue = Buf<U32>()
+  val n = l.lt.len / 3u64
+  for (t in 0u64 until n) {
+    for (k in 0u64 until 3u64) {
+      val a = l.lt[t * 3u64 + k]
+      val b = l.lt[t * 3u64 + (k + 1u64) % 3u64]
+      if (a < b && crosses(l, a, b, u, v)) { queue.push(a); queue.push(b) }
+    }
+  }
+  if (queue.len == 0u64) { return false }
+  val limit = 64u64 * (n + 8u64) * (n + 8u64)
+  var head = 0u64
+  for (step in 0u64 until limit) {
+    if (head * 2u64 >= queue.len) { break }
+    val a = queue[head * 2u64]
+    val b = queue[head * 2u64 + 1u64]
+    head += 1u64
+    val f = findEdge(l, a, b)
+    val g = findEdge(l, b, a)
+    if (f == GEO_NONE || g == GEO_NONE) { return false }
+    val c = triThird(l, f)
+    val d = triThird(l, g)
+    if (strictlyOpposite(o2(l, c, d, a), o2(l, c, d, b))) {
+      setTri(l, f / 3u64, a, d, c)
+      setTri(l, g / 3u64, d, b, c)
+      if (crosses(l, c, d, u, v)) {
+        if (c < d) { queue.push(c); queue.push(d) } else { queue.push(d); queue.push(c) }
+      }
+    } else {
+      queue.push(a); queue.push(b)
+    }
+  }
+  findEdge(l, u, v) != GEO_NONE || findEdge(l, v, u) != GEO_NONE
+}
+
+private data CadEdgePoint(val t: F64, val id: U32)
+
+// Split triangle (c0, c1, c2) by its recorded points and segments; sub-triangles go to `out`.
+private fun cadSplit(c: &CadCut, l: &mut CadLocal, tri: U64, c0: U32, c1: U32, c2: U32, out: &mut Buf<U32>): Bool {
+  l.lv.clear(); l.lx.clear(); l.ly.clear(); l.lt.clear()
+  val p0 = cutPoint(c, c0)
+  val nrm = cadCross(cadSub(cutPoint(c, c1), p0), cadSub(cutPoint(c, c2), p0))
+  val ax = nrm.x.abs()
+  val ay = nrm.y.abs()
+  val az = nrm.z.abs()
+  val drop = if (ax >= ay && ax >= az) { 0u8 } else if (ay >= az) { 1u8 } else { 2u8 }
+  val along = if (drop == 0u8) { nrm.x } else if (drop == 1u8) { nrm.y } else { nrm.z }
+  val flip = along < 0.0f64
+  addLocal(l, c, c0, drop, flip); addLocal(l, c, c1, drop, flip); addLocal(l, c, c2, drop, flip)
+  if (!(o2(l, 0u32, 1u32, 2u32) > 0.0f64)) { return false }
+  pushTri(l, 0u32, 1u32, 2u32)
+  val corners = [c0, c1, c2]
+  // Points on the triangle's own edges, in order along each edge.
+  for (e in 0u64 until 3u64) {
+    var onEdge = Buf<CadEdgePoint>()
+    var k = c.ptHead[tri]
+    for (guard in 0u64 until c.ptTri.len + 1u64) {
+      if (k == GEO_NONE) { break }
+      if (c.ptEdge[k].toU64() == e) {
+        val id = c.ptId[k]
+        val t = c.gt[id.toU64()]
+        // gt runs from the smaller to the larger point id of the edge.
+        onEdge.push(CadEdgePoint(if (corners[e] < corners[(e + 1u64) % 3u64]) { t } else { 1.0f64 - t }, id))
+      }
+      k = c.ptNext[k]
+    }
+    onEdge.sortBy { a, b -> a.t < b.t }
+    var prev = e.truncU32()
+    val last = ((e + 1u64) % 3u64).truncU32()
+    var prevT = 0.0f64
+    for (i in 0u64 until onEdge.len) {
+      val q = onEdge[i]
+      if (!(q.t > prevT) || !(q.t < 1.0f64) || localIndex(l, q.id) != CAD_MISS) { return false }
+      prevT = q.t
+      val slot = findEdge(l, prev, last)
+      if (slot == GEO_NONE) { return false }
+      val z = triThird(l, slot)
+      val li = addLocal(l, c, q.id, drop, flip)
+      setTri(l, slot / 3u64, prev, li, z)
+      pushTri(l, li, last, z)
+      if (!(o2(l, prev, li, z) > 0.0f64) || !(o2(l, li, last, z) > 0.0f64)) { return false }
+      prev = li
+    }
+  }
+  // Points inside the triangle.
+  var k = c.ptHead[tri]
+  for (guard in 0u64 until c.ptTri.len + 1u64) {
+    if (k == GEO_NONE) { break }
+    val id = c.ptId[k]
+    val interior = c.ptEdge[k] == 3u8
+    k = c.ptNext[k]
+    if (interior && localIndex(l, id) == CAD_MISS) {
+      val li = addLocal(l, c, id, drop, flip)
+      var placed = false
+      val n = l.lt.len / 3u64
+      for (t in 0u64 until n) {
+        val a = l.lt[t * 3u64]
+        val b = l.lt[t * 3u64 + 1u64]
+        val d = l.lt[t * 3u64 + 2u64]
+        val s0 = o2(l, a, b, li)
+        val s1 = o2(l, b, d, li)
+        val s2 = o2(l, d, a, li)
+        if (s0 >= 0.0f64 && s1 >= 0.0f64 && s2 >= 0.0f64) {
+          val zeros = (if (s0 == 0.0f64) { 1u32 } else { 0u32 }) + (if (s1 == 0.0f64) { 1u32 } else { 0u32 }) +
+            (if (s2 == 0.0f64) { 1u32 } else { 0u32 })
+          if (zeros == 0u32) {
+            setTri(l, t, a, b, li)
+            pushTri(l, b, d, li)
+            pushTri(l, d, a, li)
+          } else if (zeros == 1u32) {
+            // On the edge (ea, eb); eo is the opposite corner.
+            val ea = if (s0 == 0.0f64) { a } else if (s1 == 0.0f64) { b } else { d }
+            val eb = if (s0 == 0.0f64) { b } else if (s1 == 0.0f64) { d } else { a }
+            val eo = if (s0 == 0.0f64) { d } else if (s1 == 0.0f64) { a } else { b }
+            val slot = findEdge(l, eb, ea)
+            if (slot == GEO_NONE) { return false }
+            val far = triThird(l, slot)
+            setTri(l, t, ea, li, eo)
+            pushTri(l, li, eb, eo)
+            setTri(l, slot / 3u64, eb, li, far)
+            pushTri(l, li, ea, far)
+            if (!(o2(l, ea, li, eo) > 0.0f64) || !(o2(l, li, eb, eo) > 0.0f64) ||
+                !(o2(l, eb, li, far) > 0.0f64) || !(o2(l, li, ea, far) > 0.0f64)) { return false }
+          } else {
+            return false
+          }
+          placed = true
+          break
+        }
+      }
+      if (!placed) { return false }
+    }
+  }
+  // The cut curve.
+  var s = c.sgHead[tri]
+  for (guard in 0u64 until c.sgP.len + 1u64) {
+    if (s == GEO_NONE) { break }
+    val u = localIndex(l, c.sgP[s])
+    val v = localIndex(l, c.sgQ[s])
+    s = c.sgNext[s]
+    if (u == CAD_MISS || v == CAD_MISS || u == v) { return false }
+    if (!recoverEdge(l, u, v)) { return false }
+  }
+  s = c.sgHead[tri]
+  for (guard in 0u64 until c.sgP.len + 1u64) {
+    if (s == GEO_NONE) { break }
+    val u = localIndex(l, c.sgP[s])
+    val v = localIndex(l, c.sgQ[s])
+    s = c.sgNext[s]
+    if (findEdge(l, u, v) == GEO_NONE && findEdge(l, v, u) == GEO_NONE) { return false }
+  }
+  for (t in 0u64 until l.lt.len / 3u64) {
+    out.push(l.lv[l.lt[t * 3u64].toU64()])
+    out.push(l.lv[l.lt[t * 3u64 + 1u64].toU64()])
+    out.push(l.lv[l.lt[t * 3u64 + 2u64].toU64()])
+  }
+  true
+}
+
+// ── Inside test ─────────────────────────────────────────────────────────────
+
+// 1 inside, 0 outside, 2 undecided (every probe direction grazed an edge).
+internal fun cadInside(s: &CadSoup, p: CadP, scale: F64): U8 {
+  val dirs = [CadP(0.5377f64, 0.2957f64, 0.7894f64), CadP(-0.4312f64, 0.8121f64, 0.3929f64),
+    CadP(0.7071f64, -0.6124f64, -0.3536f64), CadP(-0.1543f64, -0.3086f64, 0.9386f64),
+    CadP(0.9113f64, 0.3345f64, 0.2401f64), CadP(-0.2672f64, 0.5345f64, -0.8018f64)]
+  val near = 1.0e-9f64 * scale
+  for (k in 0u64 until 6u64) {
+    val d = dirs[k]
+    var crossings = 0u32
+    var clean = true
+    for (t in 0u64 until s.ta.len) {
+      val a = cadSoupPoint(s, s.ta[t])
+      val e1 = cadSub(cadSoupPoint(s, s.tb[t]), a)
+      val e2 = cadSub(cadSoupPoint(s, s.tc[t]), a)
+      val h = cadCross(d, e2)
+      val det = cadDot(e1, h)
+      val size = cadDot(e1, e1).sqrt() * cadDot(e2, e2).sqrt()
+      if (det.abs() > 1.0e-12f64 * size) {
+        val inv = 1.0f64 / det
+        val sv = cadSub(p, a)
+        val u = cadDot(sv, h) * inv
+        val q = cadCross(sv, e1)
+        val v = cadDot(d, q) * inv
+        val w = 1.0f64 - u - v
+        val dist = cadDot(e2, q) * inv
+        val edge = 1.0e-9f64
+        if (u > -edge && v > -edge && w > -edge && dist > -near) {
+          if (u < edge || v < edge || w < edge || dist < near) { clean = false; break }
+          crossings += 1u32
+        }
+      }
+    }
+    if (clean) { return if (crossings % 2u32 == 1u32) { 1u8 } else { 0u8 } }
+  }
+  2u8
+}
+
+// ── Assembly ────────────────────────────────────────────────────────────────
+
+private data CadSide(val tris: Buf<U32>, val src: Buf<U32>, val keep: Buf<Bool>)
+
+// Re-triangulate one operand (triangles first until first + count) and decide which
+// sub-triangles are kept: those inside the other solid when keepInside, else those outside.
+private fun cadSide(c: &mut CadCut, s: &CadSoup, other: &CadSoup, first: U64, offset: U32,
+    keepInside: Bool, scale: F64): CadSide {
+  var side = CadSide(Buf<U32>(), Buf<U32>(), Buf<Bool>())
+  var local = CadLocal(Buf<U32>(), Buf<F64>(), Buf<F64>(), Buf<U32>())
+  for (t in 0u64 until s.ta.len) {
+    val a = s.ta[t] + offset
+    val b = s.tb[t] + offset
+    val d = s.tc[t] + offset
+    val before = side.tris.len
+    if (c.ptHead[first + t] == GEO_NONE) {
+      side.tris.push(a); side.tris.push(b); side.tris.push(d)
+    } else if (!cadSplit(c, local, first + t, a, b, d, side.tris)) {
+      c.flags[0u64] = 1u32
+      return side
+    }
+    for (k in 0u64 until (side.tris.len - before) / 3u64) { side.src.push(t.truncU32()) }
+  }
+  // Regions bounded by the cut curve.
+  val n = side.tris.len / 3u64
+  var parents = Buf<U64>()
+  for (t in 0u64 until n) { parents.push(t) }
+  var edges = hashMapOf<U64, U64>()
+  edges.reserve(n * 2u64)
+  for (t in 0u64 until n) {
+    for (k in 0u64 until 3u64) {
+      val key = geoEdgeKey(side.tris[t * 3u64 + k], side.tris[t * 3u64 + (k + 1u64) % 3u64])
+      val mate = edges.get(key) ?: GEO_NONE
+      if (mate == GEO_NONE) { edges.set(key, t) }
+      else if ((c.cons.get(key) ?: false) == false) { geoUnion(parents, mate, t) }
+    }
+  }
+  var best = Buf<F64>()
+  var probe = Buf<U64>()
+  var verdict = Buf<U8>()
+  for (t in 0u64 until n) { best.push(-1.0f64); probe.push(GEO_NONE); verdict.push(3u8) }
+  for (t in 0u64 until n) {
+    val root = geoRoot(parents, t)
+    val p = cutPoint(c, side.tris[t * 3u64])
+    val area = cadCross(cadSub(cutPoint(c, side.tris[t * 3u64 + 1u64]), p), cadSub(cutPoint(c, side.tris[t * 3u64 + 2u64]), p))
+    val size = cadDot(area, area)
+    if (size > best[root]) { best[root] = size; probe[root] = t }
+  }
+  for (t in 0u64 until n) {
+    val root = geoRoot(parents, t)
+    if (verdict[root] == 3u8) {
+      val q = probe[root]
+      val p0 = cutPoint(c, side.tris[q * 3u64])
+      val p1 = cutPoint(c, side.tris[q * 3u64 + 1u64])
+      val p2 = cutPoint(c, side.tris[q * 3u64 + 2u64])
+      val centre = CadP((p0.x + p1.x + p2.x) / 3.0f64, (p0.y + p1.y + p2.y) / 3.0f64, (p0.z + p1.z + p2.z) / 3.0f64)
+      val v = cadInside(other, centre, scale)
+      if (v == 2u8) { c.flags[0u64] = 1u32 }
+      verdict[root] = v
+    }
+    side.keep.push((verdict[root] == 1u8) == keepInside)
+  }
+  side
+}
+
+private fun cadBary(p: CadP, a: CadP, b: CadP, c: CadP): CadP {
+  val v0 = cadSub(b, a)
+  val v1 = cadSub(c, a)
+  val v2 = cadSub(p, a)
+  val d00 = cadDot(v0, v0)
+  val d01 = cadDot(v0, v1)
+  val d11 = cadDot(v1, v1)
+  val d20 = cadDot(v2, v0)
+  val d21 = cadDot(v2, v1)
+  val den = d00 * d11 - d01 * d01
+  if (den == 0.0f64) { return CadP(1.0f64, 0.0f64, 0.0f64) }
+  val v = (d11 * d20 - d01 * d21) / den
+  val w = (d00 * d21 - d01 * d20) / den
+  CadP(1.0f64 - v - w, v, w)
+}
+
+// Append the kept sub-triangles of one operand with attributes interpolated from the source mesh.
+private fun cadEmit(out: &mut TriMesh, verts: &mut HashMap<U128, U32>, c: &CadCut, side: &CadSide,
+    s: &CadSoup, mesh: &TriMesh, offset: U32, reversed: Bool) {
+  val sign = if (reversed) { -1.0f64 } else { 1.0f64 }
+  for (t in 0u64 until side.keep.len) {
+    if (side.keep[t]) {
+      val st = side.src[t].toU64()
+      val source = s.src[st].toU64()
+      val w0 = s.ta[st] + offset
+      val w1 = s.tb[st] + offset
+      val w2 = s.tc[st] + offset
+      val o0 = mesh.ia[source].toU64()
+      val o1 = mesh.ib[source].toU64()
+      val o2i = mesh.ic[source].toU64()
+      val q0 = cutPoint(c, w0)
+      val q1 = cutPoint(c, w1)
+      val q2 = cutPoint(c, w2)
+      val face = cadCross(cadSub(q1, q0), cadSub(q2, q0))
+      var ids = [0u32, 0u32, 0u32]
+      for (k in 0u64 until 3u64) {
+        val g = side.tris[t * 3u64 + k]
+        val p = cutPoint(c, g)
+        val w = if (g == w0) { CadP(1.0f64, 0.0f64, 0.0f64) } else if (g == w1) { CadP(0.0f64, 1.0f64, 0.0f64) }
+          else if (g == w2) { CadP(0.0f64, 0.0f64, 1.0f64) } else { cadBary(p, q0, q1, q2) }
+        val n0 = mesh.normal(o0)
+        val n1 = mesh.normal(o1)
+        val n2 = mesh.normal(o2i)
+        var nx = (n0.x.toF64() * w.x + n1.x.toF64() * w.y + n2.x.toF64() * w.z) * sign
+        var ny = (n0.y.toF64() * w.x + n1.y.toF64() * w.y + n2.y.toF64() * w.z) * sign
+        var nz = (n0.z.toF64() * w.x + n1.z.toF64() * w.y + n2.z.toF64() * w.z) * sign
+        if (!(nx * nx + ny * ny + nz * nz > 1.0e-12f64)) {
+          nx = face.x * sign; ny = face.y * sign; nz = face.z * sign
+        }
+        val normal = geoWideUnit(nx, ny, nz)
+        val key = (g.toU128() << 96) | (cadBits(normal.x) << 64) | (cadBits(normal.y) << 32) | cadBits(normal.z)
+        val known = verts.get(key) ?: CAD_MISS
+        if (known != CAD_MISS) {
+          ids[k] = known
+        } else {
+          val u = mesh.u[o0].toF64() * w.x + mesh.u[o1].toF64() * w.y + mesh.u[o2i].toF64() * w.z
+          val v = mesh.v[o0].toF64() * w.x + mesh.v[o1].toF64() * w.y + mesh.v[o2i].toF64() * w.z
+          val i = out.addVertex(Vec3(p.x.toF32(), p.y.toF32(), p.z.toF32()), u.toF32(), v.toF32())
+          out.setNormal(i.toU64(), normal)
+          verts.set(key, i)
+          ids[k] = i
+        }
+      }
+      if (reversed) { out.addTriangle(ids[0u64], ids[2u64], ids[1u64]) }
+      else { out.addTriangle(ids[0u64], ids[1u64], ids[2u64]) }
+    }
+  }
+}
+
+private data CadBox(val lx: F64, val ly: F64, val lz: F64, val hx: F64, val hy: F64, val hz: F64)
+
+private fun triBox(s: &CadSoup, t: U64): CadBox {
+  val a = cadSoupPoint(s, s.ta[t])
+  val b = cadSoupPoint(s, s.tb[t])
+  val c = cadSoupPoint(s, s.tc[t])
+  CadBox(cadMinD(a.x, cadMinD(b.x, c.x)), cadMinD(a.y, cadMinD(b.y, c.y)), cadMinD(a.z, cadMinD(b.z, c.z)),
+    cadMaxD(a.x, cadMaxD(b.x, c.x)), cadMaxD(a.y, cadMaxD(b.y, c.y)), cadMaxD(a.z, cadMaxD(b.z, c.z)))
+}
+
+private fun soupBox(s: &CadSoup): CadBox {
+  if (s.px.len == 0u64) { return CadBox(0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64) }
+  var lx = s.px[0u64]
+  var ly = s.py[0u64]
+  var lz = s.pz[0u64]
+  var hx = lx
+  var hy = ly
+  var hz = lz
+  for (i in 1u64 until s.px.len) {
+    lx = cadMinD(lx, s.px[i]); ly = cadMinD(ly, s.py[i]); lz = cadMinD(lz, s.pz[i])
+    hx = cadMaxD(hx, s.px[i]); hy = cadMaxD(hy, s.py[i]); hz = cadMaxD(hz, s.pz[i])
+  }
+  CadBox(lx, ly, lz, hx, hy, hz)
+}
+
+private fun boxesMeet(a: CadBox, b: CadBox): Bool =
+  a.lx <= b.hx && b.lx <= a.hx && a.ly <= b.hy && b.ly <= a.hy && a.lz <= b.hz && b.lz <= a.hz
+
+// B inflated along its vertex normals by eps and nudged off any lattice it shares with A.
+private fun cadPerturb(s: &CadSoup, eps: F64, attempt: U32): CadSoup {
+  var out = cadNewSoup()
+  val n = s.px.len
+  var nx = Buf<F64>()
+  var ny = Buf<F64>()
+  var nz = Buf<F64>()
+  for (i in 0u64 until n) { nx.push(0.0f64); ny.push(0.0f64); nz.push(0.0f64) }
+  for (t in 0u64 until s.ta.len) {
+    val a = cadSoupPoint(s, s.ta[t])
+    val f = cadCross(cadSub(cadSoupPoint(s, s.tb[t]), a), cadSub(cadSoupPoint(s, s.tc[t]), a))
+    for (k in 0u64 until 3u64) {
+      val v = cadCorner(s, t, k).toU64()
+      nx[v] = nx[v] + f.x; ny[v] = ny[v] + f.y; nz[v] = nz[v] + f.z
+    }
+  }
+  val box = soupBox(s)
+  val cx = (box.lx + box.hx) * 0.5f64
+  val cy = (box.ly + box.hy) * 0.5f64
+  val cz = (box.lz + box.hz) * 0.5f64
+  val turn = attempt.toF64() * 0.7548776662f64
+  val shift = CadP(0.5377f64 + 0.31f64 * turn.sin(), 0.2957f64 + 0.27f64 * turn.cos(), 0.7894f64 - 0.23f64 * turn.sin())
+  val axis = CadP(0.3113f64, 0.8459f64, 0.4329f64)
+  for (i in 0u64 until n) {
+    val len = (nx[i] * nx[i] + ny[i] * ny[i] + nz[i] * nz[i]).sqrt()
+    val inv = if (len > 0.0f64) { eps / len } else { 0.0f64 }
+    val r = CadP(s.px[i] - cx, s.py[i] - cy, s.pz[i] - cz)
+    val spin = cadCross(axis, r)
+    out.px.push(cadRound(s.px[i] + nx[i] * inv + shift.x * eps * 0.37f64 + spin.x * eps * 0.11f64))
+    out.py.push(cadRound(s.py[i] + ny[i] * inv + shift.y * eps * 0.37f64 + spin.y * eps * 0.11f64))
+    out.pz.push(cadRound(s.pz[i] + nz[i] * inv + shift.z * eps * 0.37f64 + spin.z * eps * 0.11f64))
+  }
+  for (t in 0u64 until s.ta.len) {
+    out.ta.push(s.ta[t]); out.tb.push(s.tb[t]); out.tc.push(s.tc[t]); out.src.push(s.src[t])
+  }
+  out
+}
+
+private fun cadAttempt(a: &CadSoup, b: &CadSoup, meshA: &TriMesh, meshB: &TriMesh, op: U8, scale: F64, ok: &mut Buf<Bool>): TriMesh {
+  ok[0u64] = false
+  val nA = a.px.len.truncU32()
+  val mA = a.ta.len.truncU32()
+  var flags = Buf<U32>()
+  flags.push(0u32)
+  var tol = Buf<F64>()
+  tol.push(1.0e-13f64 * scale * scale * scale)
+  var cut = CadCut(Buf<F64>(), Buf<F64>(), Buf<F64>(), Buf<F64>(), hashMapOf<U128, U32>(),
+    Buf<U32>(), Buf<U32>(), Buf<U8>(), Buf<U64>(), Buf<U64>(),
+    Buf<U32>(), Buf<U32>(), Buf<U64>(), Buf<U64>(), hashMapOf<U64, Bool>(), flags, tol)
+  for (i in 0u64 until a.px.len) { cut.gx.push(a.px[i]); cut.gy.push(a.py[i]); cut.gz.push(a.pz[i]); cut.gt.push(0.0f64) }
+  for (i in 0u64 until b.px.len) { cut.gx.push(b.px[i]); cut.gy.push(b.py[i]); cut.gz.push(b.pz[i]); cut.gt.push(0.0f64) }
+  for (i in 0u64 until a.ta.len + b.ta.len) { cut.ptHead.push(GEO_NONE); cut.sgHead.push(GEO_NONE) }
+  // Candidate pairs: only triangles that reach into the other operand's bounds.
+  val boxA = soupBox(a)
+  val boxB = soupBox(b)
+  var candB = Buf<U64>()
+  var candBox = Buf<CadBox>()
+  for (t in 0u64 until b.ta.len) {
+    val box = triBox(b, t)
+    if (boxesMeet(box, boxA)) { candB.push(t); candBox.push(box) }
+  }
+  for (t in 0u64 until a.ta.len) {
+    val box = triBox(a, t)
+    if (boxesMeet(box, boxB)) {
+      for (k in 0u64 until candB.len) {
+        if (boxesMeet(box, candBox[k])) { cadPair(cut, a, b, t, candB[k], nA, mA) }
+      }
+    }
+    if (cut.flags[0u64] != 0u32) { return TriMesh() }
+  }
+  val sideA = cadSide(cut, a, b, 0u64, 0u32, op == CSG_INTERSECT, scale)
+  if (cut.flags[0u64] != 0u32) { return TriMesh() }
+  val sideB = cadSide(cut, b, a, mA.toU64(), nA, op != CSG_UNION, scale)
+  if (cut.flags[0u64] != 0u32) { return TriMesh() }
+  var out = TriMesh()
+  var verts = hashMapOf<U128, U32>()
+  cadEmit(out, verts, cut, sideA, a, meshA, 0u32, false)
+  cadEmit(out, verts, cut, sideB, b, meshB, nA, op == CSG_DIFF)
+  ok[0u64] = out.triangleCount() == 0u64 || out.validate(weldPositions = true).watertight
+  out
+}
+
+// info[0] = 1 on success, info[1] = attempts, info[2] = epsilon used. On failure the result is a copy of `a`.
+private fun cadRun(a: &TriMesh, b: &TriMesh, op: U8, info: &mut Buf<F64>): TriMesh {
+  val soupA = cadWeld(a)
+  val soupB = cadWeld(b)
+  val boxA = soupBox(soupA)
+  val boxB = soupBox(soupB)
+  val dx = cadMaxD(boxA.hx, boxB.hx) - cadMinD(boxA.lx, boxB.lx)
+  val dy = cadMaxD(boxA.hy, boxB.hy) - cadMinD(boxA.ly, boxB.ly)
+  val dz = cadMaxD(boxA.hz, boxB.hz) - cadMinD(boxA.lz, boxB.lz)
+  val scale = (dx * dx + dy * dy + dz * dz).sqrt()
+  var eps = 0.0f64
+  var ok = Buf<Bool>()
+  ok.push(false)
+  for (attempt in 0u32 until 8u32) {
+    val tried = if (attempt == 0u32) { cadAttempt(soupA, soupB, a, b, op, scale, ok) }
+      else { cadAttempt(soupA, cadPerturb(soupB, eps, attempt), a, b, op, scale, ok) }
+    info[1u64] = (attempt + 1u32).toF64()
+    info[2u64] = eps
+    if (ok[0u64]) { info[0u64] = 1.0f64; return tried }
+    eps = if (attempt == 0u32) { 2.0e-6f64 * scale } else { eps * 3.0f64 }
+  }
+  info[0u64] = 0.0f64
+  var copy = TriMesh()
+  copy.merge(a)
+  copy
+}
+
+private fun cadInfo(): Buf<F64> {
+  var info = Buf<F64>()
+  info.push(0.0f64); info.push(0.0f64); info.push(0.0f64)
+  info
+}
+
+// The boolean with its diagnostics. On failure `ok` is false and `mesh` is a copy of `a`.
+fun csgBoolean(a: &TriMesh, b: &TriMesh, op: U8): CsgResult {
+  var info = cadInfo()
+  val mesh = cadRun(a, b, op, info)
+  CsgResult(mesh, info[0u64] == 1.0f64, info[1u64].toF32().truncU32(), info[2u64].toF32())
+}
+
+fun csgUnion(a: &TriMesh, b: &TriMesh): TriMesh { var info = cadInfo(); cadRun(a, b, CSG_UNION, info) }
+fun csgDiff(a: &TriMesh, b: &TriMesh): TriMesh { var info = cadInfo(); cadRun(a, b, CSG_DIFF, info) }
+fun csgIntersect(a: &TriMesh, b: &TriMesh): TriMesh { var info = cadInfo(); cadRun(a, b, CSG_INTERSECT, info) }

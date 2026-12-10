@@ -1,0 +1,5 @@
+[package]
+name = "cad_unit"
+
+[deps]
+cleverfx = { path = "../../.." }

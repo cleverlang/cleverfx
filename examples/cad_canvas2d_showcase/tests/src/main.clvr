@@ -1,0 +1,91 @@
+package cad_unit
+import std.*
+import cleverfx.*
+
+private fun expect(out: &mut Out, ok: Bool, name: &Bytes): U64 {
+  if (ok) { out.write(b"  ok   "); out.println(name); return 0u64 }
+  out.write(b"  FAIL "); out.println(name)
+  1u64
+}
+
+private fun nearD(a: F64, b: F64, tol: F64): Bool = (a - b).abs() <= tol
+
+private fun inside(inner: Aabb, outer: Aabb, slack: F32): Bool =
+  inner.min.x >= outer.min.x - slack && inner.min.y >= outer.min.y - slack && inner.min.z >= outer.min.z - slack &&
+  inner.max.x <= outer.max.x + slack && inner.max.y <= outer.max.y + slack && inner.max.z <= outer.max.z + slack
+
+private fun report(out: &mut Out, name: &Bytes, r: &CsgResult) {
+  val w = r.mesh.validate(weldPositions = true)
+  val line = "       tris=${r.mesh.triangleCount()} verts=${r.mesh.vertexCount()} attempts=${r.attempts} eps=${r.epsilon.toStr()} vol=${meshVolume(r.mesh).toStr()} boundary=${w.boundaryEdges} nonManifold=${w.nonManifoldEdges} winding=${w.windingErrors} degenerate=${w.degenerateTriangles}"
+  out.write(b"       "); out.println(name)
+  out.println(line.utf8)
+}
+
+// vol(A-B) = vol(A) - vol(A∩B), vol(A∪B) = vol(A) + vol(B) - vol(A∩B); all three watertight.
+private fun identities(out: &mut Out, name: &Bytes, a: &TriMesh, b: &TriMesh, expectCommon: F64, tol: F64): U64 {
+  val diff = csgBoolean(a, b, CSG_DIFF)
+  val both = csgBoolean(a, b, CSG_INTERSECT)
+  val all = csgBoolean(a, b, CSG_UNION)
+  report(out, name, diff)
+  val va = meshVolume(a)
+  val vb = meshVolume(b)
+  val vd = meshVolume(diff.mesh)
+  val vi = meshVolume(both.mesh)
+  val vu = meshVolume(all.mesh)
+  val tight = diff.ok && both.ok && all.ok &&
+    (diff.mesh.triangleCount() == 0u64 || diff.mesh.validate(weldPositions = true).watertight) &&
+    (both.mesh.triangleCount() == 0u64 || both.mesh.validate(weldPositions = true).watertight) &&
+    all.mesh.validate(weldPositions = true).watertight
+  val line = "       A=${va.toStr()} B=${vb.toStr()} A-B=${vd.toStr()} A&B=${vi.toStr()} A|B=${vu.toStr()}"
+  out.println(line.utf8)
+  var failed = expect(out, tight, name)
+  failed += expect(out, nearD(vd, va - vi, tol) && nearD(vu, va + vb - vi, tol), b"   volume identities")
+  if (expectCommon >= 0.0f64) { failed += expect(out, nearD(vi, expectCommon, tol), b"   analytic intersection volume") }
+  failed += expect(out, inside(diff.mesh.bounds(), a.bounds(), 0.0005f32), b"   A-B bounds inside A")
+  failed
+}
+
+private fun csgTests(out: &mut Out): U64 {
+  out.println(b"csg")
+  val a = boxMesh(v3(0.0f32, 0.0f32, 0.0f32), v3(1.0f32, 1.0f32, 1.0f32))
+  var failed = expect(out, a.validate(weldPositions = true).watertight && nearD(meshVolume(a), 8.0f64, 1.0e-6f64), b"boxMesh closed, volume 8")
+  val cyl0 = cylinderMesh(v3(0.0f32, 0.0f32, 0.0f32), 0.5f32, 2.0f32, 64u32)
+  failed += expect(out, cyl0.validate(weldPositions = true).watertight && nearD(meshVolume(cyl0), 1.5695f64, 0.002f64), b"cylinderMesh closed, volume ~ pi r^2 h")
+  val b = boxMesh(v3(0.5f32, 0.3f32, 0.7f32), v3(0.6f32, 0.6f32, 0.6f32))
+  failed += identities(out, b"box - offset box (general position)", a, b, 1.188f64, 1.0e-4f64)
+  val drill = cylinderMesh(v3(0.13f32, -0.21f32, -1.5f32), 0.45f32, 3.0f32, 48u32)
+  failed += identities(out, b"box - through cylinder (drilled hole)", a, drill, -1.0f64, 1.0e-4f64)
+  var tilted = cylinderMesh(v3(0.0f32, 0.0f32, -2.0f32), 0.4f32, 4.0f32, 40u32)
+  tilted.rotateEuler(v3(0.61f32, 0.37f32, 0.2f32))
+  tilted.translate(v3(0.1f32, 0.05f32, 0.08f32))
+  failed += identities(out, b"box - tilted cylinder (non axis-aligned)", a, tilted, -1.0f64, 1.0e-4f64)
+  val flush = boxMesh(v3(0.0f32, 0.0f32, 0.5f32), v3(0.5f32, 1.0f32, 0.5f32))
+  failed += identities(out, b"box - flush slot (coplanar top and side faces)", a, flush, 2.0f64, 2.0e-3f64)
+  val centred = cylinderMesh(v3(0.0f32, 0.0f32, -1.0f32), 0.5f32, 2.0f32, 32u32)
+  failed += identities(out, b"box - centred flush cylinder (coplanar caps, edges on face diagonals)", a, centred, -1.0f64, 2.0e-3f64)
+  val twin = boxMesh(v3(0.0f32, 0.0f32, 0.0f32), v3(1.0f32, 1.0f32, 1.0f32))
+  val same = csgBoolean(a, twin, CSG_UNION)
+  report(out, b"box | identical box", same)
+  failed += expect(out, same.ok && nearD(meshVolume(same.mesh), 8.0f64, 5.0e-3f64), b"union of identical boxes")
+  val pit = boxMesh(v3(0.1f32, 0.0f32, 0.1f32), v3(0.3f32, 0.3f32, 0.3f32))
+  failed += identities(out, b"box - enclosed box (cavity)", a, pit, 0.216f64, 1.0e-5f64)
+  val far = boxMesh(v3(5.0f32, 0.0f32, 0.0f32), v3(0.5f32, 0.5f32, 0.5f32))
+  failed += identities(out, b"box - disjoint box", a, far, 0.0f64, 1.0e-6f64)
+  val stacked = boxMesh(v3(0.0f32, 0.0f32, 1.5f32), v3(0.5f32, 0.5f32, 0.5f32))
+  val tower = csgBoolean(a, stacked, CSG_UNION)
+  report(out, b"box | box resting on its top face", tower)
+  failed += expect(out, tower.ok && nearD(meshVolume(tower.mesh), 9.0f64, 5.0e-3f64), b"union of touching boxes is one closed solid")
+  // Chained: a plate with two holes, then cut by a tilted box.
+  val once = csgDiff(a, drill)
+  var wedge = boxMesh(v3(0.9f32, 0.9f32, 0.9f32), v3(0.6f32, 0.6f32, 0.6f32))
+  wedge.rotateEuler(v3(0.3f32, 0.2f32, 0.5f32))
+  failed += identities(out, b"(box - cylinder) - tilted box (chained)", once, wedge, -1.0f64, 1.0e-4f64)
+  failed
+}
+
+fun main(io: Io): U8 {
+  var failed = csgTests(io.out)
+  if (failed != 0u64) { io.out.println(b"CAD unit tests FAILED"); return 1u8 }
+  io.out.println(b"CAD unit tests passed")
+  0u8
+}
