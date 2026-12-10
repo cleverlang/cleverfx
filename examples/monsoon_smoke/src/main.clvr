@@ -1,0 +1,76 @@
+package monsoon_smoke
+import std.*
+import cleverfx.*
+import cfx_nedo.*
+
+// The undersides of 208 floating paper lanterns illuminate the pool.
+fun lanterns(): TriMesh {
+  var m = TriMesh()
+  for (j in 0u32 until 13u32) {
+    for (i in 0u32 until 16u32) {
+      val x = (i.toF32() - 7.5f32) * 0.52f32
+      val y = 2.0f32 + 0.44f32 * j.toF32()
+      val z = 0.32f32
+      val h = 0.09f32
+      val a = m.addVertex(v3(x-h, y-h, z))
+      val b = m.addVertex(v3(x+h, y-h, z))
+      val c = m.addVertex(v3(x+h, y+h, z))
+      val d = m.addVertex(v3(x-h, y+h, z))
+      m.addTriangle(a,c,b)
+      m.addTriangle(a,d,c)
+    }
+  }
+  m.recomputeFlatNormals()
+  m
+}
+
+fun main(io: Io): U8 {
+  val (stdout, _, _, _, _, _, _, _) = io
+  var out = stdout
+  runScene(out) {
+    val cam = Cam(pos = v3(0f32,-5.6f32,1.6f32), target = v3(0f32,0.8f32,0.65f32), lens = 30f32)
+    camera(cam)
+    sunSky(SunSky(sunDir = v3(-0.82f32,0.54f32,0.19f32), clouds = 0.1f32))
+    val pool = water(Water(waveAmp = 0.14f32, waveScale = 3f32, flowSpeed = 0.25f32))
+    val stone = clay(Clay())
+    floor(z = -0.35f32, half = 20f32, mat = stone)
+    box(Box(c = v3(0f32,1f32,-0.14f32), half = v3(8f32,8f32,0.14f32), mat = pool))
+    val lamps = emit(Emit(rad = rgb(18f32,10f32,4f32)))
+    triMesh(lanterns(), lamps, smooth = false)
+    val brass = metal(Metal(col = rgb(0.95f32,0.74f32,0.42f32), rough = 0.3f32, aniso = 0.9f32, anisoAxis = v3(0f32,0f32,1f32)))
+    cyl(Cyl(a = v3(-1.4f32,0.7f32,0f32), b = v3(-1.4f32,0.7f32,1.5f32), r = 0.18f32, mat = brass))
+    val jade = plastic(Plastic(col = rgb(0.22f32,0.62f32,0.38f32), rough = 0.12f32, subsurface = 1f32,
+      sssRadius = rgb(0.35f32,1f32,0.55f32), sssScale = 0.12f32))
+    sphere(Sphere(c = v3(-0.6f32,0.25f32,0.55f32), r = 0.36f32, mat = jade))
+
+    val flint = glass(Glass(ior = 1.72f32, abbe = 26f32))
+    var triangle = Buf<Vec2>()
+    triangle.push(Vec2(-0.3f32,-0.2f32))
+    triangle.push(Vec2(0.3f32,-0.2f32))
+    triangle.push(Vec2(0f32,0.32f32))
+    triMesh(extrude(triangle,0.52f32), flint, pos = v3(1.0f32,0.2f32,0.06f32), smooth = false)
+    stripLight(StripLight(pos = v3(-0.4f32,0.18f32,0.1f32), aim = v3(1f32,0.18f32,0.1f32),
+      rad = rgb(1000f32,980f32,950f32)))
+    box(Box(c = v3(1.7f32,0.8f32,0.5f32), half = v3(0.06f32,0.8f32,0.5f32), mat = stone))
+
+    val leaf = foliage(Foliage(col = rgb(0.05f32,0.18f32,0.03f32), translucency = 0.85f32))
+    var blade = TriMesh()
+    val a = blade.addVertex(v3(-2.2f32,1f32,0.25f32))
+    val b = blade.addVertex(v3(-1.75f32,1f32,0.75f32))
+    val c = blade.addVertex(v3(-2.25f32,1.2f32,1.7f32))
+    blade.addTriangle(a,b,c)
+    blade.recomputeFlatNormals()
+    triMesh(blade,leaf,smooth = false)
+
+    volume(Volume(path = "mist.cfxvol", density = 0.35f32, pos = v3(-1f32,-6f32,0f32), g = 0.6f32))
+    val silk = plastic(Plastic(col = rgb(0.8f32,0.35f32,0.12f32), sheen = 0.8f32))
+    var sim = nedoSim("monsoon_smoke", frames = 3u32, fps = 24u32, substeps = 2u32)
+    nedoCloth(sim,NedoCloth(name = "silk"))
+    nedoSheet(sim,NedoSheet(name = "veil", size = 0.9f32, res = 8u32, center = v3(0.2f32,1.1f32,1.1f32)),mat = silk)
+    nedoBake(sim)
+    overlay {
+      subtitle("MONSOON", x = 0.07f32, y = 0.1f32, size = 16f32)
+    }
+    animate(3u32,24u32) { _, t -> camera(cam) }
+  }
+}

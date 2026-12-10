@@ -1,0 +1,6 @@
+[package]
+name = "monsoon_smoke"
+
+[deps]
+cleverfx = { path = "../.." }
+cfx_nedo = { path = "../../plugins/cfx-nedo" }
