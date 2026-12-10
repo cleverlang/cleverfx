@@ -126,14 +126,18 @@ package cleverfx_gpu
 }
 @gpu fun toWorld(l: Float3, t: Float3, b: Float3, n: Float3): Float3 { t * l.x + b * l.y + n * l.z }
 
-// ------------------------------------------------------------------ integer division (EXACT, bounded)
-// U32 has no `/` or `%` in the profile. The float quotient is corrected by one step in each
-// direction, which is exact while the quotient stays below 2^22. PENDING: U32 `/`, `%`.
+// ------------------------------------------------------------------ integer division (EXACT)
+// U32 has no `/` or `%` in the profile. Two float quotients with integer correction: exact for
+// every a and every 0 < b < 2^31 (checked on the GPU by tools/gpu_exec_test.m). PENDING: U32 `/`, `%`.
 @gpu fun udiv(a: U32, b: U32): U32 {
-  var q = U32(F32(a) / F32(b))
-  if (q *% b > a) { q = q -% 1u32 }
-  if ((q +% 1u32) *% b <= a) { q = q +% 1u32 }
-  q
+  // Float estimate scaled by (1 - 2^-20) never overshoots; the remainder is then small enough
+  // (< a * 2^-19 + b) that a second float quotient is off by at most one.
+  val q0 = U32(F32(a) * (1.0 / F32(b)) * 0.99999905)
+  val r = a -% q0 *% b
+  var d = U32(F32(r) / F32(b))
+  if (d *% b > r) { d = d -% 1u32 }
+  if (r -% d *% b >= b) { d = d +% 1u32 }
+  q0 +% d
 }
 @gpu fun umod(a: U32, b: U32): U32 { a -% udiv(a, b) *% b }
 
@@ -195,7 +199,7 @@ package cleverfx_gpu
 // Evaluates each adapter at fixed points; references in the comments (tools/gpu_exec_test.m
 // compares them with libm on the GPU).
 @ray @compute @workgroup_size(64)
-fun adapterSelfTest(@builtin(global_invocation_id) gid: UInt3, @binding(0) out: &mut Array<F32, 4096>,
+fun adapterSelfTest(@builtin(global_invocation_id) gid: UInt3, @binding(0) out: &mut Array<F32, 4104>,
     @binding(1) outU: &mut Array<U32, 4096>, @binding(2) scene: AccelStruct) {
   val i = gid.x
   if (i < 1024u32) {
@@ -217,13 +221,13 @@ fun adapterSelfTest(@builtin(global_invocation_id) gid: UInt3, @binding(0) out: 
   }
   val leader = i == 0u32
   if (leader) {
-    out[4096u32 -% 8u32] = expF(1.0)
-    out[4096u32 -% 7u32] = lnF(10.0)
-    out[4096u32 -% 6u32] = tanhF(0.5)
-    out[4096u32 -% 5u32] = atanhF(0.5)
-    out[4096u32 -% 4u32] = len3(cross3(Float3(1.0, 0.0, 0.0), Float3(0.0, 1.0, 0.0)))
-    out[4096u32 -% 3u32] = luminance(unpackRgba8Linear(0x80ff40ffu32))
-    out[4096u32 -% 2u32] = selF(finiteF(1.0 / 0.0000000000000000000000000000000000001), 1.0, 0.0)
-    out[4096u32 -% 1u32] = traceScene(scene, Float3(0.0), 0.0, Float3(0.0, 0.0, 1.0), 10.0, 0.5, 255u32).t
+    out[4096u32] = expF(1.0)
+    out[4097u32] = lnF(10.0)
+    out[4098u32] = tanhF(0.5)
+    out[4099u32] = atanhF(0.5)
+    out[4100u32] = len3(cross3(Float3(1.0, 0.0, 0.0), Float3(0.0, 1.0, 0.0)))
+    out[4101u32] = luminance(unpackRgba8Linear(0x80ff40ffu32))
+    out[4102u32] = selF(finiteF(1.0 / 0.0000000000000000000000000000000000001), 1.0, 0.0)
+    out[4103u32] = traceScene(scene, Float3(0.0), 0.0, Float3(0.0, 0.0, 1.0), 10.0, 0.5, 255u32).t
   }
 }

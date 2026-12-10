@@ -171,6 +171,16 @@ fun xyzToRec709(@builtin(global_invocation_id) gid: UInt3, @binding(0) rgb: &mut
   }
 }
 
+// cleverfx_tonemap_bgra: HDR texture (any float-readable format) * exposure -> tonemap -> BGRA8 words.
+@compute @workgroup_size(8, 8)
+fun tonemapTexBgra(@builtin(global_invocation_id) gid: UInt3, @binding(0) inHdr: Texture2DF32,
+    @binding(1) outBgra: &mut Array<Bgra8, 8388608>, @binding(2) p: &GradeParams) {
+  if (gid.x < p.w && gid.y < p.h) {
+    val c = texLoad(inHdr, Int2(I32(gid.x), I32(gid.y)), 0i32).xyz
+    outBgra[gid.y *% p.w +% gid.x] = Bgra8(packBgra8(displayEncode(c * p.exposure, p.tonemap)))
+  }
+}
+
 // cleverfx_tonemap_buf_bgra: linear RGB * exposure -> tonemap -> BGRA8 words.
 @compute @workgroup_size(8, 8)
 fun tonemapBgra(@builtin(global_invocation_id) gid: UInt3, @binding(0) inRgb: &Array<AccumRgb, 8388608>,
