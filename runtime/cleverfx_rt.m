@@ -94,6 +94,35 @@ typedef struct {
   float exposure;
 } PackParams;
 
+static void die(const char *msg);
+
+typedef struct {
+  uint32_t w, h;
+  float exposure;
+  uint32_t lutSize;
+} AgxParams;
+
+static void encode_agx(id<MTLCommandBuffer> cb, id<MTLComputePipelineState> pso, id<MTLBuffer> rgb,
+                       id<MTLBuffer> lut, AgxParams ap, id<MTLTexture> out) {
+  id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+  [enc setComputePipelineState:pso];
+  [enc setBuffer:rgb offset:0 atIndex:0];
+  [enc setBuffer:lut offset:0 atIndex:1];
+  [enc setBytes:&ap length:sizeof(ap) atIndex:2];
+  [enc setTexture:out atIndex:0];
+  [enc dispatchThreads:MTLSizeMake(ap.w, ap.h, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+  [enc endEncoding];
+}
+
+// Little-endian PFM of a linear RGB float buffer (rows bottom-up, as the format requires).
+static void save_pfm(const float *rgb, uint32_t w, uint32_t h, const char *path) {
+  FILE *f = fopen(path, "wb");
+  if (!f) die(path);
+  fprintf(f, "PF\n%u %u\n-1.0\n", w, h);
+  for (uint32_t y = h; y-- > 0;) fwrite(rgb + (size_t)y * w * 3, sizeof(float), (size_t)w * 3, f);
+  if (fclose(f)) die(path);
+}
+
 static double now_s(void) {
   struct timespec t;
   clock_gettime(CLOCK_MONOTONIC, &t);
@@ -300,6 +329,9 @@ static id<MTLComputePipelineState> load_pso(id<MTLDevice> dev, NSString *libPath
 #include "cfxtake_bench.h"
 #include "wavefront.h"
 #include "profile.h"
+#include "agx.h"
+#include "light_tree.h"
+#include "caustics.h"
 
 static void encode_trace_pass(id<MTLCommandBuffer> cb, id<MTLComputePipelineState> pso,
                               const Wavefront *wf, const HwRtAccel *hw, const OpticsFrame *optics, int slot,
@@ -321,12 +353,47 @@ static void encode_trace_pass(id<MTLCommandBuffer> cb, id<MTLComputePipelineStat
   if (hw) {
     bind_hwrt(enc, hw, slot);
     if (optics) bind_optics(enc, optics, hw);
+    if (optics && optics->tree) bind_light_tree(enc, optics->tree);
+    if (optics && optics->restirFinal) {
+      [enc setBuffer:optics->restirFinal offset:0 atIndex:RESTIR_FINAL_SLOT];
+      [enc setBytes:&optics->restirParams length:sizeof(RestirParams) atIndex:RESTIR_PARAMS_SLOT];
+    }
     [enc setBuffer:tiles offset:0 atIndex:7];
     [enc setBuffer:indirect offset:0 atIndex:8];
   }
   MTLSize group = MTLSizeMake(tg, 1, 1);
   if (adaptive) [enc dispatchThreadgroupsWithIndirectBuffer:indirect indirectBufferOffset:0 threadsPerThreadgroup:group];
   else [enc dispatchThreads:MTLSizeMake((NSUInteger)w * h, 1, 1) threadsPerThreadgroup:group];
+  [enc endEncoding];
+}
+
+// ReSTIR DI: one of the reservoir passes that precede each shaded sample (optics_restir.h).
+typedef struct {
+  id<MTLComputePipelineState> candidates, spatial;
+  id<MTLBuffer> canonical, final, surfaces[2];
+  RestirParams params;
+  uint32_t current;   // which surface buffer this sample writes
+  uint64_t samples;   // samples traced so far (the first has no history)
+} Restir;
+
+static void encode_restir_pass(id<MTLCommandBuffer> cb, id<MTLComputePipelineState> pso, const Restir *r,
+                               const HwRtAccel *hw, const OpticsFrame *optics, int slot, id<MTLBuffer> scene,
+                               RestirParams params, uint32_t w, uint32_t h, uint32_t sample, uint32_t seed) {
+  id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+  [enc setComputePipelineState:pso];
+  [enc setBuffer:scene offset:0 atIndex:1];
+  uint64_t caps[6] = {0, w, h, sample, 1, seed};
+  [enc setBytes:caps length:sizeof(caps) atIndex:2];
+  bind_hwrt(enc, hw, slot);
+  bind_optics(enc, optics, hw);
+  bind_light_tree(enc, optics->tree);
+  [enc setBuffer:r->canonical offset:0 atIndex:RESTIR_CANONICAL_SLOT];
+  [enc setBuffer:r->final offset:0 atIndex:RESTIR_FINAL_SLOT];
+  [enc setBuffer:r->surfaces[r->current] offset:0 atIndex:RESTIR_SURFACE_SLOT];
+  [enc setBuffer:r->surfaces[r->current ^ 1u] offset:0 atIndex:RESTIR_PREVIOUS_SLOT];
+  [enc setBytes:&params length:sizeof(params) atIndex:RESTIR_PARAMS_SLOT];
+  NSUInteger tg = MIN((NSUInteger)64, pso.maxTotalThreadsPerThreadgroup);
+  [enc dispatchThreads:MTLSizeMake((NSUInteger)w * h, 1, 1) threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
   [enc endEncoding];
 }
 
@@ -395,6 +462,65 @@ static BOOL scene_has_water_waves(const uint32_t *scene) {
 
 static int session_main(int argc, char **argv);
 
+// --tonemap-test IN.pfm OUT.ppm: run the --grade view transform (agx, or ACES for none) on a linear PFM.
+static int tonemap_test(const char *inPath, const char *outPath, const char *grade, float exposure) {
+  FILE *f = fopen(inPath, "rb");
+  if (!f) die(inPath);
+  char magic[3] = {0};
+  unsigned w = 0, h = 0;
+  float scale = 0;
+  if (fscanf(f, "%2s %u %u %f", magic, &w, &h, &scale) != 4 || strcmp(magic, "PF") || !w || !h) die("not an RGB PFM");
+  fgetc(f);
+  float *rgb = malloc((size_t)w * h * 3 * sizeof(float));
+  for (unsigned y = h; y-- > 0;)
+    if (fread(rgb + (size_t)y * w * 3, sizeof(float), (size_t)w * 3, f) != (size_t)w * 3) die("short PFM");
+  fclose(f);
+  id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+  id<MTLCommandQueue> queue = [dev newCommandQueue];
+  id<MTLBuffer> buf = [dev newBufferWithBytes:rgb length:(size_t)w * h * 3 * sizeof(float) options:MTLResourceStorageModeShared];
+  MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float
+                                                                                width:w height:h mipmapped:NO];
+  td.usage = MTLTextureUsageShaderWrite | MTLTextureUsageShaderRead;
+  td.storageMode = MTLStorageModeShared;
+  id<MTLTexture> tex = [dev newTextureWithDescriptor:td];
+  id<MTLCommandBuffer> cb = [queue commandBuffer];
+  if (!strcmp(grade, "agx")) {
+    uint32_t n = 0;
+    id<MTLBuffer> lut = agx_load_lut(dev, &n);
+    AgxParams ap = {w, h, exposure, n};
+    encode_agx(cb, load_pso(dev, @"out/build/cleverfx_fx_bridge.metallib", @"cleverfx_grade_agx"), buf, lut, ap, tex);
+  } else {
+    PackParams tp = {w, h, 1.0f, 0.05f, exposure};
+    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+    [enc setComputePipelineState:load_pso(dev, @"out/build/cleverfx_fx_bridge.metallib", @"cleverfx_tonemap_buf_bgra")];
+    [enc setBuffer:buf offset:0 atIndex:0];
+    [enc setTexture:tex atIndex:0];
+    [enc setBytes:&tp length:sizeof(tp) atIndex:1];
+    [enc dispatchThreads:MTLSizeMake(w, h, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+    [enc endEncoding];
+  }
+  [cb commit];
+  [cb waitUntilCompleted];
+  uint16_t *px = malloc((size_t)w * h * 8);
+  [tex getBytes:px bytesPerRow:w * 8 fromRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:0];
+  FILE *o = fopen(outPath, "wb");
+  if (!o) die(outPath);
+  fprintf(o, "P6\n%u %u\n65535\n", w, h);
+  for (size_t i = 0; i < (size_t)w * h; ++i)
+    for (int c = 0; c < 3; ++c) {
+      __fp16 hv;
+      memcpy(&hv, px + i * 4 + c, 2);
+      float v = fminf(fmaxf((float)hv, 0.0f), 1.0f);
+      uint16_t q = (uint16_t)lrintf(v * 65535.0f);
+      uint8_t be[2] = {(uint8_t)(q >> 8), (uint8_t)q};
+      fwrite(be, 1, 2, o);
+    }
+  fclose(o);
+  free(px);
+  free(rgb);
+  return 0;
+}
+
 static void usage(void) {
   fprintf(stderr,
     "cleverfx-rt: zero-copy Metal 4 + (OIDN Metal | MetalFX-TD) + VideoToolbox renderer\n\n"
@@ -416,8 +542,27 @@ static void usage(void) {
     "  --warmup N          temporal warmup passes for metalfx (default 6)\n"
     "  --exposure F        exposure multiplier (default 1.0)\n"
     "  --temporal F        post-OIDN motion-compensated temporal stability [0..0.9] (default 0.72)\n"
-    "  --grade none|film   film: the gpu-rt finishing pass (glare, streak, vignette, saturation, grain)\n"
-    "                      after OIDN (default none)\n"
+    "  --grade none|film|agx|film-agx  film: the gpu-rt finishing pass (glare, streak, vignette, saturation,\n"
+    "                      grain) after OIDN; agx: Blender's AgX Base view (LUT read from Blender.app);\n"
+    "                      film-agx: the film finish formed through AgX (default none: ACES)\n"
+    "  --dump-linear N F   save frame N's linear Rec.709 radiance (the image fed to the tonemap) as PFM\n"
+    "  --light-tree on|off|auto  direct light from a many-light BVH over every analytic light and\n"
+    "                      emissive mesh triangle (O(log N) per sample); auto: when the scene has more\n"
+    "                      than 16 lights or an emissive mesh (default auto)\n"
+    "  --restir off|di     ReSTIR DI at the primary vertex: light-tree candidates (RIS), temporal and\n"
+    "                      spatial reuse with pairwise MIS, one shadow ray (default off)\n"
+    "  --restir-candidates N  initial light-tree candidates per pixel and sample (default 4)\n"
+    "  --restir-spatial K  spatial neighbours (0-8, default 4)\n"
+    "  --restir-radius R   spatial reuse radius in pixels (default width / 64)\n"
+    "  --restir-mcap X     temporal history confidence cap, in multiples of the candidates (default 20; 0: none)\n"
+    "  --restir-temporal frames|on|off  reuse the last frame's reservoirs at each frame's first\n"
+    "                      sample (frames, default), the last sample's at every sample (on: correlates\n"
+    "                      a frame's samples), or none (off)\n"
+    "  --nee on|off        off: brute-force path tracing, emitters reached only by BSDF sampling\n"
+    "  --caustics auto|lt|path  caustics of `caustics` lights by light tracing (lt: photons through the\n"
+    "                      glass splat to the camera) or by camera paths alone (path); auto: lt when\n"
+    "                      the scene has a caustic light\n"
+    "  --caustic-photons N light-traced photons per sample (default: one per pixel)\n"
     "  --glass-split on|off on: the first 32 samples trace both Fresnel branches of smooth glass (less\n"
     "                      noise); off: one coin flip per hit, as a plain path tracer (default on)\n"
     "  --codec hevc|h264   VideoToolbox hardware codec (default hevc)\n"
@@ -449,11 +594,20 @@ int main(int argc, char **argv) {
     const char *streamPath = NULL;
     const char *outPath = "out/cleverfx.mp4";
     NSMutableDictionary<NSNumber *, NSMutableArray<NSString *> *> *frameDumps = nil;
+    NSMutableDictionary<NSNumber *, NSString *> *linearDumps = nil;
+    const char *tonemapTest[2] = {NULL, NULL};
     BOOL motionBlur = NO;
     const char *codecName = "hevc";
     const char *denoiserName = "oidn";
     const char *oidnQName = "high";
     const char *gradeName = "none";
+    const char *lightTreeName = "auto";
+    const char *restirName = "off", *neeName = "on";
+    uint32_t restirCandidates = 4u, restirSpatial = 4u;
+    float restirRadius = 0.0f, restirMaxM = 20.0f;
+    const char *restirTemporal = "frames";
+    const char *causticsName = "auto";
+    uint32_t causticPhotons = 0; // per sample; 0: one per pixel
     int glassSplit = 1;
     uint32_t outW = 1920, outH = 1080;
     uint32_t inW = 0, inH = 0;
@@ -505,6 +659,16 @@ int main(int argc, char **argv) {
       else if (!strcmp(argv[i], "--adaptive") && i + 1 < argc) { adaptiveThresh = (float)atof(argv[++i]); adaptiveSet = 1; }
       else if (!strcmp(argv[i], "--codec") && i + 1 < argc) codecName = argv[++i];
       else if (!strcmp(argv[i], "--grade") && i + 1 < argc) gradeName = argv[++i];
+      else if (!strcmp(argv[i], "--light-tree") && i + 1 < argc) lightTreeName = argv[++i];
+      else if (!strcmp(argv[i], "--restir") && i + 1 < argc) restirName = argv[++i];
+      else if (!strcmp(argv[i], "--restir-candidates") && i + 1 < argc) restirCandidates = (uint32_t)atoi(argv[++i]);
+      else if (!strcmp(argv[i], "--restir-spatial") && i + 1 < argc) restirSpatial = (uint32_t)atoi(argv[++i]);
+      else if (!strcmp(argv[i], "--restir-radius") && i + 1 < argc) restirRadius = (float)atof(argv[++i]);
+      else if (!strcmp(argv[i], "--restir-mcap") && i + 1 < argc) restirMaxM = (float)atof(argv[++i]);
+      else if (!strcmp(argv[i], "--restir-temporal") && i + 1 < argc) restirTemporal = argv[++i];
+      else if (!strcmp(argv[i], "--caustics") && i + 1 < argc) causticsName = argv[++i];
+      else if (!strcmp(argv[i], "--caustic-photons") && i + 1 < argc) causticPhotons = (uint32_t)atoi(argv[++i]);
+      else if (!strcmp(argv[i], "--nee") && i + 1 < argc) neeName = argv[++i];
       else if (!strcmp(argv[i], "--glass-split") && i + 1 < argc) glassSplit = strcmp(argv[++i], "off") != 0;
       else if (!strcmp(argv[i], "--hwrt")) useHwRt = 1;
       else if (!strcmp(argv[i], "--wavefront")) useWavefrontOpt = 1;
@@ -514,6 +678,15 @@ int main(int argc, char **argv) {
       else if (!strcmp(argv[i], "--oidn-space") && i + 1 < argc) oidnSpaceName = argv[++i];
       else if (!strcmp(argv[i], "--no-overlay")) overlayEnabled = NO;
       else if (!strcmp(argv[i], "--bench-tlas") && i + 1 < argc) benchTlas = (uint32_t)atoi(argv[++i]);
+      else if (!strcmp(argv[i], "--tonemap-test") && i + 2 < argc) {
+        tonemapTest[0] = argv[++i];
+        tonemapTest[1] = argv[++i];
+      }
+      else if (!strcmp(argv[i], "--dump-linear") && i + 2 < argc) {
+        if (!linearDumps) linearDumps = [NSMutableDictionary dictionary];
+        linearDumps[@(atoi(argv[i + 1]))] = @(argv[i + 2]);
+        i += 2;
+      }
       else if (!strcmp(argv[i], "--dump-frame") && i + 2 < argc) {
         const char *index = argv[++i];
         char *end;
@@ -533,10 +706,12 @@ int main(int argc, char **argv) {
     BOOL useWavefront = useWavefrontOpt ? YES : NO;
     if (useWavefront && !useHwRt) die("--wavefront requires hardware ray tracing");
     if (streamPath && !useHwRt) die("--stream requires hardware ray tracing");
-    if (strcmp(gradeName, "none") && strcmp(gradeName, "film")) die("--grade must be none or film");
+    if (strcmp(gradeName, "none") && strcmp(gradeName, "film") && strcmp(gradeName, "agx") && strcmp(gradeName, "film-agx"))
+      die("--grade must be none, film, agx or film-agx");
     if (strcmp(oidnSpaceName, "auto") && strcmp(oidnSpaceName, "rgb") && strcmp(oidnSpaceName, "xyz"))
       die("--oidn-space must be auto, rgb or xyz");
     if (!fps || (!streamPath && !frames)) die("frame rate and frame count must be positive");
+    if (tonemapTest[0]) return tonemap_test(tonemapTest[0], tonemapTest[1], gradeName, exposure);
     if (profile != PROFILE_PATH) {
       if (!sppSet) spp = profile == PROFILE_FAST ? 1u : 4u;
       if (!capSet) bounceCap = profile_default_cap(profile);
@@ -649,6 +824,112 @@ int main(int argc, char **argv) {
                                streamPath && stream.hasTime ? stream.time : 0.0f);
       hwrtBuildMs = (now_s() - b0) * 1000.0;
     }
+    // The many-light tree: every analytic light and emissive mesh triangle, sampled in O(log N).
+    LightTree lightTree = {0};
+    BOOL restirOn = NO;
+    {
+      BOOL emissiveMesh = NO;
+      for (uint32_t pi = 0; pi < sceneWords[0]; ++pi) {
+        uint32_t pb = 64u + pi * PEN_PRIM_WORDS;
+        if (sceneWords[pb] == HWRT_MESH_TYPE && sceneWords[sceneWords[5] + sceneWords[pb + 1u] * PEN_MAT_WORDS] == 4u)
+          emissiveMesh = YES;
+      }
+      restirOn = !strcmp(restirName, "di");
+      if (!restirOn && strcmp(restirName, "off")) die("--restir must be off or di");
+      if (strcmp(neeName, "on") && strcmp(neeName, "off")) die("--nee must be on or off");
+      if (restirOn && !strcmp(lightTreeName, "off")) die("ReSTIR draws its candidates from the light tree");
+      if (restirOn && !strcmp(neeName, "off")) die("--restir di needs --nee on");
+      BOOL want = !strcmp(lightTreeName, "on") || restirOn ||
+                  (!strcmp(lightTreeName, "auto") && (sceneWords[1] > 16u || emissiveMesh));
+      if (!strcmp(neeName, "off")) optics.defaults.flags |= OPT_NO_NEE;
+      if (strcmp(lightTreeName, "on") && strcmp(lightTreeName, "off") && strcmp(lightTreeName, "auto"))
+        die("--light-tree must be on, off or auto");
+      if (want && !useHwRt) die("the light tree requires hardware ray tracing");
+      if (want && useWavefront) die("the light tree renders in the optical megakernel: drop --wavefront");
+      if (want) {
+        lightTree = build_light_tree(dev, sceneWords, &hwrt);
+        optics.defaults.flags |= OPT_LIGHTTREE;
+        fprintf(stderr, "  light tree: %u emitters (%u lights, %u mesh triangles), %u nodes, built in %.1f ms\n",
+                lightTree.params.emitters, lightTree.params.analytic, lightTree.meshEmitters,
+                lightTree.params.nodes, lightTree.buildMs);
+      } else if (useHwRt) {
+        lightTree = build_light_tree(dev, (uint32_t[66]){0}, NULL); // bound but unused
+        if (sceneWords[1] > 16u)
+          fprintf(stderr, "cleverfx-rt: warning: %u lights but --light-tree off: only the first 16 are sampled\n",
+                  sceneWords[1]);
+      }
+    }
+    // ReSTIR DI reservoirs and primary-vertex records (two, for the previous sample's).
+    Restir restir = {0};
+    if (restirOn) {
+      if (useWavefront) die("ReSTIR DI renders in the optical megakernel: drop --wavefront");
+      if (motionBlur || optics.shutter > 0 || optics.endShutter > 0) die("ReSTIR DI does not support motion blur");
+      if (useAdaptive) {
+        useAdaptive = 0;
+        fprintf(stderr, "cleverfx-rt: ReSTIR DI shades every pixel each sample: adaptive sampling off\n");
+      }
+      size_t npix = (size_t)inW * inH;
+      restir.canonical = [dev newBufferWithLength:npix * sizeof(RestirReservoir) options:MTLResourceStorageModeShared];
+      restir.final = [dev newBufferWithLength:npix * sizeof(RestirReservoir) options:MTLResourceStorageModeShared];
+      for (int k = 0; k < 2; ++k)
+        restir.surfaces[k] = [dev newBufferWithLength:npix * RESTIR_SURFACE_BYTES options:MTLResourceStorageModeShared];
+      if (!restir.canonical || !restir.final || !restir.surfaces[0] || !restir.surfaces[1])
+        die("could not allocate ReSTIR buffers");
+      memset(restir.canonical.contents, 0, restir.canonical.length);
+      memset(restir.final.contents, 0, restir.final.length);
+      memset(restir.surfaces[0].contents, 0, restir.surfaces[0].length);
+      memset(restir.surfaces[1].contents, 0, restir.surfaces[1].length);
+      uint32_t temporalMode = !strcmp(restirTemporal, "on") ? 1u : !strcmp(restirTemporal, "frames") ? 2u : 0u;
+      if (!temporalMode && strcmp(restirTemporal, "off")) die("--restir-temporal must be on, off or frames");
+      restir.params = (RestirParams){MAX(restirCandidates, 1u), MIN(restirSpatial, 8u), temporalMode, 0u,
+                                     restirRadius > 0.0f ? restirRadius : fmaxf((float)inW / 64.0f, 4.0f),
+                                     fmaxf(restirMaxM, 0.0f)};
+      if (getenv("CFX_RESTIR_DEBUG")) restir.params.pad0 = (uint32_t)atoi(getenv("CFX_RESTIR_DEBUG"));
+      optics.defaults.flags |= OPT_RESTIR;
+      fprintf(stderr, "  restir: DI, %u candidates, %u spatial neighbours within %.0f px, M cap %.0fx\n",
+              restir.params.candidates, restir.params.spatial, restir.params.radius, restir.params.maxM);
+    } else if (useHwRt) {
+      restir.final = [dev newBufferWithLength:sizeof(RestirReservoir) options:MTLResourceStorageModeShared];
+    }
+    // Caustic light tracing (caustics.h, optics_caustics.h).
+    CausticLT caustic = {0};
+    BOOL causticOn = NO;
+    uint64_t causticPasses = 0;
+    {
+      BOOL wantLT = !strcmp(causticsName, "lt"), autoLT = !strcmp(causticsName, "auto");
+      if (!wantLT && !autoLT && strcmp(causticsName, "path")) die("--caustics must be auto, lt or path");
+      uint32_t found = (wantLT || autoLT) && useHwRt ? caustic_setup(&caustic.params, sceneWords, &hwrt) : 0;
+      if (found) {
+        const char *why = useWavefront || motionBlur || optics.shutter > 0 || optics.endShutter > 0
+                              ? "renders in the optical megakernel without motion blur"
+                          : (optics.defaults.flags & OPT_HAZE) ? "does not trace haze"
+                          : found > CAUSTIC_MAX_LIGHTS ? "covers at most 8 `caustics` lights"
+                                                       : NULL;
+        if (why && wantLT) {
+          char msg[160];
+          snprintf(msg, sizeof(msg), "--caustics lt %s", why);
+          die(msg);
+        }
+        if (why) fprintf(stderr, "  caustics: path traced (light tracing %s)\n", why);
+        if (!why) {
+          causticOn = YES;
+          if (getenv("CFX_CAUSTIC_TEST")) caustic.params.mode = 1u;
+          caustic.photonsPerSample = causticPhotons ? causticPhotons : inW * inH;
+          caustic.splat = [dev newBufferWithLength:(size_t)inW * inH * 3 * sizeof(float) options:MTLResourceStorageModeShared];
+          if (!caustic.splat) die("could not allocate the caustic splat buffer");
+          memset(caustic.splat.contents, 0, caustic.splat.length);
+          optics.defaults.flags |= OPT_CAUSTIC_LT;
+          if (useAdaptive) {
+            useAdaptive = 0;
+            fprintf(stderr, "cleverfx-rt: caustic light tracing splats over the whole frame: adaptive sampling off\n");
+          }
+          fprintf(stderr, "  caustics: light tracing from %u light(s) through %u glass target(s), %u photons/sample\n",
+                  caustic.params.nLights, caustic.params.nTargets, caustic.photonsPerSample);
+        }
+      } else if (wantLT) {
+        die("--caustics lt needs HW-RT and a light flagged `caustics`");
+      }
+    }
     int useAtrous = profile == PROFILE_FINAL && atrousLevels > 0 && useHwRt && !modeMfx;
     HybridFx hybrid = {0};
     if (useAtrous) hybrid = hybrid_make(dev, inW, inH, atrousLevels);
@@ -665,6 +946,15 @@ int main(int argc, char **argv) {
       if (useWavefront) load_wavefront_pipelines(&opticsWavefront, dev, opticsLibrary);
       else psoOptics = load_pso(dev, opticsLibrary, @"cfx_optics_trace");
     }
+    if (causticOn) {
+      if (!psoOptics) psoOptics = load_pso(dev, opticsLibrary, @"cfx_optics_trace");
+      caustic.photons = load_pso(dev, opticsLibrary, @"cfx_caustic_photons");
+      caustic.resolve = load_pso(dev, opticsLibrary, @"cfx_caustic_resolve");
+    }
+    if (restirOn) {
+      restir.candidates = load_pso(dev, opticsLibrary, @"cfx_restir_candidates");
+      restir.spatial = load_pso(dev, opticsLibrary, @"cfx_restir_spatial");
+    }
     OpticsMotion motion = {0};
     const HwRtAccel *traceHw = useHwRt ? &hwrt : NULL;
     id<MTLComputePipelineState> psoPackMfx    = load_pso(dev, @"out/build/cleverfx_fx_bridge.metallib", @"cleverfx_pack_mfx");
@@ -680,14 +970,19 @@ int main(int argc, char **argv) {
     id<MTLComputePipelineState> psoAdaptComp  = load_pso(dev, @"out/build/cleverfx_fx_bridge.metallib", @"cleverfx_adapt_compact_tiles");
     id<MTLComputePipelineState> psoAdaptSet   = load_pso(dev, @"out/build/cleverfx_fx_bridge.metallib", @"cleverfx_adapt_set_indirect");
     id<MTLComputePipelineState> psoAdaptRes   = load_pso(dev, @"out/build/cleverfx_fx_bridge.metallib", @"cleverfx_adapt_resolve");
-    int useGrade = modeOidn && !strcmp(gradeName, "film");
+    int useAgx = !strcmp(gradeName, "agx") || !strcmp(gradeName, "film-agx");
+    int useGrade = modeOidn && (!strcmp(gradeName, "film") || !strcmp(gradeName, "film-agx"));
+    if (useAgx && modeMfx) die("--grade agx needs --denoiser oidn or none");
+    uint32_t agxLutSize = 0;
+    id<MTLBuffer> agxLut = useAgx ? agx_load_lut(dev, &agxLutSize) : nil;
+    id<MTLComputePipelineState> psoAgx = useAgx ? load_pso(dev, @"out/build/cleverfx_fx_bridge.metallib", @"cleverfx_grade_agx") : nil;
     id<MTLComputePipelineState> psoGlareDown = nil, psoBoxBlur = nil, psoGradeFilm = nil;
     id<MTLBuffer> bufGlare[3] = { nil, nil, nil };
     GradeParams gradeBase = { outW, outH, outW / 4u, outH / 4u, 1.0f, 0u, 0u, 0u };
     if (useGrade) {
       psoGlareDown = load_pso(dev, @"out/build/cleverfx_fx_bridge.metallib", @"cleverfx_glare_down");
       psoBoxBlur   = load_pso(dev, @"out/build/cleverfx_fx_bridge.metallib", @"cleverfx_box_blur");
-      psoGradeFilm = load_pso(dev, @"out/build/cleverfx_fx_bridge.metallib", @"cleverfx_grade_film");
+      psoGradeFilm = load_pso(dev, @"out/build/cleverfx_fx_bridge.metallib", useAgx ? @"cleverfx_grade_film_agx" : @"cleverfx_grade_film");
       for (int k = 0; k < 3; k++)
         bufGlare[k] = [dev newBufferWithLength:(size_t)gradeBase.w4 * gradeBase.h4 * 3u * sizeof(float)
                                        options:MTLResourceStorageModePrivate];
@@ -922,6 +1217,8 @@ int main(int argc, char **argv) {
       BOOL movingInstances = dynamicTlas && shutter > 0.0f;
       if (movingInstances && !motion.tlas) motion = make_optics_motion(dev, &hwrt);
       if (useWavefront) {
+        if (optics.defaults.flags & OPT_OPENPBR)
+          die("aniso, sheen and subsurface materials render in the optical megakernel: drop --wavefront");
         Wavefront *active = useOptics ? &opticsWavefront : &wavefront;
         if (!active->begin) load_wavefront_pipelines(active, dev, wavefront_library(hasMeshes, useOptics));
       } else if (useOptics && !psoOptics) {
@@ -931,6 +1228,9 @@ int main(int argc, char **argv) {
       id<MTLComputePipelineState> frameRT = useOptics ? psoOptics : psoRT;
       OpticsFrame frameOptics = optics_frame(&optics, prevCam, shutter, inW, inH,
                                              movingInstances ? motion.tlas : nil);
+      frameOptics.tree = lightTree.nodes ? &lightTree : NULL;
+      frameOptics.restirFinal = restir.final;
+      frameOptics.restirParams = restir.params;
       const OpticsFrame *opt = useOptics ? &frameOptics : NULL;
       const float fexp = (streamPath && stream.exposure > 0.0f) ? stream.exposure : exposure;
 
@@ -963,6 +1263,11 @@ int main(int argc, char **argv) {
       frameScene[61] = f32_bits(filmTime);
       write_cam_to_scene(frameScene, curCam, prevCam,
                          inW, inH, jx, jy, modeMfx ? 1 : 0, nearPlane, &w2v, &v2c);
+      if ((optics.defaults.flags & OPT_LIGHTTREE) && light_tree_stale(&lightTree, frameScene)) {
+        LightTree rebuilt = build_light_tree(dev, frameScene, &hwrt);
+        light_tree_free(&lightTree);
+        lightTree = rebuilt;
+      }
 
       CVPixelBufferRef pb = NULL;
       CVMetalTextureRef cvTex = NULL;
@@ -1101,6 +1406,45 @@ int main(int argc, char **argv) {
           [enc endEncoding];
         }
         normInvSpp = 1.0f;
+      } else if (restirOn) {
+        // ReSTIR DI: per sample, candidates + temporal reuse, spatial reuse, then the path.
+        for (uint32_t s = 0; s < spp; ++s) {
+          RestirParams params = restir.params;
+          params.temporal = restir.samples > 0 && (restir.params.temporal == 1u || (restir.params.temporal == 2u && s == 0));
+          params.reproject = s == 0; // the first sample of a frame looks up where the point was last frame
+          encode_restir_pass(cb1, restir.candidates, &restir, traceHw, opt, slot, bufScene[slot], params,
+                             inW, inH, s, step + 1u);
+          encode_restir_pass(cb1, restir.spatial, &restir, traceHw, opt, slot, bufScene[slot], params,
+                             inW, inH, s, step + 1u);
+          encode_trace_pass(cb1, frameRT, wf, traceHw, opt, slot, bufScene[slot],
+                            bufAcc, bufTrap, bufAct, bufLinInd, NO,
+                            inW, inH, s, 1, step + 1u, tg);
+          restir.current ^= 1u;
+          restir.samples++;
+        }
+        if (getenv("CFX_RESTIR_STATS")) {
+          [cb1 commit];
+          [cb1 waitUntilCompleted];
+          cb1 = [queue commandBuffer];
+          const RestirReservoir *res = restir.final.contents;
+          double sumW = 0, maxW = 0, sumM = 0;
+          size_t valid = 0, n = (size_t)inW * inH, big = 0;
+          for (size_t i = 0; i < n; ++i) {
+            if (res[i].emitter == LT_ROOT) continue;
+            valid++;
+            sumW += res[i].W;
+            sumM += res[i].M;
+            if (res[i].W > maxW) maxW = res[i].W;
+          }
+          double meanW = valid ? sumW / valid : 0;
+          for (size_t i = 0; i < n; ++i) if (res[i].emitter != LT_ROOT && res[i].W > 50 * meanW) big++;
+          fprintf(stderr, "  restir stats: %zu valid, mean W %.4g, max W %.4g, W > 50x mean: %zu, mean M %.1f\n",
+                  valid, meanW, maxW, big, valid ? sumM / valid : 0.0);
+        }
+      } else if (causticOn && caustic.params.mode == 1u) {
+        id<MTLBlitCommandEncoder> blit = [cb1 blitCommandEncoder]; // normalisation test: the splats alone
+        [blit fillBuffer:bufAcc range:NSMakeRange(0, bufAcc.length) value:0];
+        [blit endEncoding];
       } else {
         uint32_t done = 0;
         while (done < spp) {
@@ -1110,6 +1454,11 @@ int main(int argc, char **argv) {
                             inW, inH, done, m, step + 1u, tg);
           done += m;
         }
+      }
+      if (causticOn) {
+        if (dynamicTlas) caustic_setup(&caustic.params, frameScene, traceHw); // glass may have moved
+        encode_caustics(cb1, &caustic, traceHw, opt, slot, bufScene[slot], bufAcc, inW, inH, spp, step + 1u,
+                        &causticPasses);
       }
 
       if (modeOidn || modeMfx) {
@@ -1242,9 +1591,16 @@ int main(int argc, char **argv) {
             [enc3 setBuffer:a offset:0 atIndex:1];
             [enc3 setBuffer:b offset:0 atIndex:2];
             [enc3 setBytes:&gp length:sizeof(gp) atIndex:3];
+            if (useAgx) {
+              [enc3 setBuffer:agxLut offset:0 atIndex:4];
+              [enc3 setBytes:&agxLutSize length:sizeof(agxLutSize) atIndex:5];
+            }
             [enc3 setTexture:texBgra atIndex:0];
             [enc3 dispatchThreads:MTLSizeMake(outW, outH, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
             [enc3 endEncoding];
+          } else if (useAgx) {
+            AgxParams ap = { outW, outH, fexp, agxLutSize };
+            encode_agx(cb2, psoAgx, bufHist[hCur], agxLut, ap, texBgra);
           }
           if (drawOverlay) overlay_encode(&overlay, cb2, texBgra, (int)(f & 1u));
           OIDNH filter = oidnFlt[postSlot];
@@ -1272,14 +1628,19 @@ int main(int argc, char **argv) {
           finalCB = cb2;
         } else {
           // Raw (no denoiser)
-          PackParams tp = { outW, outH, 1.0f, nearPlane, fexp };
-          id<MTLComputeCommandEncoder> enc2 = [cb1 computeCommandEncoder];
-          [enc2 setComputePipelineState:psoToneBuf];
-          [enc2 setBuffer:bufOidnCol[postSlot] offset:0 atIndex:0];
-          [enc2 setTexture:texBgra atIndex:0];
-          [enc2 setBytes:&tp length:sizeof(tp) atIndex:1];
-          [enc2 dispatchThreads:MTLSizeMake(outW, outH, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
-          [enc2 endEncoding];
+          if (useAgx) {
+            AgxParams ap = { outW, outH, fexp, agxLutSize };
+            encode_agx(cb1, psoAgx, bufOidnCol[postSlot], agxLut, ap, texBgra);
+          } else {
+            PackParams tp = { outW, outH, 1.0f, nearPlane, fexp };
+            id<MTLComputeCommandEncoder> enc2 = [cb1 computeCommandEncoder];
+            [enc2 setComputePipelineState:psoToneBuf];
+            [enc2 setBuffer:bufOidnCol[postSlot] offset:0 atIndex:0];
+            [enc2 setTexture:texBgra atIndex:0];
+            [enc2 setBytes:&tp length:sizeof(tp) atIndex:1];
+            [enc2 dispatchThreads:MTLSizeMake(outW, outH, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+            [enc2 endEncoding];
+          }
           if (drawOverlay) overlay_encode(&overlay, cb1, texBgra, (int)(f & 1u));
           [cb1 commit];
         }
@@ -1289,6 +1650,11 @@ int main(int argc, char **argv) {
       if (pendingCB) {
         finish_frame(pendingCB, pendingRTCB, pendingTlasCB, pendingPost, pendingFrame, pendingPB, pendingCvTex,
                      writer, vInput, adaptor, fps, frameDumps ? frameDumps[@(pendingFrame)] : nil, &encWaitS);
+        if (linearDumps[@(pendingFrame)]) {
+          int ps = pipelineOidn ? pendingSlot : 0;
+          save_pfm((modeOidn ? bufOidnOut[ps] : bufOidnCol[ps]).contents, inW, inH,
+                   linearDumps[@(pendingFrame)].fileSystemRepresentation);
+        }
         if (dynamicTlas && pendingFrame >= 0) tlasUpdateMs += hwrt_update_ms(&hwrt, pendingSlot, pendingTlasCB);
         if (streamPath && pendingFrame >= 0) skin_collect(&hwrt.skins, pendingSlot);
         if (useAdaptive && pendingFrame >= 0) {
@@ -1316,6 +1682,11 @@ int main(int argc, char **argv) {
     if (pendingCB) {
       finish_frame(pendingCB, pendingRTCB, pendingTlasCB, pendingPost, pendingFrame, pendingPB, pendingCvTex,
                    writer, vInput, adaptor, fps, frameDumps ? frameDumps[@(pendingFrame)] : nil, &encWaitS);
+      if (linearDumps[@(pendingFrame)]) {
+        int ps = pipelineOidn ? pendingSlot : 0;
+        save_pfm((modeOidn ? bufOidnOut[ps] : bufOidnCol[ps]).contents, inW, inH,
+                 linearDumps[@(pendingFrame)].fileSystemRepresentation);
+      }
       if (dynamicTlas && pendingFrame >= 0) tlasUpdateMs += hwrt_update_ms(&hwrt, pendingSlot, pendingTlasCB);
       if (streamPath && pendingFrame >= 0) skin_collect(&hwrt.skins, pendingSlot);
       if (useAdaptive && pendingFrame >= 0) {

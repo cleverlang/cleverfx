@@ -12,7 +12,8 @@ struct MeshInfo {
     int albedoTex, normalTex, roughTex;
     uint flags;
     uint albedo; // packed sRGB RGBA8888 as 0xRRGGBBAA; alpha 0 = no per-instance override
-    uint reserved;
+    float texScale;
+    uint triangleCount;
 };
 
 static float3 mesh_albedo(uint packed) {
@@ -98,7 +99,7 @@ static MeshSurface mesh_surface(thread const HwRtCtx& hw, uint instance, uint tr
     int albedoTex = info.albedoTex < 0 ? surface.albedoTex : info.albedoTex;
     int normalTex = info.normalTex < 0 ? surface.normalTex : info.normalTex;
     int roughTex = info.roughTex < 0 ? surface.roughTex : info.roughTex;
-    float texScale = as_type<float>(info.reserved);
+    float texScale = info.texScale;
     if (!(texScale > 0.0f)) texScale = 1.0f;
     float3 color = surface.color;
     if (info.albedo & 0xffu) color *= mesh_albedo(info.albedo);

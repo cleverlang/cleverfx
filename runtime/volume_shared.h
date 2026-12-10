@@ -18,11 +18,11 @@ typedef uint32_t vol_u32;
 #endif
 
 enum {
-  OPT_VOLUME = 64u,           // OpticsUniforms.flags: the scene has volumes
+  OPT_VOLUME = 2048u,           // OpticsUniforms.flags: the scene has volumes
   VOL_MAX = 4,                // volumes per scene (a .cfxvol take and a dust-puff field, ...)
   VOL_CELL = 8,               // voxels per majorant cell along each axis
-  VOL_UNIFORMS_SLOT = 20,     // buffer slots, after the optics and wavefront mesh slots
-  VOL_MAJORANT_SLOT = 21,
+  VOL_UNIFORMS_SLOT = 29,     // buffer slots, after the optics and wavefront mesh slots
+  VOL_MAJORANT_SLOT = 30,
   VOL_TEXTURE_BASE = 8,       // texture slots 8 .. 8 + 2 * VOL_MAX - 1: frame A, frame B per volume
   VOL_PUFF_MAX = 512,
 };

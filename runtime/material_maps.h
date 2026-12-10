@@ -138,5 +138,5 @@ static void mesh_apply_material_maps(MeshUpload *upload, MeshInfo *info, const u
   }
   info->flags |= (m.flags & MESH_TRIPLANAR) | (objectSpace ? MESH_OBJECT_SPACE : 0);
   float scale = m.scale;
-  memcpy(&info->reserved, &scale, sizeof(scale));
+  info->texScale = scale;
 }

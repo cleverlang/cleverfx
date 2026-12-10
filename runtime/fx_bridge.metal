@@ -471,6 +471,96 @@ kernel void cleverfx_grade_film(
   outBgra.write(half4(half3(s), 1.0h), gid);
 }
 
+// ── AgX (--grade agx | film-agx): Blender's "AgX Base sRGB" view, bit-for-bit the same formation chain.
+// linear Rec.709 -> linear FilmLight E-Gamut -> lg2 allocation [-12.47393, 12.5260688117] -> 57^3 AgX_Base_sRGB
+// LUT (tetrahedral, as OCIO) -> Rec.1886 2.4 power -> sRGB piecewise. The matrix is E-Gamut(XYZ) * inverse(Rec.709(XYZ))
+// from Blender's config.ocio; its rows sum to one, so neutral greys stay neutral.
+struct AgxParams {
+  uint w, h;
+  float exposure;
+  uint lutSize;
+};
+
+static inline float3 agx_lut(device const float4* lut, uint n, float3 c) {
+  float3 x = clamp(c, 0.0f, 1.0f) * float(n - 1u);
+  uint3 b = min(uint3(floor(x)), uint3(n - 2u));
+  float3 f = x - float3(b);
+  uint i000 = b.x + n * (b.y + n * b.z);
+  uint dx = 1u, dy = n, dz = n * n;
+  float3 c000 = lut[i000].rgb, c111 = lut[i000 + dx + dy + dz].rgb;
+  float3 r;
+  if (f.x > f.y) {
+    if (f.y > f.z) {
+      r = (1.0f - f.x) * c000 + (f.x - f.y) * lut[i000 + dx].rgb + (f.y - f.z) * lut[i000 + dx + dy].rgb + f.z * c111;
+    } else if (f.x > f.z) {
+      r = (1.0f - f.x) * c000 + (f.x - f.z) * lut[i000 + dx].rgb + (f.z - f.y) * lut[i000 + dx + dz].rgb + f.y * c111;
+    } else {
+      r = (1.0f - f.z) * c000 + (f.z - f.x) * lut[i000 + dz].rgb + (f.x - f.y) * lut[i000 + dx + dz].rgb + f.y * c111;
+    }
+  } else {
+    if (f.z > f.y) {
+      r = (1.0f - f.z) * c000 + (f.z - f.y) * lut[i000 + dz].rgb + (f.y - f.x) * lut[i000 + dy + dz].rgb + f.x * c111;
+    } else if (f.z > f.x) {
+      r = (1.0f - f.y) * c000 + (f.y - f.z) * lut[i000 + dy].rgb + (f.z - f.x) * lut[i000 + dy + dz].rgb + f.x * c111;
+    } else {
+      r = (1.0f - f.y) * c000 + (f.y - f.x) * lut[i000 + dy].rgb + (f.x - f.z) * lut[i000 + dx + dy].rgb + f.z * c111;
+    }
+  }
+  return r;
+}
+
+static inline float3 agx_srgb(float3 rgb, device const float4* lut, uint n) {
+  const float3x3 toEGamut = float3x3(float3(0.559371133f, 0.076220705f, 0.065526712f),
+                                     float3(0.304783347f, 0.787971770f, 0.164546755f),
+                                     float3(0.135845560f, 0.135807466f, 0.769926502f));
+  float3 e = toEGamut * rgb;
+  const float lo = -12.47393f, span = 12.5260688117f + 12.47393f;
+  float3 l = (log2(max(e, float3(1e-10f))) - lo) / span;
+  float3 v = pow(max(agx_lut(lut, n, l), float3(0.0f)), float3(2.4f)); // Rec.1886 decode to display-linear
+  float3 lowS = v * 12.92f;
+  float3 highS = 1.055f * pow(v, float3(1.0f / 2.4f)) - 0.055f;
+  return clamp(select(highS, lowS, v <= 0.0031308f), 0.0f, 1.0f);
+}
+
+kernel void cleverfx_grade_agx(
+    device const float* rgb    [[buffer(0)]],
+    device const float4* lut   [[buffer(1)]],
+    constant AgxParams& p      [[buffer(2)]],
+    texture2d<half, access::write> outBgra [[texture(0)]],
+    uint2 gid [[thread_position_in_grid]]) {
+  if (gid.x >= p.w || gid.y >= p.h) return;
+  uint o = (gid.y * p.w + gid.x) * 3u;
+  // No clamp before the matrix: OCIO (and so Blender) carries negative components into E-Gamut.
+  float3 c = float3(rgb[o], rgb[o + 1u], rgb[o + 2u]) * p.exposure;
+  outBgra.write(half4(half3(agx_srgb(c, lut, p.lutSize)), 1.0h), gid);
+}
+
+// The film finish (glare, streak, vignette, saturation, grain) formed through AgX instead of ACES.
+kernel void cleverfx_grade_film_agx(
+    device const float* rgb    [[buffer(0)]],
+    device const float* bloom  [[buffer(1)]],
+    device const float* streak [[buffer(2)]],
+    constant GradeParams& p    [[buffer(3)]],
+    device const float4* lut   [[buffer(4)]],
+    constant uint& lutSize     [[buffer(5)]],
+    texture2d<half, access::write> outBgra [[texture(0)]],
+    uint2 gid [[thread_position_in_grid]]) {
+  if (gid.x >= p.w || gid.y >= p.h) return;
+  uint o = (gid.y * p.w + gid.x) * 3u;
+  uint g = (min(gid.y >> 2, p.h4 - 1u) * p.w4 + min(gid.x >> 2, p.w4 - 1u)) * 3u;
+  float qx = (float)gid.x / (float)p.w - 0.5f, qy = (float)gid.y / (float)p.h - 0.5f;
+  float vig = 1.0f - 0.42f * (qx * qx + qy * qy) * 1.6f;
+  float3 c = float3(rgb[o], rgb[o + 1u], rgb[o + 2u]) * p.exposure;
+  c += float3(bloom[g], bloom[g + 1u], bloom[g + 2u]) * 0.22f + float3(streak[g], streak[g + 1u], streak[g + 2u]) * 0.14f;
+  c *= vig;
+  float l = dot(c, float3(0.2126f, 0.7152f, 0.0722f));
+  c = l + (c - l) * 1.06f;
+  uint h = (gid.y * p.w + gid.x) * 2u + p.seed * 0x9e3779b9u;
+  float n = (grade_rand(h) + grade_rand(h + 1u) - 1.0f) * 0.022f;
+  float3 s = clamp(agx_srgb(c, lut, lutSize) + n, 0.0f, 1.0f);
+  outBgra.write(half4(half3(s), 1.0h), gid);
+}
+
 // ---------------------------------------------------------------------------------------------
 // CleverFX v2 hybrid "final" profile: object-ID pick buffer + symmetric energy-conserving à-trous.
 // ---------------------------------------------------------------------------------------------

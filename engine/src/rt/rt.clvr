@@ -446,8 +446,114 @@ fun sampleFrostedGlass(d: V3, n: V3, eta: FastF32, a: FastF32, u1: FastF32, u2: 
   (norm(toWorld(wo, t, b, n)), if (reflected) 1u32 else 0u32, (1.0 + li) / (1.0 + li + lo))
 }
 
+// Words 14..20 are the OpenPBR lookdev extensions. The packed scene has no room for them, so the
+// renderer's optics sidecar writes them per hit (runtime/optics_msl.h, optics_openpbr); loadMat
+// leaves them zero, which is the plain v2 material:
+//   aniso       specular_roughness_anisotropy in [0, 1) (metal, plastic specular)
+//   sheen       fuzz_weight; sheenRough fuzz_roughness; sheenCol fuzz_color (plastic, lambert)
+//   sss         subsurface_weight: the share of the diffuse base that the renderer's random walk owns
+// ---------------------------------------------------------------- OpenPBR 1.1 lobes
+
+// specular_roughness_anisotropy (OpenPBR 1.1): alpha_t = r^2 sqrt(2 / (1 + (1 - a)^2)), alpha_b = (1 - a) alpha_t.
+// x is the tangent direction (the renderer aligns the shading frame with the brushing tangent).
+fun anisoAlpha(a: FastF32, aniso: FastF32): (FastF32, FastF32) {
+  val k = 1.0 - clamp01(aniso)
+  val at = a * (2.0 / (1.0 + k * k)).sqrt()
+  (fmax(at, 0.001), fmax(k * at, 0.001))
+}
+
+fun ggxLambdaA(ax: FastF32, ay: FastF32, w: V3): FastF32 {
+  val z2 = fmax(w.z * w.z, 0.0000001)
+  val t = (ax * ax * w.x * w.x + ay * ay * w.y * w.y) / z2
+  ((1.0 + t).sqrt() - 1.0) * 0.5
+}
+
+fun ggxDA(ax: FastF32, ay: FastF32, h: V3): FastF32 {
+  val x = h.x / ax
+  val y = h.y / ay
+  val k = x * x + y * y + h.z * h.z
+  1.0 / (PI.fast() * ax * ay * k * k)
+}
+
+// (D G2 / (4 cos_i), D G1 / (4 cos_i)): the cosine-weighted BRDF and the visible-normal sampling pdf.
+fun ggxEvalA(ax: FastF32, ay: FastF32, wi: V3, wo: V3): (FastF32, FastF32) {
+  if (wi.z <= 0.0 || wo.z <= 0.0) { return (0.0, 0.0) }
+  val h = norm(add(wi, wo))
+  val d = ggxDA(ax, ay, h)
+  val li = ggxLambdaA(ax, ay, wi)
+  val lo = ggxLambdaA(ax, ay, wo)
+  (d / ((1.0 + li + lo) * 4.0 * wi.z), d / ((1.0 + li) * 4.0 * wi.z))
+}
+
+// Heitz 2018 visible normals with an elliptical stretch.
+fun ggxSampleHalfA(ax: FastF32, ay: FastF32, wi: V3, u1: FastF32, u2: FastF32): V3 {
+  val wis = norm(V3(wi.x * ax, wi.y * ay, wi.z))
+  val (cp, sp) = cosSin2Pi(u1)
+  val z = (1.0 - u2) * (1.0 + wis.z) - wis.z
+  val st = sqrt0(1.0 - z * z)
+  val hs = add(V3(st * cp, st * sp, z), wis)
+  norm(V3(hs.x * ax, hs.y * ay, fmax(hs.z, 0.0)))
+}
+
+// The specular lobe of metal and plastic: isotropic GGX unless the material is anisotropic.
+fun specEval(m: &Mat, wi: V3, wo: V3): (FastF32, FastF32) {
+  if (m.aniso <= 0.0) { return ggxEval(m.a, wi, wo) }
+  val (ax, ay) = anisoAlpha(m.a, m.aniso)
+  ggxEvalA(ax, ay, wi, wo)
+}
+
+fun specSample(m: &Mat, wi: V3, u1: FastF32, u2: FastF32): V3 {
+  if (m.aniso <= 0.0) { return ggxSample(m.a, wi, u1, u2) }
+  val (ax, ay) = anisoAlpha(m.a, m.aniso)
+  val h = ggxSampleHalfA(ax, ay, wi, u1, u2)
+  sub(scale(h, 2.0 * dot(wi, h)), wi)
+}
+
+// fuzz_roughness is clamped to [0.25, 1]: the range of the albedo fit below.
+fun sheenR(m: &Mat): FastF32 = fmin(fmax(m.sheenRough, 0.25), 1.0)
+
+// Directional albedo of the Charlie lobe with the Neubelt-Pettineo (Ashikhmin) visibility, fitted to a
+// numerical integration over r in [0.25, 1], cos in [0.02, 1] (max abs error 0.032, mean 0.008).
+fun sheenAlbedo(mu: FastF32, r: FastF32): FastF32 {
+  val m = clamp01(mu)
+  val m2 = m * m
+  val m3 = m2 * m
+  val c0 = 1.18315349 - 10.87206501 * m + 11.85465516 * m2 - 12.85552384 * m3
+  val c1 = -3.47348688 + 20.29373047 * m - 24.38290457 * m2 + 26.99503668 * m3
+  val c2 = 1.82173282 - 11.77705428 * m + 14.54787999 * m2 - 15.4782042 * m3
+  val e = (c0 + r * (c1 + r * c2)).exact().exp().fast() - 0.0001
+  fmin(fmax(e, 0.0), 1.6)
+}
+
+// Charlie sheen (Estevez & Kulla 2017) times the cosine. The Ashikhmin visibility reflects more than
+// it receives at grazing angles for low roughness, so the lobe is normalised to an albedo of at most one.
+fun sheenEval(m: &Mat, wi: V3, wo: V3): FastF32 {
+  if (wi.z <= 0.0 || wo.z <= 0.0) { return 0.0 }
+  val r = sheenR(m)
+  val inv = 1.0 / (r * r)
+  val h = norm(add(wi, wo))
+  val st = sqrt0(1.0 - h.z * h.z)
+  val sp = if (st > 0.000001) (st.exact().ln() * inv.exact()).exp().fast() else 0.0
+  val d = (2.0 + inv) * sp / (2.0 * PI.fast())
+  val v = 1.0 / (4.0 * (wi.z + wo.z - wi.z * wo.z))
+  d * v * wo.z / fmax(1.0, sheenAlbedo(wi.z, r))
+}
+
+// The fuzz layer over a base: f = w c f_sheen + (1 - w max(c) E(cos_i)) f_base. The sheen lobe is sampled
+// by the cosine with probability sheenProb.
+fun sheenScale(m: &Mat, ci: FastF32): FastF32 = 1.0 - m.sheen * maxc(m.sheenCol) * fmin(sheenAlbedo(ci, sheenR(m)), 1.0)
+fun sheenProb(m: &Mat): FastF32 = if (m.sheen > 0.0) fmin(0.5, 0.15 + 0.5 * m.sheen * maxc(m.sheenCol)) else 0.0
+
+fun withSheen(m: &Mat, wi: V3, wo: V3, f: V3, pdf: FastF32): (V3, FastF32) {
+  if (m.sheen <= 0.0) { return (f, pdf) }
+  val ps = sheenProb(m)
+  val fs = scale(m.sheenCol, m.sheen * sheenEval(m, wi, wo))
+  (add(scale(f, sheenScale(m, wi.z)), fs), ps * fmax(wo.z, 0.0) / PI.fast() + (1.0 - ps) * pdf)
+}
+
 data Mat(val ty: U32, val col: V3, val rough: FastF32, val a: FastF32, val aux: V3, val ior: FastF32,
-    val strength: FastF32, val coatA: FastF32, val bumpAmp: FastF32, val bumpScale: FastF32)
+    val strength: FastF32, val coatA: FastF32, val bumpAmp: FastF32, val bumpScale: FastF32,
+    val aniso: FastF32, val sheen: FastF32, val sheenRough: FastF32, val sheenCol: V3, val sss: FastF32)
 
 fun loadMat(sc: &Array<U32, 65568>, m: U32): Mat {
   val b = matBase(sc, m)
@@ -456,7 +562,7 @@ fun loadMat(sc: &Array<U32, 65568>, m: U32): Mat {
   val detail = ld(sc, b, 10u64)
   val a = fmax(r * r, if (ty == M_GLASS) 0.000001 else 0.001)
   Mat(ty, ld3(sc, b, 1u64), r, a, ld3(sc, b, 5u64), ld(sc, b, 8u64),
-    ld(sc, b, 9u64), fmax(detail * detail, 0.001), detail, ld(sc, b, 11u64))
+    ld(sc, b, 9u64), fmax(detail * detail, 0.001), detail, ld(sc, b, 11u64), 0.0, 0.0, 0.0, vzero(), 0.0)
 }
 
 fun lerpFast(a: FastF32, b: FastF32, u: FastF32): FastF32 = (b - a).fma(u, a)
@@ -573,7 +679,8 @@ fun leafSample(m: &Mat, wi: V3, u0: FastF32, u1: FastF32, u2: FastF32): V3 {
 fun leafVary(m: &Mat, key: FastF32): Mat {
   val v = m.bumpAmp
   if (m.ty != M_LEAF || v <= 0.0 || key < 0.0) {
-    return Mat(m.ty, m.col, m.rough, m.a, m.aux, m.ior, m.strength, m.coatA, m.bumpAmp, m.bumpScale)
+    return Mat(m.ty, m.col, m.rough, m.a, m.aux, m.ior, m.strength, m.coatA, m.bumpAmp, m.bumpScale,
+      m.aniso, m.sheen, m.sheenRough, m.sheenCol, m.sss)
   }
   val h = hash32((key * 65536.0).exact().truncI32().truncU32() +% 0x51ed270bu32)
   val a = u01(h)
@@ -588,7 +695,8 @@ fun leafVary(m: &Mat, key: FastF32): Mat {
     col = add(scale(col, 0.45), scale(dry, 0.55))
     trans = trans * 0.5
   }
-  Mat(m.ty, clamp3(col), m.rough, m.a, m.aux, m.ior, trans, m.coatA, m.bumpAmp, m.bumpScale)
+  Mat(m.ty, clamp3(col), m.rough, m.a, m.aux, m.ior, trans, m.coatA, m.bumpAmp, m.bumpScale,
+    m.aniso, m.sheen, m.sheenRough, m.sheenCol, m.sss)
 }
 
 // Lights behind a two-sided sheet still illuminate it (through transmission).
@@ -600,10 +708,12 @@ fun lightWeight2(sc: &Array<U32, 65568>, l: U32, p: V3, n: V3, twoSided: Bool): 
 fun bsdfEval(m: &Mat, wi: V3, wo: V3): (V3, FastF32) {
   if (m.ty == M_LEAF) { return leafEval(m, wi, wo) }
   if (wo.z <= 0.0 || wi.z <= 0.0) { return (vzero(), 0.0) }
-  if (m.ty == M_LAMBERT) { return (scale(m.col, wo.z / PI.fast()), wo.z / PI.fast()) }
+  if (m.ty == M_LAMBERT) {
+    return withSheen(m, wi, wo, scale(m.col, (1.0 - m.sss) * wo.z / PI.fast()), wo.z / PI.fast())
+  }
   val h = norm(add(wi, wo))
   if (m.ty == M_METAL) {
-    val (g, pdf) = ggxEval(m.a, wi, wo)
+    val (g, pdf) = specEval(m, wi, wo)
     return (scale(schlick(m.col, dot(wi, h)), g), pdf)
   }
   if (m.ty == M_CLAY) {
@@ -622,9 +732,9 @@ fun bsdfEval(m: &Mat, wi: V3, wo: V3): (V3, FastF32) {
   val (pc, ps) = plasticLobes(m, wi.z)
   val pd = 1.0 - pc - ps
   val fi = schlick(vs(0.04), wi.z).x
-  val (gs, pdfs) = ggxEval(m.a, wi, wo)
+  val (gs, pdfs) = specEval(m, wi, wo)
   val fs = schlick(vs(0.04), dot(wi, h)).x
-  var f = scale(m.col, (1.0 - fi) * wo.z / PI.fast())
+  var f = scale(m.col, (1.0 - fi) * (1.0 - m.sss) * wo.z / PI.fast())
   f = add(f, vs(gs * fs))
   var pdf = pd * wo.z / PI.fast() + ps * pdfs
   if (m.strength > 0.0) {
@@ -632,16 +742,21 @@ fun bsdfEval(m: &Mat, wi: V3, wo: V3): (V3, FastF32) {
     f = add(scale(f, 1.0 - m.strength * fi), vs(m.strength * gc * fs))
     pdf = pdf + pc * pdfc
   }
-  (f, pdf)
+  withSheen(m, wi, wo, f, pdf)
 }
 
-fun bsdfSampleDir(m: &Mat, wi: V3, u0: FastF32, u1: FastF32, u2: FastF32): V3 {
-  if (m.ty == M_LEAF) { return leafSample(m, wi, u0, u1, u2) }
-  if (m.ty == M_METAL || (m.ty == M_CLAY && u0 < 0.15)) { return ggxSample(m.a, wi, u1, u2) }
-  if (m.ty == M_PLASTIC) {
+fun bsdfSampleDir(m: &Mat, wi: V3, u00: FastF32, u1: FastF32, u2: FastF32): V3 {
+  if (m.ty == M_LEAF) { return leafSample(m, wi, u00, u1, u2) }
+  if (m.ty == M_METAL) { return specSample(m, wi, u1, u2) }
+  if (m.ty == M_CLAY && u00 < 0.15) { return ggxSample(m.a, wi, u1, u2) }
+  // The fuzz lobe (plastic, lambert) is sampled by the cosine below; the base keeps the rest of u0.
+  val psh = if (m.ty == M_PLASTIC || m.ty == M_LAMBERT) sheenProb(m) else 0.0
+  val sheenPick = u00 < psh
+  val u0 = if (psh > 0.0) (if (sheenPick) 1.0 else (u00 - psh) / (1.0 - psh)) else u00
+  if (m.ty == M_PLASTIC && !sheenPick) {
     val (pc, ps) = plasticLobes(m, wi.z)
     if (u0 < pc) { return ggxSample(m.coatA, wi, u1, u2) }
-    if (u0 < pc + ps) { return ggxSample(m.a, wi, u1, u2) }
+    if (u0 < pc + ps) { return specSample(m, wi, u1, u2) }
   }
   val r = u1.sqrt()
   val (c, s) = cosSin2Pi(u2)

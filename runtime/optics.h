@@ -1,9 +1,10 @@
 /* Renderer sidecar for optical extensions to the .cfx scene format. */
 #pragma once
+#include "restir_shared.h"
 #include "hdri_loader.h"
 #include "optics_shared.h"
 
-_Static_assert(sizeof(OpticsUniforms) == 208 && sizeof(OpticsSurface) == 48, "optics layout");
+_Static_assert(sizeof(OpticsUniforms) == 208 && sizeof(OpticsSurface) == 128, "optics layout");
 
 typedef struct {
   OpticsUniforms defaults;
@@ -101,7 +102,9 @@ static Optics parse_optics(const char *path, const char *assetRoot, const uint32
       }
       if (!explicitMaterial) materials.length += sizeof(OpticsSurface);
     } else if ([kind isEqualToString:@"material"]) {
-      OpticsSurface mat = { .scale = 1 };
+      OpticsSurface mat = { .scale = 1, .anisoAxis = {0, 0, 1}, .sheenRough = 0.5f, .sheenCol = {1, 1, 1},
+                            .sssScale = 1, .sssRadius = {1, 1, 1} };
+      BOOL openpbr = NO;
       for (NSUInteger k = 3; k < t.count; ++k) {
         NSString *key = t[k];
         if ([key isEqualToString:@"pattern"]) {
@@ -125,6 +128,37 @@ static Optics parse_optics(const char *path, const char *assetRoot, const uint32
           optics_values(t, ++k, &mat.filmIor, 1, path, line);
         } else if ([key isEqualToString:@"filmvar"]) {
           optics_values(t, ++k, &mat.filmVar, 1, path, line);
+        } else if ([key isEqualToString:@"aniso"]) {
+          optics_values(t, ++k, &mat.aniso, 1, path, line);
+          openpbr = YES;
+        } else if ([key isEqualToString:@"anisorot"]) {
+          optics_values(t, ++k, &mat.anisoRot, 1, path, line);
+        } else if ([key isEqualToString:@"anisoaxis"]) {
+          optics_values(t, k + 1, mat.anisoAxis, 3, path, line);
+          k += 3;
+        } else if ([key isEqualToString:@"anisomode"]) {
+          NSString *mode = k + 1 < t.count ? t[++k] : @"";
+          if ([mode isEqualToString:@"linear"]) mat.anisoMode = OPT_ANISO_LINEAR;
+          else if ([mode isEqualToString:@"circular"]) mat.anisoMode = OPT_ANISO_CIRCULAR;
+          else optics_error(path, line, @"anisomode must be linear or circular");
+        } else if ([key isEqualToString:@"sheen"]) {
+          optics_values(t, ++k, &mat.sheen, 1, path, line);
+          openpbr = YES;
+        } else if ([key isEqualToString:@"sheencol"]) {
+          optics_values(t, k + 1, mat.sheenCol, 3, path, line);
+          k += 3;
+        } else if ([key isEqualToString:@"sheenrough"]) {
+          optics_values(t, ++k, &mat.sheenRough, 1, path, line);
+        } else if ([key isEqualToString:@"subsurface"]) {
+          optics_values(t, ++k, &mat.sss, 1, path, line);
+          openpbr = YES;
+        } else if ([key isEqualToString:@"sssradius"]) {
+          optics_values(t, k + 1, mat.sssRadius, 3, path, line);
+          k += 3;
+        } else if ([key isEqualToString:@"sssscale"]) {
+          optics_values(t, ++k, &mat.sssScale, 1, path, line);
+        } else if ([key isEqualToString:@"sssaniso"]) {
+          optics_values(t, ++k, &mat.sssAniso, 1, path, line);
         }
       }
       if (mat.abbe < 0 || (mat.abbe > 0 && mat.abbe < 5) || mat.filmIor < 0 ||
@@ -134,6 +168,22 @@ static Optics parse_optics(const char *path, const char *assetRoot, const uint32
         optics_error(path, line, @"filmior and filmvar require filmnm");
       if (mat.abbe > 0 && ![t[2] isEqualToString:@"glass"])
         optics_error(path, line, @"abbe requires a glass material");
+      if (openpbr) {
+        BOOL plastic = [t[2] isEqualToString:@"plastic"], lambert = [t[2] isEqualToString:@"lambert"];
+        if (mat.aniso < 0 || mat.aniso >= 1 || mat.sheen < 0 || mat.sheen > 1 || mat.sss < 0 || mat.sss > 1 ||
+            mat.sheenRough < 0 || mat.sheenRough > 1 || mat.sssScale <= 0 || fabsf(mat.sssAniso) >= 0.95f ||
+            fminf(mat.sssRadius[0], fminf(mat.sssRadius[1], mat.sssRadius[2])) <= 0 ||
+            fminf(mat.sheenCol[0], fminf(mat.sheenCol[1], mat.sheenCol[2])) < 0)
+          optics_error(path, line, @"aniso in [0,1), sheen, sheenrough and subsurface in [0,1], positive sssradius/sssscale");
+        if (mat.aniso > 0 && !plastic && ![t[2] isEqualToString:@"metal"])
+          optics_error(path, line, @"aniso requires a metal or plastic material");
+        if ((mat.sheen > 0 || mat.sss > 0) && !plastic && !lambert)
+          optics_error(path, line, @"sheen and subsurface require a plastic or lambert material");
+        float axis = hypotf(hypotf(mat.anisoAxis[0], mat.anisoAxis[1]), mat.anisoAxis[2]);
+        if (!(axis > 0)) optics_error(path, line, @"anisoaxis must be nonzero");
+        for (int c = 0; c < 3; ++c) mat.anisoAxis[c] /= axis;
+        if (mat.aniso > 0 || mat.sheen > 0 || mat.sss > 0) u->flags |= OPT_OPENPBR;
+      }
       if ([t[2] isEqualToString:@"glass"]) {
         if (mat.pattern || mat.wetness || mat.filmNm < 0)
           optics_error(path, line, @"glass supports abbe, filmnm, filmior and filmvar only");
@@ -243,7 +293,7 @@ static Optics parse_optics(const char *path, const char *assetRoot, const uint32
   opt.shutterAuthored |= endHasShutter;
   if (!u->flags && !mayEnableShutter && opt.shutter == 0 && opt.endShutter == 0) return opt;
   OpticsSurface fallback = {0};
-  NSUInteger count = (u->flags & (OPT_SURFACE | OPT_GLASSFX)) ? scene[0] : 0;
+  NSUInteger count = (u->flags & (OPT_SURFACE | OPT_GLASSFX | OPT_OPENPBR)) ? scene[0] : 0;
   if (count) {
     opt.surface = [dev newBufferWithLength:count * sizeof(OpticsSurface) options:MTLResourceStorageModeShared];
     if (!opt.surface) die("could not allocate optical surface table");
@@ -252,6 +302,11 @@ static Optics parse_optics(const char *path, const char *assetRoot, const uint32
     for (NSUInteger pi = 0; pi < count; ++pi) {
       unsigned mi = scene[64 + pi * 20 + 1];
       table[pi] = mi < materials.length / sizeof(*base) ? base[mi] : fallback;
+      // Circular brushing turns about the primitive's own origin.
+      simd_float3 origin = primitive_origin(scene, 64u + (uint32_t)pi * 20u + 4u, scene[64 + pi * 20]);
+      table[pi].anisoCenter[0] = origin.x;
+      table[pi].anisoCenter[1] = origin.y;
+      table[pi].anisoCenter[2] = origin.z;
     }
   } else {
     opt.surface = [dev newBufferWithBytes:&fallback length:sizeof(fallback) options:MTLResourceStorageModeShared];
@@ -309,12 +364,17 @@ static Optics parse_optics(const char *path, const char *assetRoot, const uint32
   return opt;
 }
 
+struct LightTree;
+
 typedef struct {
   OpticsUniforms uniforms;
   const Optics *assets;
   id<MTLAccelerationStructure> motion;
   const VolumeSet *volumes;   // attach with optics_attach_volumes; NULL renders without them
   VolumeUniforms volume;
+  const struct LightTree *tree; // the many-light tree (light_tree.h), bound for the optical megakernel
+  id<MTLBuffer> restirFinal;    // ReSTIR DI reservoirs the megakernel shades (optics_restir.h)
+  RestirParams restirParams;
 } OpticsFrame;
 
 static void optics_vec(float out[4], simd_float3 v) {

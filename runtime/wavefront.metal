@@ -389,6 +389,8 @@ kernel void wf_intersect(device Paths& paths [[buffer(0)]],
 
 static void load_material(thread uint* mat, constant uint* sc, uint mb) {
     // CleverLang Mat ABI, with alpha and clearcoat alpha derived from scene roughness.
+    // Words 14..20 (anisotropy, fuzz, subsurface) come from the optics sidecar; zero is plain v2.
+    for (uint k = 14; k < MAT_WORDS; ++k) mat[k] = 0u;
     mat[0] = sc[mb];
     for (uint k = 1; k <= 4; ++k) mat[k] = sc[mb + k];
     float rough = as_type<float>(mat[4]);
@@ -497,7 +499,7 @@ kernel void wf_shade_emit(device Paths& paths [[buffer(0)]],
 #else
             || clv_behindOneSided(sc, light, dBits)) return;
 #endif
-        uint mat[14], point[3];
+        uint mat[MAT_WORDS], point[3];
         load_material(mat, sc, material_base(sc, pb));
         float t = paths.distance[path];
         hwrt_write3(point, fma(d, t, float3(paths.origin[path])));
@@ -556,7 +558,7 @@ static bool shade_glass(device Paths& paths, constant uint* sc, uint path, Sampl
     float t = paths.distance[path];
     float3 o = paths.origin[path], d = paths.dir[path], thr = paths.throughput[path];
     float3 point = fma(d, t, o);
-    uint mat[14];
+    uint mat[MAT_WORDS];
     load_material(mat, sc, material_base(sc, primitive_base(prim)));
 #if HWRT_MESH
     MeshSurface surface = optics_mesh_surface(rt, prim, paths.triangle[path], paths.bary[path]);
@@ -723,8 +725,9 @@ struct ShadowRay {
 };
 
 static float3 eval_bsdf(thread uint* mat, thread uint* wi, thread uint* wo, thread float& pdf) {
-    uint out[4];
-    clv_bsdfEval(out, mat, wi, wo);
+    // The fuzz lobe's exp/ln are the std library's, whose range-checked conversions never trap here.
+    uint out[4], trap = 0;
+    clv_bsdfEval(out, mat, wi, wo, &trap);
     pdf = as_type<float>(out[3]);
     return hwrt_read3(out);
 }
@@ -850,7 +853,7 @@ static bool shade_opaque(device Paths& paths, Roots roots, constant uint* sc, ui
 #endif
     if (dot3(d, geomN) > 0.0f) geomN = -geomN;
 
-    uint mat[14], nBits[3], gBits[3], pBits[3], dBits[3], trap = 0;
+    uint mat[MAT_WORDS], nBits[3], gBits[3], pBits[3], dBits[3], trap = 0;
     load_material(mat, sc, material_base(sc, pb));
 #if HWRT_MESH
     texture_material(mat, surface);
@@ -1043,5 +1046,12 @@ kernel void wf_resolve(device const Paths& paths [[buffer(0)]],
 
 
 #if CFX_OPTICS
+#include "optics_openpbr.h"
+#include "light_tree_shared.h"
+#include "restir_shared.h"
+#include "optics_lighttree.h"
+#include "optics_restir.h"
+#include "caustics_shared.h"
+#include "optics_caustics.h"
 #include "optics_mega.h"
 #endif

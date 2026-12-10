@@ -448,6 +448,7 @@ static HwRtAccel build_hwrt_accel(id<MTLDevice> dev, id<MTLCommandQueue> queue, 
       info->flags = MESH_INSTANCE | (bits_f32(sc[p + 10u]) != 0 ? MESH_SMOOTH : 0) |
                     (info->roughTex >= 0 ? MESH_ROUGH_RED : 0);
       mesh_apply_material_maps(&meshes, info, sc, pi, NO);
+      info->triangleCount = (uint32_t)geo.triangleCount; // the light tree walks emissive meshes by triangle
       out.totalTris += geo.triangleCount;
       out.meshInstances++;
       continue;
