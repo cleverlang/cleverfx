@@ -74,7 +74,7 @@ static void optics_values(NSArray<NSString *> *t, NSUInteger at, float *out, NSU
 #include "volume.h" // after optics_tokens, which it shares
 
 static Optics parse_optics(const char *path, const char *assetRoot, const uint32_t *scene,
-                            id<MTLDevice> dev, BOOL mayEnableShutter) {
+                            id<MTLDevice> dev, BOOL mayEnableOptics) {
   NSString *source = [NSString stringWithContentsOfFile:@(path) encoding:NSUTF8StringEncoding error:NULL];
   if (!source) die("could not read scene optics");
   Optics opt = {0};
@@ -291,7 +291,7 @@ static Optics parse_optics(const char *path, const char *assetRoot, const uint32
   }
   if (!endHasShutter) opt.endShutter = opt.shutter;
   opt.shutterAuthored |= endHasShutter;
-  if (!u->flags && !mayEnableShutter && opt.shutter == 0 && opt.endShutter == 0) return opt;
+  if (!u->flags && !mayEnableOptics && opt.shutter == 0 && opt.endShutter == 0) return opt;
   OpticsSurface fallback = {0};
   NSUInteger count = (u->flags & (OPT_SURFACE | OPT_GLASSFX | OPT_OPENPBR)) ? scene[0] : 0;
   if (count) {

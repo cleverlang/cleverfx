@@ -764,7 +764,8 @@ int main(int argc, char **argv) {
       takes.pso = load_pso(dev, @"out/build/cleverfx_take.metallib", @"cfx_take_instances");
     }
     BOOL dynamicTlas = streamPath || takes.count;
-    Optics optics = parse_optics(scenePath, assetDir, sceneWords, dev, dynamicTlas || motionBlur);
+    // The light tree and ReSTIR can select optics after parsing a plain static scene.
+    Optics optics = parse_optics(scenePath, assetDir, sceneWords, dev, useHwRt);
     if (!useHwRt && (optics.defaults.flags || optics.shutter > 0 || optics.endShutter > 0 || motionBlur))
       die("scene optics require hardware ray tracing");
     VolumeSet volumes = volume_parse(scenePath, assetBase);
