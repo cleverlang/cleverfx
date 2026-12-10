@@ -301,14 +301,16 @@ helper_gpu() { # <json line>: relay to out/cleverfx-rt --session (started on fir
       printf '{"ok":false,"error":"renderer not built: run ./cleverfx build"}\n'
       return
     fi
-    gpu_dir=$(mktemp -d "$ROOT/out/session/gpu.XXXXXX")
+    gpu_dir=$(mktemp -d "$helper_dir/gpu.XXXXXX")
     mkfifo "$gpu_dir/in" "$gpu_dir/out"
     (cd "$ROOT" && exec "$ROOT/out/cleverfx-rt" --session < "$gpu_dir/in" > "$gpu_dir/out" 2> "$gpu_dir/stderr.txt") &
     gpu_pid=$!
     exec 7> "$gpu_dir/in" 8< "$gpu_dir/out"
     IFS= read -r line <&8 || { helper_gpu_died; return; }   # the daemon's ready line
   fi
-  printf '%s\n' "$1" >&7 2>/dev/null || { helper_gpu_died; return; }
+  kill -0 "$gpu_pid" 2>/dev/null || { helper_gpu_died; return; }
+  # in a subshell: bash 3.2 keeps a failed write buffered and would emit it as the next reply
+  ( printf '%s\n' "$1" >&7 ) 2>/dev/null || { helper_gpu_died; return; }
   if IFS= read -r line <&8; then printf '%s\n' "$line"; else helper_gpu_died; fi
 }
 
@@ -324,6 +326,7 @@ helper_gpu_died() {
 helper_loop() { # one request line `TOKEN <tab> verb <tab> args`, one reply line
   local token verb rest parts
   gpu_dir=""; gpu_pid=""
+  trap '' PIPE   # a daemon that died must fail the write, not kill the helper
   while IFS=$'\t' read -r token verb rest; do
     if [[ "$token" != "$CFX_HELPER_TOKEN" ]]; then printf 'err\tbad token\n'; continue; fi
     case "$verb" in
@@ -352,9 +355,13 @@ serve_cleanup() { # the helper ends by itself when the CLI closes its connection
     kill -0 "$helper_pid" 2>/dev/null || break
     sleep 0.1
   done
+  # whatever is left (nc still listening, a helper stuck on its FIFO): end it, never wait on it
   pkill -P "$helper_pid" 2>/dev/null || true
   kill "$helper_pid" 2>/dev/null || true
-  wait "$helper_pid" 2>/dev/null || true
+  pkill -P $$ 2>/dev/null || true
+  sleep 0.05
+  pkill -9 -P "$helper_pid" 2>/dev/null || true
+  kill -9 "$helper_pid" 2>/dev/null || true
   rm -rf -- "$helper_dir" || true
 }
 

@@ -9,8 +9,10 @@ now run instead of the Python tools.
 
 Works, tested end to end:
 
-- `./cleverfx lint`, `inspect`, `ask`: answered by `out/cleverfx-cli`. Reports equal
-  `tools/lint.py` and `tools/ask.py` on every scene in the repository.
+- `./cleverfx lint`, `inspect`, `ask`: answered by `out/cleverfx-cli`. `lint` reports equal
+  `tools/lint.py` on all 18 scenes; `ask` answers equal `tools/ask.py` on the 13 scenes the
+  Python oracle can finish, plus a GLB scene. On the four largest scenes `ask` runs but was not
+  compared (see Tests).
 - `./cleverfx session`: JSON-lines warm session with the dirty-tier cache
   (`reused` / `updated` / `rebuilt_tlas` / `reloaded`), scene cache, `ask`, `pick` naming and
   `stats`. Renders go to the GPU daemon and come back with the same tier the front half planned.
@@ -34,7 +36,8 @@ Not done, or done differently from the brief:
    (`.cfx`); the `cleverfx` launcher (bash) compiles a `.clvr` scene to IR first, and for
    `session` and `mcp` it runs a small loopback helper that compiles scenes, runs
    `./cleverfx preview|render` and relays lines to `out/cleverfx-rt --session`. The helper is
-   about 200 lines of bash in `cleverfx`; it listens on 127.0.0.1 with a per-run token.
+   about 200 lines of bash in `cleverfx`; it listens on 127.0.0.1 with a per-run token. It
+   needs `nc`, `perl`, `shasum`, `mkfifo` and BSD `stat`/`find` (all stock on macOS).
 4. **The GPU half of the session is still `runtime/session.h`.** The CleverLang session decides
    the tier on scene IR before any GPU work and reports it as `front_tier`; the daemon's own
    `tier` stays in the reply. They agree on all seven steps of the GPU tier test.
@@ -47,7 +50,16 @@ Not done, or done differently from the brief:
    Run through `./cleverfx`, replies arrive on standard output as before.
 8. **File access refuses symbolic links in a path.** The launcher passes physical paths
    (`pwd -P`); a scene under a symlinked directory given by absolute path must be resolved first.
-9. `tools/lint.py`, `ask.py`, `session.py` and `cleverfx_mcp.py` stay in the tree as the parity
+9. **Session replies differ from `tools/session.py` in four ways.** A `ready` line comes first.
+   Render replies add `front_tier`, `front_ms`, `compiled` and `compile_ms`. `stats` reports
+   the front half's counters, with the daemon's own (`blas_cached`, `hdri_cached`, `psos`, ...)
+   under `"daemon"`. A daemon that dies is reported once with `daemon_restarted: true` and
+   started again on the next render, as before. `tools/test_session.py` still drives the
+   Python `Session` class, not this path; `tests/host/test_session_mcp.py` covers the new one.
+10. **Scenes compile slightly slower uncached**, because the loaders are modules of the
+   `cleverfx` package every scene depends on: `examples/kinetic_vault`, `--dev --no-cache`,
+   5.1 s here against 4.3 s on `main` (one run each). Cached builds are unaffected.
+11. `tools/lint.py`, `ask.py`, `session.py` and `cleverfx_mcp.py` stay in the tree as the parity
    oracles the tests import. The launcher no longer runs them.
 
 ## Lines
@@ -122,7 +134,7 @@ slower and its files larger than `fastpng.h`.
 ## Tests
 
 `tests/host/run.sh` builds the CLI and runs the quick set; `--full` adds `ask` on every scene
-(the Python oracle needs about 20 minutes) and the image and GLB suites.
+and the image and GLB suites.
 
 | Test | Result |
 |---|---|
@@ -132,7 +144,8 @@ slower and its files larger than `fastpng.h`.
 | `test_loaders.py` | PASS, 1,649 checks |
 | `test_lint.py` | 0 failures: 18 scenes, `--frames`, 15 error messages, `--strict` |
 | `test_ask.py` | every scene run agrees (below) |
-| `test_session_mcp.py` | PASS, 192 checks, GPU included |
+| `test_launcher.py` (through `./cleverfx`) | 0 failures in 24 checks |
+| `test_session_mcp.py` | PASS, 199 checks, GPU included |
 | `tools/test_mcp.py` (the repository's own, unmodified) | MCP end-to-end PASS |
 | `test_image_io.py` | PASS, 2,096 checks |
 | `test_obj_glb.py` | PASS, 606,295 checks |
@@ -202,9 +215,15 @@ gpu tier reloaded      (new shape): front plan agrees with the daemon;    205 ms
 gpu tier rebuilt_tlas  (cached shapes): front plan agrees with the daemon;    188 ms, BLAS built 0
 mcp render_view              1238 ms cold, 169 ms warm camera tweak; pick {"index": 13, ...}
 mcp preview                  2751 ms, oracle {"ok":true,"luma":0.294,"p05":0.017,"p95":0.946,...,"issues":[]}
+gpu daemon killed: reported, restarted, next render is tier reloaded on both sides (830 ms); stats carry the daemon's counters (4 BLAS cached)
 mcp PASS
-PASS: 192 checks
+PASS: 199 checks
 ```
+
+`test_launcher.py` compares `./cleverfx lint` (text and `--json`), `inspect` and `ask` with the
+Python tools for an IR file, a package directory, a `src/main.clvr` path and two standalone
+`.clvr` scenes (one of which both refuse with the same message), plus `--strict`'s exit
+status, `--stream FILE`, `--batch -` and a missing scene.
 
 The MCP part also checks that `tools/list` equals the Python server's tool list exactly
 (1,672 bytes), the handshake and version fallback, eight JSON-RPC error cases against
@@ -245,8 +264,9 @@ PASS: 606295 checks
 
 ## Formats and choices worth knowing
 
-- **AOV channel names** in EXR: `R G B A`, `albedo.R/G/B`, `normal.X/Y/Z`, `depth.Z`,
-  `motion.X/Y`, `object_id`, `shadow_catcher`. `depth.Z` is always 32-bit float and
+- **AOV channel names** are this lane's choice: `CLEVERFX_V3_CONTRACT.md` does not mention EXR
+  or AOVs and the brief names the AOVs but not their channels, so other lanes should take the
+  names from here: `R G B A`, `albedo.R/G/B`, `normal.X/Y/Z`, `depth.Z`, `motion.X/Y`, `object_id`, `shadow_catcher`. `depth.Z` is always 32-bit float and
   `object_id` is UINT; the rest are half or float. Single-part scanline files only (no tiles,
   PIZ or DWA).
 - **Heap limit.** The CLI declares `@limits(heap = 16384 MiB)`; the default 64 MiB cannot hold

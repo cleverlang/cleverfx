@@ -36,6 +36,14 @@ fun tierCache(): TierCache {
   TierCache(Buf<String>(), Buf<String>(), Buf<String>(), n)
 }
 
+// The daemon restarted: nothing is built any more. The counters keep running.
+fun TierCache.reset(&mut this) {
+  this.other = Buf<String>()
+  this.inst = Buf<String>()
+  this.blas = Buf<String>()
+  this.n[0u64] = 0u64
+}
+
 data TierPlan(val tier: U32, val built: U64, val reused: U64, val tlas: Bool, val prims: U64)
 
 fun fnv64(b: &Bytes): U64 {

@@ -181,6 +181,29 @@ def test_gpu_tiers(work):
         reply, ms = s.ask({"id": rid, "op": "render", "scene": str(scene), "profile": "fast", "out": str(work / "tier.png")}, 600)
         check(reply.get("ok") and reply["tier"] == tier and reply["front_tier"] == tier, f"{name}: {reply}")
         print(f"gpu tier {tier:<13} ({name}): front plan agrees with the daemon; {ms:6.0f} ms, BLAS built {reply.get('blas_built', 0)}")
+    stats, _ = s.ask({"id": 20, "op": "stats"}, 60)
+    check(stats.get("ok") and stats.get("daemon", {}).get("blas_cached", 0) >= 4, f"stats without the daemon's counters: {stats}")
+    # a daemon that dies is restarted by the helper, and the front half forgets what was built
+    import os
+    import signal
+    import subprocess
+    table = [line.split(None, 2) for line in subprocess.run(["ps", "-axo", "pid=,ppid=,command="], capture_output=True, text=True).stdout.splitlines()]
+    family, grew = {str(s.proc.pid)}, True
+    while grew:  # only this session's daemon: other checkouts may be running their own
+        more = {row[0] for row in table if len(row) == 3 and row[1] in family} - family
+        grew = bool(more)
+        family |= more
+    mine = [int(row[0]) for row in table if len(row) == 3 and row[0] in family and "cleverfx-rt --session" in row[2] and "bash" not in row[2].split()[0]]
+    check(len(mine) >= 1, f"daemon process not found under the session: {mine}")
+    for pid in mine:
+        os.kill(pid, signal.SIGKILL)
+    time.sleep(0.3)
+    dead, _ = s.ask({"id": 21, "op": "render", "scene": str(scene), "profile": "fast", "out": str(work / "tier.png")}, 600)
+    check(not dead.get("ok") and dead.get("daemon_restarted") is True, f"dead daemon not reported: {dead}")
+    again, ms = s.ask({"id": 22, "op": "render", "scene": str(scene), "profile": "fast", "out": str(work / "tier.png")}, 600)
+    check(again.get("ok") and again["tier"] == "reloaded" and again["front_tier"] == "reloaded", f"after a restart: {again}")
+    print(f"gpu daemon killed: reported, restarted, next render is tier reloaded on both sides ({ms:.0f} ms); "
+          f"stats carry the daemon's counters ({stats['daemon'].get('blas_cached')} BLAS cached)")
     s.send({"id": 99, "op": "quit"})
     check(s.proc.wait(timeout=30) == 0, "session did not exit on quit")
 

@@ -273,6 +273,11 @@ partial fun Session.render(&mut this, req: &JsonValue, dry: Bool, clock: &mut Cl
     is Err -> return Err("the GPU daemon sent an invalid reply: ${reply}")
   }
   val ok = jBool(gpu, "ok") ?: false
+  if (jBool(gpu, "daemon_restarted") ?: false) {
+    // a new daemon has no acceleration structures: the next render plans from nothing
+    this.tiers.reset()
+    this.n[5u64] = 0u64
+  }
   var j = jsonWriter()
   j.beginObj()
   if (gpu.get("id") == null) { idOf(j, req) }
@@ -389,6 +394,30 @@ partial fun Session.ask(&mut this, req: &JsonValue, clock: &mut Clock, net: &mut
   Ok(j.text())
 }
 
+// `stats`: the front half's caches, with the GPU daemon's own counters under "daemon" once it
+// has rendered in this session.
+partial fun Session.statsAll(&mut this, req: &JsonValue, net: &mut Net): String {
+  var daemon = ""
+  if (this.n[1u64] > 0u64 && this.bridge.available()) {
+    val reply = this.bridge.call(net, "gpu\t{\"op\":\"stats\"}")
+    when (reply) {
+      is Ok -> {
+        val parsed = parseJson(reply.value)
+        when (parsed) {
+          is Ok -> { daemon = reply.value.share() }
+          is Err -> {}
+        }
+      }
+      is Err -> {}
+    }
+  }
+  val own = this.stats(req)
+  if (daemon.utf8.len == 0u64) { return own }
+  // splice before the closing brace
+  val b = own.utf8
+  "${strRange(b, 0u64, b.len - 1u64)},\"daemon\":${daemon}}"
+}
+
 fun Session.stats(&this, req: &JsonValue): String {
   var j = jsonWriter()
   j.beginObj()
@@ -425,7 +454,7 @@ partial fun Session.handle(&mut this, line: &String, clock: &mut Clock, net: &mu
     else if (op == "plan") this.render(req, true, clock, net, fs, paths)
     else if (op == "ask") this.ask(req, clock, net, fs, paths)
     else if (op == "pick") this.pick(req, net)
-    else if (op == "stats") Ok(this.stats(req))
+    else if (op == "stats") Ok(this.statsAll(req, net))
     else Err("unknown op ${pyQuote(op)}; expected render, plan, pick, ask, stats or quit")
   when (r) {
     is Ok -> r.value.share()

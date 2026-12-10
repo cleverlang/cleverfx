@@ -5,7 +5,7 @@ Batches cover objects, bounds, screen, ray, contact and auto_frame over a spread
 plus selector forms and error cases. Answers must agree structurally, with numbers equal to
 a tolerance (both sides round, so a last-digit rounding flip is allowed for).
 
-  python3 tests/host/test_ask.py FIXTURE_DIR [--only NAME]
+  python3 tests/host/test_ask.py FIXTURE_DIR [--only NAME | --only glb] [--all]
 """
 import json
 import sys
@@ -16,6 +16,9 @@ from common import ROOT, diff, fixtures, run_cli, timed
 import ask  # noqa: E402  (tools/)
 from scene_input import STREAM_MARKER  # noqa: E402
 
+HUGE = 8 << 20  # fixtures past this are answered by the CLI alone unless --all is given
+SMOKE = [{"op": "objects"}, {"op": "bounds", "object": "all"}, {"op": "screen", "object": "all"},
+         {"op": "auto_frame", "object": "all"}, {"op": "ray", "origin": "0 0 50", "dir": "0 0 -1"}, {"op": "contact", "a": 0, "b": 1}]
 TOL = 2e-4  # values are rounded to 4..6 places; iterative queries (contact, auto_frame) differ in the last ulps
 
 
@@ -98,9 +101,24 @@ mesh path "rig.glb" mat m pos 3 -4 0 # name: tube
 def main():
     directory = Path(sys.argv[1])
     only = sys.argv[3] if len(sys.argv) > 3 and sys.argv[2] == "--only" else None
+    everything = "--all" in sys.argv
     failures = total = 0
     for item in fixtures(directory):
         if only and item["name"] != only:
+            continue
+        if not only and not everything and Path(item["fixture"]).stat().st_size > HUGE:
+            # the Python oracle needs tens of minutes on these; the CLI alone is checked below
+            done, ms = timed(lambda: run_cli("ask", item["fixture"], "--batch", "-", "--asset-dir", item["asset_dir"],
+                                             stdin=json.dumps(SMOKE), timeout=1200))
+            try:
+                answers = json.loads(done.stdout)
+            except ValueError:
+                answers = []
+            ok = done.returncode in (0, 1) and len(answers) == len(SMOKE) and all(a["ok"] for a in answers[:3])
+            total += 1
+            failures += not ok
+            print(f"{'ok  ' if ok else 'FAIL'} ask {item['name']:<26} cli only ({Path(item['fixture']).stat().st_size / 1e6:.0f} MB of IR): "
+                  f"{len(answers)} answers in {ms:.0f} ms, exit {done.returncode}; not compared with Python")
             continue
         text = Path(item["fixture"]).read_text(encoding="utf-8")
         ir = text.partition(STREAM_MARKER + "\n")[0]
@@ -151,7 +169,7 @@ def main():
         for line in bad[:8]:
             print("     ", line[:600])
 
-    if not only:
+    if not only or only == "glb":
         bad, n = glb_scene(directory / "glb")
         failures += bad
         total += n
