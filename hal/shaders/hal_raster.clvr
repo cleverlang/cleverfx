@@ -1,0 +1,13 @@
+// Render-pass fixture for the HAL test: a fullscreen triangle whose fragments sample a
+// 2D texture at texel centres and multiply by a tint read from a storage buffer.
+data Raster(@builtin(position) val point: Float4, @location(0) val face: U32)
+
+@vertex fun fullscreen(@builtin(vertex_index) index: U32): Raster {
+  val xy = Float2(F32(index & 1u32), F32(index >> 1u32))
+  Raster(Float4(xy * 4.0 - Float2(1.0), 0.0, 1.0), index)
+}
+
+@fragment fun tinted(pixel: Raster, @binding(0) tint: &Array<Float4, 1>,
+    @binding(1) tex: Texture2DF32, @binding(2) smp: Sampler): Float4 {
+  texSample(tex, smp, pixel.point.xy * (1.0 / 64.0)) * tint[0]
+}

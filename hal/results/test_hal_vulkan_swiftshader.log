@@ -1,0 +1,2 @@
+../../third_party/SwiftShader/src/Vulkan/libVulkan.cpp:3763 WARNING: UNSUPPORTED: pProperties->pNext sType = 1000150014
+FAIL line 445: dev (hal: SwiftShader Device (LLVM 10.0.0) lacks VK_KHR_push_descriptor)
