@@ -1,0 +1,7 @@
+[package]
+name = "wave_pool"
+
+[deps]
+cleverfx = { path = "../../.." }
+# `caps = []`: the plugin gets no capability (no files, network, clock or randomness).
+cfx_example_wave = { path = "..", caps = [] }

@@ -1,0 +1,34 @@
+[package]
+name = "cfx_example_wave"
+
+[deps]
+cleverfx = { path = "../.." }
+
+# CleverFX plugin manifest. The pinned CleverLang compiler rejects sections it does not
+# know, so the block is written behind `#:`; CleverFX reads it with or without the prefix.
+#: [cleverfx.plugin]
+#: name = "cfx-example-wave"
+#: version = "0.1.0"
+#: api = 1
+#: kind = ["sim", "oracle"]
+#: doc = "Damped 2D wave pool: the reference SimPlugin + OraclePlugin."
+#: gpu = []
+#: caps = []
+#:
+#: [[cleverfx.plugin.ask]]
+#: query = "wave.energy"
+#: doc = "energy: kinetic + potential energy of the pool (m^2/s^2), time: solver time (s)"
+#:
+#: [[cleverfx.plugin.ask]]
+#: query = "wave.peak"
+#: doc = "peak: largest |height| (m), cells: number of spheres"
+#:
+#: [[cleverfx.plugin.ask]]
+#: query = "wave.stability"
+#: doc = "courant: c*dt/dx of the last step, limit: 0.7071, stable: courant <= limit"
+#:
+#: [[cleverfx.plugin.assets]]
+#: path = "assets/ripple_profile.bin"
+#: url = "https://example.invalid/cfx-example-wave/ripple_profile.bin"
+#: sha256 = "df2acb8811fb444cc2e900ad79f19cf3c8626fd01a395767863a89c8b1fa4d84"
+#: size = 256
