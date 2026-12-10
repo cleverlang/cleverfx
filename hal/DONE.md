@@ -24,8 +24,8 @@ widest is 173.
 | `hal/common/hal_common.c` (shared core) | 396 | 122 | 1 |
 | `hal/metal4/hal_metal.m` (Metal 4 driver) | **499** | 131 | 11 |
 | `hal/vulkan13/hal_vulkan.c` (Vulkan 1.3 driver) | **589** | 173 | 72 |
-| `src/hal/gpu_hal.clvr` (CleverLang wrapper) | 318 | 166 | 8 |
-| **Total HAL + wrapper** | **2061** | | |
+| `src/hal/gpu_hal.clvr` (CleverLang wrapper) | 341 | 166 | 10 |
+| **Total HAL + wrapper** | **2084** | | |
 
 Support files: `tests/test_hal.c` 487, `tests/clever_link.c` 13, `tests/abi_check.py` 27,
 `Makefile` 127, `shaders/` 113 (`hal_probe.metal` 44, `hal_probe.comp` 38,
@@ -100,7 +100,10 @@ The wrapper has these parts:
   buffer of `plan.heapBytes`, the aliased size, not the sum. `gpuBindTransient` binds a
   transient at its `plan.offset`. `planHalAligned` requires each offset to be a multiple of 256,
   the HAL bind alignment. `gpuEncodeGraph` records the surviving passes in `plan.order`, with a
-  barrier between passes; culled passes never reach the GPU.
+  barrier between passes; culled passes never reach the GPU. **Coverage:** on real hardware,
+  `gpuHalSmoke` exercises `compile` → `gpuTransientHeap`. `gpuBindTransient` and
+  `gpuEncodeGraph` are **type-checked only**: they need real pipelines, and the smoke test
+  loads none.
 - **`clever.toml`** gains `[deps] clevergpu = { path = "/Users/…/clever-world/packages/clever-gpu" }`.
   The path is absolute so that the main checkout and the lane worktrees resolve it the same way.
   No `clever.lock` was produced.
@@ -108,12 +111,21 @@ The wrapper has these parts:
 
 Verification:
 - `./cleverfx check` with the default `CLEVER_BIN` (gpu-reg-lean) passes all 12 files.
-  `src/hal/gpu_hal.clvr` reports `ok: 353 functions, 80 laws`. The 11 pre-existing files have the
+  `src/hal/gpu_hal.clvr` reports `ok: 355 functions, 82 laws`. The 11 pre-existing files have the
   same counts as the baseline taken before `clever.toml` changed.
-- `clever test src/hal/gpu_hal.clvr --law cfxvFrameIsTwoBytesPerVoxel` reports ok (1163 inputs),
-  and `--law bindAlignIsPowerOfTwo` reports ok (1179 inputs).
-  - An unfiltered `clever test` over the file, which also runs every law imported from std and
-    clevergpu, did not finish within 600 s.
+- `./cleverfx build`, which runs `clever build engine` and the Metal kernels, still succeeds
+  with the new dependency (exit 0) and leaves the tree clean. `engine/` is its own package.
+- The file's four laws each pass `clever test src/hal/gpu_hal.clvr --law <name> --n 1000`:
+  - `cfxvFrameIsTwoBytesPerVoxel` (1169 inputs)
+  - `bufferLifecycleBalances` (1188): the device model's handle accounting
+  - `bindNeedsAlignedOffset` (1188): bind accepts exactly the 256-byte-aligned offsets
+  - `encoderCountsAndCloses` (1169): the encoder model counts dispatches, and submit closes
+    the command buffer
+
+  A deliberately false law added temporarily was reported `FAIL … k = 1`.
+  - **The result of an unfiltered `clever test` over the file is unknown.** That run also runs
+    every law imported from std and clevergpu. It exceeded the 600 s foreground limit, moved to
+    the background, and then disappeared without output.
 - `make test-clever` does three things:
   - Compiles the wrapper with `clever c --caps=host`.
   - Runs `tests/abi_check.py`, which compares every extern prototype `clever` emits with
@@ -177,8 +189,8 @@ Capabilities: `ray_query=1 motion=1 metalfx=1 software=0 max_buffer=28753 MB`.
 | MetalFX spatial 128→256 | max interior error 0.0117 |
 | OIDN RT 512² | MSE 7.50e-03 → 6.68e-05 |
 | Video (VideoToolbox H.264, 24 frames 512²) | about 356 KB `.mp4` |
-| 512² motion-ray-query + volume dispatch | 0.142 ms GPU / 7.66 ms wall (quiet machine); 0.399 ms GPU / 1.53 ms wall in the saved log |
-| OIDN warm / first call | 209 ms / about 3.5 s (quiet machine); 1451 ms / 1699 ms in the saved log |
+| 512² motion-ray-query + volume dispatch | 0.399 ms GPU / 1.53 ms wall (saved log); 0.142 ms GPU / 7.66 ms wall in an earlier, unlogged run before the common-code refactor |
+| OIDN warm / first call | 1451 ms / 1699 ms (saved log); 209 ms / about 3.5 s in that earlier, unlogged run |
 
 The final runs happened while other lanes loaded the machine; `uptime` showed a load average of
 183. The timings in the saved logs are therefore contended. The correctness results were the

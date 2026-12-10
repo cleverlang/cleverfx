@@ -8,8 +8,8 @@ import clevergpu.*
 // recording). Each extern binds one cfx_hal_* C symbol with its exact ABI: handles are U64,
 // byte strings are &Bytes (ptr, len), and the capability receiver is implicit. Built with
 // `clever c --caps=host` the calls reach libcfx_hal_metal.a or libcfx_hal_vulkan.a; in model
-// mode they run the reference models below, so `clever test` exercises the bookkeeping
-// without a GPU. The frame-graph section executes a compiled clevergpu GraphPlan through the
+// mode they run the reference models below; the laws at the end check the models'
+// bookkeeping (handle balance, bind alignment, dispatch counting) without a GPU. The frame-graph section executes a compiled clevergpu GraphPlan through the
 // HAL: one aliased heap buffer for every transient, passes in plan order, a barrier between.
 // ============================================================================
 
@@ -315,4 +315,27 @@ export fun gpuHalSmoke(hal: &mut GpuDevice, backend: U32): U32 {
 
 // ---- laws (checked by `clever test` against the reference model) ----
 law cfxvFrameIsTwoBytesPerVoxel(n: U32): n > 1024u32 || cfxvFrameBytes(n, 1u32, 1u32) == n.toU64() * 2u64
-law bindAlignIsPowerOfTwo(x: U64): (GPU_BIND_ALIGN & (GPU_BIND_ALIGN - 1u64)) == 0u64
+// Device model: any buffer lifecycle leaves only the device live; zero-size buffers fail.
+fun modelBufferLifecycle(bytes: U64): Bool {
+  var m = HalModel(0u64, 0u64)
+  val d = m.init(GPU_BACKEND_METAL)
+  val b = m.bufferCreate(d, bytes)
+  val issued = (b != 0u64) == (bytes > 0u64) && m.info(d, GPU_INFO_LIVE_OBJECTS) == (if (b != 0u64) { 2u64 } else { 1u64 })
+  m.bufferDestroy(b)
+  issued && m.info(d, GPU_INFO_LIVE_OBJECTS) == 1u64
+}
+law bufferLifecycleBalances(bytes: U64): modelBufferLifecycle(bytes)
+// bind accepts exactly the 256-byte-aligned offsets.
+law bindNeedsAlignedOffset(off: U64): {
+  var m = HalModel(0u64, 0u64)
+  m.bind(1u64, x"74", 2u64, off) == (off % GPU_BIND_ALIGN == 0u64)
+}
+// Encoder model: k dispatches in one command buffer are counted, and submit closes it.
+fun modelEncodeSubmit(k: U32): Bool {
+  var e = EncoderModel(0u64, 0u64, 0u64)
+  val c = e.begin(1u64)
+  val n = (k % 8u32).toU64()
+  for (i in 0u64 until n) { e.dispatch(c, 1u64, 64u32, 1u32, 1u32) }
+  e.submitWait(c) && e.open == 0u64 && e.dispatches == n && !e.submitWait(0u64)
+}
+law encoderCountsAndCloses(k: U32): modelEncodeSubmit(k)
