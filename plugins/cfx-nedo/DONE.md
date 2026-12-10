@@ -12,10 +12,11 @@ All numbers below were measured on Apple M5 Max on 2026-12-10.
 
 | Gate | Result |
 |---|---|
-| f16 weights match the PyTorch `MeanGraphBlock` forward < 1e-3 | **met**: 5.9e-4 relative to peak (abs 5.0e-3 on a peak of 8.5), f16 file on Metal vs f32 checkpoint in PyTorch |
+| f16 weights match the PyTorch `MeanGraphBlock` forward < 1e-3 | **met relative to peak**: 5.9e-4 of the block's peak; the absolute error, 5.0e-3 on a peak of 8.5, is above 1e-3. f16 file on Metal vs f32 checkpoint in PyTorch: this is the f16 quantization itself. Implementation error with the same f16 weights is 4.8e-6 |
 | f32 weights match < 1e-5 | **met**: block max abs 4.5e-6, all stages max abs ≤ 5.2e-6 (f32 file on Metal vs f32 PyTorch); the f16 file vs PyTorch with the same dequantized weights: 4.8e-6 |
-| zero penetrations, cloth over colliders (showcase) | **met for colliders**: 0 of 180 frames have any vertex, edge midpoint or triangle centroid inside the exact analytic pedestal, orb or floor (min clearance 0.52 mm). **Self-contact**: 0 intersections among the pairs DAT tests; 172 of 180 frames have 1-ring "local folds" (max 43 edge-triangle crossings in one frame) between primitives that share a vertex ring, which upstream's DAT filters out the same way (see below) |
-| energy decreases monotonically per NeDO iteration | **not met as written, and upstream does not meet it either.** NeDO is a learned optimizer with no line search or reject step (upstream `Solver.accept` takes every proposal). In the showcase, 662 of 26,850 cloth iterations (2.5%, worst +10.8%) and 135 of 26,850 jelly iterations (0.5%, worst +1.7%) raise the energy; in the parity scenes Metal and upstream raise it about equally often (table below). **What does hold: in every time step the accepted iterate has lower energy than the initial candidate**: 0 of 1,790 cloth steps, 0 of 1,790 jelly steps and 0 of 950 benchmark steps end above their start. All 15 iterations of a step run in one command buffer against one contact set, so these increases are real ascents of a fixed energy, not artefacts of contact refreshes |
+| zero penetrations, cloth over colliders (showcase) | **met for colliders**: 0 of 180 frames have any vertex, edge midpoint or triangle centroid inside the exact analytic pedestal, orb or floor (min clearance 1.4 mm). **Cloth vs jelly** (separate groups, not coupled by the solver): 0 edge-triangle crossings in all 180 frames. **Self-contact**: 0 intersections among the pairs DAT tests; 172 of 180 frames have 1-ring "local folds" (max 43 edge-triangle crossings in one frame) between primitives that share a vertex ring, which upstream's DAT filters out the same way (see below) |
+| energy decreases monotonically per NeDO iteration | **not met as written, and upstream does not meet it either.** NeDO is a learned optimizer with no line search or reject step (upstream `Solver.accept` takes every proposal). In the showcase, 662 of 26,850 cloth iterations (2.5%, worst +10.8%) and 105 of 26,850 jelly iterations (0.4%, worst +1.7%) raise the energy; in the parity scenes Metal and upstream raise it about equally often (table below). **What does hold: in every time step the accepted iterate has lower energy than the initial candidate**: 0 of 1,790 cloth steps, 0 of 1,790 jelly steps and 0 of 950 benchmark steps end above their start. All 15 iterations of a step run in one command buffer against one contact set, so these increases are real ascents of a fixed energy, not artefacts of contact refreshes |
+| render with AgX + film grade | **AgX not available**: the renderer tonemaps with ACES (Narkowicz) plus the film grade (`--grade film`). AgX would be a renderer change |
 | solver matches upstream | **met**: `tests/test_solver_parity.py` PASS (below) |
 
 ## Architecture parity
@@ -73,10 +74,13 @@ nothing else running on the GPU. It writes `out/bench.json`.
 | soft ball (1.3k verts, 6k tets) | 17.0 | 6.9 | 2.3 | 171 |
 
 Showcase bake (7,250 cloth vertices in three layers + a 1,331-vertex / 6,000-tet jelly ball, 180
-frames): 167 s = **935 ms/frame**. Per step: cloth 79.3 ms (GPU 30.1, detection 37.3, pair upload
-5.8), jelly 13.3 ms.
+frames): the final bake took 110 s = **617 ms/frame**. Per step: cloth 52.8 ms (GPU 26.8, CPU
+detection 20.0, pair upload 3.5), jelly 8.2 ms.
 
-The bake is deterministic: two runs produced byte-identical caches.
+Run-to-run wall time varies by about 1.5×: the same cloth simulation took 167 s (935 ms/frame,
+cloth 79.3 ms/step) in an earlier run. Most of the spread is in the CPU detection and its
+allocations. The results themselves are deterministic: repeated bakes give byte-identical
+caches.
 
 GPU time per step (15 iterations) is 4–40 ms. Above ~3k vertices with layered contact, CPU
 detection and pair upload dominate, which makes GPU detection the next speed-up.
@@ -118,11 +122,14 @@ and normals for 36.7k vertices), 0.13 ms GPU skinning and a 4.0 ms median BLAS r
   friction winds the crimson layer into folds that stay through the end. No cloth shows through
   the orb, pedestal or floor in any keyframe, and no layer shows through another; the local
   folds are not visible at this scale.
-- The jelly ball (SSS clay) drops 23 cm, squashes about 16% at impact, rolls into the drape and
-  rests against it. Cloth and jelly are separate groups, so they do not collide with each
-  other: the ball is placed so it only touches the drape at the end.
-- No flicker between keyframes. The cache is interpolated linearly between 30 fps frames,
-  which matches the render rate.
+- The jelly ball (SSS clay) drops 23 cm beside the drape, squashes about 16% at impact (frame 8)
+  and wobbles in place. Cloth and jelly are separate groups that the solver does not couple, so
+  the ball starts 1.1 m from the centre with no sideways velocity. An earlier take launched it
+  sideways: it rolled into the drape and cloth passed through it in frames 104–140, which the
+  cross-group audit (`crossGroupIntersections` in `stats.json`) now catches.
+- Consecutive frames during the fall (6, 8, 10, 12) and the twist (60, 61, 62) were checked
+  as well as the keyframes, and show no popping. The cache is sampled at the render's own
+  30 fps, so no interpolation happens between cache frames.
 
 ## Deviations and known gaps
 
@@ -145,16 +152,22 @@ and normals for 36.7k vertices), 0.13 ms GPU skinning and a 4.0 ms median BLAS r
    re-detection when any vertex has used half its DAT ball. Upstream re-detects after the
    iteration. Positions stay inside the DAT ball in between, so this is conservative.
 7. **Cloth vs soft body**: groups do not interact. Upstream's sphere and squishy-ball scenes are
-   separate solvers too.
+   separate solvers too. The baker audits every pair of groups for edge-triangle crossings, so
+   a scene that lets them meet fails visibly.
 8. **Contact tuning in the showcase**: the jelly drops at about 2.2 m/s, faster than upstream's
    squishy-ball scene. With upstream's default contact band (2 mm, k 1000) it sinks up to
    1.5 cm into the floor, so the showcase uses an 8 mm band and k 2e4 (`contactRadius` and
    `contactStiffness` in the DSL); the cloth uses 3 mm.
-9. **Shared preset bug, found but not fixed**: `Scene.softbox` builds v = u × n, so u × v (the
-   emitting side of a `oneside` rect) faces *away* from `aim`. The engine stores the normal as
-   u × v, and a two-sided test lit the set. Every one-sided `Softbox`, including
-   `threePointRig`, lights the side opposite its target. The showcase uses its own `aimedLight`.
-   Fixing the preset would relight existing examples, so it is left for the owning lane.
+9. **Shared preset bug, found but not fixed**: `Scene.softbox` builds v = u × n, so u × v faces
+   *away* from `aim`. That is the emitting side of a `oneside` rect: the engine stores the
+   light normal as u × v and culls points behind it.
+   - A/B test: a sphere lit only by one default (`oneside = true`) `Softbox` in a black sky
+     renders black (mean pixel 0.0); with `oneside = false` its lit centre reaches 210/255.
+   - So every one-sided `Softbox`, including the three in `threePointRig`, sends no light
+     towards its target. Scenes using them are lit only by their other emitters.
+
+   The showcase uses its own `aimedLight`. Fixing the preset would relight every existing
+   example, so it is left for the lane that owns the presets.
 
 ## Reproduce
 

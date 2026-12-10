@@ -347,8 +347,8 @@ static int nedo_run_sim(NSString *libDir, const char *specPath, const char *outD
     NSMutableArray *energyLog = [NSMutableArray array];
     double wall0 = CFAbsoluteTimeGetCurrent();
     double stepWallMs[16] = {0};
-    FrameAudit worst = {0, INFINITY, 0, 0};
-    uint64_t framesWithSelf = 0, framesWithInside = 0, framesWithFolds = 0;
+    FrameAudit worst = {0, INFINITY, 0, 0, 0};
+    uint64_t framesWithSelf = 0, framesWithInside = 0, framesWithFolds = 0, framesWithCross = 0;
     for (uint32_t frame = 0; frame < frames; ++frame) {
         if (frame > 0)
             for (uint32_t s = 0; s < substeps; ++s) {
@@ -390,18 +390,26 @@ static int nedo_run_sim(NSString *libDir, const char *specPath, const char *outD
             cache_frame(c, scratch);
         }
         if (audit) {
-            FrameAudit fa = {0, INFINITY, 0, 0};
+            FrameAudit fa = {0, INFINITY, 0, 0, 0};
+            float **Ps = calloc(ng, sizeof(float *));
             for (uint32_t gi = 0; gi < ng; ++gi) {
                 Group *gr = groups[gi];
                 const NedoF4 *x = nedo_ptr(gr->g, @"cur");
-                float *P = malloc((size_t)gr->model.n * 12);
+                float *P = Ps[gi] = malloc((size_t)gr->model.n * 12);
                 for (uint32_t i = 0; i < gr->model.n; ++i) { P[3 * i] = x[i].x; P[3 * i + 1] = x[i].y; P[3 * i + 2] = x[i].z; }
                 audit_colliders(&gr->model, P, cs, nc, t, &fa);
                 uint64_t loc = 0;
                 fa.selfIntersections += self_intersections(&gr->model, P, &loc);
                 fa.localFolds += loc;
-                free(P);
             }
+            for (uint32_t ga = 0; ga < ng; ++ga)
+                for (uint32_t gb = ga + 1; gb < ng; ++gb)
+                    fa.crossGroup += cross_group_intersections(&groups[ga]->model, Ps[ga], &groups[gb]->model, Ps[gb]);
+            for (uint32_t gi = 0; gi < ng; ++gi) free(Ps[gi]);
+            free(Ps);
+            fl[@"crossGroupIntersections"] = @(fa.crossGroup);
+            if (fa.crossGroup) framesWithCross++;
+            worst.crossGroup = MAX(worst.crossGroup, fa.crossGroup);
             fl[@"colliderInside"] = @(fa.colliderInside);
             fl[@"colliderMinSdf"] = @(isfinite(fa.colliderMin) ? fa.colliderMin : 0);
             fl[@"selfIntersections"] = @(fa.selfIntersections);
@@ -469,13 +477,15 @@ static int nedo_run_sim(NSString *libDir, const char *specPath, const char *outD
         @"audit": @{@"maxColliderInside": @(worst.colliderInside), @"minColliderSdf": @(isfinite(worst.colliderMin) ? worst.colliderMin : 0),
                     @"maxSelfIntersections": @(worst.selfIntersections), @"framesWithSelfIntersections": @(framesWithSelf),
                     @"framesWithColliderInside": @(framesWithInside), @"maxLocalFolds": @(worst.localFolds),
-                    @"framesWithLocalFolds": @(framesWithFolds)},
+                    @"framesWithLocalFolds": @(framesWithFolds), @"maxCrossGroupIntersections": @(worst.crossGroup),
+                    @"framesWithCrossGroupIntersections": @(framesWithCross)},
         @"weightsSha256Data": @"380ad8bee715d3f0015b99c6d2100a1f2637a79fbf1d4208d2b679d06116352d",
         @"frames_log": frameLog, @"energy_log": energyLog};
     NSData *out = [NSJSONSerialization dataWithJSONObject:stats options:NSJSONWritingPrettyPrinted | NSJSONWritingSortedKeys error:nil];
     [out writeToFile:[@(outDir) stringByAppendingPathComponent:@"stats.json"] atomically:YES];
-    fprintf(stderr, "nedo: %u frames in %.1f s (%.1f ms/frame); worst frame: %llu inside colliders (min sdf %.4f m), %llu self-intersections\n",
+    fprintf(stderr, "nedo: %u frames in %.1f s (%.1f ms/frame); worst frame: %llu inside colliders (min sdf %.4f m), %llu self-intersections, "
+            "%llu cross-group intersections (%llu frames)\n",
             frames, wallS, wallS * 1000.0 / MAX(frames - 1, 1u), worst.colliderInside, isfinite(worst.colliderMin) ? worst.colliderMin : 0.0,
-            worst.selfIntersections);
+            worst.selfIntersections, worst.crossGroup, framesWithCross);
     return 0;
 }

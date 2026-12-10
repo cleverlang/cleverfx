@@ -5,7 +5,8 @@ import cfx_nedo.*
 
 // NeDO cloth showcase — CleverFX v3 lane 9.
 // Three silk layers (crimson, gold, ivory) fall onto a glass orb resting on a brass pedestal,
-// drape to the floor, and are twisted when the pedestal turns; a jelly ball drops and wobbles beside them.
+// drape to the floor, and are twisted when the pedestal turns; a jelly ball drops and wobbles beside them, clear of the
+// drape (the solver does not couple cloth and soft-body groups; the bake audits that they never cross).
 // Everything that moves is simulated by the NeDO learned optimizer (plugins/cfx-nedo) running
 // as CleverLang kernels on Metal, baked before the render and played back as deforming meshes.
 // 180 frames (6 s @ 30 fps).
@@ -51,16 +52,16 @@ fun main(io: Io): U8 {
     nedoSheet(sim, NedoSheet(name = "crimson", size = 1.1f32, res = 61u32, center = v3(0.16f32, 0.06f32, 0.62f32), angle = 0.0f32), mat = crimson)
     nedoSheet(sim, NedoSheet(name = "gold", size = 0.86f32, res = 48u32, center = v3(0.12f32, 0.04f32, 0.628f32), angle = 18.0f32), mat = gold)
     nedoSheet(sim, NedoSheet(name = "ivory", size = 0.62f32, res = 35u32, center = v3(0.08f32, 0.02f32, 0.636f32), angle = 36.0f32), mat = ivory)
-    nedoSoftBody(sim, NedoSoftBody(name = "jelly", radius = 0.12f32, res = 10u32, center = v3(0.78f32, -0.58f32, 0.35f32),
-                                   tilt = v3(20.0f32, 0.0f32, 35.0f32), velocity = v3(-0.25f32, 0.1f32, 0.0f32), young = 80000.0f32,
+    nedoSoftBody(sim, NedoSoftBody(name = "jelly", radius = 0.12f32, res = 10u32, center = v3(0.92f32, -0.62f32, 0.35f32),
+                                   tilt = v3(20.0f32, 0.0f32, 35.0f32), young = 80000.0f32,
                                    contactRadius = 0.008f32, contactStiffness = 20000.0f32), mat = jelly)
     nedoBake(sim)
 
     animate(frames, 30u32) { f, t ->
       exposure(0.7f32)
       val u = easeInOut(f.toF32() / frames.toF32())
-      val camPos = orbit(center, lerpf(2.9f32, 2.05f32, u), lerpf(-0.22f32, 0.38f32, u), lerpf(1.3f32, 0.78f32, u))
-      camera(Cam(pos = camPos, target = v3(0.26f32, -0.2f32, 0.24f32), lens = 50.0f32, fstop = 5.6f32))
+      val camPos = orbit(center, lerpf(2.9f32, 2.45f32, u), lerpf(-0.22f32, 0.12f32, u), lerpf(1.3f32, 0.85f32, u))
+      camera(Cam(pos = camPos, target = v3(0.36f32, -0.26f32, 0.24f32), lens = 50.0f32, fstop = 5.6f32))
     }
     overlay {
       subtitle("NeDO learned optimizer  ·  CleverLang + Metal 4", x = 0.06f32, y = 0.07f32, size = 22.0f32,

@@ -2,6 +2,8 @@
 //   collider: signed distance of every vertex, edge midpoint and face centroid to each collider
 //   self:     edge-triangle intersections between primitives that share no vertex (all bodies of
 //             a group: layer against layer and a layer against itself)
+//   cross:    edge-triangle intersections between different groups (cloth vs soft body), which
+//             the solver does not couple, so a scene must keep them apart
 #pragma once
 #include "nedo_solver.h"
 
@@ -10,6 +12,7 @@ typedef struct {
     float colliderMin;          // smallest signed distance seen (m)
     uint64_t selfIntersections; // intersecting edge-triangle pairs that DAT protects
     uint64_t localFolds;        // crossings between 1-ring-adjacent primitives
+    uint64_t crossGroup;        // edge-triangle crossings between different groups
 } FrameAudit;
 
 // Möller-Trumbore segment-triangle test (strict interior, both directions).
@@ -27,6 +30,34 @@ static int segment_hits_triangle(V3 p, V3 q, V3 a, V3 b, V3 c) {
     if (v <= 0 || u + v >= 1) return 0;
     double t = vdot(e2, qv) * inv;
     return t > 0 && t < 1;
+}
+
+// Edges of group A crossing faces of group B (and B's edges crossing A's faces), AABB-pruned.
+static uint64_t cross_hits_one_way(const NedoModel *A, const float *PA, const NedoModel *B, const float *PB) {
+    V3 lo = v3(INFINITY, INFINITY, INFINITY), hi = v3(-INFINITY, -INFINITY, -INFINITY);
+    for (size_t k = 0; k < B->faces.n; ++k) {
+        V3 p = vget(PB, B->faces.a[k]);
+        lo = v3(fminf(lo.x, p.x), fminf(lo.y, p.y), fminf(lo.z, p.z));
+        hi = v3(fmaxf(hi.x, p.x), fmaxf(hi.y, p.y), fmaxf(hi.z, p.z));
+    }
+    uint64_t hits = 0;
+    for (size_t e = 0; e < A->edges.n; e += 2) {
+        V3 p = vget(PA, A->edges.a[e]), q = vget(PA, A->edges.a[e + 1]);
+        V3 elo = v3(fminf(p.x, q.x), fminf(p.y, q.y), fminf(p.z, q.z)), ehi = v3(fmaxf(p.x, q.x), fmaxf(p.y, q.y), fmaxf(p.z, q.z));
+        if (ehi.x < lo.x || ehi.y < lo.y || ehi.z < lo.z || elo.x > hi.x || elo.y > hi.y || elo.z > hi.z) continue;
+        for (size_t f = 0; f < B->faces.n; f += 3) {
+            V3 a = vget(PB, B->faces.a[f]), b = vget(PB, B->faces.a[f + 1]), c = vget(PB, B->faces.a[f + 2]);
+            if (fmaxf(a.x, fmaxf(b.x, c.x)) < elo.x || fminf(a.x, fminf(b.x, c.x)) > ehi.x ||
+                fmaxf(a.y, fmaxf(b.y, c.y)) < elo.y || fminf(a.y, fminf(b.y, c.y)) > ehi.y ||
+                fmaxf(a.z, fmaxf(b.z, c.z)) < elo.z || fminf(a.z, fminf(b.z, c.z)) > ehi.z) continue;
+            hits += (uint64_t)segment_hits_triangle(p, q, a, b, c);
+        }
+    }
+    return hits;
+}
+
+static uint64_t cross_group_intersections(const NedoModel *A, const float *PA, const NedoModel *B, const float *PB) {
+    return cross_hits_one_way(A, PA, B, PB) + cross_hits_one_way(B, PB, A, PA);
 }
 
 // Returns intersections between primitives DAT protects (not 1-ring adjacent); *local gets the
