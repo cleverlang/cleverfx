@@ -1,0 +1,5 @@
+[package]
+name = "openpbr_restir_showcase"
+
+[deps]
+cleverfx = { path = "../.." }
