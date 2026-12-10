@@ -1,5 +1,6 @@
 /* Renderer sidecar for optical extensions to the .cfx scene format. */
 #pragma once
+#include "restir_shared.h"
 #include "hdri_loader.h"
 #include "optics_shared.h"
 
@@ -365,6 +366,8 @@ typedef struct {
   const Optics *assets;
   id<MTLAccelerationStructure> motion;
   const struct LightTree *tree; // the many-light tree (light_tree.h), bound for the optical megakernel
+  id<MTLBuffer> restirFinal;    // ReSTIR DI reservoirs the megakernel shades (optics_restir.h)
+  RestirParams restirParams;
 } OpticsFrame;
 
 static void optics_vec(float out[4], simd_float3 v) {

@@ -353,12 +353,46 @@ static void encode_trace_pass(id<MTLCommandBuffer> cb, id<MTLComputePipelineStat
     bind_hwrt(enc, hw, slot);
     if (optics) bind_optics(enc, optics, hw);
     if (optics && optics->tree) bind_light_tree(enc, optics->tree);
+    if (optics && optics->restirFinal) {
+      [enc setBuffer:optics->restirFinal offset:0 atIndex:RESTIR_FINAL_SLOT];
+      [enc setBytes:&optics->restirParams length:sizeof(RestirParams) atIndex:RESTIR_PARAMS_SLOT];
+    }
     [enc setBuffer:tiles offset:0 atIndex:7];
     [enc setBuffer:indirect offset:0 atIndex:8];
   }
   MTLSize group = MTLSizeMake(tg, 1, 1);
   if (adaptive) [enc dispatchThreadgroupsWithIndirectBuffer:indirect indirectBufferOffset:0 threadsPerThreadgroup:group];
   else [enc dispatchThreads:MTLSizeMake((NSUInteger)w * h, 1, 1) threadsPerThreadgroup:group];
+  [enc endEncoding];
+}
+
+// ReSTIR DI: one of the reservoir passes that precede each shaded sample (optics_restir.h).
+typedef struct {
+  id<MTLComputePipelineState> candidates, spatial;
+  id<MTLBuffer> canonical, final, surfaces[2];
+  RestirParams params;
+  uint32_t current;   // which surface buffer this sample writes
+  uint64_t samples;   // samples traced so far (the first has no history)
+} Restir;
+
+static void encode_restir_pass(id<MTLCommandBuffer> cb, id<MTLComputePipelineState> pso, const Restir *r,
+                               const HwRtAccel *hw, const OpticsFrame *optics, int slot, id<MTLBuffer> scene,
+                               RestirParams params, uint32_t w, uint32_t h, uint32_t sample, uint32_t seed) {
+  id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+  [enc setComputePipelineState:pso];
+  [enc setBuffer:scene offset:0 atIndex:1];
+  uint64_t caps[6] = {0, w, h, sample, 1, seed};
+  [enc setBytes:caps length:sizeof(caps) atIndex:2];
+  bind_hwrt(enc, hw, slot);
+  bind_optics(enc, optics, hw);
+  bind_light_tree(enc, optics->tree);
+  [enc setBuffer:r->canonical offset:0 atIndex:RESTIR_CANONICAL_SLOT];
+  [enc setBuffer:r->final offset:0 atIndex:RESTIR_FINAL_SLOT];
+  [enc setBuffer:r->surfaces[r->current] offset:0 atIndex:RESTIR_SURFACE_SLOT];
+  [enc setBuffer:r->surfaces[r->current ^ 1u] offset:0 atIndex:RESTIR_PREVIOUS_SLOT];
+  [enc setBytes:&params length:sizeof(params) atIndex:RESTIR_PARAMS_SLOT];
+  NSUInteger tg = MIN((NSUInteger)64, pso.maxTotalThreadsPerThreadgroup);
+  [enc dispatchThreads:MTLSizeMake((NSUInteger)w * h, 1, 1) threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
   [enc endEncoding];
 }
 
@@ -514,6 +548,16 @@ static void usage(void) {
     "  --light-tree on|off|auto  direct light from a many-light BVH over every analytic light and\n"
     "                      emissive mesh triangle (O(log N) per sample); auto: when the scene has more\n"
     "                      than 16 lights or an emissive mesh (default auto)\n"
+    "  --restir off|di     ReSTIR DI at the primary vertex: light-tree candidates (RIS), temporal and\n"
+    "                      spatial reuse with pairwise MIS, one shadow ray (default off)\n"
+    "  --restir-candidates N  initial light-tree candidates per pixel and sample (default 4)\n"
+    "  --restir-spatial K  spatial neighbours (0-8, default 4)\n"
+    "  --restir-radius R   spatial reuse radius in pixels (default width / 64)\n"
+    "  --restir-mcap X     temporal history confidence cap, in multiples of the candidates (default 20; 0: none)\n"
+    "  --restir-temporal frames|on|off  reuse the last frame's reservoirs at each frame's first\n"
+    "                      sample (frames, default), the last sample's at every sample (on: correlates\n"
+    "                      a frame's samples), or none (off)\n"
+    "  --nee on|off        off: brute-force path tracing, emitters reached only by BSDF sampling\n"
     "  --glass-split on|off on: the first 32 samples trace both Fresnel branches of smooth glass (less\n"
     "                      noise); off: one coin flip per hit, as a plain path tracer (default on)\n"
     "  --codec hevc|h264   VideoToolbox hardware codec (default hevc)\n"
@@ -553,6 +597,10 @@ int main(int argc, char **argv) {
     const char *oidnQName = "high";
     const char *gradeName = "none";
     const char *lightTreeName = "auto";
+    const char *restirName = "off", *neeName = "on";
+    uint32_t restirCandidates = 4u, restirSpatial = 4u;
+    float restirRadius = 0.0f, restirMaxM = 20.0f;
+    const char *restirTemporal = "frames";
     int glassSplit = 1;
     uint32_t outW = 1920, outH = 1080;
     uint32_t inW = 0, inH = 0;
@@ -605,6 +653,13 @@ int main(int argc, char **argv) {
       else if (!strcmp(argv[i], "--codec") && i + 1 < argc) codecName = argv[++i];
       else if (!strcmp(argv[i], "--grade") && i + 1 < argc) gradeName = argv[++i];
       else if (!strcmp(argv[i], "--light-tree") && i + 1 < argc) lightTreeName = argv[++i];
+      else if (!strcmp(argv[i], "--restir") && i + 1 < argc) restirName = argv[++i];
+      else if (!strcmp(argv[i], "--restir-candidates") && i + 1 < argc) restirCandidates = (uint32_t)atoi(argv[++i]);
+      else if (!strcmp(argv[i], "--restir-spatial") && i + 1 < argc) restirSpatial = (uint32_t)atoi(argv[++i]);
+      else if (!strcmp(argv[i], "--restir-radius") && i + 1 < argc) restirRadius = (float)atof(argv[++i]);
+      else if (!strcmp(argv[i], "--restir-mcap") && i + 1 < argc) restirMaxM = (float)atof(argv[++i]);
+      else if (!strcmp(argv[i], "--restir-temporal") && i + 1 < argc) restirTemporal = argv[++i];
+      else if (!strcmp(argv[i], "--nee") && i + 1 < argc) neeName = argv[++i];
       else if (!strcmp(argv[i], "--glass-split") && i + 1 < argc) glassSplit = strcmp(argv[++i], "off") != 0;
       else if (!strcmp(argv[i], "--hwrt")) useHwRt = 1;
       else if (!strcmp(argv[i], "--wavefront")) useWavefrontOpt = 1;
@@ -758,6 +813,7 @@ int main(int argc, char **argv) {
     }
     // The many-light tree: every analytic light and emissive mesh triangle, sampled in O(log N).
     LightTree lightTree = {0};
+    BOOL restirOn = NO;
     {
       BOOL emissiveMesh = NO;
       for (uint32_t pi = 0; pi < sceneWords[0]; ++pi) {
@@ -765,8 +821,14 @@ int main(int argc, char **argv) {
         if (sceneWords[pb] == HWRT_MESH_TYPE && sceneWords[sceneWords[5] + sceneWords[pb + 1u] * PEN_MAT_WORDS] == 4u)
           emissiveMesh = YES;
       }
-      BOOL want = !strcmp(lightTreeName, "on") ||
+      restirOn = !strcmp(restirName, "di");
+      if (!restirOn && strcmp(restirName, "off")) die("--restir must be off or di");
+      if (strcmp(neeName, "on") && strcmp(neeName, "off")) die("--nee must be on or off");
+      if (restirOn && !strcmp(lightTreeName, "off")) die("ReSTIR draws its candidates from the light tree");
+      if (restirOn && !strcmp(neeName, "off")) die("--restir di needs --nee on");
+      BOOL want = !strcmp(lightTreeName, "on") || restirOn ||
                   (!strcmp(lightTreeName, "auto") && (sceneWords[1] > 16u || emissiveMesh));
+      if (!strcmp(neeName, "off")) optics.defaults.flags |= OPT_NO_NEE;
       if (strcmp(lightTreeName, "on") && strcmp(lightTreeName, "off") && strcmp(lightTreeName, "auto"))
         die("--light-tree must be on, off or auto");
       if (want && !useHwRt) die("the light tree requires hardware ray tracing");
@@ -784,6 +846,38 @@ int main(int argc, char **argv) {
                   sceneWords[1]);
       }
     }
+    // ReSTIR DI reservoirs and primary-vertex records (two, for the previous sample's).
+    Restir restir = {0};
+    if (restirOn) {
+      if (useWavefront) die("ReSTIR DI renders in the optical megakernel: drop --wavefront");
+      if (motionBlur || optics.shutter > 0 || optics.endShutter > 0) die("ReSTIR DI does not support motion blur");
+      if (useAdaptive) {
+        useAdaptive = 0;
+        fprintf(stderr, "cleverfx-rt: ReSTIR DI shades every pixel each sample: adaptive sampling off\n");
+      }
+      size_t npix = (size_t)inW * inH;
+      restir.canonical = [dev newBufferWithLength:npix * sizeof(RestirReservoir) options:MTLResourceStorageModeShared];
+      restir.final = [dev newBufferWithLength:npix * sizeof(RestirReservoir) options:MTLResourceStorageModeShared];
+      for (int k = 0; k < 2; ++k)
+        restir.surfaces[k] = [dev newBufferWithLength:npix * RESTIR_SURFACE_BYTES options:MTLResourceStorageModeShared];
+      if (!restir.canonical || !restir.final || !restir.surfaces[0] || !restir.surfaces[1])
+        die("could not allocate ReSTIR buffers");
+      memset(restir.canonical.contents, 0, restir.canonical.length);
+      memset(restir.final.contents, 0, restir.final.length);
+      memset(restir.surfaces[0].contents, 0, restir.surfaces[0].length);
+      memset(restir.surfaces[1].contents, 0, restir.surfaces[1].length);
+      uint32_t temporalMode = !strcmp(restirTemporal, "on") ? 1u : !strcmp(restirTemporal, "frames") ? 2u : 0u;
+      if (!temporalMode && strcmp(restirTemporal, "off")) die("--restir-temporal must be on, off or frames");
+      restir.params = (RestirParams){MAX(restirCandidates, 1u), MIN(restirSpatial, 8u), temporalMode, 0u,
+                                     restirRadius > 0.0f ? restirRadius : fmaxf((float)inW / 64.0f, 4.0f),
+                                     fmaxf(restirMaxM, 0.0f)};
+      if (getenv("CFX_RESTIR_DEBUG")) restir.params.pad0 = (uint32_t)atoi(getenv("CFX_RESTIR_DEBUG"));
+      optics.defaults.flags |= OPT_RESTIR;
+      fprintf(stderr, "  restir: DI, %u candidates, %u spatial neighbours within %.0f px, M cap %.0fx\n",
+              restir.params.candidates, restir.params.spatial, restir.params.radius, restir.params.maxM);
+    } else if (useHwRt) {
+      restir.final = [dev newBufferWithLength:sizeof(RestirReservoir) options:MTLResourceStorageModeShared];
+    }
     int useAtrous = profile == PROFILE_FINAL && atrousLevels > 0 && useHwRt && !modeMfx;
     HybridFx hybrid = {0};
     if (useAtrous) hybrid = hybrid_make(dev, inW, inH, atrousLevels);
@@ -799,6 +893,10 @@ int main(int argc, char **argv) {
     if (optics.defaults.flags) {
       if (useWavefront) load_wavefront_pipelines(&opticsWavefront, dev, opticsLibrary);
       else psoOptics = load_pso(dev, opticsLibrary, @"cfx_optics_trace");
+    }
+    if (restirOn) {
+      restir.candidates = load_pso(dev, opticsLibrary, @"cfx_restir_candidates");
+      restir.spatial = load_pso(dev, opticsLibrary, @"cfx_restir_spatial");
     }
     OpticsMotion motion = {0};
     const HwRtAccel *traceHw = useHwRt ? &hwrt : NULL;
@@ -1068,6 +1166,8 @@ int main(int argc, char **argv) {
       OpticsFrame frameOptics = optics_frame(&optics, prevCam, shutter, inW, inH,
                                              movingInstances ? motion.tlas : nil);
       frameOptics.tree = lightTree.nodes ? &lightTree : NULL;
+      frameOptics.restirFinal = restir.final;
+      frameOptics.restirParams = restir.params;
       const OpticsFrame *opt = useOptics ? &frameOptics : NULL;
       const float fexp = (streamPath && stream.exposure > 0.0f) ? stream.exposure : exposure;
 
@@ -1235,6 +1335,41 @@ int main(int argc, char **argv) {
           [enc endEncoding];
         }
         normInvSpp = 1.0f;
+      } else if (restirOn) {
+        // ReSTIR DI: per sample, candidates + temporal reuse, spatial reuse, then the path.
+        for (uint32_t s = 0; s < spp; ++s) {
+          RestirParams params = restir.params;
+          params.temporal = restir.samples > 0 && (restir.params.temporal == 1u || (restir.params.temporal == 2u && s == 0));
+          params.reproject = s == 0; // the first sample of a frame looks up where the point was last frame
+          encode_restir_pass(cb1, restir.candidates, &restir, traceHw, opt, slot, bufScene[slot], params,
+                             inW, inH, s, step + 1u);
+          encode_restir_pass(cb1, restir.spatial, &restir, traceHw, opt, slot, bufScene[slot], params,
+                             inW, inH, s, step + 1u);
+          encode_trace_pass(cb1, frameRT, wf, traceHw, opt, slot, bufScene[slot],
+                            bufAcc, bufTrap, bufAct, bufLinInd, NO,
+                            inW, inH, s, 1, step + 1u, tg);
+          restir.current ^= 1u;
+          restir.samples++;
+        }
+        if (getenv("CFX_RESTIR_STATS")) {
+          [cb1 commit];
+          [cb1 waitUntilCompleted];
+          cb1 = [queue commandBuffer];
+          const RestirReservoir *res = restir.final.contents;
+          double sumW = 0, maxW = 0, sumM = 0;
+          size_t valid = 0, n = (size_t)inW * inH, big = 0;
+          for (size_t i = 0; i < n; ++i) {
+            if (res[i].emitter == LT_ROOT) continue;
+            valid++;
+            sumW += res[i].W;
+            sumM += res[i].M;
+            if (res[i].W > maxW) maxW = res[i].W;
+          }
+          double meanW = valid ? sumW / valid : 0;
+          for (size_t i = 0; i < n; ++i) if (res[i].emitter != LT_ROOT && res[i].W > 50 * meanW) big++;
+          fprintf(stderr, "  restir stats: %zu valid, mean W %.4g, max W %.4g, W > 50x mean: %zu, mean M %.1f\n",
+                  valid, meanW, maxW, big, valid ? sumM / valid : 0.0);
+        }
       } else {
         uint32_t done = 0;
         while (done < spp) {

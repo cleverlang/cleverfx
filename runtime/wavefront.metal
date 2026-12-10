@@ -1039,6 +1039,8 @@ kernel void wf_resolve(device const Paths& paths [[buffer(0)]],
 #if CFX_OPTICS
 #include "optics_openpbr.h"
 #include "light_tree_shared.h"
+#include "restir_shared.h"
 #include "optics_lighttree.h"
+#include "optics_restir.h"
 #include "optics_mega.h"
 #endif

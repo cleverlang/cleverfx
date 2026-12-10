@@ -1,7 +1,8 @@
 static float3 trace_optics(constant OpticsUniforms& optics, constant uint* sc,
                            device const OpticsSurface* surfaces, device const float* cdf,
                            texture2d<float, access::read> hdri, Sampler rng,
-                           uint w, uint h, thread const OpticalRay& rt, LightTree tree) {
+                           uint w, uint h, thread const OpticalRay& rt, LightTree tree,
+                           device const RestirReservoir* restirRes, uint restirPixel) {
     float3 o, d;
     optics_camera(optics, sc, rng, w, h, rt.time, o, d);
     float3 throughput = 1.0f, radiance = 0.0f;
@@ -11,6 +12,8 @@ static float3 trace_optics(constant OpticsUniforms& optics, constant uint* sc,
     uint flags = STRAIGHT | SPECULAR;
     uint nLights = min(sc[1], 16u);
     bool useTree = optics.flags & OPT_LIGHTTREE;
+    bool noNee = optics.flags & OPT_NO_NEE;
+    bool restirDirect = false; // the primary vertex's direct light came from its reservoir
 
     for (uint depth = 0; depth < 32; ++depth) {
         bool cam = depth == 0 || ((flags & STRAIGHT) && (sc[60] & 1));
@@ -19,7 +22,7 @@ static float3 trace_optics(constant OpticsUniforms& optics, constant uint* sc,
         uint prim = hit.primitive;
         radiance += haze_segment(optics, sc, o, d, t, throughput);
         if (prim == MISS) {
-            float3 le = optics_world(optics, sc, cdf, hdri, d, flags & SPECULAR ? 0.0f : prevPdf);
+            float3 le = optics_world(optics, sc, cdf, hdri, d, (flags & SPECULAR) || noNee ? 0.0f : prevPdf);
             radiance += limit_sum(throughput * le, depth >= 2 ? sf(sc, 34) : 0.0f);
             break;
         }
@@ -32,17 +35,20 @@ static float3 trace_optics(constant OpticsUniforms& optics, constant uint* sc,
             if (((flags & GLASS_AFTER_ROUGH) && light != NO_LIGHT && !(sc[pb + 2] & CAUSTIC)) ||
                 optics_emitter_backface(sc, prim, light, d, rt)) break;
             float weight = 1.0f;
-            if (useTree) {
+            if (noNee) {
+            } else if (useTree) {
 #if HWRT_MESH
                 uint e = lt_hit_emitter(tree, light, hit.instance, hit.triangle);
 #else
                 uint e = lt_hit_emitter(tree, light, MISS, 0u);
 #endif
-                if (!(flags & SPECULAR) && e != LT_ROOT) {
+                if (restirDirect && depth == 1 && !(flags & SPECULAR) && e != LT_ROOT) {
+                    weight = 0.0f; // the reservoir already accounts for every tree emitter
+                } else if (!(flags & SPECULAR) && e != LT_ROOT) {
                     float pmf = lt_pmf(tree, e, prevPoint, prevNormal, prevLeaf);
                     weight = mis(prevPdf, pmf * lt_emitter_pdf(sc, tree, e, prevPoint, d, t));
                 }
-            } else if (!(flags & SPECULAR) && light != NO_LIGHT) {
+            } else if (!(flags & SPECULAR) && light != NO_LIGHT && light < nLights) {
                 uint pBits[3], nBits[3], dBits[3];
                 hwrt_write3(dBits, d);
                 hwrt_write3(pBits, prevPoint);
@@ -126,8 +132,34 @@ static float3 trace_optics(constant OpticsUniforms& optics, constant uint* sc,
             bool leaf = mat[0] == LEAF;
             uint candidates = depth <= 1 ? clamp(sc[56], 1u, 8u) : 1u;
             float sum = 0.0f;
-            ShadowRay shadow;
-            if (useTree) {
+            ShadowRay shadow = {};
+            if (noNee) {
+            } else if (depth == 0 && restirPixel != MISS && restirRes[restirPixel].active && !leaf &&
+                       as_type<float>(mat[20]) <= 0.0f) {
+                // ReSTIR DI: the reservoir's emitter point, one shadow ray. It stands for all direct
+                // light from tree emitters, so the next vertex gives those emitters no weight.
+                RestirReservoir rr = restirRes[restirPixel];
+                restirDirect = true;
+                RestirSurface s = {};
+                s.point = packed_float3(point);
+                s.n = packed_float3(n);
+                s.geom = packed_float3(geom);
+                s.view = packed_float3(-d);
+                s.tb = packed_float3(tb);
+#if HWRT_MESH
+                s.isMesh = isMesh ? 1u : 0u;
+#endif
+                for (uint k = 0; k < MAT_WORDS; ++k) s.mat[k] = mat[k];
+                s.valid = 1u;
+                float3 y = float3(rr.y);
+                RestirEval ev = restir_eval(sc, tree, s, rr.emitter, y);
+                if (rr.W > 0.0f && ev.target > 0.0f) {
+                    float dist = length(y - point);
+                    shadow.dir = (y - point) / dist;
+                    shadow.tMax = dist * 0.999f;
+                    shadow.contribution = throughput * ev.integrand * rr.W;
+                }
+            } else if (useTree) {
                 shadow = sample_lights_tree(sc, tree, rng, dim, candidates, mat, wi, pBits, n, geom, tb, bb, throughput
 #if HWRT_MESH
                                             , isMesh
@@ -145,11 +177,22 @@ static float3 trace_optics(constant OpticsUniforms& optics, constant uint* sc,
             float3 shadowOrigin = optics_shadow_origin(sc, prim, point, geom, rt);
             if (shadow.tMax > 0.0f) {
                 shadow.origin = leaf && dot3(shadow.dir, geom) < 0.0f ? fma(geom, -RAY_OFFSET, point) : shadowOrigin;
+                // Aim from the shadow origin at the light point (tMax / 0.999 from the shading point).
+                // A tessellated sphere pushes the origin millimetres out to its analytic surface; a
+                // ray kept parallel to the shading-point direction would cross the emitter's plane
+                // early and count the emitter itself as an occluder (dark facets in glossy
+                // reflections of small emitters).
+                float3 target = fma(shadow.dir, shadow.tMax / 0.999f, point) - shadow.origin;
+                float toLight = length(target);
+                if (toLight > 0.0f) {
+                    shadow.dir = target / toLight;
+                    shadow.tMax = toLight * 0.999f;
+                }
                 float3 tr = optics_visibility(sc, shadow.origin, shadow.dir, shadow.tMax, rt);
                 tr *= exp(-haze_depth(optics, shadow.origin, shadow.dir, shadow.tMax));
                 radiance += limit_sum(shadow.contribution * tr, depth > 0 ? sf(sc, 34) : 0.0f);
             }
-            radiance += environment_nee(optics, sc, cdf, hdri, rng, rt, depth, mat, wi,
+            if (!noNee) radiance += environment_nee(optics, sc, cdf, hdri, rng, rt, depth, mat, wi,
                                         shadowOrigin, geom, n, tb, bb, throughput);
 
             float pdf = 0.0f;
@@ -187,7 +230,7 @@ kernel void cfx_optics_trace(device packed_float3* out [[buffer(0)]],
                              device const HwRtInstance* instances [[buffer(5)]],
                              device const uint* tiles [[buffer(7)]],
                              device const uint* indirect [[buffer(8)]],
-                             OPT_UNIFORMS, OPT_SURFACES, OPT_ENVIRONMENT, OPT_ACCEL, OPT_LIGHTTREE_ARGS,
+                             OPT_UNIFORMS, OPT_SURFACES, OPT_ENVIRONMENT, OPT_ACCEL, OPT_LIGHTTREE_ARGS, OPT_RESTIR_ARGS,
                              HWRT_MESH_KERNEL_ARGS
                              uint index [[thread_position_in_grid]]) {
     uint w = uint(caps[1]), h = uint(caps[2]);
@@ -207,7 +250,8 @@ kernel void cfx_optics_trace(device packed_float3* out [[buffer(0)]],
     float3 sum = 0.0f;
     for (uint i = 0; i < uint(caps[4]); ++i, ++rng.sample) {
         OpticalRay rt = {{HWRT_MESH_CONTEXT}, motion, bool(optics.flags & OPT_MOTION), shutter_time(optics, rng)};
-        float3 color = trace_optics(optics, sc, surfaces, cdf, hdri, rng, w, h, rt, tree);
+        float3 color = trace_optics(optics, sc, surfaces, cdf, hdri, rng, w, h, rt, tree,
+                                    restirFinal, (optics.flags & OPT_RESTIR) ? y * w + x : MISS);
         if (color.x + color.y + color.z < 1e20f) sum += color;
     }
     if (caps[3] > 0) sum += float3(out[index]);
