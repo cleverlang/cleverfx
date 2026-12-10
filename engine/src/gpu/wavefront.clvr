@@ -131,9 +131,13 @@ fun wfBegin(@binding(0) frame: &FrameUniforms, @binding(5) control: &mut Array<U
   var total = (frame.width *% frame.height +% 31u32) >> 5u32
   val adaptive = (frame.flags & 1u32) != 0u32
   if (adaptive) { total = adaptiveArgs[0u32].count >> 5u32 }
+  // Whole tiles only, each with all of its samples, within the 524288-path capacity; generation
+  // and resolve both derive from the same tile count.
   var included = 0u32
-  if (total > frame.firstTile) { included = minU(total -% frame.firstTile, frame.tilesPerWave) }
-  val n = minU(included *% 32u32 *% frame.samples, 524288u32)
+  if (total > frame.firstTile) {
+    included = minU(minU(total -% frame.firstTile, frame.tilesPerWave), udiv(16384u32, maxU(frame.samples, 1u32)))
+  }
+  val n = included *% 32u32 *% frame.samples
   control[0u32] = n
   control[1u32] = dispatch128(n)
   control[2u32] = 0u32
@@ -477,6 +481,22 @@ fun wfShade(@builtin(global_invocation_id) gid: UInt3, @binding(0) frame: &Frame
       if (!emitter && !glass && !last) {
         // Opaque BSDFs: shading frame, RIS over area lights, sun NEE, BSDF continuation.
         val geomN = orientedGeom
+        if (mg.filmNm > 0.0) {
+          // Airy film over the base (optics_msl.h): conductor interference replaces a metal's F0,
+          // a dielectric film tints any other base.
+          val c = max(clamp(abs(dot(geomN, d)), 0.0, 1.0), 0.0001)
+          val thick = filmThickness(mg.filmNm, mg.filmVar, surf.point)
+          val filmIor = selF(mg.filmIor > 0.0, mg.filmIor, 1.38)
+          var base = mat.col
+          if (kind == 1u32) {
+            base = airyConductor(c, filmIor, clamp(mat.col, Float3(0.0), Float3(1.0)), thick)
+          } else {
+            val film = airyDielectric(c, 1.0, filmIor, 1.5, thick)
+            base = mat.col * mix(Float3(0.72), Float3(1.0), film * (1.0 / max(max3(film), 0.0001)))
+          }
+          mat = Mat(mat.ty, base, mat.rough, mat.a, mat.aux, mat.ior, mat.strength, mat.coatA, mat.bumpAmp,
+                    mat.bumpScale, mat.metal)
+        }
         val n = shadingNormal(mat, faceNormal(shadeN, surf.geom, geomN, d), surf.point, d)
         val tb = basisT(n)
         val bb = basisB(n)

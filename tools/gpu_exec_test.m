@@ -8,6 +8,8 @@
 //   sort       wfSortCount/Scan/Scatter vs a CPU stable counting sort (dead paths dropped)
 //   post       packOidn (RGB and XYZ), gradeFilm, adaptEvalTiles, tonemapBgra, tonemapTexBgra vs
 //              runtime/fx_bridge.metal
+//   agx        AgX display transform on a grey ramp: black, monotonic, neutral
+//   adaptive   adaptDilateTiles/adaptCompactTiles vs CPU + legacy, then adaptive wfBegin/wfGenerate
 //   shading    shadingSelfTest: closed forms, ranges, lightSample/lightPdf consistency
 //   wavefront  a full wave (generate, 6 bounces of intersect/sort/shade/shadow, resolve) on a
 //              lit ground plane with an area light and sun-sky: finite, lit, deterministic
@@ -186,7 +188,7 @@ static void testAdapters(id<MTLLibrary> L) {
   uint32_t ti[3] = {0, 1, 2};
   const float *p[1] = {tri}; const uint32_t *ix[1] = {ti}; uint32_t vc[1] = {3}, tc[1] = {1};
   Accel a = makeAccel(1, p, vc, ix, tc);
-  id<MTLBuffer> out = buf(4104 * 4), outU = buf(4096 * 4);
+  id<MTLBuffer> out = buf(4104 * 4), outU = buf(8192 * 4);
   run1D(pso(L, @"cs_entry_adapterSelfTest"), 1024, 64, ^(id<MTLComputeCommandEncoder> e) {
     [e setBuffer:out offset:0 atIndex:0]; [e setBuffer:outU offset:0 atIndex:1]; bindAccel(e, a, 2);
   });
@@ -194,6 +196,7 @@ static void testAdapters(id<MTLLibrary> L) {
   const uint32_t *u = outU.contents;
   double ec = 0, es = 0, ea = 0, eacos = 0;
   int udivBad = 0, f16Bad = 0;
+  uint32_t maxDivisor = 0;
   for (uint32_t i = 0; i < 1024; i++) {
     double t = i * (1.0 / 1024.0), x = (t - 0.5) * 50.265484;
     ec = fmax(ec, fabs(f[i * 4] - cos(x)));
@@ -205,6 +208,9 @@ static void testAdapters(id<MTLLibrary> L) {
     eacos = fmax(eacos, fabs(f[i * 4 + 3] - acos(t * 2.0 - 1.0)));
     uint32_t aa = i * 2654435u + 17u, bb = (i & 63u) + 1u;
     if (u[i * 4] != aa / bb || u[i * 4 + 1] != aa % bb) udivBad++;
+    const uint32_t *w4 = u + 4096 + i * 4;
+    if (w4[1] == 0 || w4[2] != w4[0] / w4[1] || w4[3] != w4[0] % w4[1]) udivBad++;
+    if (w4[1] > maxDivisor) maxDivisor = w4[1];
     __fp16 h; uint16_t bits = (uint16_t)(i * 64u); memcpy(&h, &bits, 2);
     float hv = (float)h;
     if ((bits & 0x7c00) == 0x7c00) hv = (bits & 0x8000) ? -65504.0f : 65504.0f;
@@ -219,7 +225,8 @@ static void testAdapters(id<MTLLibrary> L) {
   CHECK(fabs(tail[2] - tanh(0.5)) < 2e-6 && fabs(tail[3] - atanh(0.5)) < 2e-6, "tanh/atanh");
   CHECK(fabsf(tail[4] - 1.0f) < 1e-6 && tail[6] == 1.0f, "cross/finite");
   CHECK(fabsf(tail[7] - 5.0f) < 1e-4, "traceScene distance %f", tail[7]);
-  CHECK(udivBad == 0, "udiv/umod mismatches %d", udivBad);
+  printf("  udiv/umod: 2048 cases, full-range dividends, divisors up to %u: %d wrong\n", maxDivisor, udivBad);
+  CHECK(udivBad == 0 && maxDivisor == 0x7fffffffu, "udiv/umod mismatches %d", udivBad);
   CHECK(f16Bad == 0, "f16 decode mismatches %d", f16Bad);
 }
 
@@ -560,8 +567,10 @@ static id<MTLTexture> tex2D(MTLPixelFormat f, uint32_t w, uint32_t h, const void
   [t replaceRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:0 withBytes:bytes bytesPerRow:w * bpp];
   return t;
 }
+static uint32_t gLightCount = 1, gSpp = 4;
+static float gEmit = 10;
 static double renderWave(id<MTLLibrary> W, float *image, uint32_t *bouncesRun) {
-  const uint32_t w = 64, h = 64, spp = 4;
+  const uint32_t w = 64, h = 64, spp = gSpp;
   rngState = 0x9e3779b9u; // identical blue noise on every run
   // Ground (two triangles, z = 0), one-sided area light (z = 3, facing down) and a tilted
   // terrain block (cliff wall) shaded with the triplanar material.
@@ -593,7 +602,7 @@ static double renderWave(id<MTLLibrary> W, float *image, uint32_t *bouncesRun) {
   MaterialGpu mats[3];
   memset(mats, 0, sizeof mats);
   mats[0] = (MaterialGpu){.kind = 3, .col = {0.6f, 0.6f, 0.6f}, .rough = 0.5f, .ior = 1.5f, .coatRough = 0.1f};
-  mats[1] = (MaterialGpu){.kind = 4, .aux = {10, 10, 10}, .emitScale = 1};
+  mats[1] = (MaterialGpu){.kind = 4, .aux = {gEmit, gEmit, gEmit}, .emitScale = 1};
   mats[2] = (MaterialGpu){.kind = 9, .col = {1, 1, 1}, .rough = 1, .ior = 1.5f, .rectA = {0, 0, 0.5f, 1}, .rectB = {0.5f, 0, 0.5f, 1},
                           .texScale = 0.5f, .triSharpness = 4, .normalScale = 1, .slopeLo = 0.6f, .slopeHi = 0.85f, .heightBlend = 0.5f};
   LightGpu L0 = {.kind = 2, .rad = {10, 10, 10}, .power = 10, .c = {0, 0, 3}, .radius = 0, .u = {0.5f, 0, 0}, .invArea = 1,
@@ -601,7 +610,7 @@ static double renderWave(id<MTLLibrary> W, float *image, uint32_t *bouncesRun) {
   FrameUniforms f;
   memset(&f, 0, sizeof f);
   f.width = w; f.height = h; f.samples = spp; f.first = 0; f.seed = 3; f.firstTile = 0; f.tilesPerWave = w * h / 32; f.tilesX = w / 8;
-  f.maxDepth = 8; f.rrDepth = 3; f.lightCount = 1; f.flags = 2; f.maxDiffuse = 4; f.maxGlossy = 4; f.maxTransmit = 8; f.risCandidates = 4;
+  f.maxDepth = 8; f.rrDepth = 3; f.lightCount = gLightCount; f.flags = 2; f.maxDiffuse = 4; f.maxGlossy = 4; f.maxTransmit = 8; f.risCandidates = 4;
   float eye[3] = {0, -6, 2}, fwd[3] = {0, 6, -1.5f}, up0[3] = {0, 0, 1};
   norm3(fwd);
   float right[3] = {fwd[1] * up0[2] - fwd[2] * up0[1], fwd[2] * up0[0] - fwd[0] * up0[2], fwd[0] * up0[1] - fwd[1] * up0[0]};
@@ -716,6 +725,23 @@ static void testWavefront(id<MTLLibrary> W, const char *ppm) {
   int nonFinite = 0, differ = 0;
   for (uint32_t i = 0; i < n; i++) { nonFinite += !isfinite(a[i]); differ += a[i] != b[i]; }
   printf("  %u bounces, mean radiance %.4f, non-finite %d, run-to-run differing values %d\n", bounces, meanA, nonFinite, differ);
+  // Energy: the area light reached by NEE + MIS (light in the list) and by BSDF sampling alone
+  // (light not in the list) must agree in expectation.
+  gSpp = 32;
+  float *c = malloc(n * 4);
+  gLightCount = 1;
+  double withNee = renderWave(W, c, &bounces);
+  gLightCount = 0;
+  double bsdfOnly = renderWave(W, c, &bounces);
+  gEmit = 0;
+  double noLight = renderWave(W, c, &bounces);
+  gLightCount = 1; gSpp = 4; gEmit = 10;
+  double share = withNee - noLight;
+  printf("  energy, 32 spp: mean with light NEE+MIS %.4f, BSDF sampling only %.4f, light off %.4f;\n"
+         "  area-light contribution %.4f vs %.4f (rel diff %.2f%%)\n",
+         withNee, bsdfOnly, noLight, share, bsdfOnly - noLight, 100.0 * fabs(withNee - bsdfOnly) / (bsdfOnly - noLight));
+  CHECK(share > 0.1 * withNee && fabs(withNee - bsdfOnly) < 0.03 * (bsdfOnly - noLight), "NEE/MIS energy differs from BSDF-only estimate");
+  free(c);
   CHECK(nonFinite == 0 && meanA > 0.01 && meanA < 100.0, "wavefront radiance out of range");
   CHECK(differ == 0 && meanA == meanB, "wavefront is not deterministic");
   FILE *fp = fopen(ppm, "wb");
@@ -728,6 +754,110 @@ static void testWavefront(id<MTLLibrary> W, const char *ppm) {
     fclose(fp);
   }
   free(a); free(b);
+}
+
+// ---------------------------------------------------------------- 8. adaptive tiles -> wavefront
+// adaptDilateTiles + adaptCompactTiles vs the CPU and vs cleverfx_adapt_compact_tiles (as a set:
+// the legacy list order is atomic-dependent), then wfBegin/wfGenerate in adaptive mode must
+// generate exactly the active tiles, each with all of its samples.
+static void testAdaptive(id<MTLLibrary> P, id<MTLLibrary> W, id<MTLLibrary> legacy) {
+  printf("adaptive\n");
+  const uint32_t w = 128, h = 64, n = w * h, tw = w / 8, th = h / 4, tiles = tw * th, spp = 3;
+  uint32_t *flags = calloc(tiles, 4);
+  for (uint32_t t = 0; t < tiles; t++) flags[t] = (rnd() % 100) < 6;
+  uint32_t *keep = calloc(tiles, 4), *list = calloc(tiles, 4), nKeep = 0;
+  for (uint32_t t = 0; t < tiles; t++) {
+    int tx = t % tw, ty = t / tw;
+    for (int dy = -1; dy <= 1; dy++) for (int dx = -1; dx <= 1; dx++) {
+      int ny = MIN(MAX(ty + dy, 0), (int)th - 1), nx = MIN(MAX(tx + dx, 0), (int)tw - 1);
+      keep[t] |= flags[ny * tw + nx];
+    }
+    if (keep[t]) list[nKeep++] = t;
+  }
+  struct { uint32_t w, h, nextN, nextIsEven, tpg; float threshold, exposure; uint32_t tilesX; } ap = {w, h, 4, 1, 64, 0.05f, 1, tw};
+  struct { uint32_t w, h, nextN, nextIsEven, tpg; float threshold, exposure; } lp = {w, h, 4, 1, 64, 0.05f, 1};
+  id<MTLBuffer> bFlags = bufFrom(flags, tiles * 4), cntV = buf(n * 8), cntL = buf(n * 8), keepV = buf(tiles * 4);
+  id<MTLBuffer> activeV = buf(tiles * 4), activeL = buf(tiles * 4), indV = buf(16), indL = buf(16);
+  id<MTLBuffer> apb = bufFrom(&ap, sizeof ap), lpb = bufFrom(&lp, sizeof lp);
+  run1D(pso(P, @"cs_entry_adaptDilateTiles"), n, 64, ^(id<MTLComputeCommandEncoder> e) {
+    [e setBuffer:bFlags offset:0 atIndex:0]; [e setBuffer:cntV offset:0 atIndex:1]; [e setBuffer:keepV offset:0 atIndex:2];
+    [e setBuffer:apb offset:0 atIndex:3];
+  });
+  runGroups(pso(P, @"cs_entry_adaptCompactTiles"), MTLSizeMake(1, 1, 1), MTLSizeMake(256, 1, 1), ^(id<MTLComputeCommandEncoder> e) {
+    [e setBuffer:keepV offset:0 atIndex:0]; [e setBuffer:activeV offset:0 atIndex:1]; [e setBuffer:indV offset:0 atIndex:2];
+    [e setBuffer:apb offset:0 atIndex:3];
+  });
+  run1D(pso(legacy, @"cleverfx_adapt_compact_tiles"), n, 64, ^(id<MTLComputeCommandEncoder> e) {
+    [e setBuffer:bFlags offset:0 atIndex:0]; [e setBuffer:cntL offset:0 atIndex:1]; [e setBuffer:activeL offset:0 atIndex:2];
+    [e setBuffer:indL offset:0 atIndex:3]; [e setBuffer:lpb offset:0 atIndex:4];
+  });
+  const uint32_t *av = activeV.contents, *al = activeL.contents, *iv = indV.contents, *il = indL.contents;
+  int listBad = 0, setBad = 0;
+  for (uint32_t i = 0; i < nKeep; i++) listBad += av[i] != list[i];
+  uint8_t *seen = calloc(tiles, 1);
+  for (uint32_t i = 0; i < il[3] && i < tiles; i++) seen[al[i]] = 1;
+  for (uint32_t t = 0; t < tiles; t++) setBad += seen[t] != (keep[t] != 0);
+  int countsBad = memcmp(cntV.contents, cntL.contents, n * 8) != 0;
+  printf("  %u of %u tiles kept: ordered list mismatches %d; vs legacy tile set %d differ, legacy count %u; "
+         "bufCounts %s; indirect (%u,%u,%u,%u)\n", nKeep, tiles, listBad, setBad, il[3], countsBad ? "DIFFER" : "identical",
+         iv[0], iv[1], iv[2], iv[3]);
+  CHECK(nKeep > 0 && nKeep < tiles, "degenerate adaptive case");
+  CHECK(listBad == 0 && setBad == 0 && il[3] == nKeep && !countsBad, "adaptive compaction differs");
+  CHECK(iv[3] == nKeep * 32 && iv[0] == (nKeep * 32 + 63) / 64, "adaptive indirect arguments");
+  // Feed the wavefront.
+  FrameUniforms f;
+  memset(&f, 0, sizeof f);
+  f.width = w; f.height = h; f.samples = spp; f.first = 10; f.tilesPerWave = 100000; f.tilesX = tw; f.flags = 1;
+  setv(f.right, 1, 0, 0); setv(f.up, 0, 0, 1); setv(f.fwd, 0, 1, 0); f.tanX = f.tanY = 0.5f; f.focus = 1;
+  id<MTLBuffer> frame = bufFrom(&f, sizeof f), control = buf(256), paths = buf(n * spp * sizeof(PathState)), q = buf(n * spp * 4);
+  uint8_t bn[16 * 16 * 2] = {0};
+  id<MTLTexture> tBn = tex2D(MTLPixelFormatRG8Unorm, 16, 16, bn, 2);
+  Bind bind = ^(id<MTLComputeCommandEncoder> e) {
+    [e setBuffer:frame offset:0 atIndex:0]; [e setBuffer:paths offset:0 atIndex:2]; [e setBuffer:q offset:0 atIndex:3];
+    [e setBuffer:control offset:0 atIndex:5]; [e setBuffer:activeV offset:0 atIndex:19]; [e setBuffer:indV offset:0 atIndex:20];
+    [e setTexture:tBn atIndex:21];
+  };
+  runGroups(pso(W, @"cs_entry_wfBegin"), MTLSizeMake(1, 1, 1), MTLSizeMake(1, 1, 1), bind);
+  const uint32_t *c = control.contents;
+  run1D(pso(W, @"cs_entry_wfGenerate"), c[0], 128, bind);
+  uint32_t *hits = calloc(n, 4);
+  int outside = 0, sampleBad = 0;
+  const PathState *ps = paths.contents;
+  for (uint32_t j = 0; j < c[0]; j++) {
+    uint32_t x = ps[j].pixel & 0xffff, y = ps[j].pixel >> 16, t = (y / 4) * tw + x / 8;
+    if (x >= w || y >= h || !keep[t]) outside++; else hits[y * w + x]++;
+    uint32_t s = (j >> 5) % spp;
+    if (ps[j].sample != f.first + s || !ps[j].alive) sampleBad++;
+  }
+  int coverage = 0;
+  for (uint32_t i = 0; i < n; i++) coverage += hits[i] != (keep[((i / w) / 4) * tw + (i % w) / 8] ? spp : 0);
+  printf("  wfBegin/wfGenerate adaptive: %u paths (want %u), resolve pixels %u, outside active set %d, "
+         "pixels with wrong sample count %d, bad sample index %d\n", c[0], nKeep * 32 * spp, c[15], outside, coverage, sampleBad);
+  CHECK(c[0] == nKeep * 32 * spp && c[15] == nKeep * 32 && outside == 0 && coverage == 0 && sampleBad == 0,
+        "adaptive wave generation");
+  free(flags); free(keep); free(list); free(seen); free(hits);
+}
+
+// ---------------------------------------------------------------- 9. AgX display transform
+static void testAgx(id<MTLLibrary> P) {
+  printf("agx\n");
+  const uint32_t w = 256, h = 1, n = w * h;
+  float *ramp = malloc(n * 12);
+  for (uint32_t i = 0; i < n; i++) { float v = i == 0 ? 0.0f : exp2f(-12.0f + 18.0f * i / (n - 1)); ramp[i * 3] = ramp[i * 3 + 1] = ramp[i * 3 + 2] = v; }
+  struct { uint32_t w, h, w4, h4; float exposure; uint32_t radius, horizontal, seed, tonemap; float b, s, v, sat, g, p0, p1; } gp =
+      {w, h, 1, 1, 1.0f, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0};
+  id<MTLBuffer> in = bufFrom(ramp, n * 12), out = buf(n * 4), gpb = bufFrom(&gp, sizeof gp);
+  run2D(pso(P, @"cs_entry_tonemapBgra"), w, h, ^(id<MTLComputeCommandEncoder> e) {
+    [e setBuffer:in offset:0 atIndex:0]; [e setBuffer:out offset:0 atIndex:1]; [e setBuffer:gpb offset:0 atIndex:2];
+  });
+  const uint8_t *o = out.contents;
+  int nonMono = 0, grey = 0;
+  for (uint32_t i = 1; i < n; i++) for (int ch = 0; ch < 3; ch++) nonMono += o[i * 4 + ch] < o[(i - 1) * 4 + ch];
+  for (uint32_t i = 0; i < n; i++) grey = MAX(grey, MAX(abs(o[i * 4] - o[i * 4 + 1]), abs(o[i * 4 + 1] - o[i * 4 + 2])));
+  printf("  grey ramp 2^-12..2^6: black -> %u, 0.18 -> %u, 2^6 -> %u, non-monotonic steps %d, max channel spread %d\n",
+         o[0], o[(uint32_t)((log2f(0.18f) + 12.0f) / 18.0f * (n - 1)) * 4], o[(n - 1) * 4], nonMono, grey);
+  CHECK(o[0] <= 2 && nonMono == 0 && o[(n - 1) * 4] > 200 && grey <= 2, "AgX: black, monotonic, neutral greys");
+  free(ramp);
 }
 
 // ---------------------------------------------------------------- 7. shading library self test
@@ -811,6 +941,9 @@ int main(int argc, const char **argv) {
     id<MTLLibrary> wf = lib([o stringByAppendingPathComponent:@"wavefront.metallib"]);
     testSort(wf);
     testPost(lib([o stringByAppendingPathComponent:@"post.metallib"]), lib([lg stringByAppendingPathComponent:@"fx_bridge.metallib"]));
+    testAgx(lib([o stringByAppendingPathComponent:@"post.metallib"]));
+    testAdaptive(lib([o stringByAppendingPathComponent:@"post.metallib"]), wf,
+                 lib([lg stringByAppendingPathComponent:@"fx_bridge.metallib"]));
     testShading(lib([o stringByAppendingPathComponent:@"shading.metallib"]));
     testWavefront(wf, [[o stringByAppendingPathComponent:@"exec_wavefront.ppm"] UTF8String]);
     printf(failures ? "gpu_exec_test: %d FAILED\n" : "gpu_exec_test: all checks passed\n", failures);

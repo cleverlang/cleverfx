@@ -35,12 +35,12 @@ With the manifest removed, the host build fails on `@gpu`.
 | module | lines | code lines | entry points | MSL bytes | .air bytes | .metallib bytes | .spv bytes | ray query |
 |---|---:|---:|---:|---:|---:|---:|---:|---|
 | types.clvr | 282 | 203 | 1 | 13,862 | 14,160 | 14,312 | 35,128 | no |
-| adapters.clvr | 233 | 183 | 1 | 9,759 | 6,976 | 7,150 | 17,032 | yes |
+| adapters.clvr | 250 | 198 | 1 | 10,626 | 7,568 | 7,758 | 18,472 | yes |
 | shading.clvr | 1003 | 891 | 1 | 66,236 | 67,136 | 67,102 | 104,604 | yes |
 | dynamic_scene.clvr | 256 | 210 | 2 | 19,200 | 22,768 | 26,453 | 35,928 | no |
 | post.clvr | 671 | 565 | 20 | 42,948 | 44,880 | 134,982 | 77,716 | yes |
-| wavefront.clvr | 721 | 629 | 11 | 119,883 | 113,248 | 183,238 | 174,428 | yes |
-| **total** | **3166** | | **36** | | | | | |
+| wavefront.clvr | 741 | 645 | 11 | 122,491 | 115,216 | 185,430 | 177,336 | yes |
+| **total** | **3203** | | **36** | | | | | |
 
 For comparison, the replaced legacy code is 2153 lines of `.metal` (wavefront 1038, fx_bridge 766,
 cfxtake 150, hwrt_mesh 128, skinning 71), plus the two Python patchers and the MSL helpers they
@@ -106,12 +106,12 @@ Status key:
 |---|---|---|
 | `cfxtake.metal` `cfx_take_instances` | `takeInstances` | **RAN=** bit-identical instance descriptors, shading transforms, motion descriptors and 24-float motion keys (Z-up, Y-up, motion on/off, teleports). New: per-body `material_id` → `InstanceShade.materialId = materialBase + min(id, count−1)`, mesh offsets from `CgeoPart`, sub-frame `TakeShutter.time` (time 0 = shutter-open key, verified) |
 | `skinning.metal` `skin_deform` | `skinDeform` | **RAN=** bit-identical, 5000 verts with 7461 morph deltas, out-of-range morph slots, zero-w tangents |
-| `wavefront.metal` `wf_begin` | `wfBegin` | RAN~ |
-| `wf_generate_primary` | `wfGenerate` | RAN~ (8×4 Morton tiles, adaptive tile remap, lens + shutter jitter) |
+| `wavefront.metal` `wf_begin` | `wfBegin` | **RAN=** adaptive mode, checked against the CPU (path and resolve counts); the wave is capped at whole tiles with all their samples (≤ 524,288 paths) |
+| `wf_generate_primary` | `wfGenerate` | **RAN=** adaptive: the generated pixels are exactly the active tiles × samples, with correct sample indices. 8×4 Morton tiles, lens and shutter jitter |
 | `wf_intersect` | `wfIntersect` | RAN~ |
 | *(new: material-ID sort/compaction)* | `wfSortCount` → `wfSortScan` → `wfSortScatter` | **RAN=** identical to a CPU stable counting sort: 300,001 paths in 2,344 groups, 16 buckets, dead paths dropped, bucket table and shade dispatch arguments |
 | `wf_prepare_shade` | `wfSortScan` (writes the shade dispatch arguments) | **RAN=** |
-| `wf_shade_emit` + `wf_shade_glass` + `wf_shade_opaque` | `wfShade` (one kernel over the material-sorted queue) | RAN~ |
+| `wf_shade_emit` + `wf_shade_glass` + `wf_shade_opaque` | `wfShade` (one kernel over the material-sorted queue) | RAN~ plus an **energy check**: the area light's contribution estimated by NEE+MIS and by BSDF sampling alone agree within 1.5% (32 spp) |
 | `wf_trace_shadow` | `wfTraceShadow` | RAN~ |
 | `wf_prepare_next` | `wfAdvance` | RAN~ |
 | `wf_resolve` | `wfResolve` | RAN~ |
@@ -126,7 +126,7 @@ Status key:
 | `cleverfx_pack_mfx` | `packMetalFx` (writes float staging buffers; the host blits them into the MetalFX textures) | COMPILED |
 | `cleverfx_temporal_tonemap` | `temporalTonemap` | COMPILED |
 | `cleverfx_adapt_init` | `adaptInit` | COMPILED |
-| `cleverfx_adapt_compact_tiles` | `adaptDilateTiles` + `adaptCompactTiles` (ordered scan, no atomics) | COMPILED |
+| `cleverfx_adapt_compact_tiles` | `adaptDilateTiles` + `adaptCompactTiles` (ordered scan, no atomics) | **RAN=** the same tile set as legacy (the legacy order depends on atomics; v3 is sorted and matches the CPU), identical `bufCounts`, correct indirect arguments |
 | `cleverfx_adapt_set_indirect` | `adaptSetIndirect` | COMPILED |
 | `cleverfx_adapt_resolve` | `adaptResolve` + `adaptSumSamples` (per-group partials, no atomics) | COMPILED |
 | `cleverfx_glare_down` / `cleverfx_box_blur` | `glareDown` / `boxBlur` | COMPILED |
@@ -139,8 +139,9 @@ Shading library (`shading.clvr`) feature checklist. Every item below is reached 
 each one compiled:
 
 - [x] GGX microfacet (D, Smith Λ, VNDF-style half-vector sampling, eval + pdf), plastic + clear coat, metal, metallic-roughness PBR
+- [x] AgX and ACES display transforms (AgX RAN: black → 0, monotonic over 2^-12..2^6, neutral greys)
 - [x] Hero-wavelength spectral dispersion: Cauchy from `abbe` (n_d check: 1.5168 exact), sech² wavelength sampling, CMF weights
-- [x] Belcour–Barla Airy thin films, dielectric and conductor, with spatially varying thickness
+- [x] Belcour–Barla Airy thin films with spatially varying thickness: on glass (lossless coating) and on opaque surfaces (conductor film replaces a metal's F0; a dielectric film tints other bases), as in `optics_msl.h`. Compiled; no film material is in the execution scenes yet
 - [x] Thin-sheet backlit foliage `M_LEAF` (reflect / diffuse transmit lobes, per-leaf variation)
 - [x] Animated dielectric water (wave-slope normals, flow, Beer absorption, rough/frosted glass)
 - [x] **Triplanar PBR terrain** (`terrainSurface`): whiteout-blended normals; rock/grass layers by slope and height. Atlas rects, so steep cliffs never stretch UVs (RAN: cliff block in the wavefront scene)
@@ -152,16 +153,21 @@ each one compiled:
 
 ```
 adapters   max |cos err| 8.1e-07  |sin err| 7.7e-07  |atan2 err| 1.7e-06  |acos err| 1.9e-06
-           exp/ln/tanh/atanh within 2e-6 of libm; udiv/umod exact on 1024 large operands; f16 decode exact
+           exp/ln/tanh/atanh within 2e-6 of libm; f16 decode exact
+           udiv/umod exact on 2048 cases: full-range dividends, divisors 1 .. 2^31-1 incl. 2^16, 2^24 edges
 take       instance xform / words / shading xform / motion keys / motion descriptors: identical (3 configs)
            material_id lookups wrong: 0; shutter time 0 vs shutter-open transform: 2.3e-06
 skin       max rel diff vs skinning.metal 0.0
 sort       300001 paths: live 270140 (ref 270140), order/hit/bucket-table mismatches 0
 post       packOidn 0 / XYZ 1.1e-5; tonemapBgra, tonemapTexBgra, gradeFilm <= 1 LSB; adaptEvalTiles 0/256 differ
+agx        grey ramp: black -> 0, 0.18 -> 125, 2^6 -> 255, monotonic, channel spread <= 1
+adaptive   74/256 tiles kept: ordered list = CPU, tile set = legacy, bufCounts identical, indirect (37,1,1,2368);
+           adaptive wfBegin/wfGenerate: 7104 paths = 74 tiles x 32 x 3 spp, 0 outside the active set
 shading    closed forms (cos, sin, atan2, e, ln10, udiv, f16, Cauchy n_d, acos) max rel err 1.6e-06;
            40/40 outputs finite; Airy R in [0,1]; lightSample pdf == lightPdf (9.1882)
 wavefront  64x64x4spp, 6 bounces: mean radiance 0.519, 0 non-finite, bit-identical across two runs;
            primary G-buffer hits 2780/4096 pixels
+           energy (32 spp): area-light contribution 0.0910 via NEE+MIS vs 0.0924 via BSDF sampling only (1.5%)
 ```
 
 The wavefront scene is a ground plane, a one-sided area light, a triplanar cliff block and the
@@ -180,7 +186,7 @@ renderer.** That comparison needs the host switch, because the legacy renderer d
 | `atan2F`, `acosF` | `atan2`, `acos` | APPROX | ≤ 1.9e-6 |
 | `expF`, `lnF`, `tanhF`, `atanhF`, `coshF`, `finiteF` | `exp`, `log`, `tanh`, `atanh`, `cosh`, `isfinite` | EXACT (via `exp2`/`log2`) | ≤ 2e-6 |
 | `cross3`, `len3`, `reflect3`, `selF`/`sel3`/`selU`, `minU`/`maxU` | `cross`, `length`, `reflect`, `select`, integer min/max | EXACT | |
-| `udiv`, `umod` | U32 `/`, `%` | EXACT for every `a` and every `0 < b < 2^31` | exact on GPU |
+| `udiv`, `umod` | U32 `/`, `%` | EXACT for every `a` and every `0 < b < 2^31` | exact on GPU, 2048 full-range cases |
 | `f16ToF32`, `packBgra8`, `unpackRgba8Linear` | `as_type`/bitcast, `pack_unorm4x8` | EXACT | exact on GPU |
 | `traceScene(…, time, mask)` | `rayQueryTraceMotion` with time and mask | **NO-OP time, NO-OP mask** | functional gap (§7) |
 | `occluded` | any-hit / terminate-on-first-hit | EXACT result, slower (closest hit) | |
@@ -224,6 +230,16 @@ renderer.** That comparison needs the host switch, because the legacy renderer d
   - Wavefront dispatch is indirect through `control` words: 4..7 for the active set, 8..11 for shade
     and shadow, 12..15 for resolve. Byte offsets are 16, 32 and 48.
   - The host ping-pongs `queue` and `sortedQueue` after every `wfAdvance`.
+  - **Which TLAS to bind.** While the trace adapter ignores time, every query in this suite is a
+    plain (non-motion) ray query. The TLAS bound at binding 11 must therefore be built from the
+    **user-ID descriptors** (`takeInstances` binding 8, posed at `TakeShutter.time`), not from the
+    motion descriptors and keys (bindings 10 and 11). Those exist for the motion TLAS that per-ray
+    time will use later.
+  - **Emitter ownership.** `takeInstances` writes `InstanceShade.lightIndex = 0x00ffffff`, meaning
+    the body is not in the light list. An emissive body like that gets full emission on BSDF hits and
+    no NEE, which is correct. If the host also registers an emissive body as an area light, the host
+    must patch that body's `lightIndex` to the light's slot. Otherwise the emission is counted twice
+    (once by NEE, once at weight 1).
 
 ## 9. Files
 

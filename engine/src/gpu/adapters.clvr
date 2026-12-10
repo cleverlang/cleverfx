@@ -200,7 +200,7 @@ package cleverfx_gpu
 // compares them with libm on the GPU).
 @ray @compute @workgroup_size(64)
 fun adapterSelfTest(@builtin(global_invocation_id) gid: UInt3, @binding(0) out: &mut Array<F32, 4104>,
-    @binding(1) outU: &mut Array<U32, 4096>, @binding(2) scene: AccelStruct) {
+    @binding(1) outU: &mut Array<U32, 8192>, @binding(2) scene: AccelStruct) {
   val i = gid.x
   if (i < 1024u32) {
     // Sweep: x in [-8 pi, 8 pi) for cos/sin, [-1, 1) for acos, and atan2 around the circle.
@@ -218,6 +218,23 @@ fun adapterSelfTest(@builtin(global_invocation_id) gid: UInt3, @binding(0) out: 
     // f16 decode of every 64th half pattern, packBgra8 of a ramp.
     outU[i *% 4u32 +% 2u32] = U32(f16ToF32(i *% 64u32) * 4096.0 + 1048576.0)
     outU[i *% 4u32 +% 3u32] = packBgra8(Float3(t, 1.0 - t, 0.5))
+    // Full-range sweep: hashed dividends, divisors of every magnitude up to 2^28 and the edges
+    // 2^16 - 1 .. 2^16 + 2, 2^24 - 1 .. 2^24 + 2, 2^31 - 4 .. 2^31 - 1.
+    val a2 = i *% 2654435761u32 +% 0x9e3779b9u32
+    val mix2 = a2 ^ (a2 >> 15u32)
+    val k = i & 31u32
+    val rep = (i >> 5u32) & 3u32
+    var b2 = maxU(U32(F32(mix2 & 0xffffffu32) * exp2(F32(minU(k, 28u32)) - 24.0)), 1u32)
+    val near16 = k == 29u32
+    val near24 = k == 30u32
+    val near31 = k == 31u32
+    if (near16) { b2 = 65535u32 +% rep }
+    if (near24) { b2 = 16777215u32 +% rep }
+    if (near31) { b2 = 0x7fffffffu32 -% rep }
+    outU[4096u32 +% i *% 4u32] = a2
+    outU[4096u32 +% i *% 4u32 +% 1u32] = b2
+    outU[4096u32 +% i *% 4u32 +% 2u32] = udiv(a2, b2)
+    outU[4096u32 +% i *% 4u32 +% 3u32] = umod(a2, b2)
   }
   val leader = i == 0u32
   if (leader) {
