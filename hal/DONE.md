@@ -123,9 +123,11 @@ Verification:
     the command buffer
 
   A deliberately false law added temporarily was reported `FAIL … k = 1`.
-  - **The result of an unfiltered `clever test` over the file is unknown.** That run also runs
-    every law imported from std and clevergpu. It exceeded the 600 s foreground limit, moved to
-    the background, and then disappeared without output.
+  - An unfiltered `clever test src/hal/gpu_hal.clvr` also runs every law imported from std and
+    clevergpu. It took well over 10 minutes on the loaded machine and reported
+    `80 laws: 80 ok, 0 failed`. That run checked the earlier version of the file (two HAL laws),
+    not the current one (82 laws); the three model laws added since were run individually
+    as shown above.
 - `make test-clever` does three things:
   - Compiles the wrapper with `clever c --caps=host`.
   - Runs `tests/abi_check.py`, which compares every extern prototype `clever` emits with
