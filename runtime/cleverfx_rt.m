@@ -94,6 +94,35 @@ typedef struct {
   float exposure;
 } PackParams;
 
+static void die(const char *msg);
+
+typedef struct {
+  uint32_t w, h;
+  float exposure;
+  uint32_t lutSize;
+} AgxParams;
+
+static void encode_agx(id<MTLCommandBuffer> cb, id<MTLComputePipelineState> pso, id<MTLBuffer> rgb,
+                       id<MTLBuffer> lut, AgxParams ap, id<MTLTexture> out) {
+  id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+  [enc setComputePipelineState:pso];
+  [enc setBuffer:rgb offset:0 atIndex:0];
+  [enc setBuffer:lut offset:0 atIndex:1];
+  [enc setBytes:&ap length:sizeof(ap) atIndex:2];
+  [enc setTexture:out atIndex:0];
+  [enc dispatchThreads:MTLSizeMake(ap.w, ap.h, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+  [enc endEncoding];
+}
+
+// Little-endian PFM of a linear RGB float buffer (rows bottom-up, as the format requires).
+static void save_pfm(const float *rgb, uint32_t w, uint32_t h, const char *path) {
+  FILE *f = fopen(path, "wb");
+  if (!f) die(path);
+  fprintf(f, "PF\n%u %u\n-1.0\n", w, h);
+  for (uint32_t y = h; y-- > 0;) fwrite(rgb + (size_t)y * w * 3, sizeof(float), (size_t)w * 3, f);
+  if (fclose(f)) die(path);
+}
+
 static double now_s(void) {
   struct timespec t;
   clock_gettime(CLOCK_MONOTONIC, &t);
@@ -300,6 +329,7 @@ static id<MTLComputePipelineState> load_pso(id<MTLDevice> dev, NSString *libPath
 #include "cfxtake_bench.h"
 #include "wavefront.h"
 #include "profile.h"
+#include "agx.h"
 
 static void encode_trace_pass(id<MTLCommandBuffer> cb, id<MTLComputePipelineState> pso,
                               const Wavefront *wf, const HwRtAccel *hw, const OpticsFrame *optics, int slot,
@@ -395,6 +425,65 @@ static BOOL scene_has_water_waves(const uint32_t *scene) {
 
 static int session_main(int argc, char **argv);
 
+// --tonemap-test IN.pfm OUT.ppm: run the --grade view transform (agx, or ACES for none) on a linear PFM.
+static int tonemap_test(const char *inPath, const char *outPath, const char *grade, float exposure) {
+  FILE *f = fopen(inPath, "rb");
+  if (!f) die(inPath);
+  char magic[3] = {0};
+  unsigned w = 0, h = 0;
+  float scale = 0;
+  if (fscanf(f, "%2s %u %u %f", magic, &w, &h, &scale) != 4 || strcmp(magic, "PF") || !w || !h) die("not an RGB PFM");
+  fgetc(f);
+  float *rgb = malloc((size_t)w * h * 3 * sizeof(float));
+  for (unsigned y = h; y-- > 0;)
+    if (fread(rgb + (size_t)y * w * 3, sizeof(float), (size_t)w * 3, f) != (size_t)w * 3) die("short PFM");
+  fclose(f);
+  id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+  id<MTLCommandQueue> queue = [dev newCommandQueue];
+  id<MTLBuffer> buf = [dev newBufferWithBytes:rgb length:(size_t)w * h * 3 * sizeof(float) options:MTLResourceStorageModeShared];
+  MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float
+                                                                                width:w height:h mipmapped:NO];
+  td.usage = MTLTextureUsageShaderWrite | MTLTextureUsageShaderRead;
+  td.storageMode = MTLStorageModeShared;
+  id<MTLTexture> tex = [dev newTextureWithDescriptor:td];
+  id<MTLCommandBuffer> cb = [queue commandBuffer];
+  if (!strcmp(grade, "agx")) {
+    uint32_t n = 0;
+    id<MTLBuffer> lut = agx_load_lut(dev, &n);
+    AgxParams ap = {w, h, exposure, n};
+    encode_agx(cb, load_pso(dev, @"out/build/cleverfx_fx_bridge.metallib", @"cleverfx_grade_agx"), buf, lut, ap, tex);
+  } else {
+    PackParams tp = {w, h, 1.0f, 0.05f, exposure};
+    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+    [enc setComputePipelineState:load_pso(dev, @"out/build/cleverfx_fx_bridge.metallib", @"cleverfx_tonemap_buf_bgra")];
+    [enc setBuffer:buf offset:0 atIndex:0];
+    [enc setTexture:tex atIndex:0];
+    [enc setBytes:&tp length:sizeof(tp) atIndex:1];
+    [enc dispatchThreads:MTLSizeMake(w, h, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+    [enc endEncoding];
+  }
+  [cb commit];
+  [cb waitUntilCompleted];
+  uint16_t *px = malloc((size_t)w * h * 8);
+  [tex getBytes:px bytesPerRow:w * 8 fromRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:0];
+  FILE *o = fopen(outPath, "wb");
+  if (!o) die(outPath);
+  fprintf(o, "P6\n%u %u\n65535\n", w, h);
+  for (size_t i = 0; i < (size_t)w * h; ++i)
+    for (int c = 0; c < 3; ++c) {
+      __fp16 hv;
+      memcpy(&hv, px + i * 4 + c, 2);
+      float v = fminf(fmaxf((float)hv, 0.0f), 1.0f);
+      uint16_t q = (uint16_t)lrintf(v * 65535.0f);
+      uint8_t be[2] = {(uint8_t)(q >> 8), (uint8_t)q};
+      fwrite(be, 1, 2, o);
+    }
+  fclose(o);
+  free(px);
+  free(rgb);
+  return 0;
+}
+
 static void usage(void) {
   fprintf(stderr,
     "cleverfx-rt: zero-copy Metal 4 + (OIDN Metal | MetalFX-TD) + VideoToolbox renderer\n\n"
@@ -416,8 +505,10 @@ static void usage(void) {
     "  --warmup N          temporal warmup passes for metalfx (default 6)\n"
     "  --exposure F        exposure multiplier (default 1.0)\n"
     "  --temporal F        post-OIDN motion-compensated temporal stability [0..0.9] (default 0.72)\n"
-    "  --grade none|film   film: the gpu-rt finishing pass (glare, streak, vignette, saturation, grain)\n"
-    "                      after OIDN (default none)\n"
+    "  --grade none|film|agx|film-agx  film: the gpu-rt finishing pass (glare, streak, vignette, saturation,\n"
+    "                      grain) after OIDN; agx: Blender's AgX Base view (LUT read from Blender.app);\n"
+    "                      film-agx: the film finish formed through AgX (default none: ACES)\n"
+    "  --dump-linear N F   save frame N's linear Rec.709 radiance (the image fed to the tonemap) as PFM\n"
     "  --glass-split on|off on: the first 32 samples trace both Fresnel branches of smooth glass (less\n"
     "                      noise); off: one coin flip per hit, as a plain path tracer (default on)\n"
     "  --codec hevc|h264   VideoToolbox hardware codec (default hevc)\n"
@@ -449,6 +540,8 @@ int main(int argc, char **argv) {
     const char *streamPath = NULL;
     const char *outPath = "out/cleverfx.mp4";
     NSMutableDictionary<NSNumber *, NSMutableArray<NSString *> *> *frameDumps = nil;
+    NSMutableDictionary<NSNumber *, NSString *> *linearDumps = nil;
+    const char *tonemapTest[2] = {NULL, NULL};
     BOOL motionBlur = NO;
     const char *codecName = "hevc";
     const char *denoiserName = "oidn";
@@ -514,6 +607,15 @@ int main(int argc, char **argv) {
       else if (!strcmp(argv[i], "--oidn-space") && i + 1 < argc) oidnSpaceName = argv[++i];
       else if (!strcmp(argv[i], "--no-overlay")) overlayEnabled = NO;
       else if (!strcmp(argv[i], "--bench-tlas") && i + 1 < argc) benchTlas = (uint32_t)atoi(argv[++i]);
+      else if (!strcmp(argv[i], "--tonemap-test") && i + 2 < argc) {
+        tonemapTest[0] = argv[++i];
+        tonemapTest[1] = argv[++i];
+      }
+      else if (!strcmp(argv[i], "--dump-linear") && i + 2 < argc) {
+        if (!linearDumps) linearDumps = [NSMutableDictionary dictionary];
+        linearDumps[@(atoi(argv[i + 1]))] = @(argv[i + 2]);
+        i += 2;
+      }
       else if (!strcmp(argv[i], "--dump-frame") && i + 2 < argc) {
         const char *index = argv[++i];
         char *end;
@@ -533,10 +635,12 @@ int main(int argc, char **argv) {
     BOOL useWavefront = useWavefrontOpt ? YES : NO;
     if (useWavefront && !useHwRt) die("--wavefront requires hardware ray tracing");
     if (streamPath && !useHwRt) die("--stream requires hardware ray tracing");
-    if (strcmp(gradeName, "none") && strcmp(gradeName, "film")) die("--grade must be none or film");
+    if (strcmp(gradeName, "none") && strcmp(gradeName, "film") && strcmp(gradeName, "agx") && strcmp(gradeName, "film-agx"))
+      die("--grade must be none, film, agx or film-agx");
     if (strcmp(oidnSpaceName, "auto") && strcmp(oidnSpaceName, "rgb") && strcmp(oidnSpaceName, "xyz"))
       die("--oidn-space must be auto, rgb or xyz");
     if (!fps || (!streamPath && !frames)) die("frame rate and frame count must be positive");
+    if (tonemapTest[0]) return tonemap_test(tonemapTest[0], tonemapTest[1], gradeName, exposure);
     if (profile != PROFILE_PATH) {
       if (!sppSet) spp = profile == PROFILE_FAST ? 1u : 4u;
       if (!capSet) bounceCap = profile_default_cap(profile);
@@ -676,14 +780,19 @@ int main(int argc, char **argv) {
     id<MTLComputePipelineState> psoAdaptComp  = load_pso(dev, @"out/build/cleverfx_fx_bridge.metallib", @"cleverfx_adapt_compact_tiles");
     id<MTLComputePipelineState> psoAdaptSet   = load_pso(dev, @"out/build/cleverfx_fx_bridge.metallib", @"cleverfx_adapt_set_indirect");
     id<MTLComputePipelineState> psoAdaptRes   = load_pso(dev, @"out/build/cleverfx_fx_bridge.metallib", @"cleverfx_adapt_resolve");
-    int useGrade = modeOidn && !strcmp(gradeName, "film");
+    int useAgx = !strcmp(gradeName, "agx") || !strcmp(gradeName, "film-agx");
+    int useGrade = modeOidn && (!strcmp(gradeName, "film") || !strcmp(gradeName, "film-agx"));
+    if (useAgx && modeMfx) die("--grade agx needs --denoiser oidn or none");
+    uint32_t agxLutSize = 0;
+    id<MTLBuffer> agxLut = useAgx ? agx_load_lut(dev, &agxLutSize) : nil;
+    id<MTLComputePipelineState> psoAgx = useAgx ? load_pso(dev, @"out/build/cleverfx_fx_bridge.metallib", @"cleverfx_grade_agx") : nil;
     id<MTLComputePipelineState> psoGlareDown = nil, psoBoxBlur = nil, psoGradeFilm = nil;
     id<MTLBuffer> bufGlare[3] = { nil, nil, nil };
     GradeParams gradeBase = { outW, outH, outW / 4u, outH / 4u, 1.0f, 0u, 0u, 0u };
     if (useGrade) {
       psoGlareDown = load_pso(dev, @"out/build/cleverfx_fx_bridge.metallib", @"cleverfx_glare_down");
       psoBoxBlur   = load_pso(dev, @"out/build/cleverfx_fx_bridge.metallib", @"cleverfx_box_blur");
-      psoGradeFilm = load_pso(dev, @"out/build/cleverfx_fx_bridge.metallib", @"cleverfx_grade_film");
+      psoGradeFilm = load_pso(dev, @"out/build/cleverfx_fx_bridge.metallib", useAgx ? @"cleverfx_grade_film_agx" : @"cleverfx_grade_film");
       for (int k = 0; k < 3; k++)
         bufGlare[k] = [dev newBufferWithLength:(size_t)gradeBase.w4 * gradeBase.h4 * 3u * sizeof(float)
                                        options:MTLResourceStorageModePrivate];
@@ -1224,9 +1333,16 @@ int main(int argc, char **argv) {
             [enc3 setBuffer:a offset:0 atIndex:1];
             [enc3 setBuffer:b offset:0 atIndex:2];
             [enc3 setBytes:&gp length:sizeof(gp) atIndex:3];
+            if (useAgx) {
+              [enc3 setBuffer:agxLut offset:0 atIndex:4];
+              [enc3 setBytes:&agxLutSize length:sizeof(agxLutSize) atIndex:5];
+            }
             [enc3 setTexture:texBgra atIndex:0];
             [enc3 dispatchThreads:MTLSizeMake(outW, outH, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
             [enc3 endEncoding];
+          } else if (useAgx) {
+            AgxParams ap = { outW, outH, fexp, agxLutSize };
+            encode_agx(cb2, psoAgx, bufHist[hCur], agxLut, ap, texBgra);
           }
           if (drawOverlay) overlay_encode(&overlay, cb2, texBgra, (int)(f & 1u));
           OIDNH filter = oidnFlt[postSlot];
@@ -1254,14 +1370,19 @@ int main(int argc, char **argv) {
           finalCB = cb2;
         } else {
           // Raw (no denoiser)
-          PackParams tp = { outW, outH, 1.0f, nearPlane, fexp };
-          id<MTLComputeCommandEncoder> enc2 = [cb1 computeCommandEncoder];
-          [enc2 setComputePipelineState:psoToneBuf];
-          [enc2 setBuffer:bufOidnCol[postSlot] offset:0 atIndex:0];
-          [enc2 setTexture:texBgra atIndex:0];
-          [enc2 setBytes:&tp length:sizeof(tp) atIndex:1];
-          [enc2 dispatchThreads:MTLSizeMake(outW, outH, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
-          [enc2 endEncoding];
+          if (useAgx) {
+            AgxParams ap = { outW, outH, fexp, agxLutSize };
+            encode_agx(cb1, psoAgx, bufOidnCol[postSlot], agxLut, ap, texBgra);
+          } else {
+            PackParams tp = { outW, outH, 1.0f, nearPlane, fexp };
+            id<MTLComputeCommandEncoder> enc2 = [cb1 computeCommandEncoder];
+            [enc2 setComputePipelineState:psoToneBuf];
+            [enc2 setBuffer:bufOidnCol[postSlot] offset:0 atIndex:0];
+            [enc2 setTexture:texBgra atIndex:0];
+            [enc2 setBytes:&tp length:sizeof(tp) atIndex:1];
+            [enc2 dispatchThreads:MTLSizeMake(outW, outH, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+            [enc2 endEncoding];
+          }
           if (drawOverlay) overlay_encode(&overlay, cb1, texBgra, (int)(f & 1u));
           [cb1 commit];
         }
@@ -1271,6 +1392,11 @@ int main(int argc, char **argv) {
       if (pendingCB) {
         finish_frame(pendingCB, pendingRTCB, pendingTlasCB, pendingPost, pendingFrame, pendingPB, pendingCvTex,
                      writer, vInput, adaptor, fps, frameDumps ? frameDumps[@(pendingFrame)] : nil, &encWaitS);
+        if (linearDumps[@(pendingFrame)]) {
+          int ps = pipelineOidn ? pendingSlot : 0;
+          save_pfm((modeOidn ? bufOidnOut[ps] : bufOidnCol[ps]).contents, inW, inH,
+                   linearDumps[@(pendingFrame)].fileSystemRepresentation);
+        }
         if (dynamicTlas && pendingFrame >= 0) tlasUpdateMs += hwrt_update_ms(&hwrt, pendingSlot, pendingTlasCB);
         if (streamPath && pendingFrame >= 0) skin_collect(&hwrt.skins, pendingSlot);
         if (useAdaptive && pendingFrame >= 0) {
@@ -1298,6 +1424,11 @@ int main(int argc, char **argv) {
     if (pendingCB) {
       finish_frame(pendingCB, pendingRTCB, pendingTlasCB, pendingPost, pendingFrame, pendingPB, pendingCvTex,
                    writer, vInput, adaptor, fps, frameDumps ? frameDumps[@(pendingFrame)] : nil, &encWaitS);
+      if (linearDumps[@(pendingFrame)]) {
+        int ps = pipelineOidn ? pendingSlot : 0;
+        save_pfm((modeOidn ? bufOidnOut[ps] : bufOidnCol[ps]).contents, inW, inH,
+                 linearDumps[@(pendingFrame)].fileSystemRepresentation);
+      }
       if (dynamicTlas && pendingFrame >= 0) tlasUpdateMs += hwrt_update_ms(&hwrt, pendingSlot, pendingTlasCB);
       if (streamPath && pendingFrame >= 0) skin_collect(&hwrt.skins, pendingSlot);
       if (useAdaptive && pendingFrame >= 0) {
