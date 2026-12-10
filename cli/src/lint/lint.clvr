@@ -1,0 +1,504 @@
+package cleverfx_cli
+import std.*
+import self.util.*
+import self.ir.*
+
+// `cleverfx lint | inspect`: scene and animation checks without the GPU (tools/lint.py):
+// the GPU word budget, lights, unused and degenerate items, camera clearance on every frame,
+// first-frame contacts and overlaps, world bounds and frames with no light.
+
+data Inst(
+  val prim: U64, val pos: V3, val rot: V3, val scale: V3, val visible: Bool,
+  // -1: the material decides, 0 / 1: set by the stream
+  val emission: I32,
+  val identity: Bool, val basis: M3, val center: V3, val minScale: F64, val half: V3,
+  val lo: V3, val hi: V3, val outOfBounds: Bool
+)
+
+fun instBounds(p: &Prim, i: Inst): Inst {
+  val identity = veq(i.rot, vzero())
+  val basis = rotation(if (identity) vzero() else i.rot)
+  val center = vadd(p.center, i.pos)
+  val minScale = fmin(i.scale.x.abs(), fmin(i.scale.y.abs(), i.scale.z.abs()))
+  val h = V3((i.scale.x * p.half.x).abs(), (i.scale.y * p.half.y).abs(), (i.scale.z * p.half.z).abs())
+  val half = V3(
+    basis.c0.x.abs() * h.x + basis.c1.x.abs() * h.y + basis.c2.x.abs() * h.z,
+    basis.c0.y.abs() * h.x + basis.c1.y.abs() * h.y + basis.c2.y.abs() * h.z,
+    basis.c0.z.abs() * h.x + basis.c1.z.abs() * h.y + basis.c2.z.abs() * h.z
+  )
+  val lo = vsub(center, half)
+  val hi = vadd(center, half)
+  val far = fmax(vmaxc(vabs(lo)), vmaxc(vabs(hi)))
+  i.copy(identity = identity, basis = basis, center = center, minScale = minScale, half = half,
+    lo = lo, hi = hi, outOfBounds = far > WORLD_LIMIT)
+}
+
+fun instOf(p: &Prim, index: U64): Inst {
+  val z = vzero()
+  instBounds(p, Inst(index, z, z, vone(), true, -1i32, true, rotation(z), z, 1.0f64, z, z, z, false))
+}
+
+// signed distance of a world point to the instance
+fun instDistance(p: &Prim, i: &Inst, world: V3): F64 {
+  val d = vsub(world, i.center)
+  val local = if (i.identity) d else V3(vdot(d, i.basis.c0), vdot(d, i.basis.c1), vdot(d, i.basis.c2))
+  if (p.kind == K_BOX) {
+    return boxDistance(V3(local.x.abs() - i.scale.x.abs() * p.half.x,
+      local.y.abs() - i.scale.y.abs() * p.half.y, local.z.abs() - i.scale.z.abs() * p.half.z))
+  }
+  val scaled = if (veq(i.scale, vone())) local
+    else V3(local.x / i.scale.x, local.y / i.scale.y, local.z / i.scale.z)
+  p.distance(scaled) * i.minScale
+}
+
+// ---- stream frames -------------------------------------------------------------------------
+
+private fun sNumber(v: &JsonValue): Result<F64, String> {
+  if (!jIsNum(v)) { return Err("expected a JSON number") }
+  val n = v.asF64() ?: return Err("expected a JSON number")
+  if (!finite(n) || n.abs() > F32_MAX) { return Err("number outside finite F32 range") }
+  Ok(n)
+}
+
+private fun sVector(v: &JsonValue, length: U64): Result<V3, String> {
+  if (!jIsArr(v) || v.size() != length) { return Err("expected ${length} numbers") }
+  var a = [0.0f64, 0.0f64, 0.0f64]
+  for (i in 0u64 until length) {
+    val e = v.at(i) ?: return Err("expected ${length} numbers")
+    a[i] = sNumber(e)?
+  }
+  Ok(V3(a[0], a[1], a[2]))
+}
+
+// One stream object update on its instance (`Instance.apply`).
+private fun applyObj(p: &Prim, inst: Inst, obj: &JsonValue): Result<Inst, String> {
+  var i = inst
+  val pos = obj.get("pos")
+  if (pos != null) { i = i.copy(pos = sVector(pos, 3u64)?) }
+  val rot = obj.get("rot")
+  if (rot != null) { i = i.copy(rot = sVector(rot, 3u64)?) }
+  val scale = obj.get("scale")
+  if (scale != null) {
+    i = i.copy(scale = sVector(scale, 3u64)?)
+    if (fmin(i.scale.x.abs(), fmin(i.scale.y.abs(), i.scale.z.abs())) < F32_TINY) {
+      val idx = obj.get("i")
+      val shown = if (idx == null) "None" else idx.stringify()
+      return Err("object ${shown} scale must be invertible")
+    }
+  }
+  val vis = obj.get("vis")
+  if (vis != null) {
+    var ok = false
+    var on = false
+    if (jIsBool(vis)) {
+      ok = true
+      on = vis.asBool() ?: false
+    } else if (jIsNum(vis)) {
+      val n = vis.asF64() ?: 2.0f64
+      ok = n == 0.0f64 || n == 1.0f64
+      on = n == 1.0f64
+    }
+    if (!ok) { return Err("vis must be 0 or 1") }
+    i = i.copy(visible = on)
+  }
+  val em = obj.get("em")
+  val aux = obj.get("aux")
+  if (em != null) {
+    val e = sVector(em, 3u64)?
+    i = i.copy(emission = if (vmaxc(e) > 0.0f64) 1i32 else 0i32)
+  } else if (aux != null) {
+    val e = sVector(aux, 3u64)?
+    i = i.copy(emission = if (vmaxc(e) > 0.0f64) 1i32 else 0i32)
+  }
+  val col = obj.get("col")
+  if (col != null) { sVector(col, 3u64)? }
+  val rough = obj.get("rough")
+  if (rough != null) { sNumber(rough)? }
+  if (!veq(i.pos, inst.pos) || !veq(i.rot, inst.rot) || !veq(i.scale, inst.scale)) {
+    i = instBounds(p, i)
+  }
+  Ok(i)
+}
+
+// One NDJSON frame: camera keys and object updates.
+private fun applyFrame(text: &String, scene: &LintScene, insts: &mut Buf<Inst>, cam: LintCam): Result<LintCam, String> {
+  val parsed = parseJson(text)
+  val frame = when (parsed) {
+    is Ok -> parsed.value.share()
+    is Err -> return Err("invalid JSON")
+  }
+  if (!jIsObj(frame)) { return Err("expected a frame object") }
+  var camera = cam
+  val c = frame.get("cam")
+  if (c != null) {
+    if (!jIsObj(c)) { return Err("cam must be an object") }
+    val pos = c.get("pos")
+    if (pos != null) { camera = camera.copy(pos = sVector(pos, 3u64)?) }
+    val target = c.get("target")
+    if (target != null) { camera = camera.copy(target = sVector(target, 3u64)?) }
+    val focus = c.get("focus")
+    if (focus != null) { sVector(focus, 3u64)? }
+    val shift = c.get("shift")
+    if (shift != null) { sVector(shift, 2u64)? }
+    val lens = c.get("lens")
+    if (lens != null) { camera = camera.copy(lens = sNumber(lens)?) }
+    val fstop = c.get("fstop")
+    if (fstop != null) { camera = camera.copy(fstop = sNumber(fstop)?) }
+    val bokeh = c.get("bokeh")
+    if (bokeh != null) { sNumber(bokeh)? }
+    val roll = c.get("roll")
+    if (roll != null) { sNumber(roll)? }
+    val shutter = c.get("shutter")
+    if (shutter != null) { camera = camera.copy(shutter = sNumber(shutter)?) }
+    if (!(0.0f64 <= camera.shutter && camera.shutter <= 1.0f64)) {
+      return Err("cam.shutter must be between 0 and 1")
+    }
+  }
+  val time = frame.get("time")
+  if (time != null) { sNumber(time)? }
+  val exposure = frame.get("exposure")
+  if (exposure != null) {
+    val e = sNumber(exposure)?
+    if (e <= 0.0f64) { return Err("exposure must be positive") }
+  }
+  val objs = frame.get("objs")
+  if (objs != null) {
+    if (!jIsArr(objs)) { return Err("objs must be an array") }
+    for (k in 0u64 until objs.size()) {
+      val obj = objs.at(k) ?: return Err("objs must be an array")
+      if (!jIsObj(obj)) { return Err("each objs entry must be an object") }
+      val idx = obj.get("i")
+      var index = -1.0f64
+      if (idx != null && jIsNum(idx)) { index = idx.asF64() ?: -1.0f64 }
+      if (!(index >= 0.0f64 && index < insts.len.toF64() && index == index.floor())) {
+        return Err("objs.i must be a valid primitive index")
+      }
+      val at = index.truncU64()
+      val updated = applyObj(scene.prims[at], insts[at], obj)?
+      insts[at] = updated
+    }
+  }
+  Ok(camera)
+}
+
+// ---- checks --------------------------------------------------------------------------------
+
+data Issue(val code: String, val count: U64, val fix: String)
+
+private fun warn(issues: &mut Buf<Issue>, code: &String, fix: String) {
+  for (i in 0u64 until issues.len) {
+    if (issues[i].code == code) {
+      val next = Issue(code.share(), issues[i].count + 1u64, issues[i].fix.share())
+      issues[i] = next
+      return
+    }
+  }
+  issues.push(Issue(code.share(), 1u64, fix))
+}
+
+private fun contains(outer: &Inst, inner: &Inst): Bool =
+  outer.lo.x <= inner.lo.x && inner.hi.x <= outer.hi.x && outer.lo.y <= inner.lo.y &&
+    inner.hi.y <= outer.hi.y && outer.lo.z <= inner.lo.z && inner.hi.z <= outer.hi.z
+
+// Match inward rounded boxes to the smallest concentric outer shell: pairs[shell] = inner + 1.
+private fun cavityPairs(scene: &LintScene): Buf<U64> {
+  val n = scene.prims.len
+  var pairs = Buf<U64>()
+  for (i in 0u64 until n) { pairs.push(0u64) }
+  for (i in 0u64 until n) {
+    if (scene.prims[i].kind == K_RBOX && scene.prims[i].valid && scene.prims[i].flipped) {
+      var best = n
+      var bestVol = 0.0f64
+      for (j in 0u64 until n) {
+        if (scene.prims[j].kind == K_RBOX && scene.prims[j].valid && !scene.prims[j].flipped &&
+            veq(scene.prims[j].center, scene.prims[i].center) && scene.prims[j].mat == scene.prims[i].mat) {
+          val a = scene.prims[i].half
+          val b = scene.prims[j].half
+          if (a.x < b.x && a.y < b.y && a.z < b.z) {
+            val vol = b.x * b.y * b.z
+            if (best == n || vol < bestVol) {
+              best = j
+              bestVol = vol
+            }
+          }
+        }
+      }
+      if (best < n) { pairs[best] = i + 1u64 }
+    }
+  }
+  pairs
+}
+
+// the cavity of shell `index` when its inner box moves with it; `n` (no instance) otherwise
+private fun cavity(insts: &Buf<Inst>, pairs: &Buf<U64>, index: U64): U64 {
+  if (pairs[index] == 0u64) { return insts.len }
+  val inner = pairs[index] - 1u64
+  val a = insts[index]
+  val b = insts[inner]
+  if (b.visible && veq(a.pos, b.pos) && veq(a.rot, b.rot) && veq(a.scale, b.scale)) inner else insts.len
+}
+
+data CamHit(val hit: Bool, val line: U64, val distance: F64)
+
+private fun cameraHit(pos: V3, scene: &LintScene, insts: &Buf<Inst>, pairs: &Buf<U64>): CamHit {
+  var best = CamHit(false, 0u64, 0.0f64)
+  for (index in 0u64 until insts.len) {
+    val inst = insts[index]
+    if (scene.prims[index].solid && scene.prims[index].valid && inst.visible) {
+      val inside = inst.lo.x - CLEARANCE < pos.x && pos.x < inst.hi.x + CLEARANCE &&
+        inst.lo.y - CLEARANCE < pos.y && pos.y < inst.hi.y + CLEARANCE &&
+        inst.lo.z - CLEARANCE < pos.z && pos.z < inst.hi.z + CLEARANCE
+      if (inside) {
+        var distance = instDistance(scene.prims[index], inst, pos)
+        if (scene.prims[index].flipped) { distance = distance.abs() }
+        if (distance < CLEARANCE) {
+          val inner = cavity(insts, pairs, index)
+          if (inner < insts.len) {
+            distance = fmax(distance, 0.0f64 - instDistance(scene.prims[inner], insts[inner], pos))
+          }
+          if (distance < CLEARANCE && (!best.hit || distance < best.distance)) {
+            best = CamHit(true, scene.prims[index].line, distance)
+          }
+        }
+      }
+    }
+  }
+  best
+}
+
+data Assembly(val contacts: U64, val overlaps: U64)
+
+// Sweep first-frame solid bounds, confirming substantial shared interior.
+private fun assembly(scene: &LintScene, insts: &Buf<Inst>, pairs: &Buf<U64>, issues: &mut Buf<Issue>): Assembly {
+  var solids = Buf<U64>()
+  for (i in 0u64 until insts.len) {
+    if (insts[i].visible && scene.prims[i].solid && scene.prims[i].valid && !scene.prims[i].flipped) {
+      solids.push(i)
+    }
+  }
+  // stable insertion by lo.x (Python's sort is stable)
+  var keys = Buf<F64>()
+  for (k in 0u64 until solids.len) { keys.push(insts[solids[k]].lo.x) }
+  var order = Buf<U64>()
+  for (k in 0u64 until solids.len) { order.push(k) }
+  order.sortBy { a, b -> keys[a] < keys[b] }
+  var active = Buf<U64>()
+  var contacts = 0u64
+  var overlaps = 0u64
+  for (k in 0u64 until order.len) {
+    val i = solids[order[k]]
+    val inst = insts[i]
+    var kept = Buf<U64>()
+    for (a in 0u64 until active.len) {
+      if (insts[active[a]].hi.x >= inst.lo.x - CONTACT) { kept.push(active[a]) }
+    }
+    active = kept
+    for (a in 0u64 until active.len) {
+      val j = active[a]
+      val other = insts[j]
+      val low = vmax(inst.lo, other.lo)
+      val high = vmin(inst.hi, other.hi)
+      val depth = vsub(high, low)
+      val least = vminc(depth)
+      if (least < 0.0f64 - CONTACT) {
+        // apart
+      } else if (least <= CONTACT) {
+        contacts = contacts + 1u64
+      } else if (scene.prims[i].allowOverlap || scene.prims[j].allowOverlap) {
+        // marked as an intentional join
+      } else {
+        val innerI = cavity(insts, pairs, i)
+        val innerJ = cavity(insts, pairs, j)
+        val nested = (innerI < insts.len && contains(insts[innerI], other)) ||
+          (innerJ < insts.len && contains(insts[innerJ], inst))
+        val thin = depth.x < fmax(0.01f64, 0.15f64 * 2.0f64 * fmin(inst.half.x, other.half.x)) ||
+          depth.y < fmax(0.01f64, 0.15f64 * 2.0f64 * fmin(inst.half.y, other.half.y)) ||
+          depth.z < fmax(0.01f64, 0.15f64 * 2.0f64 * fmin(inst.half.z, other.half.z))
+        if (!nested && !thin) {
+          val point = vmul(vadd(low, high), 0.5f64)
+          if (instDistance(scene.prims[i], inst, point) < 0.0f64 - CONTACT &&
+              instDistance(scene.prims[j], other, point) < 0.0f64 - CONTACT) {
+            overlaps = overlaps + 1u64
+            val la = scene.prims[i].line
+            val lb = scene.prims[j].line
+            val first = if (la < lb) la else lb
+            val second = if (la < lb) lb else la
+            warn(issues, "overlap", "IR lines ${first} and ${second}: reposition one solid or mark an intentional join with '# lint: allow-overlap'.")
+          }
+        }
+      }
+    }
+    active.push(i)
+  }
+  Assembly(contacts, overlaps)
+}
+
+data LintResult(
+  val primitives: U64, val meshes: U64, val materials: U64, val lights: U64, val words: I64,
+  val frames: U64, val cameraUnsafe: U64, val contacts: U64, val overlaps: U64,
+  val issues: Buf<Issue>
+)
+
+// Check one frame (camera view, clearance, bounds, light) and count it.
+private fun checkFrame(frame: U64, cam: LintCam, scene: &LintScene, insts: &Buf<Inst>, pairs: &Buf<U64>,
+  issues: &mut Buf<Issue>, oob: &mut Buf<Bool>, r: &mut LintResult, dark: &mut U64) {
+  r = r.copy(frames = r.frames + 1u64)
+  if (veq(cam.pos, cam.target) || cam.lens <= 0.0f64 || cam.fstop < 0.0f64) {
+    warn(issues, "camera_view", "Frame ${frame}: separate camera pos and target, with lens > 0 and fstop >= 0.")
+  }
+  val hit = cameraHit(cam.pos, scene, insts, pairs)
+  if (hit.hit) {
+    r = r.copy(cameraUnsafe = r.cameraUnsafe + 1u64)
+    warn(issues, "camera", "Frame ${frame}, IR line ${hit.line}: camera clearance ${pyFixed(hit.distance, 3u32)}m. Move camera or solid to leave 0.05m.")
+  }
+  if (frame == 0u64) {
+    val a = assembly(scene, insts, pairs, issues)
+    r = r.copy(contacts = a.contacts, overlaps = a.overlaps)
+  }
+  var lit = scene.sky || scene.sun || scene.hdri
+  for (i in 0u64 until insts.len) {
+    val inst = insts[i]
+    if (inst.visible) {
+      val valid = scene.prims[i].valid
+      if (valid && !oob[i] && inst.outOfBounds) {
+        // every primitive has its own IR line, so the line set is a flag per primitive
+        oob[i] = true
+        warn(issues, "bounds", "Frame ${frame}, IR line ${scene.prims[i].line}: move or rescale ${kindName(scene.prims[i].kind)} within ±10000m.")
+      }
+      if (!lit && valid) {
+        val name = scene.matIndex(scene.prims[i].mat) ?: 0u64
+        val first = scene.firstMat(name)
+        var emission = false
+        var passive = false
+        if (first != null) {
+          emission = scene.mats[first].emission
+          passive = scene.mats[first].kind == "glass" || scene.mats[first].kind == "water" ||
+            scene.mats[first].kind == "clay"
+        }
+        if (inst.emission >= 0i32 && !passive) { emission = inst.emission == 1i32 }
+        lit = scene.prims[i].radiates || emission
+      }
+    }
+  }
+  if (!lit) { dark = dark + 1u64 }
+}
+
+// Inspect parsed IR. `stream` is NDJSON text when `hasStream`; otherwise `frameCount` frames
+// (0: 72 for an animated camera, else 1) of the camera move are checked.
+fun lintInspect(scene: &LintScene, stream: &Bytes, hasStream: Bool, frameCount: U64): Result<LintResult, String> {
+  var insts = Buf<Inst>()
+  for (i in 0u64 until scene.prims.len) { insts.push(instOf(scene.prims[i], i)) }
+  var issues = Buf<Issue>()
+  var lights = 0u64
+  var meshes = 0u64
+  for (i in 0u64 until scene.prims.len) {
+    if (scene.prims[i].light) { lights = lights + 1u64 }
+    if (scene.prims[i].kind == K_MESH) { meshes = meshes + 1u64 }
+  }
+  val materials = scene.mats.len
+  val count = insts.len
+  // The binary SAH BVH can have at most 2N-1 nodes; use safe headroom even before build.
+  val nodes = if (count > 0u64) 2i64 * count.truncI64() - 1i64 else 0i64
+  val words = RESERVED_WORDS + 64i64 + 20i64 * (count + lights).truncI64() + 12i64 * materials.truncI64() +
+    8i64 * nodes
+  if (words > SCENE_WORDS) {
+    warn(issues, "budget", "Estimated GPU budget is ${words} words. Simplify geometry or reuse materials to fit ${SCENE_WORDS}. The estimate includes worst-case BVH nodes.")
+  }
+  if (lights > 16u64) {
+    warn(issues, "lights", "${lights} sampled lights. Use at most 16 or remove 'light' from decorative emitters.")
+  }
+  for (n in 0u64 until scene.matNames.len) {
+    var used = false
+    for (i in 0u64 until scene.prims.len) {
+      if (scene.prims[i].mat == scene.matNames[n]) { used = true }
+    }
+    var seen = 0u64
+    for (m in 0u64 until scene.mats.len) {
+      if (scene.mats[m].name == n) {
+        if (seen >= (if (used) 1u64 else 0u64)) {
+          warn(issues, "unused", "IR line ${scene.mats[m].line}: remove or use material '${scene.matNames[n]}'.")
+        }
+        seen = seen + 1u64
+      }
+    }
+  }
+  for (i in 0u64 until scene.prims.len) {
+    if (!scene.prims[i].valid) {
+      warn(issues, "degenerate", "IR line ${scene.prims[i].line}: fix ${kindName(scene.prims[i].kind)} dimensions, radius or axis.")
+    }
+  }
+  if (count == 0u64) { warn(issues, "empty", "Add geometry to the scene.") }
+
+  val pairs = cavityPairs(scene)
+  var oob = Buf<Bool>()
+  for (i in 0u64 until count) { oob.push(false) }
+  var r = LintResult(count, meshes, materials, lights, words, 0u64, 0u64, 0u64, 0u64, Buf<Issue>())
+  var dark = 0u64
+  if (hasStream) {
+    var cam = scene.camera
+    val lines = splitLines(stream)
+    for (k in 0u64 until lines.len) {
+      val text = lines[k].trim()
+      if (text.utf8.len > 0u64) {
+        val next = applyFrame(text, scene, insts, cam)
+        when (next) {
+          is Ok -> { cam = next.value }
+          is Err -> return Err("stream line ${k + 1u64}: ${next.error}")
+        }
+        checkFrame(r.frames, cam, scene, insts, pairs, issues, oob, r, dark)
+      }
+    }
+  } else {
+    val n = if (frameCount > 0u64) frameCount else if (scene.hasEnd) 72u64 else 1u64
+    val a = scene.camera
+    val b = if (scene.hasEnd) scene.endCamera else scene.camera
+    val span = if (n > 1u64) (n - 1u64).toF64() else 1.0f64
+    for (frame in 0u64 until n) {
+      val t = frame.toF64() / span
+      val cam = LintCam(vadd(a.pos, vmul(vsub(b.pos, a.pos), t)), vadd(a.target, vmul(vsub(b.target, a.target), t)),
+        (1.0f64 - t) * a.lens + t * b.lens, a.fstop, 0.0f64)
+      checkFrame(frame, cam, scene, insts, pairs, issues, oob, r, dark)
+    }
+  }
+  if (r.frames == 0u64) { return Err("stream contains no frames") }
+  if (dark > 0u64) {
+    warn(issues, "dark", "${dark}/${r.frames} frames have no light. Add a sky, softbox or emissive object.")
+  }
+  Ok(r.copy(issues = issues))
+}
+
+fun lintJson(r: &LintResult): String {
+  var j = jsonWriter()
+  j.beginObj()
+  j.kUint("primitives", r.primitives)
+  j.kUint("meshes", r.meshes)
+  j.kUint("materials", r.materials)
+  j.kUint("lights", r.lights)
+  j.kInt("gpu_words_est", r.words)
+  j.kInt("headroom", SCENE_WORDS - r.words)
+  j.kUint("frames", r.frames)
+  j.kUint("camera_unsafe", r.cameraUnsafe)
+  j.kUint("contacts", r.contacts)
+  j.kUint("overlaps", r.overlaps)
+  j.key("issues")
+  j.beginArr()
+  for (i in 0u64 until r.issues.len) {
+    j.beginObj()
+    j.kStr("code", r.issues[i].code)
+    j.kUint("count", r.issues[i].count)
+    j.kStr("fix", r.issues[i].fix)
+    j.endObj()
+  }
+  j.endArr()
+  j.endObj()
+  j.text()
+}
+
+fun lintText(r: &LintResult): String {
+  var b = stringBuilder()
+  b.add("${r.primitives} primitives, ${r.materials} materials, ${r.lights} sampled lights, ${r.words} GPU words est. (${SCENE_WORDS - r.words} free), ${r.frames} frames, ${r.cameraUnsafe} unsafe camera frames, ${r.contacts} contacts, ${r.overlaps} overlaps")
+  for (i in 0u64 until r.issues.len) {
+    b.add("\n${r.issues[i].code} (${r.issues[i].count}): ${r.issues[i].fix}")
+  }
+  b.build()
+}

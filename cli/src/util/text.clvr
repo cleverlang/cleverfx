@@ -1,0 +1,183 @@
+package cleverfx_cli
+import std.*
+
+fun puts(o: &mut Out, s: &String) { o.println(s.utf8) }
+
+fun str(b: &Bytes): String {
+  var c = Bytes()
+  c.append(b)
+  String.fromUtf8(c) ?: fromUtf8Lossy(b)
+}
+
+fun strRange(b: &Bytes, from: U64, to: U64): String {
+  var c = Bytes()
+  if (from < to && to <= b.len) { c.append(b.sub(from, to - from)) }
+  String.fromUtf8(c.share()) ?: fromUtf8Lossy(c)
+}
+
+fun isDigits(s: &String): Bool {
+  val b = s.utf8
+  if (b.len == 0u64) { return false }
+  for (i in 0u64 until b.len) {
+    if (b[i] < 48u8 || b[i] > 57u8) { return false }
+  }
+  true
+}
+
+// decimal digits to a number; null when not all digits or too large
+fun toUint(s: &String): U64? {
+  val b = s.utf8
+  if (b.len == 0u64 || b.len > 18u64) { return null }
+  var v = 0u64
+  for (i in 0u64 until b.len) {
+    if (b[i] < 48u8 || b[i] > 57u8) { return null }
+    v = v * 10u64 + (b[i] - 48u8).toU64()
+  }
+  v
+}
+
+// Python's `repr(str)` for error messages: single quotes unless the text has one and no
+// double quote.
+fun pyQuote(s: &String): String {
+  val b = s.utf8
+  var hasSingle = false
+  var hasDouble = false
+  for (i in 0u64 until b.len) {
+    if (b[i] == 39u8) { hasSingle = true }
+    if (b[i] == 34u8) { hasDouble = true }
+  }
+  val q = if (hasSingle && !hasDouble) 34u8 else 39u8
+  var o = Bytes()
+  o.push(q)
+  for (i in 0u64 until b.len) {
+    val c = b[i]
+    if (c == 92u8) { o.append(b"\\\\") }
+    else if (c == q) {
+      o.push(92u8)
+      o.push(c)
+    }
+    else if (c == 10u8) { o.append(b"\\n") }
+    else if (c == 9u8) { o.append(b"\\t") }
+    else if (c == 13u8) { o.append(b"\\r") }
+    else { o.push(c) }
+  }
+  o.push(q)
+  str(o)
+}
+
+fun endsWithNoCase(s: &String, suffix: &String): Bool {
+  val a = s.toLowerAscii()
+  a.endsWith(suffix)
+}
+
+// The physical lines of a text, without their line breaks (`str.splitlines` for \n, \r\n
+// and \r).
+fun splitLines(text: &Bytes): Buf<String> {
+  var lines = Buf<String>()
+  var start = 0u64
+  var i = 0u64
+  while (i < text.len) decreases (text.len - i) {
+    val c = text[i]
+    if (c == 10u8 || c == 13u8) {
+      lines.push(strRange(text, start, i))
+      if (c == 13u8 && i + 1u64 < text.len && text[i + 1u64] == 10u8) { i = i + 1u64 }
+      start = i + 1u64
+    }
+    i = i + 1u64
+  }
+  if (start < text.len) { lines.push(strRange(text, start, text.len)) }
+  lines
+}
+
+// ---- shlex -------------------------------------------------------------------------------
+
+// `shlex.split(text, comments=True)`: POSIX rules with whitespace splitting. An unquoted `#`
+// ends the line even in the middle of a word; quotes group, `\` escapes outside quotes and,
+// inside double quotes, only `"` and `\`.
+fun shlexSplit(text: &String, comments: Bool): Result<Buf<String>, String> {
+  val b = text.utf8
+  var out = Buf<String>()
+  var tok = Bytes()
+  var has = false
+  // 0: between words, 1: in a word, 2: single quote, 3: double quote
+  var state = 0u32
+  var i = 0u64
+  while (i < b.len) decreases (b.len - i) {
+    val c = b[i]
+    val ws = c == 32u8 || c == 9u8 || c == 13u8 || c == 10u8
+    if (state == 0u32 || state == 1u32) {
+      if (ws) {
+        if (state == 1u32 || has) {
+          out.push(str(tok))
+          tok.clear()
+          has = false
+        }
+        state = 0u32
+      } else if (comments && c == 35u8) {
+        // the rest of this line is a comment
+        var j = i
+        while (j < b.len && b[j] != 10u8) decreases (b.len - j) { j = j + 1u64 }
+        i = j
+        if (state == 1u32 || has) {
+          out.push(str(tok))
+          tok.clear()
+          has = false
+        }
+        state = 0u32
+      } else if (c == 92u8) {
+        if (i + 1u64 >= b.len) { return Err("No escaped character") }
+        tok.push(b[i + 1u64])
+        i = i + 1u64
+        state = 1u32
+      } else if (c == 39u8) {
+        state = 2u32
+        has = true
+      } else if (c == 34u8) {
+        state = 3u32
+        has = true
+      } else {
+        tok.push(c)
+        state = 1u32
+      }
+    } else if (state == 2u32) {
+      if (c == 39u8) { state = 1u32 } else { tok.push(c) }
+    } else {
+      if (c == 34u8) {
+        state = 1u32
+      } else if (c == 92u8) {
+        if (i + 1u64 >= b.len) { return Err("No closing quotation") }
+        val n = b[i + 1u64]
+        if (n != 92u8 && n != 34u8) { tok.push(92u8) }
+        tok.push(n)
+        i = i + 1u64
+      } else {
+        tok.push(c)
+      }
+    }
+    i = i + 1u64
+  }
+  if (state == 2u32 || state == 3u32) { return Err("No closing quotation") }
+  if (state == 1u32 || has) { out.push(str(tok)) }
+  Ok(out)
+}
+
+// `n` occurs in `h` at byte `i`
+fun bytesAt(h: &Bytes, i: U64, n: &Bytes): Bool {
+  if (i > h.len || n.len > h.len - i) { return false }
+  for (k in 0u64 until n.len) {
+    if (h[i + k] != n[k]) { return false }
+  }
+  true
+}
+
+// the first occurrence of `n` in `h` at or after `from`
+fun bytesFind(h: &Bytes, n: &Bytes, from: U64): U64? {
+  if (n.len == 0u64) { return from }
+  if (n.len > h.len) { return null }
+  var i = from
+  while (i + n.len <= h.len) decreases (h.len - i) {
+    if (h[i] == n[0u64] && bytesAt(h, i, n)) { return i }
+    i = i + 1u64
+  }
+  null
+}

@@ -1,0 +1,154 @@
+package cleverfx_cli
+import std.*
+
+// Files. A CleverLang program reaches the file system only through its `Fs` capability,
+// which is confined to one directory (the run's root: CLEVER_ROOT, else the working
+// directory), takes relative paths without `.`/`..` and refuses symbolic links. The
+// `cleverfx` launcher therefore starts this binary with CLEVER_ROOT=/ and passes the
+// physical working directory in CFX_CWD and the repository in CFX_ROOT; every path is made
+// absolute, normalized here, and handed to `Fs` relative to that root.
+
+data Paths(
+  // the directory `Fs` is confined to, absolute and physical (`/` under the launcher)
+  val fsRoot: String,
+  // where relative paths of the command line resolve from
+  val cwd: String,
+  // the CleverFX checkout (SPEC.md, out/)
+  val repo: String
+)
+
+fun pathsOf(args: &Args): Paths {
+  val root = args.envString("CLEVER_ROOT")
+  val cwd = args.envString("CFX_CWD") ?: args.envString("PWD") ?: "/"
+  val fsRoot = if (root == null) cwd.share() else {
+    if (pathIsAbsolute(root)) pathNormalize(root) else pathNormalize(pathJoin(cwd, root))
+  }
+  val repo = args.envString("CFX_ROOT") ?: cwd.share()
+  Paths(fsRoot, pathNormalize(cwd), pathNormalize(repo))
+}
+
+// absolute, normalized form of a path given on the command line or in a request
+fun Paths.abs(&this, p: &String): String =
+  if (pathIsAbsolute(p)) pathNormalize(p) else pathNormalize(pathJoin(this.cwd, p))
+
+// a path relative to `base` unless absolute
+fun absFrom(base: &String, p: &String): String =
+  if (pathIsAbsolute(p)) pathNormalize(p) else pathNormalize(pathJoin(base, p))
+
+// The `Fs` path of an absolute path: null when it lies outside the root this run may see.
+fun Paths.fs(&this, abs: &String): Bytes? {
+  val r = this.fsRoot.utf8
+  val a = abs.utf8
+  if (r.len == 1u64) { return pathToFs(abs) }
+  if (a.len <= r.len || !abs.startsWith(this.fsRoot) || a[r.len] != 47u8) { return null }
+  var o = Bytes()
+  for (i in r.len + 1u64 until a.len) { o.push(a[i]) }
+  if (o.len == 0u64) { return null }
+  o
+}
+
+fun outsideRoot(p: &Paths, abs: &String): String =
+  "${abs} is outside ${p.fsRoot}, the only directory this process may read (run through ./cleverfx, which sets CLEVER_ROOT=/)"
+
+fun isFile(fs: &mut Fs, p: &Paths, abs: &String): Bool {
+  val f = p.fs(abs) ?: return false
+  when (fs.fileSize(f)) {
+    is FileSize.Found -> true
+    else -> false
+  }
+}
+
+fun isDir(fs: &mut Fs, p: &Paths, abs: &String): Bool {
+  val f = p.fs(abs) ?: return abs.utf8.len == 1u64
+  fs.isDir(f) == 1u64
+}
+
+// the whole file
+fun readFile(fs: &mut Fs, p: &Paths, abs: &String): Result<Bytes, String> {
+  val f = p.fs(abs) ?: return Err(outsideRoot(p, abs))
+  val sz = fs.fileSize(f)
+  val size = when (sz) {
+    is FileSize.Found -> sz.bytes
+    FileSize.Missing -> return Err("no such file: ${abs}")
+    FileSize.Failed -> return Err("cannot read ${abs} (not a regular file, or its path crosses a symbolic link)")
+  }
+  val h = fs.open(f, 0u64)
+  if (h == 0u64) { return Err("cannot open ${abs}") }
+  var buf = Bytes.zeros(size)
+  var got = 0u64
+  var go = true
+  while (go && got < size) decreases (size - got) {
+    val n = fs.read(h, buf.sub(got, size - got))
+    if (n == 0u64 || n > size - got) { go = false } else { got = got + n }
+  }
+  fs.close(h)
+  if (got != size) { return Err("short read of ${abs}") }
+  Ok(buf)
+}
+
+// create the directories of `abs` (a directory path) that are missing
+fun makeDirs(fs: &mut Fs, p: &Paths, abs: &String) {
+  val comps = pathComponents(abs)
+  var cur = "/"
+  for (i in 0u64 until comps.size()) {
+    cur = pathJoin(cur, comps.at(i))
+    val f = p.fs(cur)
+    if (f != null) {
+      if (fs.isDir(f) != 1u64) { fs.mkdir(f) }
+    }
+  }
+}
+
+fun writeFile(fs: &mut Fs, p: &Paths, abs: &String, buf: &Bytes): Result<U64, String> {
+  val f = p.fs(abs) ?: return Err(outsideRoot(p, abs))
+  val parent = pathParent(abs)
+  if (parent != null) { makeDirs(fs, p, parent) }
+  val h = fs.open(f, 1u64)
+  if (h == 0u64) { return Err("cannot write ${abs}") }
+  var put = 0u64
+  var go = true
+  while (go && put < buf.len) decreases (buf.len - put) {
+    val n = fs.write(h, buf.sub(put, buf.len - put))
+    if (n == 0u64 || n > buf.len - put) { go = false } else { put = put + n }
+  }
+  fs.close(h)
+  if (put != buf.len) { return Err("short write of ${abs}") }
+  Ok(put)
+}
+
+// size and modification time, for change detection: null when missing
+data FileStamp(val size: U64, val mtime: U64)
+
+fun fileStamp(fs: &mut Fs, p: &Paths, abs: &String): FileStamp? {
+  val f = p.fs(abs) ?: return null
+  val s = fs.fileSize(f)
+  when (s) {
+    is FileSize.Found -> FileStamp(s.bytes, fs.mtime(f))
+    else -> null
+  }
+}
+
+// One line of standard input, without its line break: false at the end of the input.
+// Reads byte by byte: `In.read` blocks until its buffer is full, which a live peer never
+// fills.
+partial fun readLine(inp: &mut In, line: &mut Buf<U8>): Bool {
+  line.clear()
+  while (true) {
+    val c = inp.readByte()
+    if (c >= 256u64) { return line.len > 0u64 }
+    if (c == 10u64) { return true }
+    line.push(c.truncU8())
+  }
+  false
+}
+
+// all of standard input
+partial fun readStdin(inp: &mut In): Bytes {
+  var buf = Bytes()
+  while (true) {
+    val c = inp.readByte()
+    if (c >= 256u64) { return buf }
+    buf.push(c.truncU8())
+  }
+  buf
+}

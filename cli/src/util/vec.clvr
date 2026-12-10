@@ -1,0 +1,60 @@
+package cleverfx_cli
+import std.*
+
+// Double-precision vectors for the lint and ask oracles (the Python tools they replace
+// compute in doubles, so parity needs F64).
+
+data V3(val x: F64, val y: F64, val z: F64)
+
+const PI: F64 = 3.141592653589793f64
+const INF: F64 = 1.0e308f64
+
+fun v3(x: F64, y: F64, z: F64): V3 = V3(x, y, z)
+fun vzero(): V3 = V3(0.0f64, 0.0f64, 0.0f64)
+fun vone(): V3 = V3(1.0f64, 1.0f64, 1.0f64)
+fun vadd(a: V3, b: V3): V3 = V3(a.x + b.x, a.y + b.y, a.z + b.z)
+fun vsub(a: V3, b: V3): V3 = V3(a.x - b.x, a.y - b.y, a.z - b.z)
+fun vmul(a: V3, s: F64): V3 = V3(a.x * s, a.y * s, a.z * s)
+fun vdot(a: V3, b: V3): F64 = a.x * b.x + a.y * b.y + a.z * b.z
+fun vcross(a: V3, b: V3): V3 = V3(a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x)
+fun vlen(a: V3): F64 = vdot(a, a).sqrt()
+fun vnorm(a: V3): V3 {
+  val n = vlen(a)
+  if (n > 0.0f64) vmul(a, 1.0f64 / n) else vzero()
+}
+fun veq(a: V3, b: V3): Bool = a.x == b.x && a.y == b.y && a.z == b.z
+fun vget(a: V3, i: U32): F64 = if (i == 0u32) a.x else if (i == 1u32) a.y else a.z
+fun vset(a: V3, i: U32, v: F64): V3 =
+  if (i == 0u32) V3(v, a.y, a.z) else if (i == 1u32) V3(a.x, v, a.z) else V3(a.x, a.y, v)
+fun vabs(a: V3): V3 = V3(a.x.abs(), a.y.abs(), a.z.abs())
+fun vmin(a: V3, b: V3): V3 = V3(fmin(a.x, b.x), fmin(a.y, b.y), fmin(a.z, b.z))
+fun vmax(a: V3, b: V3): V3 = V3(fmax(a.x, b.x), fmax(a.y, b.y), fmax(a.z, b.z))
+fun vminc(a: V3): F64 = fmin(a.x, fmin(a.y, a.z))
+fun vmaxc(a: V3): F64 = fmax(a.x, fmax(a.y, a.z))
+
+fun fmin(a: F64, b: F64): F64 = if (b < a) b else a
+fun fmax(a: F64, b: F64): F64 = if (b > a) b else a
+fun fclamp(x: F64, lo: F64, hi: F64): F64 = fmax(lo, fmin(hi, x))
+fun hypot2(a: F64, b: F64): F64 = (a * a + b * b).sqrt()
+fun hypot3(a: F64, b: F64, c: F64): F64 = (a * a + b * b + c * c).sqrt()
+fun finite(x: F64): Bool = (x.toBits() & 0x7ff0000000000000u64) != 0x7ff0000000000000u64
+
+// Three column vectors of a rotation matrix.
+data M3(val c0: V3, val c1: V3, val c2: V3)
+
+// cols * v
+fun matvec(m: &M3, v: V3): V3 =
+  V3(m.c0.x * v.x + m.c1.x * v.y + m.c2.x * v.z, m.c0.y * v.x + m.c1.y * v.y + m.c2.y * v.z,
+    m.c0.z * v.x + m.c1.z * v.y + m.c2.z * v.z)
+
+// Columns of Rz * Ry * Rx for Euler angles (x, y, z), matching the runtime pose rotation.
+fun rotation(angles: V3): M3 {
+  val a = angles.x.cos()
+  val b = angles.x.sin()
+  val c = angles.y.cos()
+  val d = angles.y.sin()
+  val e = angles.z.cos()
+  val f = angles.z.sin()
+  M3(V3(e * c, f * c, 0.0f64 - d), V3(e * d * b - f * a, f * d * b + e * a, c * b),
+    V3(e * d * a + f * b, f * d * a - e * b, c * a))
+}

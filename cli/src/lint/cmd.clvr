@@ -1,0 +1,104 @@
+package cleverfx_cli
+import std.*
+import self.util.*
+import self.ir.*
+
+// `cleverfx-cli lint|inspect SCENE [--stream NDJSON|-] [--frames N] [--json] [--strict]
+//                                  [--asset-dir DIR]`
+partial fun lintMain(out: &mut Out, eout: &mut Out, inp: &mut In, fs: &mut Fs, paths: &Paths,
+  args: &Buf<String>): U8 {
+  var scene = ""
+  var stream = ""
+  var hasStreamArg = false
+  var frames = 0u64
+  var json = false
+  var strict = false
+  var assetDir = ""
+  var i = 0u64
+  while (i < args.len) {
+    val a = args[i].share()
+    if (a == "--json") { json = true }
+    else if (a == "--strict") { strict = true }
+    else if (a == "--stream" || a == "--frames" || a == "--asset-dir") {
+      if (i + 1u64 >= args.len) {
+        puts(eout, "cleverfx: ${a} needs a value")
+        return 2u8
+      }
+      i = i + 1u64
+      if (a == "--stream") {
+        stream = args[i].share()
+        hasStreamArg = true
+      } else if (a == "--asset-dir") {
+        assetDir = args[i].share()
+      } else {
+        val n = toUint(args[i]) ?: 0u64
+        if (n < 1u64) {
+          puts(eout, "cleverfx: --frames must be positive")
+          return 2u8
+        }
+        frames = n
+      }
+    }
+    else if (a.startsWith("--")) {
+      puts(eout, "cleverfx: unknown option ${a}")
+      return 2u8
+    }
+    else if (scene.utf8.len == 0u64) { scene = a }
+    else {
+      puts(eout, "cleverfx: unexpected argument ${a}")
+      return 2u8
+    }
+    i = i + 1u64
+  }
+  if (scene.utf8.len == 0u64) {
+    puts(eout, "usage: cleverfx lint SCENE [--stream NDJSON|-] [--frames N] [--json] [--strict]")
+    return 2u8
+  }
+  val loaded = loadScene(fs, paths, scene, assetDir)
+  val sc = when (loaded) {
+    is Ok -> loaded.value.share()
+    is Err -> {
+      puts(eout, "cleverfx: ${loaded.error}")
+      return 2u8
+    }
+  }
+  val parsed = lintParse(sc.ir, sc.assets, sc.assetRoot, fs, paths)
+  val model = when (parsed) {
+    is Ok -> parsed.value.share()
+    is Err -> {
+      puts(eout, "cleverfx: ${parsed.error}")
+      return 2u8
+    }
+  }
+  var text = Bytes()
+  var hasStream = false
+  if (hasStreamArg && stream == "-") {
+    text = readStdin(inp)
+    hasStream = true
+  } else if (hasStreamArg) {
+    val f = readFile(fs, paths, paths.abs(stream))
+    when (f) {
+      is Ok -> { text = f.value.share() }
+      is Err -> {
+        puts(eout, "cleverfx: ${f.error}")
+        return 2u8
+      }
+    }
+    hasStream = true
+  } else if (!isBlank(sc.stream)) {
+    text = sc.stream.share()
+    hasStream = true
+  }
+  val res = lintInspect(model, text, hasStream, if (hasStream) 0u64 else frames)
+  when (res) {
+    is Err -> {
+      puts(eout, "cleverfx: ${res.error}")
+      return 2u8
+    }
+    is Ok -> {
+      if (json) { puts(out, lintJson(res.value)) } else { puts(out, lintText(res.value)) }
+      if (strict && res.value.issues.len > 0u64) { return 1u8 }
+    }
+  }
+  0u8
+}

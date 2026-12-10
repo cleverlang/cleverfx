@@ -1,0 +1,341 @@
+package cleverfx_cli
+import std.*
+import self.util.*
+
+// CleverFX scene IR (`.cfx`): one statement a line, `kind key value...`, shell quoting,
+// `#` comments. This module is the statement grammar shared by lint, ask and the session:
+// which keys a statement takes, how many values each key has, and the embedded-OBJ blocks.
+
+fun streamMarker(): Bytes = b"===CLEVERFX_STREAM===\n"
+const F32_MAX: F64 = 3.4028234663852886e38f64
+
+// An error while reading a statement: a plain message, or a required key that is missing
+// (Python's KeyError, which callers word differently).
+data Fail(val missingKey: Bool, val msg: String)
+
+fun bad(msg: String): Fail = Fail(false, msg)
+fun missing(key: String): Fail = Fail(true, key)
+
+enum FVal {
+  Flag,
+  Num(val v: F64),
+  Vec(val v: V3),
+  Pair(val a: F64, val b: F64),
+  Text(val s: String)
+}
+
+data Field(val key: String, val value: FVal)
+
+// the fields of one statement; the first occurrence of a key wins
+data Fields(val items: Buf<Field>)
+
+fun Fields.find(&this, key: &String): U64? {
+  for (i in 0u64 until this.items.len) {
+    if (this.items[i].key == key) { return i }
+  }
+  null
+}
+
+fun Fields.has(&this, key: &String): Bool = this.find(key) != null
+
+fun fvNum(f: &FVal): F64? = when (f) {
+  is FVal.Num -> f.v
+  else -> null
+}
+
+fun Fields.num(&this, key: &String): F64? {
+  val i = this.find(key) ?: return null
+  fvNum(this.items[i].value)
+}
+
+fun fvVec(f: &FVal): V3? = when (f) {
+  is FVal.Vec -> f.v
+  else -> null
+}
+
+fun Fields.vec(&this, key: &String): V3? {
+  val i = this.find(key) ?: return null
+  fvVec(this.items[i].value)
+}
+
+fun fvText(f: &FVal): String? = when (f) {
+  is FVal.Text -> f.s.share()
+  else -> null
+}
+
+fun Fields.text(&this, key: &String): String? {
+  val i = this.find(key) ?: return null
+  fvText(this.items[i].value)
+}
+
+fun Fields.numOr(&this, key: &String, fallback: F64): F64 = this.num(key) ?: fallback
+fun Fields.vecOr(&this, key: &String, fallback: V3): V3 = this.vec(key) ?: fallback
+
+fun Fields.needNum(&this, key: &String): Result<F64, Fail> {
+  val v = this.num(key) ?: return Err(missing(key.share()))
+  Ok(v)
+}
+
+fun Fields.needVec(&this, key: &String): Result<V3, Fail> {
+  val v = this.vec(key) ?: return Err(missing(key.share()))
+  Ok(v)
+}
+
+fun Fields.needText(&this, key: &String): Result<String, Fail> {
+  val v = this.text(key) ?: return Err(missing(key.share()))
+  Ok(v)
+}
+
+// ---- grammar tables ------------------------------------------------------------------------
+
+fun isMaterialType(s: &String): Bool =
+  s == "lambert" || s == "metal" || s == "glass" || s == "plastic" || s == "emit" || s == "brand" ||
+    s == "clay" || s == "water" || s == "leaf"
+
+fun isPrimitive(s: &String): Bool =
+  s == "box" || s == "rbox" || s == "sphere" || s == "cyl" || s == "torus" || s == "rect" ||
+    s == "arealight" || s == "mesh"
+
+fun isOverlayKind(s: &String): Bool = s == "text" || s == "badge" || s == "bar" || s == "panel"
+
+fun isTakeKey(s: &String): Bool =
+  s == "path" || s == "geometry" || s == "fallback" || s == "fallbackgeometry" || s == "prim" ||
+    s == "start" || s == "speed" || s == "up"
+
+fun isProceduralGeometry(s: &String): Bool = s == "domino_box" || s == "box"
+
+// the keys a statement kind allows, or null for an unknown kind
+fun allowedKeys(kind: &String): String? {
+  if (kind == "camera") { return "pos target lens fstop focus shift bokeh roll shutter" }
+  if (kind == "animate") { return "pos target lens focus roll shutter" }
+  if (kind == "sky") { return "zenith nadir" }
+  if (kind == "sunsky") { return "sundir suncolor sunradius turbidity clouds exposure" }
+  if (kind == "hdri") { return "path rot strength" }
+  if (kind == "haze") { return "density color heightfalloff sunscatter" }
+  if (kind == "bounces") { return "diffuse glossy transmission total clamp rr" }
+  if (kind == "material") {
+    return "col rough emit ior coat coatrough absorb waveamp wavescale flowspeed sss sss_col bump bumpscale pattern patscale patcol2 wetness filmnm abbe filmior filmvar trans transtint leafvar"
+  }
+  if (kind == "group") { return "lo hi" }
+  if (kind == "end") { return "" }
+  if (kind == "arealight") { return "loc target size power col" }
+  if (kind == "box") { return "c size lo hi" }
+  if (kind == "rbox") { return "c size half r flip" }
+  if (kind == "sphere") { return "c r light rad power col" }
+  if (kind == "cyl") { return "a b r" }
+  if (kind == "torus") { return "c axis major minor" }
+  if (kind == "rect") { return "c u v light rad oneside nocam" }
+  if (kind == "mesh") { return "path pos rot scale mat tex norm rough nosmooth" }
+  null
+}
+
+private fun inWords(words: &String, key: &String): Bool {
+  val b = words.utf8
+  val k = key.utf8
+  if (k.len == 0u64) { return false }
+  var start = 0u64
+  for (i in 0u64 until b.len + 1u64) {
+    if (i == b.len || b[i] == 32u8) {
+      if (i - start == k.len) {
+        var same = true
+        for (j in 0u64 until k.len) {
+          if (b[start + j] != k[j]) { same = false }
+        }
+        if (same) { return true }
+      }
+      start = i + 1u64
+    }
+  }
+  false
+}
+
+fun keys3(): String = "pos target focus zenith nadir col emit absorb sss_col transtint c lo hi half a b u v loc rad scale sundir suncolor color patcol2"
+fun keys1(): String = "lens fstop bokeh roll diffuse glossy transmission total clamp rr rough ior coat coatrough waveamp wavescale flowspeed sss bump bumpscale r rib major minor power mat axis shutter path tex norm strength sunradius turbidity clouds exposure density heightfalloff sunscatter pattern patscale wetness filmnm abbe filmior filmvar trans leafvar"
+fun keys0(): String = "light flip norefl noshadow caustics nocam oneside nosmooth"
+
+// how many values follow a key (OPTIONS in tools/lint.py): null for a key with no entry
+private fun optionCount(key: &String): U64? {
+  if (inWords(keys3(), key)) { return 3u64 }
+  if (inWords(keys1(), key)) { return 1u64 }
+  if (key == "shift") { return 2u64 }
+  if (inWords(keys0(), key)) { return 0u64 }
+  null
+}
+
+// `float(token)` restricted to the finite F32 range
+fun irNumber(token: &String): Result<F64, Fail> {
+  val n = pyFloat(token) ?: return Err(bad("could not convert string to float: ${pyQuote(token)}"))
+  if (!finite(n) || n.abs() > F32_MAX) { return Err(bad("number outside finite F32 range")) }
+  Ok(n)
+}
+
+// The fields of a `kind` statement from its tokens after the kind (`fields` in tools/lint.py).
+fun irFields(kind: &String, tokens: &Buf<String>, from: U64): Result<Fields, Fail> {
+  var allowed = allowedKeys(kind) ?: return Err(bad("unknown statement '${kind}'"))
+  val geometric = isPrimitive(kind) && kind != "arealight" && kind != "mesh"
+  var items = Buf<Field>()
+  var index = from
+  while (index < tokens.len) decreases (tokens.len - index) {
+    val key = tokens[index].share()
+    val ok = inWords(allowed, key) || (geometric &&
+      (key == "mat" || key == "rib" || key == "norefl" || key == "noshadow" || key == "caustics"))
+    if (!ok) { return Err(bad("unknown ${kind} key '${key}'")) }
+    var count = 0u64
+    if (key == "size") {
+      count = if (kind == "arealight") 2u64 else 3u64
+    } else if (key == "rot") {
+      count = if (kind == "mesh") 3u64 else 1u64
+    } else {
+      // every allowed key has an option entry; a miss is Python's KeyError
+      count = optionCount(key) ?: return Err(missing(key))
+    }
+    if (index + count >= tokens.len && count > 0u64) {
+      return Err(bad("'${key}' needs ${count} value(s)"))
+    }
+    var value = FVal.Flag
+    if (count == 0u64) {
+      value = FVal.Flag
+    } else if (key == "path" || key == "tex" || key == "norm" || key == "mat" || key == "axis" ||
+               (kind == "mesh" && key == "rough")) {
+      value = FVal.Text(tokens[index + 1u64].share())
+    } else if (count == 1u64) {
+      val n = irNumber(tokens[index + 1u64])?
+      value = FVal.Num(n)
+    } else if (count == 2u64) {
+      val a = irNumber(tokens[index + 1u64])?
+      val b = irNumber(tokens[index + 2u64])?
+      value = FVal.Pair(a, b)
+    } else {
+      val a = irNumber(tokens[index + 1u64])?
+      val b = irNumber(tokens[index + 2u64])?
+      val c = irNumber(tokens[index + 3u64])?
+      value = FVal.Vec(V3(a, b, c))
+    }
+    var seen = false
+    for (i in 0u64 until items.len) {
+      if (items[i].key == key) { seen = true }
+    }
+    if (!seen) { items.push(Field(key, value)) }
+    index = index + count + 1u64
+  }
+  Ok(Fields(items))
+}
+
+data Pair2(val a: F64, val b: F64)
+
+fun fvPair(f: &FVal): Pair2? = when (f) {
+  is FVal.Pair -> Pair2(f.a, f.b)
+  else -> null
+}
+
+fun Fields.pair(&this, key: &String): Pair2? {
+  val i = this.find(key) ?: return null
+  fvPair(this.items[i].value)
+}
+
+// ---- embedded OBJ assets -------------------------------------------------------------------
+
+// Procedural scenes embed their meshes in the IR:
+//   #@cleverfx-obj 3
+//   #|v 0 0 0
+//   #@cleverfx-end
+// and reference them as `mesh path "@cleverfx-obj/3.obj"`.
+data IrAssets(val ids: Buf<String>, val texts: Buf<Bytes>)
+
+fun IrAssets.find(&this, id: &String): U64? {
+  for (i in 0u64 until this.ids.len) {
+    if (this.ids[i] == id) { return i }
+  }
+  null
+}
+
+data SplitIr(val ir: Bytes, val assets: IrAssets)
+
+// Ordinary scene IR and the embedded OBJ texts by asset id (`split_assets`). Line numbers of
+// the returned IR count only the lines outside asset blocks, as in the Python tools.
+fun splitAssets(ir: &Bytes): Result<SplitIr, String> {
+  val header = b"#@cleverfx-obj "
+  val endMark = b"#@cleverfx-end"
+  if (bytesFind(ir, header, 0u64) == null) {
+    var copy = Bytes()
+    copy.append(ir)
+    return Ok(SplitIr(copy, IrAssets(Buf<String>(), Buf<Bytes>())))
+  }
+  var scene = Bytes()
+  var ids = Buf<String>()
+  var texts = Buf<Bytes>()
+  var current = Bytes()
+  var inAsset = false
+  var currentId = ""
+  var start = 0u64
+  while (start < ir.len) decreases (ir.len - start) {
+    // one line with its line break
+    var end = start
+    while (end < ir.len && ir[end] != 10u8) decreases (ir.len - end) { end = end + 1u64 }
+    val next = if (end < ir.len) end + 1u64 else end
+    // content without \n and \r
+    var stop = end
+    if (stop > start && ir[stop - 1u64] == 13u8) { stop = stop - 1u64 }
+    if (!inAsset) {
+      if (bytesAt(ir, start, header)) {
+        val id = strRange(ir, start + header.len, stop).trim()
+        var seen = false
+        for (i in 0u64 until ids.len) {
+          if (ids[i] == id) { seen = true }
+        }
+        if (!isDigits(id) || seen) { return Err("invalid embedded OBJ ID ${pyQuote(id)}") }
+        currentId = id
+        inAsset = true
+        current = Bytes()
+      } else {
+        scene.append(ir.sub(start, next - start))
+      }
+    } else if (stop - start == endMark.len && bytesAt(ir, start, endMark)) {
+      ids.push(currentId.share())
+      texts.push(current.share())
+      inAsset = false
+    } else if (next - start >= 2u64 && ir[start] == 35u8 && ir[start + 1u64] == 124u8) {
+      current.append(ir.sub(start + 2u64, next - start - 2u64))
+    } else {
+      return Err("invalid embedded OBJ data for asset ${currentId}")
+    }
+    start = next
+  }
+  if (inAsset) { return Err("embedded OBJ ${currentId} is missing its closing marker") }
+  Ok(SplitIr(scene, IrAssets(ids, texts)))
+}
+
+// `@cleverfx-obj/N.obj` -> N
+fun inlineAssetId(path: &String): String? {
+  val prefix = "@cleverfx-obj/"
+  if (!path.startsWith(prefix) || !path.endsWith(".obj")) { return null }
+  val b = path.utf8
+  val id = strRange(b, prefix.utf8.len, b.len - 4u64)
+  if (isDigits(id)) id else null
+}
+
+// A scene file's text split at the stream marker: the IR and the embedded NDJSON stream.
+data SceneText(val ir: Bytes, val stream: Bytes)
+
+fun splitStream(raw: &Bytes): SceneText {
+  val marker = streamMarker()
+  val at = bytesFind(raw, marker, 0u64)
+  var ir = Bytes()
+  var stream = Bytes()
+  if (at == null) {
+    ir.append(raw)
+  } else {
+    ir.append(raw.sub(0u64, at))
+    val from = at + marker.len
+    stream.append(raw.sub(from, raw.len - from))
+  }
+  SceneText(ir, stream)
+}
+
+fun isBlank(b: &Bytes): Bool {
+  for (i in 0u64 until b.len) {
+    val c = b[i]
+    if (c != 32u8 && c != 9u8 && c != 10u8 && c != 13u8) { return false }
+  }
+  true
+}

@@ -1,0 +1,27 @@
+package cleverfx_cli
+import std.*
+import self.util.*
+import self.ir.*
+import self.lint.*
+
+fun usage(o: &mut Out) {
+  o.write(b"cleverfx-cli: CleverFX host tools in CleverLang\n\n")
+  o.write(b"  lint|inspect SCENE [--stream NDJSON|-] [--frames N] [--json] [--strict]\n")
+}
+
+@limits(heap = 16384 MiB)
+partial fun main(io: Io): U8 {
+  val (sout, serr, sin, fs0, clock0, _, _, args) = io
+  var out = sout
+  var eout = serr
+  var inp = sin
+  var fs = fs0
+  var clock = clock0
+  val paths = pathsOf(args)
+  var rest = Buf<String>()
+  for (i in 1u64 until args.len()) { rest.push(str(args.bytes(i))) }
+  val cmd = str(args.bytes(0u64))
+  if (cmd == "lint" || cmd == "inspect") { return lintMain(out, eout, inp, fs, paths, rest) }
+  usage(eout)
+  2u8
+}
