@@ -25,7 +25,15 @@ const CSG_UNION: U8 = 0u8
 const CSG_DIFF: U8 = 1u8
 const CSG_INTERSECT: U8 = 2u8
 
-data CsgResult(val mesh: TriMesh, val ok: Bool, val attempts: U32, val epsilon: F32)
+// `why` is the reason the last unsuccessful attempt was abandoned (0 = the first attempt succeeded).
+data CsgResult(val mesh: TriMesh, val ok: Bool, val attempts: U32, val epsilon: F32, val why: U32)
+
+const CSG_WHY_VERTEX_ON_FACE: U32 = 1u32
+const CSG_WHY_EDGE_ON_EDGE: U32 = 2u32
+const CSG_WHY_OPEN_CURVE: U32 = 3u32
+const CSG_WHY_RETRIANGULATION: U32 = 4u32
+const CSG_WHY_INSIDE_TEST: U32 = 5u32
+const CSG_WHY_NOT_CLOSED: U32 = 6u32
 
 // A mesh welded by exact position. Triangle k keeps the corner order of source triangle src[k].
 internal data CadSoup(
@@ -191,7 +199,7 @@ private data CadCut(
   val sgP: Buf<U32>, val sgQ: Buf<U32>, val sgNext: Buf<U64>, val sgHead: Buf<U64>,
   val cons: HashMap<U64, Bool>,
   val flags: Buf<U32>, // [0] = degenerate configuration met
-  val tol: Buf<F64>)   // [0] = orient3 tolerance
+  val tol: Buf<F64>)   // [0] = relative rounding-noise bound for orient3
 
 private const CAD_MISS: U32 = 0xffffffffu32
 
@@ -200,6 +208,15 @@ private fun cutPoint(c: &CadCut, i: U32): CadP = CadP(c.gx[i.toU64()], c.gy[i.to
 private fun orient3(c: &CadCut, a: U32, b: U32, d: U32, e: U32): F64 {
   val pa = cutPoint(c, a)
   cadDot(cadCross(cadSub(cutPoint(c, b), pa), cadSub(cutPoint(c, d), pa)), cadSub(cutPoint(c, e), pa))
+}
+
+// The size below which orient3(a, b, d, e) is rounding noise: its sign cannot be trusted.
+private fun noise3(c: &CadCut, a: U32, b: U32, d: U32, e: U32): F64 {
+  val pa = cutPoint(c, a)
+  val u = cadSub(cutPoint(c, b), pa)
+  val v = cadSub(cutPoint(c, d), pa)
+  val w = cadSub(cutPoint(c, e), pa)
+  c.tol[0u64] * (cadDot(u, u) * cadDot(v, v) * cadDot(w, w)).sqrt()
 }
 
 // orient3(p, q, a, b) for an edge of A and an edge of B, evaluated in one canonical order.
@@ -220,20 +237,22 @@ private fun cadPierce(c: &mut CadCut, v0: U32, v1: U32, tri: U32, a: U32, b: U32
   val key = (geoEdgeKey(lo, hi).toU128() << 32) | tri.toU128()
   val known = c.pierce.get(key) ?: 0xfffffffeu32
   if (known != 0xfffffffeu32) { return known }
-  val tol = c.tol[0u64]
   val sp = orient3(c, a, b, d, lo)
   val sq = orient3(c, a, b, d, hi)
   var hit = CAD_MISS
-  if (sp.abs() <= tol || sq.abs() <= tol) {
-    c.flags[0u64] = 1u32
+  if (sp.abs() <= noise3(c, a, b, d, lo) || sq.abs() <= noise3(c, a, b, d, hi)) {
+    c.flags[0u64] = CSG_WHY_VERTEX_ON_FACE
   } else if ((sp > 0.0f64) != (sq > 0.0f64)) {
     val e1 = edgeEdge(c, lo, hi, a, b)
     val e2 = edgeEdge(c, lo, hi, b, d)
     val e3 = edgeEdge(c, lo, hi, d, a)
-    val pos = (if (e1 > tol) { 1u32 } else { 0u32 }) + (if (e2 > tol) { 1u32 } else { 0u32 }) +
-      (if (e3 > tol) { 1u32 } else { 0u32 })
-    val neg = (if (e1 < -tol) { 1u32 } else { 0u32 }) + (if (e2 < -tol) { 1u32 } else { 0u32 }) +
-      (if (e3 < -tol) { 1u32 } else { 0u32 })
+    val t1 = noise3(c, lo, hi, a, b)
+    val t2 = noise3(c, lo, hi, b, d)
+    val t3 = noise3(c, lo, hi, d, a)
+    val pos = (if (e1 > t1) { 1u32 } else { 0u32 }) + (if (e2 > t2) { 1u32 } else { 0u32 }) +
+      (if (e3 > t3) { 1u32 } else { 0u32 })
+    val neg = (if (e1 < -t1) { 1u32 } else { 0u32 }) + (if (e2 < -t2) { 1u32 } else { 0u32 }) +
+      (if (e3 < -t3) { 1u32 } else { 0u32 })
     if (pos == 3u32 || neg == 3u32) {
       val t = sp / (sp - sq)
       val p = cutPoint(c, lo)
@@ -245,7 +264,7 @@ private fun cadPierce(c: &mut CadCut, v0: U32, v1: U32, tri: U32, a: U32, b: U32
       c.gt.push(t)
     } else if (pos == 0u32 || neg == 0u32) {
       // Touches an edge or a corner of the triangle.
-      c.flags[0u64] = 1u32
+      c.flags[0u64] = CSG_WHY_EDGE_ON_EDGE
     }
   }
   c.pierce.set(key, hit)
@@ -309,7 +328,7 @@ private fun cadPair(c: &mut CadCut, a: &CadSoup, b: &CadSoup, ta: U64, tb: U64, 
     cadAddSeg(c, triB, h0, h1)
     c.cons.set(geoEdgeKey(h0, h1), true)
   } else if (hits != 0u32) {
-    c.flags[0u64] = 1u32
+    c.flags[0u64] = CSG_WHY_OPEN_CURVE
   }
 }
 
@@ -420,6 +439,51 @@ private fun recoverEdge(l: &mut CadLocal, u: U32, v: U32): Bool {
     }
   }
   findEdge(l, u, v) != GEO_NONE || findEdge(l, v, u) != GEO_NONE
+}
+
+// Shape quality of a local triangle: twice its area over the sum of its squared edges.
+private fun quality(l: &CadLocal, a: U32, b: U32, c: U32): F64 {
+  val ax = l.lx[a.toU64()]
+  val ay = l.ly[a.toU64()]
+  val bx = l.lx[b.toU64()]
+  val by = l.ly[b.toU64()]
+  val cx = l.lx[c.toU64()]
+  val cy = l.ly[c.toU64()]
+  val sum = (bx - ax) * (bx - ax) + (by - ay) * (by - ay) + (cx - bx) * (cx - bx) + (cy - by) * (cy - by) +
+    (ax - cx) * (ax - cx) + (ay - cy) * (ay - cy)
+  if (sum > 0.0f64) { o2(l, a, b, c) / sum } else { 0.0f64 }
+}
+
+// Flip unconstrained diagonals while that improves the worse of the two triangles, so the
+// result carries no needless slivers into the next boolean.
+private fun improve(c: &CadCut, l: &mut CadLocal) {
+  val n = l.lt.len / 3u64
+  for (pass in 0u64 until n + 4u64) {
+    var flipped = false
+    for (t in 0u64 until n) {
+      for (k in 0u64 until 3u64) {
+        val a = l.lt[t * 3u64 + k]
+        val b = l.lt[t * 3u64 + (k + 1u64) % 3u64]
+        if (a < b && (c.cons.get(geoEdgeKey(l.lv[a.toU64()], l.lv[b.toU64()])) ?: false) == false) {
+          val g = findEdge(l, b, a)
+          if (g != GEO_NONE) {
+            val e = l.lt[t * 3u64 + (k + 2u64) % 3u64]
+            val d = triThird(l, g)
+            if (strictlyOpposite(o2(l, e, d, a), o2(l, e, d, b))) {
+              val q0 = cadMinD(quality(l, a, b, e), quality(l, b, a, d))
+              val q1 = cadMinD(quality(l, a, d, e), quality(l, d, b, e))
+              if (q1 > q0 * 1.02f64 + 1.0e-12f64) {
+                setTri(l, t, a, d, e)
+                setTri(l, g / 3u64, d, b, e)
+                flipped = true
+              }
+            }
+          }
+        }
+      }
+    }
+    if (!flipped) { break }
+  }
 }
 
 private data CadEdgePoint(val t: F64, val id: U32)
@@ -538,6 +602,7 @@ private fun cadSplit(c: &CadCut, l: &mut CadLocal, tri: U64, c0: U32, c1: U32, c
     s = c.sgNext[s]
     if (findEdge(l, u, v) == GEO_NONE && findEdge(l, v, u) == GEO_NONE) { return false }
   }
+  improve(c, l)
   for (t in 0u64 until l.lt.len / 3u64) {
     out.push(l.lv[l.lt[t * 3u64].toU64()])
     out.push(l.lv[l.lt[t * 3u64 + 1u64].toU64()])
@@ -603,7 +668,7 @@ private fun cadSide(c: &mut CadCut, s: &CadSoup, other: &CadSoup, first: U64, of
     if (c.ptHead[first + t] == GEO_NONE) {
       side.tris.push(a); side.tris.push(b); side.tris.push(d)
     } else if (!cadSplit(c, local, first + t, a, b, d, side.tris)) {
-      c.flags[0u64] = 1u32
+      c.flags[0u64] = CSG_WHY_RETRIANGULATION
       return side
     }
     for (k in 0u64 until (side.tris.len - before) / 3u64) { side.src.push(t.truncU32()) }
@@ -642,7 +707,7 @@ private fun cadSide(c: &mut CadCut, s: &CadSoup, other: &CadSoup, first: U64, of
       val p2 = cutPoint(c, side.tris[q * 3u64 + 2u64])
       val centre = CadP((p0.x + p1.x + p2.x) / 3.0f64, (p0.y + p1.y + p2.y) / 3.0f64, (p0.z + p1.z + p2.z) / 3.0f64)
       val v = cadInside(other, centre, scale)
-      if (v == 2u8) { c.flags[0u64] = 1u32 }
+      if (v == 2u8) { c.flags[0u64] = CSG_WHY_INSIDE_TEST }
       verdict[root] = v
     }
     side.keep.push((verdict[root] == 1u8) == keepInside)
@@ -785,14 +850,14 @@ private fun cadPerturb(s: &CadSoup, eps: F64, attempt: U32): CadSoup {
   out
 }
 
-private fun cadAttempt(a: &CadSoup, b: &CadSoup, meshA: &TriMesh, meshB: &TriMesh, op: U8, scale: F64, ok: &mut Buf<Bool>): TriMesh {
+private fun cadAttempt(a: &CadSoup, b: &CadSoup, meshA: &TriMesh, meshB: &TriMesh, op: U8, scale: F64, ok: &mut Buf<Bool>, why: &mut Buf<F64>): TriMesh {
   ok[0u64] = false
   val nA = a.px.len.truncU32()
   val mA = a.ta.len.truncU32()
   var flags = Buf<U32>()
   flags.push(0u32)
   var tol = Buf<F64>()
-  tol.push(1.0e-13f64 * scale * scale * scale)
+  tol.push(1.0e-13f64)
   var cut = CadCut(Buf<F64>(), Buf<F64>(), Buf<F64>(), Buf<F64>(), hashMapOf<U128, U32>(),
     Buf<U32>(), Buf<U32>(), Buf<U8>(), Buf<U64>(), Buf<U64>(),
     Buf<U32>(), Buf<U32>(), Buf<U64>(), Buf<U64>(), hashMapOf<U64, Bool>(), flags, tol)
@@ -815,17 +880,18 @@ private fun cadAttempt(a: &CadSoup, b: &CadSoup, meshA: &TriMesh, meshB: &TriMes
         if (boxesMeet(box, candBox[k])) { cadPair(cut, a, b, t, candB[k], nA, mA) }
       }
     }
-    if (cut.flags[0u64] != 0u32) { return TriMesh() }
+    if (cut.flags[0u64] != 0u32) { why[3u64] = cut.flags[0u64].toF64(); return TriMesh() }
   }
   val sideA = cadSide(cut, a, b, 0u64, 0u32, op == CSG_INTERSECT, scale)
-  if (cut.flags[0u64] != 0u32) { return TriMesh() }
+  if (cut.flags[0u64] != 0u32) { why[3u64] = cut.flags[0u64].toF64(); return TriMesh() }
   val sideB = cadSide(cut, b, a, mA.toU64(), nA, op != CSG_UNION, scale)
-  if (cut.flags[0u64] != 0u32) { return TriMesh() }
+  if (cut.flags[0u64] != 0u32) { why[3u64] = cut.flags[0u64].toF64(); return TriMesh() }
   var out = TriMesh()
   var verts = hashMapOf<U128, U32>()
   cadEmit(out, verts, cut, sideA, a, meshA, 0u32, false)
   cadEmit(out, verts, cut, sideB, b, meshB, nA, op == CSG_DIFF)
   ok[0u64] = out.triangleCount() == 0u64 || out.validate(weldPositions = true).watertight
+  if (!ok[0u64]) { why[3u64] = CSG_WHY_NOT_CLOSED.toF64() }
   out
 }
 
@@ -843,12 +909,12 @@ private fun cadRun(a: &TriMesh, b: &TriMesh, op: U8, info: &mut Buf<F64>): TriMe
   var ok = Buf<Bool>()
   ok.push(false)
   for (attempt in 0u32 until 8u32) {
-    val tried = if (attempt == 0u32) { cadAttempt(soupA, soupB, a, b, op, scale, ok) }
-      else { cadAttempt(soupA, cadPerturb(soupB, eps, attempt), a, b, op, scale, ok) }
+    val tried = if (attempt == 0u32) { cadAttempt(soupA, soupB, a, b, op, scale, ok, info) }
+      else { cadAttempt(soupA, cadPerturb(soupB, eps, attempt), a, b, op, scale, ok, info) }
     info[1u64] = (attempt + 1u32).toF64()
     info[2u64] = eps
     if (ok[0u64]) { info[0u64] = 1.0f64; return tried }
-    eps = if (attempt == 0u32) { 2.0e-6f64 * scale } else { eps * 3.0f64 }
+    eps = if (attempt == 0u32) { 2.0e-6f64 * scale } else { eps * 2.0f64 }
   }
   info[0u64] = 0.0f64
   var copy = TriMesh()
@@ -858,7 +924,7 @@ private fun cadRun(a: &TriMesh, b: &TriMesh, op: U8, info: &mut Buf<F64>): TriMe
 
 private fun cadInfo(): Buf<F64> {
   var info = Buf<F64>()
-  info.push(0.0f64); info.push(0.0f64); info.push(0.0f64)
+  info.push(0.0f64); info.push(0.0f64); info.push(0.0f64); info.push(0.0f64)
   info
 }
 
@@ -866,7 +932,7 @@ private fun cadInfo(): Buf<F64> {
 fun csgBoolean(a: &TriMesh, b: &TriMesh, op: U8): CsgResult {
   var info = cadInfo()
   val mesh = cadRun(a, b, op, info)
-  CsgResult(mesh, info[0u64] == 1.0f64, info[1u64].toF32().truncU32(), info[2u64].toF32())
+  CsgResult(mesh, info[0u64] == 1.0f64, info[1u64].toF32().truncU32(), info[2u64].toF32(), info[3u64].toF32().truncU32())
 }
 
 fun csgUnion(a: &TriMesh, b: &TriMesh): TriMesh { var info = cadInfo(); cadRun(a, b, CSG_UNION, info) }

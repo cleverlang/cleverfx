@@ -1,0 +1,253 @@
+package cleverfx
+import std.*
+import self.geo.detail.*
+import self.geo.mesh.*
+import self.geo.spatial.*
+import self.math.*
+import self.scene.*
+import self.types.*
+
+// ============================================================================
+// cleverfx :: modeling :: constraints
+// Declarative spatial constraints. Each one solves for a translation (or a rotation, or a
+// camera) from bounds, so scenes say what must be true instead of hand-tuned coordinates:
+//
+//   at(on(vase.bounds(), table)) { triMesh(vase, brass) }            // rests on the table
+//   at(flush(shelf, wall, AXIS_X)) { box(...) }                      // against the wall
+//   val moves = avoidOverlap(footprints)                             // nothing interpenetrates
+//   set(lamp, Pose(rot = aimAt(lampPos, subject)))                   // points at the subject
+//   camera(frame(hero, 0.7f32))                                      // hero fills 70% of frame
+//
+// Precision. The scene IR carries positions with five decimals (0.01 mm). Solved faces are
+// snapped to that lattice, so for geometry authored with up to five decimals the compiled
+// scene has a gap of exactly 0.00000 m; for arbitrary F32 inputs a translation can only be
+// exact to one float step (about 0.0001 mm at 1 m), and the IR may then round it by one
+// lattice step. `restOn` avoids both by writing the contact vertices themselves.
+// ============================================================================
+
+// Round to the scene IR's 0.01 mm lattice.
+fun snapIr(x: F32): F32 = ((x.toF64() * 100000.0f64 + (if (x < 0.0f32) { -0.5f64 } else { 0.5f64 })).truncI64().toF64() / 100000.0f64).toF32()
+
+fun snapIr3(p: Vec3): Vec3 = Vec3(snapIr(p.x), snapIr(p.y), snapIr(p.z))
+
+// Bounds as the renderer will see them once written to the IR.
+fun snapBounds(b: Aabb): Aabb = Aabb(snapIr3(b.min), snapIr3(b.max))
+
+// Translation that rests `child` on top of `surface` with exactly `gap` between them
+// (0 = touching). X and Y are left alone; see `placeOn` to centre as well.
+fun on(child: Aabb, surface: Aabb, gap: F32 = 0.0f32): Vec3 =
+  Vec3(0.0f32, 0.0f32, snapIr(surface.max.z + gap) - child.min.z)
+
+// Move `mesh` onto `surface` with exactly `gap` between them: its lowest vertices are written
+// to the contact height bit for bit, so the gap is 0.0 with no rounding at all.
+fun restOn(mesh: &mut TriMesh, surface: Aabb, gap: F32 = 0.0f32) {
+  if (mesh.vertexCount() == 0u64) { return }
+  val low = mesh.bounds().min.z
+  val target = snapIr(surface.max.z + gap)
+  val dz = target - low
+  for (i in 0u64 until mesh.vertexCount()) {
+    if (mesh.vz[i] == low) { mesh.vz[i] = target } else { mesh.vz[i] += dz }
+  }
+}
+
+// As `on`, with a triangle-mesh surface: the child (a box footprint) is lowered until its
+// bottom touches the highest point of `surface` under that footprint.
+fun onMesh(child: Aabb, surface: &TriMesh, gap: F32 = 0.0f32): Vec3 {
+  var top = -1.0e30f32
+  for (t in 0u64 until surface.triangleCount()) {
+    val a = surface.position(surface.ia[t].toU64())
+    val b = surface.position(surface.ib[t].toU64())
+    val c = surface.position(surface.ic[t].toU64())
+    val lox = geoMin(a.x, geoMin(b.x, c.x))
+    val hix = geoMax(a.x, geoMax(b.x, c.x))
+    val loy = geoMin(a.y, geoMin(b.y, c.y))
+    val hiy = geoMax(a.y, geoMax(b.y, c.y))
+    if (lox <= child.max.x && hix >= child.min.x && loy <= child.max.y && hiy >= child.min.y) {
+      top = geoMax(top, footprintTop(a, b, c, child))
+    }
+  }
+  if (top < -1.0e29f32) { return Vec3() }
+  Vec3(0.0f32, 0.0f32, snapIr(top + gap) - child.min.z)
+}
+
+private data Clip2(val x: F32, val y: F32, val z: F32)
+
+// Highest point of triangle (a, b, c) inside the XY rectangle of `box`, or -1e30 when none.
+private fun footprintTop(a: Vec3, b: Vec3, c: Vec3, box: Aabb): F32 {
+  var poly = Buf<Clip2>()
+  poly.push(Clip2(a.x, a.y, a.z)); poly.push(Clip2(b.x, b.y, b.z)); poly.push(Clip2(c.x, c.y, c.z))
+  for (side in 0u32 until 4u32) {
+    var next = Buf<Clip2>()
+    for (k in 0u64 until poly.len) {
+      val p = poly[k]
+      val q = poly[(k + 1u64) % poly.len]
+      val dp = if (side == 0u32) { p.x - box.min.x } else if (side == 1u32) { box.max.x - p.x }
+        else if (side == 2u32) { p.y - box.min.y } else { box.max.y - p.y }
+      val dq = if (side == 0u32) { q.x - box.min.x } else if (side == 1u32) { box.max.x - q.x }
+        else if (side == 2u32) { q.y - box.min.y } else { box.max.y - q.y }
+      if (dp >= 0.0f32) { next.push(p) }
+      if ((dp > 0.0f32 && dq < 0.0f32) || (dp < 0.0f32 && dq > 0.0f32)) {
+        val t = dp / (dp - dq)
+        next.push(Clip2(p.x + (q.x - p.x) * t, p.y + (q.y - p.y) * t, p.z + (q.z - p.z) * t))
+      }
+    }
+    poly = next
+  }
+  var top = -1.0e30f32
+  for (k in 0u64 until poly.len) { top = geoMax(top, poly[k].z) }
+  top
+}
+
+// Translation along `axis` that presses `child` against the nearer face of `wall`, with
+// exactly `gap` between them. The side is the one the child's centre is already on.
+fun flush(child: Aabb, wall: Aabb, axis: U8, gap: F32 = 0.0f32): Vec3 {
+  val cc = child.center()
+  val wc = wall.center()
+  when (axis) {
+    AXIS_X -> if (cc.x >= wc.x) { Vec3(snapIr(wall.max.x + gap) - child.min.x, 0.0f32, 0.0f32) }
+      else { Vec3(snapIr(wall.min.x - gap) - child.max.x, 0.0f32, 0.0f32) }
+    AXIS_Y -> if (cc.y >= wc.y) { Vec3(0.0f32, snapIr(wall.max.y + gap) - child.min.y, 0.0f32) }
+      else { Vec3(0.0f32, snapIr(wall.min.y - gap) - child.max.y, 0.0f32) }
+    AXIS_Z -> if (cc.z >= wc.z) { Vec3(0.0f32, 0.0f32, snapIr(wall.max.z + gap) - child.min.z) }
+      else { Vec3(0.0f32, 0.0f32, snapIr(wall.min.z - gap) - child.max.z) }
+    else -> Vec3()
+  }
+}
+
+// Translations in the ground plane that separate every pair of boxes by at least `gap`.
+// Box 0 stays put (pin the hero first); the rest move the shortest way out, iterated until
+// nothing overlaps. Returns one offset per box. `settled(...)` reports whether it converged.
+fun avoidOverlap(objects: &Buf<Aabb>, gap: F32 = 0.0f32, iterations: U32 = 64u32): Buf<Vec3> {
+  var offsets = Buf<Vec3>()
+  for (i in 0u64 until objects.len) { offsets.push(Vec3()) }
+  val slack = gap + 0.00002f32
+  for (pass in 0u32 until iterations) {
+    var moved = false
+    for (i in 0u64 until objects.len) {
+      for (j in i + 1u64 until objects.len) {
+        val a = objects[i].translated(offsets[i])
+        val b = objects[j].translated(offsets[j])
+        val overlapZ = geoMin(a.max.z, b.max.z) - geoMax(a.min.z, b.min.z)
+        val px = geoMin(a.max.x, b.max.x) - geoMax(a.min.x, b.min.x) + gap
+        val py = geoMin(a.max.y, b.max.y) - geoMax(a.min.y, b.min.y) + gap
+        if (overlapZ > 0.0f32 && px > 0.0f32 && py > 0.0f32) {
+          val alongX = px <= py
+          val depth = (if (alongX) { px } else { py }) + (slack - gap)
+          val ca = a.center()
+          val cb = b.center()
+          val dir = if (alongX) { if (cb.x >= ca.x) { 1.0f32 } else { -1.0f32 } }
+            else { if (cb.y >= ca.y) { 1.0f32 } else { -1.0f32 } }
+          val share = if (i == 0u64) { 1.0f32 } else { 0.5f32 }
+          val pushJ = if (alongX) { Vec3(dir * depth * share, 0.0f32, 0.0f32) } else { Vec3(0.0f32, dir * depth * share, 0.0f32) }
+          offsets[j] = offsets[j] + pushJ
+          if (i != 0u64) {
+            val pushI = if (alongX) { Vec3(-dir * depth * 0.5f32, 0.0f32, 0.0f32) } else { Vec3(0.0f32, -dir * depth * 0.5f32, 0.0f32) }
+            offsets[i] = offsets[i] + pushI
+          }
+          moved = true
+        }
+      }
+    }
+    if (!moved) { break }
+  }
+  for (i in 0u64 until offsets.len) { offsets[i] = snapIr3(offsets[i]) }
+  offsets
+}
+
+// Smallest clearance between any two boxes after `offsets` (negative = interpenetration).
+fun minClearance(objects: &Buf<Aabb>, offsets: &Buf<Vec3>): F32 {
+  var best = 1.0e30f32
+  for (i in 0u64 until objects.len) {
+    for (j in i + 1u64 until objects.len) {
+      best = geoMin(best, aabbClearance(objects[i].translated(offsets[i]), objects[j].translated(offsets[j])))
+    }
+  }
+  best
+}
+
+// Euler rotation (X, then Y, then Z, as `Mesh.rot`, `Pose.rot` and `TriMesh.rotateEuler`
+// apply it) that turns an object's local +Y axis from `pos` toward `target`, keeping its
+// local +X axis level.
+fun aimAt(pos: Vec3, target: Vec3): Vec3 {
+  val d = target - pos
+  val flat = (d.x * d.x + d.y * d.y).sqrt()
+  if (flat < 0.0000001f32 && d.z.abs() < 0.0000001f32) { return Vec3() }
+  Vec3(d.z.atan2(flat), 0.0f32, (-d.x).atan2(d.y))
+}
+
+// The direction local +Y points after `rot` (for checking `aimAt`).
+fun aimDirection(rot: Vec3): Vec3 {
+  val cx = rot.x.cos()
+  val sx = rot.x.sin()
+  // +Y after X: (0, cx, sx); after Y: (sy*sx, cx, cy*sx); after Z.
+  val x = rot.y.sin() * sx
+  val z = rot.y.cos() * sx
+  Vec3(rot.z.cos() * x - rot.z.sin() * cx, rot.z.sin() * x + rot.z.cos() * cx, z)
+}
+
+// Fraction of the frame the box spans, as (width, height), for a camera at `pos` looking at
+// `target` with a `lens` mm lens on a 36 mm wide gate.
+fun screenFill(target: Aabb, pos: Vec3, look: Vec3, lens: F32, aspect: F32): Vec2 {
+  val fwd = (look - pos).norm()
+  var right = fwd.cross(Vec3(0.0f32, 0.0f32, 1.0f32))
+  if (right.len() < 0.00001f32) { right = Vec3(1.0f32, 0.0f32, 0.0f32) }
+  right = right.norm()
+  val up = right.cross(fwd)
+  val tx = 18.0f32 / lens
+  val ty = tx / aspect
+  var lox = 1.0e30f32
+  var hix = -1.0e30f32
+  var loy = 1.0e30f32
+  var hiy = -1.0e30f32
+  for (k in 0u32 until 8u32) {
+    val corner = Vec3(if ((k & 1u32) == 0u32) { target.min.x } else { target.max.x },
+      if ((k & 2u32) == 0u32) { target.min.y } else { target.max.y },
+      if ((k & 4u32) == 0u32) { target.min.z } else { target.max.z })
+    val rel = corner - pos
+    val depth = rel.dot(fwd)
+    if (depth <= 0.0001f32) { return Vec2(1.0e30f32, 1.0e30f32) }
+    val sx = rel.dot(right) / (depth * tx)
+    val sy = rel.dot(up) / (depth * ty)
+    lox = geoMin(lox, sx); hix = geoMax(hix, sx); loy = geoMin(loy, sy); hiy = geoMax(hiy, sy)
+  }
+  Vec2((hix - lox) * 0.5f32, (hiy - loy) * 0.5f32)
+}
+
+// A camera that frames `target` so its larger screen extent covers `fillFraction` of the
+// frame (0.7 = 70% of the width or height, whichever binds). `direction` is the way the
+// camera looks; the default is a three-quarter view from the front left, slightly above.
+fun frame(target: Aabb, fillFraction: F32 = 0.7f32, lens: F32 = 50.0f32, direction: Vec3? = null,
+    aspect: F32 = 1.7777778f32): Cam {
+  val centre = target.center()
+  val look = (direction ?: Vec3(0.55f32, 0.75f32, -0.36f32)).norm()
+  val fill = clampf(fillFraction, 0.02f32, 1.0f32)
+  val radius = target.size().len() * 0.5f32 + 0.0001f32
+  // The fill falls monotonically with distance once the box is in front of the camera.
+  var near = radius * 1.001f32
+  var far = radius * 4.0f32
+  for (grow in 0u32 until 40u32) {
+    val f = screenFill(target, centre - look.scale(far), centre, lens, aspect)
+    if (geoMax(f.x, f.y) <= fill) { break }
+    far = far * 2.0f32
+  }
+  for (step in 0u32 until 48u32) {
+    val mid = (near + far) * 0.5f32
+    val f = screenFill(target, centre - look.scale(mid), centre, lens, aspect)
+    if (geoMax(f.x, f.y) > fill) { near = mid } else { far = mid }
+  }
+  Cam(pos = centre - look.scale(far), target = centre, lens = lens)
+}
+
+fun Scene.frame(&mut this, target: Aabb, fillFraction: F32 = 0.7f32, lens: F32 = 50.0f32,
+    direction: Vec3? = null, aspect: F32 = 1.7777778f32) {
+  this.camera(frame(target, fillFraction, lens, direction, aspect))
+}
+
+// Scoped forms: build the body resting on, or flush against, something.
+fun Scene.on(&mut this, child: Aabb, surface: Aabb, body: (&mut Scene).() -> Unit, gap: F32 = 0.0f32) {
+  this.at(on(child, surface, gap), body)
+}
+
+fun Scene.flush(&mut this, child: Aabb, wall: Aabb, axis: U8, body: (&mut Scene).() -> Unit, gap: F32 = 0.0f32) {
+  this.at(flush(child, wall, axis, gap), body)
+}

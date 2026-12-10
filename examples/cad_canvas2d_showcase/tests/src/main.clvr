@@ -83,9 +83,310 @@ private fun csgTests(out: &mut Out): U64 {
   failed
 }
 
+private fun minF(a: F32, b: F32): F32 = if (a < b) { a } else { b }
+private fun maxF(a: F32, b: F32): F32 = if (a > b) { a } else { b }
+private fun irSteps(x: F32): I64 = (x.toF64() * 100000.0f64 + (if (x < 0.0f32) { -0.5f64 } else { 0.5f64 })).truncI64()
+private fun nearF(a: F32, b: F32, tol: F32): Bool = (a - b).abs() <= tol
+
+private fun closed(m: &TriMesh): Bool = m.validate(weldPositions = true).watertight
+
+private fun note(out: &mut Out, line: &String) { out.write(b"       "); out.println(line.utf8) }
+
+private fun bevelTests(out: &mut Out): U64 {
+  out.println(b"bevel")
+  val box = boxMesh(v3(0.0f32, 0.0f32, 0.0f32), v3(1.0f32, 1.0f32, 1.0f32))
+  val round = bevel(box, 0.2f32, 8u32)
+  val rb = round.bounds()
+  val line = "box r=0.2 s=8: tris=${round.triangleCount()} verts=${round.vertexCount()} vol=${meshVolume(round).toStr()} (analytic 7.80477) min=${rb.min.x.toStr()},${rb.min.y.toStr()},${rb.min.z.toStr()} max=${rb.max.x.toStr()},${rb.max.y.toStr()},${rb.max.z.toStr()}"
+  note(out, line)
+  // Indexed and smooth: closed even without welding, since arcs share their vertices.
+  var failed = expect(out, round.validate().watertight && round.vertexCount() != box.vertexCount(), b"bevelled box is closed without welding")
+  failed += expect(out, nearF(rb.min.x, -1.0f32, 0.00001f32) && nearF(rb.min.y, -1.0f32, 0.00001f32) && nearF(rb.min.z, -1.0f32, 0.00001f32) &&
+    nearF(rb.max.x, 1.0f32, 0.00001f32) && nearF(rb.max.y, 1.0f32, 0.00001f32) && nearF(rb.max.z, 1.0f32, 0.00001f32), b"bevel keeps the box bounds")
+  val vol = meshVolume(round)
+  failed += expect(out, vol < 7.80478f64 && vol > 7.795f64, b"bevel volume matches core + slabs + quarter rounds + sphere")
+  var normalsOk = true
+  for (i in 0u64 until round.vertexCount()) {
+    // Each vertex sits radius along its normal from the eroded core, so |p| per axis never exceeds 1.
+    val p = round.position(i)
+    val n = round.normal(i)
+    val core = p - n.scale(0.2f32)
+    if (core.x.abs() > 0.80001f32 || core.y.abs() > 0.80001f32 || core.z.abs() > 0.80001f32) { normalsOk = false }
+  }
+  failed += expect(out, normalsOk, b"bevel normals are the exact offset directions")
+  val hex = cylinderMesh(v3(0.0f32, 0.0f32, 0.0f32), 0.5f32, 0.3f32, 6u32)
+  val hexRound = bevel(hex, 0.04f32, 3u32)
+  failed += expect(out, hexRound.validate().watertight && inside(hexRound.bounds(), hex.bounds(), 0.00001f32) &&
+    meshVolume(hexRound) < meshVolume(hex) && meshVolume(hexRound) > meshVolume(hex) * 0.95f64, b"bevelled hex prism closed, inside, slightly smaller")
+  var gem = cylinderMesh(v3(0.0f32, 0.0f32, 0.0f32), 0.6f32, 0.8f32, 7u32, 0.25f32)
+  gem.rotateEuler(v3(0.4f32, 0.3f32, 0.2f32))
+  val gemRound = bevel(gem, 0.03f32, 4u32)
+  failed += expect(out, gemRound.validate().watertight && gemRound.triangleCount() > gem.triangleCount() &&
+    inside(gemRound.bounds(), gem.bounds(), 0.00002f32), b"bevelled tilted frustum closed and inside")
+  val huge = bevel(box, 5.0f32, 4u32)
+  note(out, "box r=5 (too large): tris=${huge.triangleCount()} vol=${meshVolume(huge).toStr()}")
+  failed += expect(out, huge.validate().watertight && inside(huge.bounds(), box.bounds(), 0.00001f32) && huge.triangleCount() > 12u64, b"oversized radius is reduced, still closed")
+  val drilled = csgDiff(box, cylinderMesh(v3(0.13f32, -0.21f32, -1.5f32), 0.45f32, 3.0f32, 24u32))
+  val same = bevel(drilled, 0.1f32, 4u32)
+  failed += expect(out, !isConvex(drilled) && isConvex(box) && same.triangleCount() == drilled.triangleCount(), b"non-convex input is returned unchanged")
+  // The order the showcase uses: bevel the convex blank, then cut it.
+  val plate = csgBoolean(round, cylinderMesh(v3(0.13f32, -0.21f32, -1.5f32), 0.45f32, 3.0f32, 48u32), CSG_DIFF)
+  note(out, "bevelled box - cylinder: tris=${plate.mesh.triangleCount()} attempts=${plate.attempts} vol=${meshVolume(plate.mesh).toStr()}")
+  failed += expect(out, plate.ok && closed(plate.mesh) && inside(plate.mesh.bounds(), box.bounds(), 0.00001f32) &&
+    meshVolume(plate.mesh) < vol - 1.2f64, b"bevel then csgDiff is closed")
+  failed
+}
+
+private fun fractureTests(out: &mut Out, fs: &mut Fs): U64 {
+  out.println(b"voronoiFracture")
+  val box = boxMesh(v3(0.0f32, 0.0f32, 0.0f32), v3(1.0f32, 1.0f32, 1.0f32))
+  val seeds = fractureSeeds(box.bounds(), 14u32, 7u32)
+  val parts = voronoiFracture(box, seeds)
+  var total = 0.0f64
+  var allClosed = true
+  var allInside = true
+  var smallest = 1.0e30f64
+  for (p in 0u64 until parts.partCount()) {
+    val shard = parts.part(p)
+    val v = meshVolume(shard)
+    total += v
+    if (v < smallest) { smallest = v }
+    if (!closed(shard)) { allClosed = false }
+    if (!inside(shard.bounds(), box.bounds(), 0.00001f32)) { allInside = false }
+  }
+  note(out, "convex box, 14 seeds: parts=${parts.partCount()} tris=${parts.mesh.triangleCount()} volume sum=${total.toStr()} (box 8) smallest=${smallest.toStr()}")
+  var failed = expect(out, parts.partCount() == 14u64 && allClosed, b"14 closed shards from a box")
+  failed += expect(out, nearD(total, 8.0f64, 1.0e-4f64) && smallest > 0.0f64, b"shard volumes sum to the box volume")
+  failed += expect(out, allInside, b"every shard lies inside the box")
+  // Each shard's vertices are nearer its own seed than any other (within tolerance).
+  var voronoi = true
+  var k = 0u64
+  for (p in 0u64 until parts.partCount()) {
+    val v0 = parts.firstVertex[p].toU64()
+    for (i in v0 until v0 + parts.vertexCount[p].toU64()) {
+      val q = parts.mesh.position(i)
+      val own = (q - seeds[p]).len()
+      for (j in 0u64 until seeds.len) {
+        if ((q - seeds[j]).len() < own - 0.0001f32) { voronoi = false }
+      }
+      k += 1u64
+    }
+  }
+  failed += expect(out, voronoi && k == parts.mesh.vertexCount(), b"shards are the Voronoi cells of their seeds")
+  val drilled = csgDiff(box, cylinderMesh(v3(0.13f32, -0.21f32, -1.5f32), 0.45f32, 3.0f32, 24u32))
+  val rough = voronoiFracture(drilled, fractureSeeds(box.bounds(), 8u32, 3u32))
+  var roughTotal = 0.0f64
+  var roughClosed = true
+  for (p in 0u64 until rough.partCount()) {
+    val shard = rough.part(p)
+    roughTotal += meshVolume(shard)
+    if (!closed(shard)) { roughClosed = false }
+  }
+  note(out, "non-convex drilled box, 8 seeds: parts=${rough.partCount()} volume sum=${roughTotal.toStr()} (solid ${meshVolume(drilled).toStr()})")
+  failed += expect(out, rough.partCount() == 8u64 && roughClosed, b"8 closed shards from a drilled (non-convex) box")
+  failed += expect(out, nearD(roughTotal, meshVolume(drilled), 2.0e-3f64), b"non-convex shard volumes sum to the solid")
+  // CGEO0001 layout.
+  val bytes = parts.toCgeo()
+  val nv = parts.mesh.vertexCount()
+  val nt = parts.mesh.triangleCount()
+  val vertsAt = 64u64
+  val trisAt = (vertsAt + nv * 32u64 + 15u64) / 16u64 * 16u64
+  val partsAt = (trisAt + nt * 12u64 + 15u64) / 16u64 * 16u64
+  val size = (partsAt + parts.partCount() * 64u64 + 15u64) / 16u64 * 16u64
+  val magic = bytes[0u64] == 67u8 && bytes[1u64] == 71u8 && bytes[2u64] == 69u8 && bytes[3u64] == 79u8 && bytes[7u64] == 49u8
+  val countAt28 = bytes[28u64].toU64() | (bytes[29u64].toU64() << 8)
+  failed += expect(out, magic && bytes.len == size && countAt28 == parts.partCount(), b"toCgeo: CGEO0001 header, sections 16-byte aligned, part count")
+  val m0 = parts.mass(0u64)
+  failed += expect(out, nearD(m0.volume, meshVolume(parts.part(0u64)), 1.0e-9f64) && inside(Aabb(m0.com, m0.com), parts.part(0u64).bounds(), 0.0f32) &&
+    m0.inertia.x > 0.0f32 && m0.inertia.y > 0.0f32 && m0.inertia.z > 0.0f32, b"part mass: volume, centre of mass inside, positive inertia")
+  val whole = newPartsOf(box)
+  val unit = whole.mass(0u64)
+  // A 2 m cube: I = m (a^2 + a^2) / 12 = 8 * 8 / 12.
+  failed += expect(out, nearF(unit.inertia.x, 5.3333335f32, 0.0001f32) && nearF(unit.com.x, 0.0f32, 0.000001f32), b"cube inertia matches m(a^2+b^2)/12")
+  val saved = fs.open(b"out/cad_unit_shards.cgeo", 1u64)
+  if (saved != 0u64) { fs.write(saved, bytes); fs.close(saved) }
+  failed
+}
+
+private fun newPartsOf(m: &TriMesh): MeshParts {
+  var p = newMeshParts()
+  p.add(m)
+  p
+}
+
+private fun scatterTests(out: &mut Out): U64 {
+  out.println(b"scatterPoisson")
+  // A hill: flat rim, steep flanks.
+  val hill = heightfield(48u32, 48u32, 6.0f32, 6.0f32) { x, y -> 1.4f32 * (-(x * x + y * y) * 0.55f32).exp() }
+  val hb = hill.bounds()
+  note(out, "hill bounds z ${hb.min.z.toStr()} .. ${hb.max.z.toStr()}, x ${hb.min.x.toStr()} .. ${hb.max.x.toStr()}")
+  val all = scatterPoisson(hill, 400u32, 0.18f32, 11u32)
+  var minGap = 1.0e30f32
+  var onSurface = true
+  for (i in 0u64 until all.len) {
+    for (j in i + 1u64 until all.len) { minGap = minF(minGap, (all[i].pos - all[j].pos).len()) }
+    val p = all[i].pos
+    if (p.x < hb.min.x || p.x > hb.max.x || p.y < hb.min.y || p.y > hb.max.y || p.z < hb.min.z - 0.0001f32 || p.z > hb.max.z + 0.0001f32) { onSurface = false }
+    if ((all[i].normal.len() - 1.0f32).abs() > 0.001f32 || all[i].normal.z <= 0.0f32) { onSurface = false }
+  }
+  note(out, "400 requested at 0.18 m: placed=${all.len} closest pair=${minGap.toStr()}")
+  var failed = expect(out, all.len == 400u64 && minGap >= 0.18f32, b"400 points, none closer than minDist")
+  failed += expect(out, onSurface, b"points lie within the surface bounds with unit upward normals")
+  val again = scatterPoisson(hill, 400u32, 0.18f32, 11u32)
+  val other = scatterPoisson(hill, 400u32, 0.18f32, 12u32)
+  var identical = again.len == all.len
+  var differs = false
+  for (i in 0u64 until all.len) {
+    if (identical && (again[i].pos - all[i].pos).len() != 0.0f32) { identical = false }
+    if (i < other.len && (other[i].pos - all[i].pos).len() > 0.001f32) { differs = true }
+  }
+  failed += expect(out, identical && differs, b"same seed repeats, another seed differs")
+  // Scree: only the steep flanks, and only above 0.25 m.
+  val scree = scatterPoisson(hill, 300u32, 0.07f32, 5u32, ScatterFilter(minSlope = 0.45f32, maxSlope = 1.3f32, minAlt = 0.25f32, maxAlt = 1.1f32))
+  var filtered = scree.len > 40u64
+  var flattest = 1.0f32
+  for (i in 0u64 until scree.len) {
+    if (scree[i].pos.z < 0.25f32 || scree[i].pos.z > 1.1f32) { filtered = false }
+    // Facet slope is filtered exactly; the smooth normal may differ by the local curvature.
+    if (scree[i].normal.z > flattest || flattest == 1.0f32) { flattest = scree[i].normal.z }
+    if (scree[i].normal.z > (0.45f32 - 0.12f32).cos()) { filtered = false }
+  }
+  note(out, "scree (slope 0.45..1.3 rad, altitude 0.25..1.1 m): placed=${scree.len}")
+  failed += expect(out, filtered, b"slope and altitude filters hold")
+  val meadow = scatterPoisson(hill, 200u32, 0.1f32, 9u32, ScatterFilter(maxSlope = 0.12f32))
+  var flat = meadow.len > 20u64
+  for (i in 0u64 until meadow.len) {
+    if (meadow[i].normal.z < (0.12f32 + 0.1f32).cos()) { flat = false }
+  }
+  failed += expect(out, flat, b"maxSlope keeps placements on flat ground")
+  val crowded = scatterPoisson(boxMesh(v3(0.0f32, 0.0f32, 0.0f32), v3(0.5f32, 0.5f32, 0.5f32)), 5000u32, 0.4f32, 2u32)
+  var crowdGap = 1.0e30f32
+  for (i in 0u64 until crowded.len) {
+    for (j in i + 1u64 until crowded.len) { crowdGap = minF(crowdGap, (crowded[i].pos - crowded[j].pos).len()) }
+  }
+  note(out, "5000 requested on a 1 m cube at 0.4 m: placed=${crowded.len} closest pair=${crowdGap.toStr()}")
+  failed += expect(out, crowded.len < 200u64 && crowded.len > 10u64 && crowdGap >= 0.4f32, b"a full surface returns fewer points, never closer")
+  failed
+}
+
+private fun constraintTests(out: &mut Out): U64 {
+  out.println(b"constraints")
+  val table = Aabb(v3(-1.0f32, -0.6f32, 0.0f32), v3(1.0f32, 0.6f32, 0.7431234f32))
+  val vase = Aabb(v3(0.2f32, -0.1f32, 3.1415927f32), v3(0.5f32, 0.2f32, 3.8f32))
+  val rest = on(vase, table)
+  val placed = vase.translated(rest)
+  val gapMm = (placed.min.z.toF64() - snapIr(table.max.z).toF64()) * 1000.0f64
+  note(out, "on(vase, table), arbitrary F32 inputs: offset z=${rest.z.toStr()} gap=${gapMm.toStr()} mm (one float step)")
+  var failed = expect(out, gapMm.abs() < 0.0003f64 && rest.x == 0.0f32 && rest.y == 0.0f32, b"on(): within one float step for arbitrary inputs, X and Y untouched")
+  val lifted = vase.translated(on(vase, table, 0.002f32))
+  failed += expect(out, nearF(lifted.min.z - snapIr(table.max.z), 0.002f32, 0.000001f32), b"on(gap = 2 mm) leaves 2 mm")
+  // Geometry authored with five decimals, as scenes are: follow it through the IR exactly as
+  // the renderer reads it (centre and half-height rounded to five decimals) in integer steps.
+  var worst = 0i64
+  var state = 17u32
+  for (trial in 0u32 until 5000u32) {
+    state = state *% 1664525u32 +% 1013904223u32
+    val topSteps = (state >> 8).toF64() / 16777216.0f64 * 1200000.0f64 - 600000.0f64
+    state = state *% 1664525u32 +% 1013904223u32
+    val lowSteps = (state >> 8).toF64() / 16777216.0f64 * 900000.0f64 - 400000.0f64
+    state = state *% 1664525u32 +% 1013904223u32
+    val halfSteps = (state >> 8).toF64() / 16777216.0f64 * 100000.0f64 + 500.0f64
+    val top = (topSteps.floor() / 100000.0f64).toF32()
+    val half = (halfSteps.floor() / 100000.0f64).toF32()
+    val centre = (lowSteps.floor() / 100000.0f64).toF32()
+    val base = Aabb(v3(-1.0f32, -1.0f32, top - 1.0f32), v3(1.0f32, 1.0f32, top))
+    val child = Aabb(v3(-0.2f32, -0.2f32, centre - half), v3(0.2f32, 0.2f32, centre + half))
+    val written = centre + on(child, base).z // what at(offset) { box(c = centre) } writes
+    val gap = irSteps(written) - irSteps(half) - irSteps(top)
+    val size = if (gap < 0i64) { 0i64 - gap } else { gap }
+    if (size > worst) { worst = size }
+  }
+  note(out, "5000 random five-decimal stacks (z within 6 m) read back from the IR lattice: worst gap = $worst x 0.01 mm")
+  failed += expect(out, worst == 0i64, b"on(): 0.0 mm gap, exactly, in the compiled scene for five-decimal geometry")
+  var pebble = cylinderMesh(v3(0.31f32, 0.17f32, 3.3333333f32), 0.2f32, 0.1234567f32, 9u32)
+  pebble.rotateEuler(v3(0.3f32, 0.2f32, 0.0f32))
+  restOn(pebble, table)
+  failed += expect(out, pebble.bounds().min.z == snapIr(table.max.z) && closed(pebble), b"restOn(): mesh bottom equals the surface top bit for bit")
+  val hill = heightfield(32u32, 32u32, 4.0f32, 4.0f32) { x, y -> 0.5f32 + 0.3f32 * x }
+  val crate = Aabb(v3(0.5f32, -0.25f32, 5.0f32), v3(1.0f32, 0.25f32, 5.5f32))
+  val drop = onMesh(crate, hill)
+  // The ramp is z = 0.5 + 0.3 x; under x in [0.5, 1] its highest point is 0.8.
+  failed += expect(out, nearF(crate.min.z + drop.z, 0.8f32, 0.00002f32), b"onMesh(): rests on the highest surface point under the footprint")
+  val wall = Aabb(v3(2.0f32, -3.0f32, 0.0f32), v3(2.2f32, 3.0f32, 3.0f32))
+  val shelf = Aabb(v3(0.3f32, 0.0f32, 1.0f32), v3(0.9f32, 1.0f32, 1.1f32))
+  val pressed = shelf.translated(flush(shelf, wall, AXIS_X))
+  failed += expect(out, pressed.max.x == snapIr(wall.min.x) && pressed.min.y == shelf.min.y && pressed.min.z == shelf.min.z, b"flush(AXIS_X): touches the near face, other axes untouched")
+  val behind = Aabb(v3(3.0f32, 0.0f32, 1.0f32), v3(3.5f32, 1.0f32, 1.1f32))
+  failed += expect(out, behind.translated(flush(behind, wall, AXIS_X)).min.x == snapIr(wall.max.x), b"flush(): picks the side the child is on")
+  val ceiling = Aabb(v3(-3.0f32, -3.0f32, 3.0f32), v3(3.0f32, 3.0f32, 3.2f32))
+  val lamp = Aabb(v3(0.0f32, 0.0f32, 1.0f32), v3(0.3f32, 0.3f32, 1.4f32))
+  failed += expect(out, lamp.translated(flush(lamp, ceiling, AXIS_Z)).max.z == snapIr(ceiling.min.z) &&
+    lamp.translated(flush(lamp, wall, AXIS_Y, 0.05f32)).min.y == lamp.translated(flush(lamp, wall, AXIS_Y, 0.05f32)).min.y, b"flush(AXIS_Z): hangs under the ceiling")
+  var crowd = Buf<Aabb>()
+  var s2 = 99u32
+  for (i in 0u32 until 18u32) {
+    s2 = s2 *% 1664525u32 +% 1013904223u32
+    val x = (s2 >> 8).toF32() / 16777216.0f32 * 1.2f32 - 0.6f32
+    s2 = s2 *% 1664525u32 +% 1013904223u32
+    val y = (s2 >> 8).toF32() / 16777216.0f32 * 1.2f32 - 0.6f32
+    s2 = s2 *% 1664525u32 +% 1013904223u32
+    val r = (s2 >> 8).toF32() / 16777216.0f32 * 0.2f32 + 0.1f32
+    crowd.push(Aabb(v3(x - r, y - r, 0.0f32), v3(x + r, y + r, r * 2.0f32)))
+  }
+  var zero = Buf<Vec3>()
+  for (i in 0u64 until crowd.len) { zero.push(Vec3()) }
+  val before = minClearance(crowd, zero)
+  val moves = avoidOverlap(crowd, 0.01f32, 400u32)
+  val after = minClearance(crowd, moves)
+  var grounded = true
+  for (i in 0u64 until moves.len) { if (moves[i].z != 0.0f32) { grounded = false } }
+  note(out, "avoidOverlap, 18 boxes: clearance before=${before.toStr()} after=${after.toStr()} (gap 0.01)")
+  failed += expect(out, before < 0.0f32 && after >= 0.01f32 - 0.00002f32 && grounded && moves[0u64].len() == 0.0f32, b"avoidOverlap(): no pair closer than the gap, hero pinned, all stay on the ground")
+  var aimed = true
+  val from = v3(0.4f32, -2.0f32, 1.5f32)
+  var targets = Buf<Vec3>()
+  targets.push(v3(0.0f32, 0.0f32, 0.0f32)); targets.push(v3(3.0f32, -5.0f32, 4.0f32)); targets.push(v3(-2.0f32, -2.0f32, 1.5f32))
+  targets.push(v3(0.4f32, -2.0f32, 9.0f32)); targets.push(v3(0.5f32, 7.0f32, -3.0f32))
+  for (i in 0u64 until targets.len) {
+    val rot = aimAt(from, targets[i])
+    val want = (targets[i] - from).norm()
+    var arrow = TriMesh()
+    arrow.addVertex(v3(0.0f32, 1.0f32, 0.0f32))
+    arrow.rotateEuler(rot)
+    if ((arrow.position(0u64) - want).len() > 0.0001f32 || (aimDirection(rot) - want).len() > 0.0001f32 || rot.y != 0.0f32) { aimed = false }
+  }
+  failed += expect(out, aimed, b"aimAt(): local +Y points at the target (checked with rotateEuler)")
+  var framed = true
+  var report = Bytes()
+  val hero = Aabb(v3(-0.8f32, -0.3f32, 0.0f32), v3(0.8f32, 0.3f32, 1.9f32))
+  var fills = Buf<F32>()
+  fills.push(0.25f32); fills.push(0.6f32); fills.push(0.9f32)
+  for (i in 0u64 until fills.len) {
+    val cam = frame(hero, fills[i], 35.0f32)
+    val got = screenFill(hero, cam.pos ?: Vec3(), cam.target ?: Vec3(), 35.0f32, 1.7777778f32)
+    val fill = maxF(got.x, got.y)
+    val piece = " ${fills[i].toStr()}->${fill.toStr()}"
+    report.append(piece.utf8)
+    if ((fill - fills[i]).abs() > 0.001f32 || ((cam.target ?: Vec3()) - hero.center()).len() > 0.00001f32) { framed = false }
+  }
+  out.write(b"       frame() requested->measured fill:"); out.println(report)
+  failed += expect(out, framed, b"frame(): the target fills the requested fraction and is centred")
+  val wide = frame(Aabb(v3(-4.0f32, -0.1f32, 0.0f32), v3(4.0f32, 0.1f32, 0.2f32)), 0.8f32, 50.0f32, v3(0.0f32, 1.0f32, 0.0f32))
+  val wf = screenFill(Aabb(v3(-4.0f32, -0.1f32, 0.0f32), v3(4.0f32, 0.1f32, 0.2f32)), wide.pos ?: Vec3(), wide.target ?: Vec3(), 50.0f32, 1.7777778f32)
+  failed += expect(out, nearF(wf.x, 0.8f32, 0.001f32) && wf.y < 0.2f32, b"frame(): a wide target is limited by frame width")
+  failed
+}
+
 fun main(io: Io): U8 {
-  var failed = csgTests(io.out)
-  if (failed != 0u64) { io.out.println(b"CAD unit tests FAILED"); return 1u8 }
-  io.out.println(b"CAD unit tests passed")
+  val (sout, _, _, sfs, _, _, _, _) = io
+  var out = sout
+  var fs = sfs
+  var failed = csgTests(out)
+  failed += bevelTests(out)
+  failed += fractureTests(out, fs)
+  failed += scatterTests(out)
+  failed += constraintTests(out)
+  if (failed != 0u64) { out.println(b"CAD unit tests FAILED"); return 1u8 }
+  out.println(b"CAD and constraint unit tests passed")
   0u8
 }
