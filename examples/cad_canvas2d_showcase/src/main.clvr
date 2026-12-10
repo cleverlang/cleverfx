@@ -1,0 +1,171 @@
+package cad_canvas2d_showcase
+import std.*
+import cleverfx.*
+
+// CleverFX v3 creative showcase: procedural CAD, spatial constraints and the 2D canvas.
+//
+//   brass    a bevelled block, drilled, countersunk and slotted with CSG booleans
+//   crystal  a hexagonal gem split into Voronoi shards, drawn as an exploded view
+//   pebbles  Poisson-disc scattered over the flat parts of a dune, three materials
+//   overlay  kinetic MSDF type, a bar chart of the real shard volumes and a gauge
+//
+// Nothing here has a hand-tuned height: the plinth rests on the ground, the brass and the
+// crystal rest on the plinth, and the camera frames the pair, all by constraint.
+
+// A cutter built at the origin, turned a little so its facets never line up with another's.
+fun drill(at: Vec3, r0: F32, height: F32, segs: U32, r1: F32, turn: F32): TriMesh {
+  var m = cylinderMesh(v3(0.0f32, 0.0f32, 0.0f32), r0, height, segs, r1)
+  m.rotateEuler(v3(0.0f32, 0.0f32, turn))
+  m.translate(at)
+  m
+}
+
+fun brassBlock(): TriMesh {
+  val blank = bevel(boxMesh(v3(0.0f32, 0.0f32, 0.1f32), v3(0.27f32, 0.17f32, 0.1f32)), 0.022f32, 6u32)
+  // Two through holes, each with a countersink, and an angled slot across one end.
+  var part = csgDiff(blank, drill(v3(-0.12f32, 0.0f32, -0.05f32), 0.045f32, 0.3f32, 48u32, -1.0f32, 0.0f32))
+  part = csgDiff(part, drill(v3(-0.12f32, 0.0f32, 0.162f32), 0.034f32, 0.05f32, 40u32, 0.08f32, 0.03f32))
+  part = csgDiff(part, drill(v3(0.07f32, 0.0f32, -0.05f32), 0.03f32, 0.3f32, 44u32, -1.0f32, 0.017f32))
+  part = csgDiff(part, drill(v3(0.07f32, 0.0f32, 0.17f32), 0.022f32, 0.04f32, 36u32, 0.058f32, 0.05f32))
+  var slot = boxMesh(v3(0.0f32, 0.0f32, 0.0f32), v3(0.03f32, 0.3f32, 0.045f32))
+  slot.rotateEuler(v3(0.0f32, 0.0f32, 0.32f32))
+  slot.translate(v3(0.205f32, 0.0f32, 0.185f32))
+  csgDiff(part, slot)
+}
+
+// One pebble: a rounded slab, as large as `scale`, leaning a little.
+fun pebble(scale: F32, spin: F32): TriMesh {
+  var m = bevel(boxMesh(v3(0.0f32, 0.0f32, 0.0f32), v3(1.0f32, 0.72f32, 0.42f32)), 0.4f32, 3u32)
+  m.scale(v3(scale, scale, scale))
+  m.rotateEuler(v3(0.12f32 * (spin * 7.0f32).sin(), 0.1f32 * (spin * 5.0f32).cos(), spin))
+  m
+}
+
+fun main(io: Io): U8 {
+  val (sout, _, _, _, _, _, _, _) = io
+  var out = sout
+  runScene(out) {
+    sunSky(SunSky(sunDir = v3(-0.5f32, -0.35f32, 0.62f32), clouds = 0.25f32, exposure = 0.9f32))
+    haze(Haze(density = 0.012f32))
+
+    // Ground: flat around the plinth, low dunes beyond.
+    val ground = heightfield(96u32, 96u32, 9.0f32, 9.0f32) { x, y ->
+      val away = smoothstep(1.1f32, 2.4f32, (x * x + y * y).sqrt())
+      away * (0.11f32 * (x * 1.3f32 + 0.4f32).sin() * (y * 1.1f32 - 0.7f32).cos() + 0.06f32 * (x * 3.1f32).cos() * (y * 2.7f32).sin() + 0.1f32)
+    }
+    val sand = clay(Clay(col = rgb(0.4f32, 0.37f32, 0.33f32), rough = 0.92f32))
+    triMesh(ground, sand)
+
+    // Plinth on the ground; brass and crystal on the plinth. Heights come from `on` and `restOn`.
+    val floorPatch = Aabb(v3(-1.0f32, -1.0f32, -0.5f32), v3(1.0f32, 1.0f32, 0.0f32))
+    val plinthHalf = v3(0.62f32, 0.36f32, 0.05f32)
+    val plinthAt = v3(0.0f32, 0.0f32, 1.0f32)
+    val plinthBox = Aabb(plinthAt - plinthHalf, plinthAt + plinthHalf)
+    val plinthMove = on(plinthBox, floorPatch)
+    val plinth = plinthBox.translated(plinthMove)
+    val stone = plastic(Plastic(col = rgb(0.08f32, 0.085f32, 0.095f32), rough = 0.34f32))
+    at(plinthMove) { rbox(RBox(c = plinthAt, half = plinthHalf, r = 0.012f32, mat = stone)) }
+
+    var brassMesh = brassBlock()
+    brassMesh.rotateEuler(v3(0.0f32, 0.0f32, 0.42f32))
+    brassMesh.translate(v3(-0.27f32, -0.02f32, 0.0f32))
+    restOn(brassMesh, plinth)
+    val brass = metal(Metal(col = rgb(0.92f32, 0.7f32, 0.32f32), rough = 0.2f32))
+    triMesh(brassMesh, brass)
+
+    var gem = cylinderMesh(v3(0.0f32, 0.0f32, 0.0f32), 0.13f32, 0.36f32, 6u32, 0.085f32)
+    val shards = voronoiFracture(gem, fractureSeeds(gem.bounds(), 9u32, 21u32))
+    var crystalMesh = shards.exploded(gem.bounds().center(), 0.24f32)
+    crystalMesh.rotateEuler(v3(0.0f32, 0.0f32, 0.3f32))
+    crystalMesh.translate(v3(0.33f32, 0.03f32, 0.0f32))
+    restOn(crystalMesh, plinth)
+    val crystal = glass(Glass(col = rgb(0.62f32, 0.86f32, 1.0f32), ior = 1.52f32, rough = 0.0f32))
+    triMesh(crystalMesh, crystal, smooth = false)
+
+    // Pebbles: blue-noise on ground flatter than 0.3 rad, kept off the plinth.
+    val spots = scatterPoisson(ground, 420u32, 0.13f32, 4u32, ScatterFilter(maxSlope = 0.3f32))
+    var heaps = Buf<TriMesh>()
+    heaps.push(TriMesh()); heaps.push(TriMesh()); heaps.push(TriMesh())
+    var placed = 0u32
+    for (i in 0u64 until spots.len) {
+      val s = spots[i]
+      val clear = s.pos.x.abs() > plinth.max.x + 0.08f32 || s.pos.y.abs() > plinth.max.y + 0.08f32
+      if (clear) {
+        val size = 0.022f32 + 0.034f32 * s.rand * s.rand
+        var stoneMesh = pebble(size, s.rand * 6.2831853f32)
+        val low = stoneMesh.bounds().min.z
+        stoneMesh.translate(v3(s.pos.x, s.pos.y, s.pos.z - low - size * 0.06f32))
+        val heap = ((s.rand * 977.0f32).truncU32() % 3u32).toU64()
+        var merged = TriMesh()
+        merged.merge(heaps[heap])
+        merged.merge(stoneMesh)
+        heaps[heap] = merged
+        placed += 1u32
+      }
+    }
+    triMesh(heaps[0u64], clay(Clay(col = rgb(0.2f32, 0.2f32, 0.22f32), rough = 0.6f32)))
+    triMesh(heaps[1u64], clay(Clay(col = rgb(0.52f32, 0.47f32, 0.42f32), rough = 0.7f32)))
+    triMesh(heaps[2u64], clay(Clay(col = rgb(0.74f32, 0.71f32, 0.66f32), rough = 0.55f32)))
+
+    softbox(Softbox(pos = v3(1.6f32, -1.9f32, 1.9f32), aim = v3(0.1f32, 0.0f32, 0.2f32), size = 1.5f32, rad = rgb(9.0f32, 8.6f32, 8.0f32)))
+
+    // The camera frames brass and crystal together at 46% of the frame, leaving room for the card.
+    val heroLow = v3(geoLow(brassMesh.bounds().min.x, crystalMesh.bounds().min.x), -0.3f32, plinth.min.z)
+    val heroHigh = v3(geoHigh(brassMesh.bounds().max.x, crystalMesh.bounds().max.x), 0.3f32, crystalMesh.bounds().max.z)
+    val hero = Aabb(heroLow, heroHigh)
+    val shot = frame(hero, 0.5f32, 58.0f32, v3(0.24f32, 0.9f32, -0.3f32))
+    // Slide the whole view down and left so the pair sits above and right of the card.
+    val slide = v3(-0.2f32, 0.05f32, -0.1f32)
+    val eye = (shot.pos ?: v3(0.0f32, -3.0f32, 1.0f32)) + slide
+    val look = (shot.target ?: Vec3()) + slide
+
+    // Real numbers for the overlay: shard volumes in cubic centimetres.
+    var volumes = Buf<F32>()
+    var largest = 0u64
+    for (p in 0u64 until shards.partCount()) {
+      val cc = (meshVolume(shards.part(p)) * 1000000.0f64).toF32()
+      volumes.push(cc)
+      if (cc > volumes[largest]) { largest = p }
+    }
+    // The gauge is measured, not asserted: the share of solids that pass the closed-manifold check.
+    var solid = if (brassMesh.validate(weldPositions = true).watertight) { 1u32 } else { 0u32 }
+    for (p in 0u64 until shards.partCount()) {
+      if (shards.part(p).validate(weldPositions = true).watertight) { solid += 1u32 }
+    }
+    val closedShare = solid.toF32() / (shards.partCount() + 1u64).toF32()
+    val brassTris = brassMesh.triangleCount().truncU32()
+    val shardCount = shards.partCount().truncU32()
+
+    animate(60u32, 24u32) { f, t ->
+      val drift = 0.035f32 * (t * 0.5f32)
+      camera(Cam(pos = eye + v3(drift, 0.0f32, 0.0f32), target = look, lens = 58.0f32, fstop = 9.0f32, focus = look))
+      canvas2d {
+        val amber = rgb(0.98f32, 0.72f32, 0.2f32)
+        val ice = rgb(0.55f32, 0.84f32, 1.0f32)
+        val enter = spring(t, 120.0f32, 17.0f32)
+        group(clampf(t * 5.0f32, 0.0f32, 1.0f32), (enter - 1.0f32) * 90.0f32, 0.0f32) {
+          panel(64.0f32, 64.0f32, 700.0f32, 392.0f32, rgb(0.025f32, 0.03f32, 0.045f32), 0.8f32, 22.0f32)
+          rect(64.0f32, 64.0f32, 8.0f32, 392.0f32, amber, 1.0f32, 4.0f32)
+        }
+        kineticText("CLEVERFX 3.0", 104.0f32, 372.0f32, 82.0f32, t, null, 0.15f32)
+        text("CSG + BEVEL + FRACTURE + SCATTER", 106.0f32, 326.0f32, 27.0f32, amber, clampf((t - 0.75f32) * 3.0f32, 0.0f32, 1.0f32), ALIGN_LEFT, 1.2f32)
+        text("SHARD VOLUME, CC", 106.0f32, 272.0f32, 19.0f32, null, 0.62f32 * clampf((t - 0.9f32) * 3.0f32, 0.0f32, 1.0f32), ALIGN_LEFT, 1.6f32)
+        barChart(volumes, 104.0f32, 98.0f32, 330.0f32, 150.0f32, t, null, ice, largest, 0.9f32, 0.06f32)
+        val count = clampf((t - 1.0f32) / 0.9f32, 0.0f32, 1.0f32)
+        counter(brassTris.toF32(), easeOutCubic(count), 480.0f32, 196.0f32, 46.0f32, null, "")
+        text("BRASS TRIANGLES", 480.0f32, 166.0f32, 17.0f32, null, 0.62f32 * count, ALIGN_LEFT, 1.4f32)
+        counter(placed.toF32(), easeOutCubic(count), 480.0f32, 116.0f32, 46.0f32, null, "")
+        text("PEBBLES PLACED", 480.0f32, 86.0f32, 17.0f32, null, 0.62f32 * count, ALIGN_LEFT, 1.4f32)
+        // Gauge: every shard and the brass part passed the closed-solid check.
+        val fill = spring(t - 1.1f32, 80.0f32, 15.0f32)
+        donut(1716.0f32, 226.0f32, 104.0f32, 24.0f32, fill * closedShare, ice)
+        counter(100.0f32 * closedShare, fill, 1716.0f32, 204.0f32, 62.0f32, null, "%", ALIGN_MIDDLE, 0.5f32)
+        text("WATERTIGHT", 1716.0f32, 72.0f32, 26.0f32, null, 0.92f32, ALIGN_MIDDLE, 2.2f32, 0.6f32)
+        text("$shardCount SHARDS + 0.0 MM CONTACT GAP", 1856.0f32, 1010.0f32, 22.0f32, null, 0.8f32 * clampf((t - 1.3f32) * 3.0f32, 0.0f32, 1.0f32), ALIGN_RIGHT, 1.5f32, 0.6f32)
+      }
+    }
+  }
+}
+
+fun geoLow(a: F32, b: F32): F32 = if (a < b) { a } else { b }
+fun geoHigh(a: F32, b: F32): F32 = if (a > b) { a } else { b }

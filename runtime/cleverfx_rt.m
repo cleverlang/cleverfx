@@ -297,6 +297,7 @@ static id<MTLComputePipelineState> load_pso(id<MTLDevice> dev, NSString *libPath
 #include "optics.h"
 #include "optics_motion.h"
 #include "overlay2d.h"
+#include "canvas2d.h"
 #include "cfxtake_bench.h"
 #include "wavefront.h"
 #include "profile.h"
@@ -872,7 +873,8 @@ int main(int argc, char **argv) {
       if (count) fclose(count);
     }
     Overlay2D overlay = overlay_create(dev, scenePath, outW, outH, (float)timelineFrames / (float)fps);
-    BOOL overlayScene = overlayEnabled && (overlay.items.count > 0 || streamPath);
+    Canvas2DLayer canvas = canvas_create(scenePath, outW, outH);
+    BOOL overlayScene = overlayEnabled && (overlay.items.count > 0 || canvas.fixed.length > 0 || streamPath);
     NSDictionary *cvAttrs = overlayScene ? @{(NSString *)kCVMetalTextureUsage:
       @(MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget)} : nil;
 
@@ -970,6 +972,7 @@ int main(int argc, char **argv) {
         double t = streamPath && stream.hasTime ? stream.time : (double)f / (double)fps;
         drawOverlay = overlay_raster(&overlay, dev, (int)(f & 1u), streamPath ? stream.overlay : nil, t);
       }
+      BOOL drawCanvas = overlayScene && !isWarmup && canvas_prepare(&canvas, dev, (int)(f & 1u), streamPath ? stream.overlay : nil);
 
       // (1) CleverLang RT + G-buffer + Unpack command buffer
       id<MTLCommandBuffer> cb1 = [queue commandBuffer];
@@ -1147,6 +1150,7 @@ int main(int argc, char **argv) {
           [enc2 dispatchThreads:MTLSizeMake(outW, outH, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
           [enc2 endEncoding];
           if (drawOverlay) overlay_encode(&overlay, cb1, texBgra, (int)(f & 1u));
+          if (drawCanvas) canvas_encode(&canvas, cb1, texBgra, (int)(f & 1u));
         }
         [cb1 commit];
       } else {
@@ -1229,6 +1233,7 @@ int main(int argc, char **argv) {
             [enc3 endEncoding];
           }
           if (drawOverlay) overlay_encode(&overlay, cb2, texBgra, (int)(f & 1u));
+          if (drawCanvas) canvas_encode(&canvas, cb2, texBgra, (int)(f & 1u));
           OIDNH filter = oidnFlt[postSlot];
           void (^submitPost)(void) = ^{
             pOidnExecuteFilterAsync(filter);
@@ -1263,6 +1268,7 @@ int main(int argc, char **argv) {
           [enc2 dispatchThreads:MTLSizeMake(outW, outH, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
           [enc2 endEncoding];
           if (drawOverlay) overlay_encode(&overlay, cb1, texBgra, (int)(f & 1u));
+          if (drawCanvas) canvas_encode(&canvas, cb1, texBgra, (int)(f & 1u));
           [cb1 commit];
         }
       }
@@ -1361,6 +1367,7 @@ int main(int argc, char **argv) {
               overlay.compositedFrames, overlay.rasterFrames ? overlay.rasterMs / overlay.rasterFrames : 0.0,
               overlay.rasterFrames, overlay.reusedFrames, runs ? gpu * 1000.0 / runs : 0.0);
     }
+    canvas_report(&canvas);
     overlay_release(&overlay);
     if (hasMeshes) fprintf(stderr, "  meshes: %u instances, %u BLASes, %llu unique triangles, %lu textures\n",
                            hwrt.meshInstances, hwrt.meshBlases, (unsigned long long)hwrt.uniqueMeshTris,

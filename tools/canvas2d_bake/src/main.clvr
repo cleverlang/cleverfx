@@ -1,0 +1,21 @@
+package canvas2d_bake
+import std.*
+import cleverfx.*
+
+// Writes the canvas2d MSDF font atlas to stdout for the renderer:
+// u32 width, height, distance range (F32 bits), 0, then width * height texels (0xAARRGGBB), little-endian.
+private fun put(b: &mut Buf<U8>, x: U32) {
+  b.push((x & 255u32).truncU8()); b.push(((x >> 8) & 255u32).truncU8())
+  b.push(((x >> 16) & 255u32).truncU8()); b.push((x >> 24).truncU8())
+}
+
+fun main(io: Io): U8 {
+  val (sout, _, _, _, _, _, _, _) = io
+  var out = sout
+  val atlas = fontAtlas()
+  var bytes = Bytes()
+  put(bytes, fontAtlasWidth()); put(bytes, fontAtlasHeight()); put(bytes, FONT_RANGE.toBits()); put(bytes, 0u32)
+  for (i in 0u64 until atlas.len) { put(bytes, atlas[i]) }
+  out.write(bytes)
+  0u8
+}

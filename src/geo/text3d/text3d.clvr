@@ -8,7 +8,7 @@ import self.geo.spatial.*
 
 // Original geometric outlines on a 14-unit cap-height grid. Each pair is hex XY.
 // A slash opens a counter. A pipe starts a detached solid.
-private fun glyphOutline(c: U8): Bytes = when (c) {
+internal fun glyphOutline(c: U8): Bytes = when (c) {
   65u8 -> b"00 20 34 84 90 b0 7e 4e / 46 5b 6b 76" // A
   66u8 -> b"00 80 a2 a5 87 a9 ac 8e 0e / 22 72 83 85 76 26 / 28 78 89 8b 7c 2c"
   67u8 -> b"a2 80 30 03 0b 3e 8e ac ab 8b 7c 4c 2a 24 42 72 83 a3"

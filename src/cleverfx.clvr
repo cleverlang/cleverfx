@@ -11,3 +11,5 @@ public import self.geo.metaballs.*
 public import self.geo.text3d.*
 
 public import self.modeling.*
+public import self.canvas2d.*
+public import self.canvas2d.gpu.*

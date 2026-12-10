@@ -95,6 +95,13 @@ metallib runtime/wavefront.metal cleverfx_wavefront_mesh $MFLAGS -I "$B" -I runt
 metallib runtime/wavefront.metal cleverfx_optics $MFLAGS -std=metal3.1 -DCFX_OPTICS=1 -I "$B"
 metallib runtime/wavefront.metal cleverfx_optics_mesh $MFLAGS -std=metal3.1 -DCFX_OPTICS=1 -DHWRT_MESH=1 -I "$B" -I runtime
 
+echo "[canvas2d] CleverLang 2D canvas kernel (Metal + WGSL) and MSDF font atlas..."
+"$CLEVER" metal src/canvas2d/gpu/gpu.clvr --msl -o "$B/canvas2d.metal"
+metallib "$B/canvas2d.metal" cleverfx_canvas2d $MFLAGS -Wno-unused-function
+"$CLEVER" wgsl src/canvas2d/gpu/gpu.clvr -o "$B/canvas2d.wgsl"
+"$CLEVER" c tools/canvas2d_bake/src/main.clvr --exe -o "$B/canvas2d_bake" >/dev/null
+"$B/canvas2d_bake" < /dev/null > "$B/canvas2d_atlas.bin"
+
 echo "[5/5] Linking out/cleverfx-rt (Metal 4 + MetalFX + VideoToolbox)..."
 clang -O2 -fobjc-arc -Wall -Wno-deprecated-declarations -Iruntime runtime/cleverfx_rt.m \
   -framework Metal -framework MetalFX -framework CoreVideo -framework VideoToolbox \

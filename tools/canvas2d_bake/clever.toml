@@ -1,0 +1,5 @@
+[package]
+name = "canvas2d_bake"
+
+[deps]
+cleverfx = { path = "../.." }
