@@ -897,9 +897,12 @@ int main(int argc, char **argv) {
     int pendingSlot = 0;
     uint64_t totalSamplesTraced = 0;
     uint32_t countedFrames = 0;
-    // GPU time of each frame's trace command buffer (immune to CPU contention on a shared box).
+    // GPU start/end of each frame's trace command buffer: the span from the first start to the
+    // last end over the frame count is the GPU-side frame time (pipelined buffers overlap, so
+    // their individual durations would double count).
     enum { GPU_FRAME_CAP = 1u << 16 };
-    double *gpuFrameMs = calloc(GPU_FRAME_CAP, sizeof(double));
+    double *gpuFrameSpan = calloc(2u * GPU_FRAME_CAP, sizeof(double));
+    const BOOL gpuTimer = getenv("CFX_GPU_TIMER") != NULL; // CFX_GPU_TIMER=1: print gpu_frame_ms
 
     for (uint32_t step = 0; streamPath || step < totalSteps; step++) @autoreleasepool {
       int isWarmup = (modeMfx && step < nWarm);
@@ -981,9 +984,9 @@ int main(int argc, char **argv) {
       // (1) CleverLang RT + G-buffer + Unpack command buffer
       id<MTLCommandBuffer> cb1 = [queue commandBuffer];
       cb1.label = @"CleverFX trace and guides";
-      if (!isWarmup && f < GPU_FRAME_CAP) {
-        double *slotMs = gpuFrameMs + f;
-        [cb1 addCompletedHandler:^(id<MTLCommandBuffer> done) { *slotMs = (done.GPUEndTime - done.GPUStartTime) * 1000.0; }];
+      if (gpuTimer && !isWarmup && f < GPU_FRAME_CAP) {
+        double *slot = gpuFrameSpan + 2u * f;
+        [cb1 addCompletedHandler:^(id<MTLCommandBuffer> done) { slot[0] = done.GPUStartTime; slot[1] = done.GPUEndTime; }];
       }
       if (volumes.count) {
         volume_encode(&volumes, cb1, filmTime);
@@ -1363,17 +1366,16 @@ int main(int argc, char **argv) {
     }
     {
       uint32_t n = MIN(frames, (uint32_t)GPU_FRAME_CAP), k = 0;
-      double *sorted = malloc(MAX(n, 1u) * sizeof(double)), sum = 0;
-      for (uint32_t i = 0; i < n; ++i) if (gpuFrameMs[i] > 0) { sorted[k++] = gpuFrameMs[i]; sum += gpuFrameMs[i]; }
-      if (k) {
-        qsort_b(sorted, k, sizeof(double), ^int(const void *a, const void *b) {
-          double x = *(const double *)a, y = *(const double *)b;
-          return (x > y) - (x < y);
-        });
-        fprintf(stderr, "  gpu_frame_ms: median %.1f  mean %.1f  min %.1f  (trace command buffer, %u frames)\n",
-                sorted[k / 2], sum / k, sorted[0], k);
-      }
-      free(sorted);
+      double first = 1e300, last = 0;
+      for (uint32_t i = 0; i < n; ++i)
+        if (gpuFrameSpan[2u * i + 1] > 0) {
+          first = MIN(first, gpuFrameSpan[2u * i]);
+          last = MAX(last, gpuFrameSpan[2u * i + 1]);
+          ++k;
+        }
+      if (k > 1)
+        fprintf(stderr, "  gpu_frame_ms: %.1f  (trace command buffers, first GPU start to last GPU end over %u frames)\n",
+                (last - first) * 1000.0 / k, k);
     }
     if (takes.count) fprintf(stderr, "  takes: %u, %u bodies, %llu instanced triangles\n", takes.count, takes.bodies,
                              (unsigned long long)(hwrt.totalTris));
@@ -1398,7 +1400,7 @@ int main(int argc, char **argv) {
               overlay.rasterFrames, overlay.reusedFrames, runs ? gpu * 1000.0 / runs : 0.0);
     }
     overlay_release(&overlay);
-    free(gpuFrameMs);
+    free(gpuFrameSpan);
     if (hasMeshes) fprintf(stderr, "  meshes: %u instances, %u BLASes, %llu unique triangles, %lu textures\n",
                            hwrt.meshInstances, hwrt.meshBlases, (unsigned long long)hwrt.uniqueMeshTris,
                            (unsigned long)hwrt.mesh.textures.count);

@@ -92,7 +92,7 @@ metallib runtime/wavefront.metal cleverfx_wavefront $MFLAGS -I "$B"
 python3 runtime/hwrt_xform.py "$B/mesh_cleverfx_rt.metal" "$B/cleverfx_rt_mesh.metal" rt "$B/wavefront_mesh_helpers.h" --mesh
 python3 runtime/hwrt_xform.py "$B/mesh_cleverfx_gbuf.metal" "$B/cleverfx_gbuf_mesh.metal" gbuf --mesh
 metallib "$B/cleverfx_rt_mesh.metal" cleverfx_rt_mesh $MFLAGS -I runtime
-metallib "$B/cleverfx_gbuf_mesh.metal" cleverfx_gbuf_mesh $MFLAGS -I runtime
+metallib "$B/cleverfx_gbuf_mesh.metal" cleverfx_gbuf_mesh $MFLAGS -I runtime -DMESH_SURFACE_NOINLINE=1
 metallib runtime/wavefront.metal cleverfx_wavefront_mesh $MFLAGS -I "$B" -I runtime -DHWRT_MESH=1
 metallib runtime/wavefront.metal cleverfx_optics $MFLAGS -std=metal3.1 -DCFX_OPTICS=1 -I "$B"
 metallib runtime/wavefront.metal cleverfx_optics_mesh $MFLAGS -std=metal3.1 -DCFX_OPTICS=1 -DHWRT_MESH=1 -I "$B" -I runtime

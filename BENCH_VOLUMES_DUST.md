@@ -55,7 +55,8 @@ runScene(out) {
 
   // ── One take, four materials: CFXT0001 material_id indexes the table ──────────────────
   // 0 granite, 1 mossy rock, 2 fence timber, 3 concrete barriers, 4 cairn stones (contract).
-  // Up to 16 entries; ids past the table use entry 0.
+  // Up to 16 entries; ids past the table use entry 0. Without `materials` every body uses the
+  // single `material`, as before; with it, `materials` supersedes `material`.
   take("sim/rockfall.cfxtake", geometry = "sim/rockfall.cgeo", upAxis = "y",
     materials = mats(granite, moss, timber, concrete))
 
@@ -94,6 +95,11 @@ Field reference:
   multiScatter = 0.6, pos, start = 0, speed = 1, upAxis, fallback`.
   - Frames past the end hold the last frame. A 2-channel file (flags bit 1, temperature) is
     accepted; only density is used.
+  - Lighting comes from the sun, the HDRI and the sky. `pointLight`/`spotLight`/area lights do not
+    scatter in volumes (they still light surfaces behind and inside them).
+  - **Not exercised by the verification scene:** 2-channel files, the `fallback` path, an explicit
+    `upAxis` override, and HDRI-lit volumes (the test scene uses the analytic sky). The code paths
+    exist and parse; treat them as unverified until a scene uses them.
 - **`DustPuffs` / `DustPuff`.** `DustPuffs` fields: `density = 1, albedo, g = 0.6,
   multiScatter = 0.6, res = 128, noiseFreq = 1.1, table`. `DustPuff` fields: `pos, time = 0,
   radius = 1.2, density = 1, rise = 0.5, drift, growth = 1.6, life = 3.5`.
@@ -146,7 +152,13 @@ The film has three shots (1080p PNGs in `out/volume_dust_test/final/`, each insp
   granite, green mossy rock, wood-grain fence timber and grey cast-concrete barriers with formwork
   lines. Impact dust drifts across the frame.
 - **Wavefront** (`--wavefront`, take-free variant: takes are megakernel-only): the same plume, puffs
-  and triplanar cliff. At 960×540 and 32 spp it matches the megakernel at **PSNR 48.2 dB, SSIM 0.995**.
+  and triplanar cliff. At 960×540, 32 spp (adaptive, OIDN), frame 40, it matches the megakernel at
+  **PSNR 68.1 dB, SSIM 0.99992**.
+- **Order independence.** With several volumes, each segment tracks every volume, keeps the nearest
+  collision and multiplies the transmittances, so the result does not depend on statement order.
+  (An earlier version composited volumes in declaration order; swapping `volume` and `dustPuffs`
+  changed the image by 30.9 dB and darkened the plume in shot C. After the fix the two orders agree
+  at 43 dB / SSIM 0.974, which is sampling noise.)
 
 Gate:
 
@@ -156,20 +168,28 @@ Gate:
 
 ## Backwards compatibility
 
-The four required scenes were rendered before any change on this branch and again after it
-(960×540, 16 spp, OIDN; frame 64 for the take scenes, frame 0 otherwise):
+The four required scenes were rendered before any change on this branch and again with the final
+binary (960×540, 16 spp, OIDN; frame 64 for the take scenes, frame 0 otherwise):
 
 | Scene | PSNR vs pre-change | SSIM |
 |---|---|---|
 | `cleverfx_studio` | ∞ (bit-identical) | 1.000000 |
 | `botanical_hero` | ∞ (bit-identical) | 1.000000 |
-| `rockfall_avalanche` | 56.9 dB | 0.99932 |
-| `domino_sunrise_10k` | 52.4 dB | 0.99868 |
+| `rockfall_avalanche` | ∞ (bit-identical) | 1.000000 |
+| `domino_sunrise_10k` | ∞ (bit-identical) | 1.000000 |
 
-The take scenes are not deterministic run to run even on one build: two renders of
-`rockfall_avalanche` from the same post-change binary differ by 52.6 dB, SSIM 0.9984. Their
-differences are therefore inside that noise floor. Scenes without the new statements take the old
-code paths:
+The pre-change build (`aeb79a1`) renders the take scenes bit-identically run to run, and so does
+this branch. An intermediate version did not: once the textured and triplanar paths were added to
+`mesh_surface`, the G-buffer kernel (`cleverfx_gbuf_mesh`) produced different depth and motion
+vectors for some SIMD groups on identical inputs. Dispatching it twice in one frame gave different
+results, in scenes that never take the new paths. The OIDN guides changed with them, about 53 dB run
+to run. Bisecting by metallib, then by code block, showed that the kernel's own code shape triggers
+it, not any uninitialized input; it looks like a GPU compiler problem. Building that one kernel with
+`mesh_surface` as a real call (`-DMESH_SURFACE_NOINLINE=1` in `tools/build.sh`) makes it
+deterministic in all five scenes (0 differing words in 30 frames each). The beauty kernels keep
+the inlined function and were deterministic throughout.
+
+Scenes without the new statements take the old code paths:
 - `OPT_VOLUME` is unset, so tracking and shadow transmittance return early.
 - A 1³ dummy 3D texture is bound.
 - `texScale ≤ 0` reads as 1.
@@ -177,19 +197,28 @@ code paths:
 
 ## Performance (Apple M5 Max)
 
-> The machine was shared during the measurements: another lane's `alpine_sim` was running at about
-> 300% CPU, along with several Lean builds. Single runs varied by up to 2×. Each number below is the
-> median of 4 back-to-back on/off pairs, and the overhead is the median of the paired differences.
-> GPU command-buffer times are distorted by frame pipelining, so wall render time is reported.
-> Read these numbers as ±15%.
+> The machine was shared during every measurement session (other lanes' simulations and builds),
+> and single runs varied by up to 2×, even within a round. Read the numbers as a range, not a point.
+> Each round renders all four configurations back to back. Two statistics are reported: the
+> difference of the per-configuration minima (the least-contended runs) and the median of the
+> per-round paired differences. `gpu_frame_ms` (first GPU start to last GPU end of the trace command
+> buffers, opt-in with `CFX_GPU_TIMER=1`) tracked wall time within 1% in every run, because the
+> renders are GPU-bound.
 
 Conditions: 1920×1080, 16 spp, `--adaptive 0 --denoiser none`, 60 frames (t = 0 to 2 s, both
-volumes live, the plume covering roughly a quarter of the frame).
+volumes live, the plume covering roughly a quarter of the frame). Final binary, 4 rounds, lightest
+load of the sessions:
 
-| Backend / scene | Volumes off | Volumes on | Overhead |
+| Backend / scene | Volumes off (min / median) | Volumes on (min / median) | Overhead (min-based / paired median) |
 |---|---|---|---|
-| Megakernel, full scene (take + 18 maps + triplanar) | 292.3 ms/frame | 487.2 ms/frame | **+196 ms/frame (+67%)** |
-| Wavefront, take-free variant | 172.4 ms/frame | 361.6 ms/frame | **+184 ms/frame (+107%)** |
+| Megakernel, full scene (take + 18 maps + triplanar) | 270.6 / 381.0 ms | 409.9 / 478.2 ms | **+139 / +169 ms/frame** (+51% / +44%) |
+| Wavefront, take-free variant | 145.4 / 170.3 ms | 273.2 / 334.5 ms | **+128 / +164 ms/frame** (+88% / +96%) |
+
+Earlier sessions on intermediate builds, under heavier contention, measured +161 to +350 ms/frame
+for the megakernel and +171 to +184 ms/frame for the wavefront. Those builds had the same volume
+code except the order-independent compositing, which adds no tracking work. A fair summary is
+**about +130 to +200 ms/frame at 1080p/16 spp for a quarter-frame plume plus a dust field**, roughly
++40 to +100% of the volume-free frame.
 
 Breakdown and per-frame preparation:
 
@@ -199,8 +228,9 @@ Breakdown and per-frame preparation:
   128×120×74 puff bake every frame, and the 8³ majorant rebuild.
 - **Volumetric shadows on surface shadow rays** were the largest single cost. Before this lane
   shipped, a profile with them disabled removed about half the overhead. The march now uses
-  3-voxel jittered steps with a 24-step budget (it was 1.5 voxels and 48 steps). Overhead fell from
-  about +258 to about +165 ms/frame in sequential runs, with no visible change in the shadows.
+  3-voxel jittered steps with a 24-step budget (it was 1.5 voxels and 48 steps). In an A/B at
+  128 spp the two settings agree at 65.9 dB / SSIM 0.99991, and the new setting was faster in 2 of 3
+  timing runs and tied in the third.
 - **The rest** is the camera/bounce segment estimator. Each segment runs ratio and delta tracking
   over the majorant DDA. At the collision it adds sun/HDRI in-scatter, which costs one BVH
   visibility ray and a 40-step optical-depth march at depth 0 (20 steps deeper), plus a 16-step
@@ -224,7 +254,7 @@ Breakdown and per-frame preparation:
 | Take materials | `runtime/cfxtake_rt.h` parses `prims`, sets per-body `CfxTakeBody.userID` from `material_id` (out of range → entry 0), and builds per-body MeshInfo with object-space maps. `runtime/cfxtake.metal` writes the instance and motion userID per body. `hwrt_accel.h` hides every template. |
 | DSL | `src/types/types.clvr` (`Volume`, `DustPuffs`, `DustPuff`, material map fields) and `src/scene/scene.clvr` (`volume`, `dustPuffs`, `dustPuff`, `mats`, `take(materials)`). `engine/src/scene/ir/ir.clvr` whitelists the renderer-owned statements. |
 | Tools | `tools/gen_cfxvol_plume.c`, `tools/gen_material_take.py`, `tools/fetch_polyhaven.py`, `tools/lint.py`, `tools/ask.py`. |
-| Diagnostics | `cleverfx-rt` prints `volumes: N (...) / frame blits / puff bakes`, the per-take `N-material table, bodies per material`, and the new `gpu_frame_ms` line. |
+| Diagnostics | `cleverfx-rt` prints `volumes: N (...) / frame blits / puff bakes`, the per-take `N-material table, bodies per material`, and, with `CFX_GPU_TIMER=1`, a `gpu_frame_ms` line. `CFX_VOLUME_BENCH=1` times volume preparation. |
 
 ## Known limits
 
@@ -233,8 +263,9 @@ Breakdown and per-frame preparation:
   clean. A volume-aware guide pass, blending albedo and normal by (1 − T), is the next step if a
   shot shows blotches.
 - **Multiple scattering is approximated.** It uses single in-scatter at the first collision plus 3
-  Wrenninge octaves, not path-traced volume bounces. Dense plumes in the shadow of other dust
-  therefore come out darker than a brute-force reference would (visible at the left edge of shot C).
+  Wrenninge octaves, not path-traced volume bounces. Dense plumes in the shadow of other dust come
+  out somewhat darker than a brute-force reference would.
+- **Volumes scatter only sun, HDRI and sky light.** Local lights are not in-scattered.
 - **Shadow transmittance is a jittered ray march.** It is unbiased only in the limit of step size.
   Camera rays use unbiased ratio and delta tracking.
 - **Takes are megakernel-only.** That was already the case before this lane.

@@ -578,9 +578,13 @@ static float3 volume_inscatter(constant OpticsUniforms& u, constant uint* sc, de
     return light;
 }
 
-// Woodcock-tracks the segment [0, distance) through every volume: the in-scatter estimate at
-// the first real collision (weighted by the albedo, so the tracking pdf cancels T sigma_t) is
-// added, and the throughput is multiplied by the ratio-tracking transmittance.
+// Woodcock-tracks the segment [0, distance) through every volume. Overlapping media are
+// independent Poisson processes, so the combined medium's first collision is the nearest of the
+// per-volume first collisions, and it scatters with that volume's albedo: one in-scatter
+// estimate there (weighted by the albedo, so the tracking pdf cancels T sigma_t), with the
+// pre-segment throughput. The background then sees the product of the ratio-tracking
+// transmittances. Order-independent; once the product is zero, later volumes only look for a
+// nearer collision.
 static float3 volume_segment(constant OpticsUniforms& u, constant uint* sc, device const float* cdf,
                              texture2d<float, access::read> hdri, Sampler rng, thread const OpticalRay& rt,
                              uint depth, float3 o, float3 d, float distance, thread float3& throughput) {
@@ -588,21 +592,25 @@ static float3 volume_segment(constant OpticsUniforms& u, constant uint* sc, devi
     thread const VolumeCtx& v = rt.vol;
     VolRng r = vol_rng(rng.x, rng.y, rng.seed, rng.sample, 0x51u + depth * 7u);
     float jitter = r.next();
-    float3 radiance = 0.0f;
+    float transmittance = 1.0f, nearest = INFINITY;
+    uint hit = 0xffffffffu;
     for (uint i = 0; i < v.u->count; ++i) {
-        constant VolumeGrid& g = v.u->grid[i];
-        VolSpan s = vol_span(g, o, d, distance);
+        VolSpan s = vol_span(v.u->grid[i], o, d, distance);
+        if (transmittance <= 0.0f) s.t1 = min(s.t1, nearest);
         if (!(s.t0 < s.t1)) continue;
         VolTrack track = {&v, r, 1.0f, -1.0f, 0u};
         vol_walk(v, i, s, track);
         r = track.rng;
-        if (track.collision >= 0.0f) {
-            float3 x = fma(d, track.collision, o);
-            radiance += throughput * float3(g.albedo[0], g.albedo[1], g.albedo[2]) *
-                        volume_inscatter(u, sc, cdf, hdri, rng, rt, depth, x, d, g, jitter);
-        }
-        throughput *= track.transmittance;
-        if (max3(throughput) <= 0.0f) break;
+        if (track.collision >= 0.0f && track.collision < nearest) { nearest = track.collision; hit = i; }
+        transmittance *= track.transmittance;
     }
+    float3 radiance = 0.0f;
+    if (hit != 0xffffffffu) {
+        constant VolumeGrid& g = v.u->grid[hit];
+        float3 x = fma(d, nearest, o);
+        radiance = throughput * float3(g.albedo[0], g.albedo[1], g.albedo[2]) *
+                   volume_inscatter(u, sc, cdf, hdri, rng, rt, depth, x, d, g, jitter);
+    }
+    throughput *= transmittance;
     return radiance;
 }

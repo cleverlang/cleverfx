@@ -58,6 +58,23 @@ static float3 mesh_unit(float3 v, float3 fallback) {
     return lengthSq > 1e-30f ? v * rsqrt(lengthSq) : fallback;
 }
 
+// One map sampled with up to three projections; the UV path passes weights (1, 0, 0).
+static float4 mesh_sample3(texture2d<float> t, float2 uvX, float2 uvY, float2 uvZ, float3 blend) {
+    constexpr sampler linearSampler(coord::normalized, address::repeat, filter::linear);
+    float4 c = t.sample(linearSampler, uvX, level(0));
+    if (blend.y == 0.0f && blend.z == 0.0f) return c;
+    c *= blend.x;
+    if (blend.y > 0.0f) c += t.sample(linearSampler, uvY, level(0)) * blend.y;
+    if (blend.z > 0.0f) c += t.sample(linearSampler, uvZ, level(0)) * blend.z;
+    return c;
+}
+
+// The G-buffer kernel (cleverfx_gbuf_mesh, built with -DMESH_SURFACE_NOINLINE=1) keeps this a real
+// call: inlined into that kernel, the textured paths made the GPU compiler corrupt unrelated outputs
+// (depth, motion vectors) for some SIMD groups, so identical inputs gave different G-buffers.
+#if MESH_SURFACE_NOINLINE
+__attribute__((noinline))
+#endif
 static MeshSurface mesh_surface(thread const HwRtCtx& hw, uint instance, uint triangle, float2 bary,
                                 float3x3 normalMatrix) {
     device const MeshInfo& info = hw.meshInstances[instance];
@@ -78,7 +95,6 @@ static MeshSurface mesh_surface(thread const HwRtCtx& hw, uint instance, uint tr
         if (dot(n, geom) < 0.0f) n = -n;
     }
 
-    constexpr sampler linearSampler(coord::normalized, address::repeat, filter::linear);
     int albedoTex = info.albedoTex < 0 ? surface.albedoTex : info.albedoTex;
     int normalTex = info.normalTex < 0 ? surface.normalTex : info.normalTex;
     int roughTex = info.roughTex < 0 ? surface.roughTex : info.roughTex;
@@ -88,13 +104,20 @@ static MeshSurface mesh_surface(thread const HwRtCtx& hw, uint instance, uint tr
     if (info.albedo & 0xffu) color *= mesh_albedo(info.albedo);
     float rough = surface.roughness, metal = surface.metallic;
     float3 worldGeom = mesh_unit(normalMatrix * geom, float3(0, 0, 1));
-    bool worldTriplanar = false;
+    if (albedoTex < 0 && normalTex < 0 && roughTex < 0)
+        return {worldGeom, mesh_unit(normalMatrix * n, worldGeom), color, rough, metal, leafKey};
 
-    if ((info.flags & MESH_TRIPLANAR) && (albedoTex >= 0 || normalTex >= 0 || roughTex >= 0)) {
+    // One sampling site per map for both projections: UV mapping is the triplanar blend with
+    // weights (1, 0, 0).
+    bool triplanar = (info.flags & MESH_TRIPLANAR) != 0u;
+    bool worldTriplanar = false;
+    float3 pn = n, pg = geom;
+    float3 blend = float3(1.0f, 0.0f, 0.0f), axisSign = float3(1.0f);
+    float2 uvX = (w * a.uv + bary.x * b.uv + bary.y * c.uv) * texScale, uvY = uvX, uvZ = uvX;
+    if (triplanar) {
         // Triplanar: three planar projections blended by pow(|n|, 4), in world space for static
         // geometry (no UV stretching on steep faces) or in object space for take bodies.
         float3 p = w * float3(a.pos) + bary.x * float3(b.pos) + bary.y * float3(c.pos);
-        float3 pn = n, pg = geom;
         if (!(info.flags & MESH_OBJECT_SPACE)) {
             device const HwRtInstance& inst = hw.instances[instance];
             float3x3 inv(inst.inverse[0], inst.inverse[1], inst.inverse[2]);
@@ -109,30 +132,25 @@ static MeshSurface mesh_surface(thread const HwRtCtx& hw, uint instance, uint tr
             }
         }
         p *= texScale;
-        float3 blend = pow(abs(pn), 4.0f);
+        blend = pow(abs(pn), 4.0f);
         blend /= max(blend.x + blend.y + blend.z, 1e-8f);
-        float3 axisSign = select(float3(-1.0f), float3(1.0f), pn >= 0.0f);
-        float2 uvX = float2(p.z, p.y) * float2(axisSign.x, 1.0f);
-        float2 uvY = float2(p.x, p.z) * float2(axisSign.y, 1.0f);
-        float2 uvZ = float2(p.x, p.y) * float2(-axisSign.z, 1.0f);
-        if (albedoTex >= 0) {
-            texture2d<float> t = hw.meshArgs->textures[albedoTex];
-            color *= t.sample(linearSampler, uvX, level(0)).rgb * blend.x +
-                     t.sample(linearSampler, uvY, level(0)).rgb * blend.y +
-                     t.sample(linearSampler, uvZ, level(0)).rgb * blend.z;
-        }
-        if (roughTex >= 0) {
-            texture2d<float> t = hw.meshArgs->textures[roughTex];
-            float3 mr = t.sample(linearSampler, uvX, level(0)).rgb * blend.x +
-                        t.sample(linearSampler, uvY, level(0)).rgb * blend.y +
-                        t.sample(linearSampler, uvZ, level(0)).rgb * blend.z;
-            if (info.flags & MESH_ROUGH_RED) rough *= mr.r;
-            else { rough *= mr.g; metal *= mr.b; }
-        }
-        if (normalTex >= 0) {
+        axisSign = select(float3(-1.0f), float3(1.0f), pn >= 0.0f);
+        uvX = float2(p.z, p.y) * float2(axisSign.x, 1.0f);
+        uvY = float2(p.x, p.z) * float2(axisSign.y, 1.0f);
+        uvZ = float2(p.x, p.y) * float2(-axisSign.z, 1.0f);
+    }
+    if (albedoTex >= 0) color *= mesh_sample3(hw.meshArgs->textures[albedoTex], uvX, uvY, uvZ, blend).rgb;
+    if (roughTex >= 0) {
+        float3 mr = mesh_sample3(hw.meshArgs->textures[roughTex], uvX, uvY, uvZ, blend).rgb;
+        if (info.flags & MESH_ROUGH_RED) rough *= mr.r;
+        else { rough *= mr.g; metal *= mr.b; }
+    }
+    if (normalTex >= 0) {
+        texture2d<float> t = hw.meshArgs->textures[normalTex];
+        float strength = info.normalTex < 0 ? surface.normalScale : 1.0f;
+        if (triplanar) {
             // Whiteout-blended triplanar normal mapping (tangent frames from the projection axes).
-            texture2d<float> t = hw.meshArgs->textures[normalTex];
-            float strength = info.normalTex < 0 ? surface.normalScale : 1.0f;
+            constexpr sampler linearSampler(coord::normalized, address::repeat, filter::linear);
             float3 tX = t.sample(linearSampler, uvX, level(0)).xyz * 2.0f - 1.0f;
             float3 tY = t.sample(linearSampler, uvY, level(0)).xyz * 2.0f - 1.0f;
             float3 tZ = t.sample(linearSampler, uvZ, level(0)).xyz * 2.0f - 1.0f;
@@ -146,18 +164,7 @@ static MeshSurface mesh_surface(thread const HwRtCtx& hw, uint instance, uint tr
             float3 mapped = mesh_unit(float3(tX.z, tX.y, tX.x) * blend.x + float3(tY.x, tY.z, tY.y) * blend.y +
                                       tZ * blend.z, pn);
             if (dot(mapped, pg) > 0.0f) pn = mapped;
-        }
-        if (worldTriplanar) return {worldGeom, pn, color, rough, metal, leafKey};
-        n = pn;
-    } else {
-        float2 uv = (w * a.uv + bary.x * b.uv + bary.y * c.uv) * texScale;
-        if (albedoTex >= 0) color *= hw.meshArgs->textures[albedoTex].sample(linearSampler, uv, level(0)).rgb;
-        if (roughTex >= 0) {
-            float3 mr = hw.meshArgs->textures[roughTex].sample(linearSampler, uv, level(0)).rgb;
-            if (info.flags & MESH_ROUGH_RED) rough *= mr.r;
-            else { rough *= mr.g; metal *= mr.b; }
-        }
-        if (normalTex >= 0) {
+        } else {
             float4 tangent = w * a.tangent + bary.x * b.tangent + bary.y * c.tangent;
             if (abs(tangent.w) <= 1e-5f) {
                 // No authored tangents (take parts, OBJ): the triangle's own UV frame.
@@ -169,19 +176,20 @@ static MeshSurface mesh_surface(thread const HwRtCtx& hw, uint instance, uint tr
                     tangent = float4(tu, dot(cross(n, tu), tv) < 0.0f ? -1.0f : 1.0f);
                 }
             }
-            float3 t = mesh_unit(tangent.xyz - n * dot(n, tangent.xyz), float3(0));
-            if (abs(tangent.w) > 1e-5f && dot(t, t) > 0.0f) {
-                float3 bitangent = (tangent.w < 0.0f ? -1.0f : 1.0f) * cross(n, t);
-                float3 map = hw.meshArgs->textures[normalTex].sample(linearSampler, uv, level(0)).xyz * 2.0f - 1.0f;
-                map.xy *= info.normalTex < 0 ? surface.normalScale : 1.0f;
-                float3 mapped = mesh_unit(t * map.x + bitangent * map.y + n * map.z, n);
-                if (dot(mapped, geom) > 0.0f) n = mapped;
+            float3 tg = mesh_unit(tangent.xyz - n * dot(n, tangent.xyz), float3(0));
+            if (abs(tangent.w) > 1e-5f && dot(tg, tg) > 0.0f) {
+                float3 bitangent = (tangent.w < 0.0f ? -1.0f : 1.0f) * cross(n, tg);
+                float3 map = mesh_sample3(t, uvX, uvY, uvZ, blend).xyz * 2.0f - 1.0f;
+                map.xy *= strength;
+                float3 mapped = mesh_unit(tg * map.x + bitangent * map.y + n * map.z, n);
+                if (dot(mapped, geom) > 0.0f) pn = mapped;
             }
         }
     }
+    if (worldTriplanar) return {worldGeom, pn, color, rough, metal, leafKey};
     // The complete local normal frame follows the inverse transpose, including
     // nonuniform scales and reflected instances.
-    return {worldGeom, mesh_unit(normalMatrix * n, worldGeom), color, rough, metal, leafKey};
+    return {worldGeom, mesh_unit(normalMatrix * pn, worldGeom), color, rough, metal, leafKey};
 }
 
 static MeshSurface mesh_surface(thread const HwRtCtx& hw, uint instance, uint triangle, float2 bary) {
