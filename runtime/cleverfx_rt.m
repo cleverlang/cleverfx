@@ -581,6 +581,7 @@ int main(int argc, char **argv) {
     if (!dev) die("no Metal device");
     NSString *assetBase = assetDir ? @(assetDir) : [NSURL fileURLWithPath:@(scenePath)].URLByDeletingLastPathComponent.path;
     CfxTakeSet takes = cfx_parse_takes(scenePath, assetBase);
+    material_maps_parse(scenePath, assetBase);
     if (takes.count) {
       if (!hasMeshes || !useHwRt) die("takes need hardware ray tracing and a template mesh primitive");
       if (useWavefrontOpt) die("takes render with the megakernel backend; drop --wavefront");
@@ -590,6 +591,9 @@ int main(int argc, char **argv) {
     Optics optics = parse_optics(scenePath, assetDir, sceneWords, dev, dynamicTlas || motionBlur);
     if (!useHwRt && (optics.defaults.flags || optics.shutter > 0 || optics.endShutter > 0 || motionBlur))
       die("scene optics require hardware ray tracing");
+    VolumeSet volumes = volume_parse(scenePath, assetBase);
+    volume_load(&volumes, dev, scenePath);
+    if (volumes.count && getenv("CFX_VOLUME_BENCH")) volume_bench(&volumes, dev, fps, frames);
     BOOL oidnXyz = !strcmp(oidnSpaceName, "xyz") || (!strcmp(oidnSpaceName, "auto") && optics.spectral);
     if (optics.defaults.flags & OPT_GLASSFX) {
       const OpticsSurface *table = optics.surface.contents;
@@ -893,6 +897,12 @@ int main(int argc, char **argv) {
     int pendingSlot = 0;
     uint64_t totalSamplesTraced = 0;
     uint32_t countedFrames = 0;
+    // GPU start/end of each frame's trace command buffer: the span from the first start to the
+    // last end over the frame count is the GPU-side frame time (pipelined buffers overlap, so
+    // their individual durations would double count).
+    enum { GPU_FRAME_CAP = 1u << 16 };
+    double *gpuFrameSpan = calloc(2u * GPU_FRAME_CAP, sizeof(double));
+    const BOOL gpuTimer = getenv("CFX_GPU_TIMER") != NULL; // CFX_GPU_TIMER=1: print gpu_frame_ms
 
     for (uint32_t step = 0; streamPath || step < totalSteps; step++) @autoreleasepool {
       int isWarmup = (modeMfx && step < nWarm);
@@ -974,6 +984,14 @@ int main(int argc, char **argv) {
       // (1) CleverLang RT + G-buffer + Unpack command buffer
       id<MTLCommandBuffer> cb1 = [queue commandBuffer];
       cb1.label = @"CleverFX trace and guides";
+      if (gpuTimer && !isWarmup && f < GPU_FRAME_CAP) {
+        double *slot = gpuFrameSpan + 2u * f;
+        [cb1 addCompletedHandler:^(id<MTLCommandBuffer> done) { slot[0] = done.GPUStartTime; slot[1] = done.GPUEndTime; }];
+      }
+      if (volumes.count) {
+        volume_encode(&volumes, cb1, filmTime);
+        optics_attach_volumes(&frameOptics, &volumes);
+      }
       if (dynamicTlas && !tlasCB) {
         cfx_takes_encode(&takes, cb1, hwrt.desc[slot].instanceDescriptorBuffer, hwrt.bufInstInvXform[slot],
                          filmTime, 1.0 / fps, takeMotion, takeKeys);
@@ -1339,6 +1357,26 @@ int main(int argc, char **argv) {
       wallS, (wallS * 1000.0) / (double)frames);
     if (dynamicTlas) fprintf(stderr, "  tlas_update_ms: %.3f (GPU average per frame, %u TLAS instances)\n",
                              tlasUpdateMs / frames, (unsigned)hwrt.desc[0].instanceCount);
+    if (volumes.count) {
+      fprintf(stderr, "  volumes: %u (", volumes.count);
+      for (uint32_t i = 0; i < volumes.count; ++i)
+        fprintf(stderr, "%s%s %ux%ux%u", i ? ", " : "", volumes.items[i].puffs ? "dust puffs" : "cfxvol",
+                volumes.items[i].dims[0], volumes.items[i].dims[1], volumes.items[i].dims[2]);
+      fprintf(stderr, ") | frame blits: %llu | puff bakes: %llu\n", volumes.blits, volumes.bakes);
+    }
+    {
+      uint32_t n = MIN(frames, (uint32_t)GPU_FRAME_CAP), k = 0;
+      double first = 1e300, last = 0;
+      for (uint32_t i = 0; i < n; ++i)
+        if (gpuFrameSpan[2u * i + 1] > 0) {
+          first = MIN(first, gpuFrameSpan[2u * i]);
+          last = MAX(last, gpuFrameSpan[2u * i + 1]);
+          ++k;
+        }
+      if (k > 1)
+        fprintf(stderr, "  gpu_frame_ms: %.1f  (trace command buffers, first GPU start to last GPU end over %u frames)\n",
+                (last - first) * 1000.0 / k, k);
+    }
     if (takes.count) fprintf(stderr, "  takes: %u, %u bodies, %llu instanced triangles\n", takes.count, takes.bodies,
                              (unsigned long long)(hwrt.totalTris));
     if (modeOidn) fprintf(stderr, "  oidn_space: %s\n", oidnXyz ? "CIE XYZ (white-normalized)" : "linear Rec.709");
@@ -1362,6 +1400,7 @@ int main(int argc, char **argv) {
               overlay.rasterFrames, overlay.reusedFrames, runs ? gpu * 1000.0 / runs : 0.0);
     }
     overlay_release(&overlay);
+    free(gpuFrameSpan);
     if (hasMeshes) fprintf(stderr, "  meshes: %u instances, %u BLASes, %llu unique triangles, %lu textures\n",
                            hwrt.meshInstances, hwrt.meshBlases, (unsigned long long)hwrt.uniqueMeshTris,
                            (unsigned long)hwrt.mesh.textures.count);

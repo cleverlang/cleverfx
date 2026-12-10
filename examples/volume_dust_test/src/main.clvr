@@ -1,0 +1,132 @@
+package volume_dust_test
+import std.*
+import cleverfx.*
+
+// CleverFX v3 lane 5 verification scene: heterogeneous volumes, multi-material textured takes
+// and triplanar terrain, under a low three-quarter backlight so the dust glows.
+//
+//  - A real 128^3 CFXV0001 impact plume (+Y up, f16 m^-1), played at film time with frame
+//    interpolation, rising off the debris fan behind the barrier row.
+//  - Procedural FBM dust puffs at every boulder impact, read from the take generator's impact
+//    table, baked on the GPU each frame.
+//  - One rigid-body take mixing four textured materials by per-body material_id: granite and
+//    mossy boulders, fence timber, concrete Jersey barriers.
+//  - A cliff wall in two heightfield halves with the same rock maps: the near half UV-mapped
+//    (the maps stretch down the steep face), the far half triplanar (sharp, no stretching).
+//
+// Assets: `examples/volume_dust_test/make_assets.sh` (CC0 Poly Haven maps, the plume, the take).
+// Film: shot A (0-1.8 s) wide and backlit, shot B (1.8-2.9 s) along the cliff face and its
+// UV/triplanar seam, shot C (2.9-4 s) sun-lit back over the boulders to the barriers and fence.
+
+const FILM_FRAMES: U32 = 120u32
+const FPS: U32 = 30u32
+
+// A 13 m cliff wall along the right of the valley, its face looking down -X, with eroded
+// buttresses, a bedding ledge and a talus apron; flat valley floor elsewhere.
+private fun cliffHeight(x: F32, y: F32): F32 {
+  val wobble = 0.9f32 * (0.31f32 * y).sin() + 0.45f32 * (0.83f32 * y + 1.3f32).sin()
+  val foot = 10.0f32 + wobble
+  val rise = smoothstep(foot - 0.4f32, foot + 1.5f32, x)
+  val ledge = 0.35f32 * smoothstep(0.55f32, 0.7f32, (0.37f32 * (x - foot) + 0.11f32 * y).sin() * 0.5f32 + 0.5f32)
+  val buttress = 0.8f32 * (0.9f32 * y + 0.3f32 * x).sin() * rise
+  val erosion = 0.18f32 * (2.3f32 * y + 1.7f32 * x).sin() * (1.9f32 * x - 0.7f32 * y).cos() +
+    0.07f32 * (6.1f32 * y - 3.3f32 * x).sin()
+  val talus = 1.2f32 * smoothstep(foot - 4.0f32, foot, x)
+  talus * (1.0f32 - rise) + rise * (13.0f32 + buttress + ledge) + erosion * (0.4f32 + rise)
+}
+
+// A far ridge closing the valley, untextured.
+private fun ridgeHeight(x: F32, y: F32): F32 =
+  (11.0f32 + 5.0f32 * (0.11f32 * x).sin() + 2.5f32 * (0.27f32 * x + 0.7f32).sin()) * smoothstep(-14.0f32, 10.0f32, y)
+
+private fun shot(t: F32): Cam {
+  if (t < 1.8f32) {
+    val u = smoothstep(0.0f32, 1.8f32, t)
+    return Cam(pos = v3(lerpf(-2.2f32, -1.6f32, u), lerpf(-9.5f32, -8.8f32, u), lerpf(1.9f32, 2.1f32, u)),
+      target = v3(1.6f32, 8.0f32, 3.4f32), lens = 26.0f32)
+  }
+  if (t < 2.9f32) {
+    val u = smoothstep(1.8f32, 2.9f32, t)
+    return Cam(pos = v3(lerpf(3.6f32, 4.0f32, u), lerpf(-1.5f32, -1.1f32, u), lerpf(2.2f32, 2.3f32, u)),
+      target = v3(10.4f32, 8.0f32, 4.6f32), lens = 30.0f32)
+  }
+  // From the debris fan back over the boulders to the barrier row and the fence, with the sun
+  // behind the camera: granite, moss, timber and concrete from one take.
+  val u = smoothstep(2.9f32, 4.0f32, t)
+  Cam(pos = v3(lerpf(-8.6f32, -8.2f32, u), lerpf(9.6f32, 9.2f32, u), lerpf(2.9f32, 2.8f32, u)),
+    target = v3(-3.0f32, 3.8f32, 0.6f32), lens = 30.0f32)
+}
+
+@limits(heap = 1024 MiB)
+fun main(io: Io): U8 {
+  val (sout, _, _, _, _, _, _, _) = io
+  var out = sout
+  runScene(out) {
+    // Low sun ahead and to the left: rim-lit dust, long shadows toward camera, and raking light
+    // across the cliff face on the right.
+    val elev = 19.0f32 * TAU / 360.0f32
+    sunSky(SunSky(sunDir = v3(-0.5f32 * elev.cos(), 0.866f32 * elev.cos(), elev.sin()),
+      sunColor = rgb(1.0f32, 0.9f32, 0.76f32), turbidity = 2.8f32, clouds = 0.1f32, exposure = 1.0f32))
+    haze(Haze(density = 0.0025f32, heightFalloff = 0.15f32, sunScatter = 0.8f32))
+
+    // material_id 0..3: CLEVERFX_V3_CONTRACT granite, mossy rock, fence timber, concrete.
+    val granite = clay(Clay(col = rgb(1.0f32, 1.0f32, 1.0f32), rough = 1.0f32, sss = 0.0f32, bump = 0.0f32,
+      tex = "assets/rock_boulder_dry_diff_1k.jpg", normalMap = "assets/rock_boulder_dry_nor_gl_1k.jpg",
+      roughMap = "assets/rock_boulder_dry_rough_1k.jpg", triplanar = true, texScale = 0.9f32))
+    val moss = clay(Clay(col = rgb(1.0f32, 1.0f32, 1.0f32), rough = 1.0f32, sss = 0.0f32, bump = 0.0f32,
+      tex = "assets/mossy_rock_diff_1k.jpg", normalMap = "assets/mossy_rock_nor_gl_1k.jpg",
+      roughMap = "assets/mossy_rock_rough_1k.jpg", triplanar = true, texScale = 0.8f32))
+    val timber = plastic(Plastic(col = rgb(1.0f32, 1.0f32, 1.0f32), rough = 1.0f32,
+      tex = "assets/old_planks_02_diff_1k.jpg", normalMap = "assets/old_planks_02_nor_gl_1k.jpg",
+      roughMap = "assets/old_planks_02_rough_1k.jpg", texScale = 0.45f32))
+    val concrete = plastic(Plastic(col = rgb(1.0f32, 1.0f32, 1.0f32), rough = 1.0f32,
+      tex = "assets/concrete_wall_001_diff_1k.jpg", normalMap = "assets/concrete_wall_001_nor_gl_1k.jpg",
+      roughMap = "assets/concrete_wall_001_rough_1k.jpg", texScale = 0.5f32))
+
+    // The same cliff texture twice: UV-mapped on the left half, triplanar on the right.
+    val cliffUv = clay(Clay(col = rgb(0.78f32, 0.84f32, 0.95f32), rough = 1.0f32, sss = 0.0f32, bump = 0.0f32,
+      tex = "assets/rock_face_diff_2k.jpg", normalMap = "assets/rock_face_nor_gl_2k.jpg",
+      roughMap = "assets/rock_face_rough_2k.jpg", texScale = 5.0f32))
+    val cliffTri = clay(Clay(col = rgb(0.78f32, 0.84f32, 0.95f32), rough = 1.0f32, sss = 0.0f32, bump = 0.0f32,
+      tex = "assets/rock_face_diff_2k.jpg", normalMap = "assets/rock_face_nor_gl_2k.jpg",
+      roughMap = "assets/rock_face_rough_2k.jpg", triplanar = true, texScale = 0.2f32))
+    val ground = clay(Clay(col = rgb(1.0f32, 1.0f32, 1.0f32), rough = 1.0f32, sss = 0.0f32, bump = 0.0f32,
+      tex = "assets/rock_ground_diff_1k.jpg", normalMap = "assets/rock_ground_nor_gl_1k.jpg",
+      roughMap = "assets/rock_ground_rough_1k.jpg", triplanar = true, texScale = 0.33f32))
+    val valley = clay(Clay(col = rgb(0.30f32, 0.27f32, 0.23f32), rough = 0.95f32, sss = 0.0f32))
+
+    floor(z = -0.25f32, half = 200.0f32, mat = valley)
+    // Valley floor (triplanar ground) left of the cliff, then the cliff in two halves meeting at
+    // y = 8: UV-mapped toward the camera, triplanar beyond.
+    var apron = heightfield(97u32, 121u32, 16.0f32, 40.0f32, { x, y ->
+      0.06f32 * (0.7f32 * x).sin() * (0.5f32 * y).cos() })
+    apron.translate(v3(-2.0f32, 6.0f32, 0.0f32))
+    triMesh(apron, ground)
+    var near = heightfield(241u32, 161u32, 12.0f32, 20.0f32, { x, y -> cliffHeight(x + 12.0f32, y - 2.0f32) })
+    near.translate(v3(12.0f32, -2.0f32, 0.0f32))
+    triMesh(near, cliffUv)
+    var far = heightfield(241u32, 161u32, 12.0f32, 20.0f32, { x, y -> cliffHeight(x + 12.0f32, y + 18.0f32) })
+    far.translate(v3(12.0f32, 18.0f32, 0.0f32))
+    triMesh(far, cliffTri)
+    var ridge = heightfield(161u32, 25u32, 240.0f32, 30.0f32, { x, y -> ridgeHeight(x, y) })
+    ridge.translate(v3(0.0f32, 100.0f32, 0.0f32))
+    triMesh(ridge, valley)
+
+    take("assets/alpine_mixed.cfxtake", geometry = "assets/alpine_props.cgeo",
+      materials = mats(granite, moss, timber, concrete), upAxis = "y", smooth = true)
+
+    // The 128^3 plume: +Y-up file, its source moved to (1, 10.5, 0); 1.33 s of sim over 3.3 s.
+    volume(Volume(path = "assets/plume_128.cfxvol", density = 1.0f32, albedo = v3(0.80f32, 0.70f32, 0.57f32),
+      g = 0.62f32, multiScatter = 0.65f32, pos = v3(0.0f32, 2.5f32, 0.0f32), start = 0.0f32, speed = 0.4f32))
+    // Impact dust from the take generator's impact table plus one hand-placed burst.
+    dustPuffs(DustPuffs(density = 0.45f32, albedo = v3(0.78f32, 0.69f32, 0.58f32), g = 0.6f32, res = 128u32,
+      table = "assets/alpine_impacts.json"))
+    dustPuff(DustPuff(pos = v3(-4.2f32, 7.2f32, 0.2f32), time = 0.3f32, radius = 1.6f32, density = 1.2f32,
+      rise = 0.6f32, drift = v3(0.4f32, -0.3f32, 0.0f32), life = 4.0f32))
+
+    camera(shot(0.0f32))
+    animate(FILM_FRAMES, FPS) { _, t ->
+      camera(shot(t))
+    }
+  }
+}

@@ -302,7 +302,7 @@ kernel void wf_intersect(device Paths& paths [[buffer(0)]],
                          device Control& ctl [[buffer(6)]],
                          constant WfParams& p [[buffer(7)]],
 #if CFX_OPTICS
-                         OPT_UNIFORMS, OPT_ACCEL,
+                         OPT_UNIFORMS, OPT_ACCEL, OPT_ENVIRONMENT,
 #endif
                          HWRT_MESH_KERNEL_ARGS
                          uint local [[thread_index_in_threadgroup]],
@@ -317,11 +317,18 @@ kernel void wf_intersect(device Paths& paths [[buffer(0)]],
 #if CFX_OPTICS
         uint root = root_of(path, p);
         Sampler rng = sampler_for(sc, p, rootData[root], sample_of(root, p));
-        OpticalRay rt = {{HWRT_MESH_CONTEXT}, motion, bool(optics.flags & OPT_MOTION), shutter_time(optics, rng)};
+        OpticalRay rt = {{HWRT_MESH_CONTEXT}, motion, bool(optics.flags & OPT_MOTION), shutter_time(optics, rng), OPT_VOLUME_CONTEXT};
         OpticalHit hit = optics_hit(sc, paths.origin[path], paths.dir[path], cam, rt);
         if (optics.flags & OPT_HAZE) {
             float3 weight = paths.throughput[path];
             float3 c = haze_segment(optics, sc, paths.origin[path], paths.dir[path], hit.distance, weight);
+            paths.radiance[path] = packed_float3(float3(paths.radiance[path]) + c);
+            paths.throughput[path] = packed_float3(weight);
+        }
+        if (optics.flags & OPT_VOLUME) {
+            float3 weight = paths.throughput[path];
+            float3 c = volume_segment(optics, sc, cdf, hdri, rng, rt, depth_of(f), paths.origin[path],
+                                      paths.dir[path], hit.distance, weight);
             paths.radiance[path] = packed_float3(float3(paths.radiance[path]) + c);
             paths.throughput[path] = packed_float3(weight);
         }
@@ -482,7 +489,7 @@ kernel void wf_shade_emit(device Paths& paths [[buffer(0)]],
 #if CFX_OPTICS
         uint root = root_of(path, p);
         Sampler rng = sampler_for(sc, p, rootData[root], sample_of(root, p));
-        OpticalRay rt = {{HWRT_MESH_CONTEXT}, motion, bool(optics.flags & OPT_MOTION), shutter_time(optics, rng)};
+        OpticalRay rt = {{HWRT_MESH_CONTEXT}, motion, bool(optics.flags & OPT_MOTION), shutter_time(optics, rng), OPT_VOLUME_CONTEXT};
 #endif
         if ((!probe && (flags & GLASS_AFTER_ROUGH) && light != NO_LIGHT && !(sc[pb + 2] & CAUSTIC))
 #if CFX_OPTICS
@@ -696,7 +703,7 @@ kernel void wf_shade_glass(device Paths& paths [[buffer(0)]],
         uint root = root_of(path, p);
         Sampler rng = sampler_for(sc, p, rootData[root], sample_of(root, p));
 #if CFX_OPTICS
-        OpticalRay rt = {{HWRT_MESH_CONTEXT}, motion, bool(optics.flags & OPT_MOTION), shutter_time(optics, rng)};
+        OpticalRay rt = {{HWRT_MESH_CONTEXT}, motion, bool(optics.flags & OPT_MOTION), shutter_time(optics, rng), OPT_VOLUME_CONTEXT};
         live = shade_glass(paths, sc, path, rng, optics, surfaces, rt);
 #else
         live = shade_glass(paths, sc, path, rng, p, {HWRT_MESH_CONTEXT}, child);
@@ -941,7 +948,7 @@ kernel void wf_shade_opaque(device Paths& paths [[buffer(0)]],
         uint root = root_of(path, p);
         Sampler rng = sampler_for(sc, p, roots.pixel[root], sample_of(root, p));
 #if CFX_OPTICS
-        OpticalRay rt = {{HWRT_MESH_CONTEXT}, motion, bool(optics.flags & OPT_MOTION), shutter_time(optics, rng)};
+        OpticalRay rt = {{HWRT_MESH_CONTEXT}, motion, bool(optics.flags & OPT_MOTION), shutter_time(optics, rng), OPT_VOLUME_CONTEXT};
         live = shade_opaque(paths, roots, sc, path, rng, rt, optics, surfaces, cdf, hdri, shadow);
 #else
         live = shade_opaque(paths, roots, sc, path, rng, {HWRT_MESH_CONTEXT}, shadow);
@@ -978,10 +985,12 @@ kernel void wf_trace_shadow(device Paths& paths [[buffer(0)]],
 #if CFX_OPTICS
     uint root = root_of(shadows.path[i] & 0x7fffffffu, p);
     Sampler rng = sampler_for(sc, p, rootData[root], sample_of(root, p));
-    OpticalRay rt = {{HWRT_MESH_CONTEXT}, motion, bool(optics.flags & OPT_MOTION), shutter_time(optics, rng)};
+    OpticalRay rt = {{HWRT_MESH_CONTEXT}, motion, bool(optics.flags & OPT_MOTION), shutter_time(optics, rng), OPT_VOLUME_CONTEXT};
     float3 o = shadows.origin[i], d = shadows.dir[i];
     float3 visibility = optics_visibility(sc, o, d, shadows.tMax[i], rt) *
                         exp(-haze_depth(optics, o, d, shadows.tMax[i]));
+    if ((optics.flags & OPT_VOLUME) && max3(visibility) > 0.0f)
+        visibility *= volume_transmittance(rt.vol, o, d, shadows.tMax[i], rng.two(450 + (i & 7u)).x);
 #else
     uint tr[3], o[3], d[3];
     hwrt_write3(o, shadows.origin[i]);

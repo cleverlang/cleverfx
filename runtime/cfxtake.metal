@@ -117,7 +117,7 @@ kernel void cfx_take_instances(device const uchar* take [[buffer(0)]],
   inst.mask = mask;
   inst.intersectionFunctionTableOffset = 0u;
   inst.accelerationStructureIndex = body.blas;
-  inst.userID = fr.userID;
+  inst.userID = body.userID;
 
   float3x3 normal(r[0] / s.x, r[1] / s.y, r[2] / s.z);
   float3x3 inv = transpose(normal);
@@ -137,7 +137,7 @@ kernel void cfx_take_instances(device const uchar* take [[buffer(0)]],
     mi.mask = mask;
     mi.intersectionFunctionTableOffset = 0u;
     mi.accelerationStructureIndex = body.blas;
-    mi.userID = fr.userID;
+    mi.userID = body.userID;
     mi.motionTransformsStartIndex = m * 2u;
     mi.motionTransformsCount = 2u;
     mi.motionStartBorderMode = 0u; // MTLMotionBorderModeClamp

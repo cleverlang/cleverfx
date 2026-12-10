@@ -22,6 +22,8 @@ static float3 environment_nee(constant OpticsUniforms& u, constant uint* sc, dev
         float3 from = leaf && dot3(light.dir, geomN) < 0.0f ? fma(geomN, -2.0f * RAY_OFFSET, origin) : origin;
         float3 visibility = optics_visibility(sc, from, light.dir, 1e30f, rt);
         float fog = exp(-haze_depth(u, from, light.dir, OPT_HAZE_LIMIT));
+        if ((flags & OPT_VOLUME) && max3(visibility) > 0.0f)
+            fog *= volume_transmittance(rt.vol, from, light.dir, 1e30f, fract(xi.x * 7.31f + xi.y * 3.17f));
         float3 value = throughput * visibility * f * (light.rad / light.pdf) *
                        (optics_mis(light.pdf, bpdf) * fog);
         radiance += limit_sum(value, depth > 0 ? sf(sc, 34) : 0.0f);

@@ -2,6 +2,7 @@
 
 enum {
   OPT_SUN = 1u, OPT_HDRI = 2u, OPT_HAZE = 4u, OPT_SURFACE = 8u, OPT_MOTION = 16u, OPT_GLASSFX = 32u,
+  // OPT_VOLUME = 64u (volume_shared.h): heterogeneous volumes
   OPT_UNIFORMS_SLOT = 14, OPT_SURFACE_SLOT = 15, OPT_CDF_SLOT = 16, OPT_MOTION_SLOT = 17,
   OPT_HDRI_TEXTURE = 4
 };

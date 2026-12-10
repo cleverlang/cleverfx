@@ -25,16 +25,24 @@ ONE = (1.0, 1.0, 1.0)
 MATERIALS = {"lambert", "metal", "glass", "plastic", "emit", "brand", "clay", "water", "leaf"}
 PRIMITIVES = {"box", "rbox", "sphere", "cyl", "torus", "rect", "arealight", "mesh"}
 OVERLAY_KINDS = {"text", "badge", "bar", "panel"}
-TAKE_KEYS = {"path", "geometry", "fallback", "fallbackgeometry", "prim", "start", "speed", "up"}
+TAKE_KEYS = {"path", "geometry", "fallback", "fallbackgeometry", "prim", "prims", "start", "speed", "up"}
+# Renderer-owned volume statements (runtime/volume.h): KEY -> value count; strings are paths or words.
+VOLUME_KEYS = {
+    "volume": {"path": "s", "fallback": "s", "up": "s", "density": 1, "albedo": 3, "g": 1, "ms": 1, "pos": 3,
+               "start": 1, "speed": 1},
+    "dustpuffs": {"path": "s", "density": 1, "albedo": 3, "g": 1, "ms": 1, "res": 1, "freq": 1},
+    "dustpuff": {"pos": 3, "time": 1, "radius": 1, "density": 1, "rise": 1, "drift": 2, "growth": 1, "life": 1},
+}
 PROCEDURAL_GEOMETRY = {"domino_box", "box"}  # take bodies built by the renderer, not files
-ASSET_ARGS = {"path", "tex", "norm"}
+ASSET_ARGS = {"path", "tex", "norm", "albedomap", "normalmap", "roughmap"}
 OPTIONS = {
     **dict.fromkeys("pos target focus zenith nadir col emit absorb sss_col transtint c lo hi half a b u v loc rad "
                     "scale sundir suncolor color patcol2".split(), 3),
     **dict.fromkeys("lens fstop bokeh roll diffuse glossy transmission total clamp rr rough ior coat coatrough "
                     "waveamp wavescale flowspeed sss bump bumpscale r rib major minor power mat axis "
                     "shutter path tex norm strength sunradius turbidity clouds exposure density heightfalloff "
-                    "sunscatter pattern patscale wetness filmnm abbe filmior filmvar trans leafvar".split(), 1),
+                    "sunscatter pattern patscale wetness filmnm abbe filmior filmvar trans leafvar "
+                    "albedomap normalmap roughmap texscale triplanar".split(), 1),
     "shift": 2,
     **dict.fromkeys("light flip norefl noshadow caustics nocam oneside nosmooth".split(), 0),
 }
@@ -47,7 +55,8 @@ ALLOWED = {
     "haze": "density color heightfalloff sunscatter",
     "bounces": "diffuse glossy transmission total clamp rr",
     "material": "col rough emit ior coat coatrough absorb waveamp wavescale flowspeed sss sss_col bump bumpscale "
-                "pattern patscale patcol2 wetness filmnm abbe filmior filmvar trans transtint leafvar",
+                "pattern patscale patcol2 wetness filmnm abbe filmior filmvar trans transtint leafvar "
+                "albedomap normalmap roughmap texscale triplanar",
     "group": "lo hi",
     "end": "",
     "arealight": "loc target size power col",
@@ -271,6 +280,27 @@ def parse_scene(ir, assets, asset_root):
                     raise ValueError("take needs path, geometry, prim and speed > 0")
                 if not any((asset_root / f[k]).is_file() for k in ("path", "fallback") if k in f):
                     raise ValueError(f"take file does not exist: {f['path']!r}")
+                continue
+            if kind in VOLUME_KEYS:
+                keys, index = VOLUME_KEYS[kind], 0
+                while index < len(args):
+                    key = args[index]
+                    if key not in keys:
+                        raise ValueError(f"unknown {kind} key '{key}'")
+                    count = 1 if keys[key] == "s" else keys[key]
+                    values = args[index + 1:index + 1 + count]
+                    if len(values) != count:
+                        raise ValueError(f"'{key}' needs {count} value(s)")
+                    if keys[key] != "s":
+                        [number(v) for v in values]
+                    elif key in ("path", "fallback") and not (asset_root / values[0]).is_file():
+                        if key == "path" and "fallback" not in args:
+                            raise ValueError(f"{kind} file does not exist: {values[0]!r}")
+                    index += count + 1
+                if kind == "volume" and "path" not in args:
+                    raise ValueError("volume needs a path")
+                if kind == "dustpuff" and "pos" not in args:
+                    raise ValueError("dustpuff needs pos")
                 continue
             if kind not in ALLOWED:
                 raise ValueError(f"unknown statement '{kind}'")

@@ -17,6 +17,7 @@ static float3 trace_optics(constant OpticsUniforms& optics, constant uint* sc,
         float t = hit.distance;
         uint prim = hit.primitive;
         radiance += haze_segment(optics, sc, o, d, t, throughput);
+        radiance += volume_segment(optics, sc, cdf, hdri, rng, rt, depth, o, d, t, throughput);
         if (prim == MISS) {
             float3 le = optics_world(optics, sc, cdf, hdri, d, flags & SPECULAR ? 0.0f : prevPdf);
             radiance += limit_sum(throughput * le, depth >= 2 ? sf(sc, 34) : 0.0f);
@@ -101,6 +102,8 @@ static float3 trace_optics(constant OpticsUniforms& optics, constant uint* sc,
                 shadow.origin = leaf && dot3(shadow.dir, geom) < 0.0f ? fma(geom, -RAY_OFFSET, point) : shadowOrigin;
                 float3 tr = optics_visibility(sc, shadow.origin, shadow.dir, shadow.tMax, rt);
                 tr *= exp(-haze_depth(optics, shadow.origin, shadow.dir, shadow.tMax));
+                if ((optics.flags & OPT_VOLUME) && max3(tr) > 0.0f)
+                    tr *= volume_transmittance(rt.vol, shadow.origin, shadow.dir, shadow.tMax, rng.two(450 + depth).x);
                 radiance += limit_sum(shadow.contribution * tr, depth > 0 ? sf(sc, 34) : 0.0f);
             }
             radiance += environment_nee(optics, sc, cdf, hdri, rng, rt, depth, mat, wi,
@@ -158,7 +161,7 @@ kernel void cfx_optics_trace(device packed_float3* out [[buffer(0)]],
     Sampler rng = {sc, x, y, clv_hash32(uint(caps[5]) + 0x5bd1e995u), uint(caps[3])};
     float3 sum = 0.0f;
     for (uint i = 0; i < uint(caps[4]); ++i, ++rng.sample) {
-        OpticalRay rt = {{HWRT_MESH_CONTEXT}, motion, bool(optics.flags & OPT_MOTION), shutter_time(optics, rng)};
+        OpticalRay rt = {{HWRT_MESH_CONTEXT}, motion, bool(optics.flags & OPT_MOTION), shutter_time(optics, rng), OPT_VOLUME_CONTEXT};
         float3 color = trace_optics(optics, sc, surfaces, cdf, hdri, rng, w, h, rt);
         if (color.x + color.y + color.z < 1e20f) sum += color;
     }

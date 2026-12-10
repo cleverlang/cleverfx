@@ -110,14 +110,14 @@ def quat_axis(ax, ay, az, angle):
 
 
 def write_take(path, bodies, frames, fps):
-    """bodies: (mesh_id, half_extents, color); frames: list per frame of (p, q, flags)."""
+    """bodies: (mesh_id, half_extents, color[, material_id]); frames: per frame (p, q, flags)."""
     n, nf = len(bodies), len(frames)
     dt = 1.0 / fps
     with open(path, "wb") as f:
         f.write(struct.pack("<8s8IQ16x", b"CFXT0001", 1, FLAG_VELOCITIES | FLAG_ACTIVE_MASK, n, nf,
                             fps, 1, 48, 0, 0))
-        for i, (mesh, half, color) in enumerate(bodies):
-            f.write(struct.pack("<4I3fI", i, mesh, 0, 2 if mesh else 0, *half, color))
+        for i, (mesh, half, color, *material) in enumerate(bodies):
+            f.write(struct.pack("<4I3fI", i, mesh, material[0] if material else 0, 2 if mesh else 0, *half, color))
         offsets = []
         for fi, poses in enumerate(frames):
             offsets.append(f.tell())

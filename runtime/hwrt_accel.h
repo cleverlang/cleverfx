@@ -343,7 +343,8 @@ static HwRtAccel build_hwrt_accel(id<MTLDevice> dev, id<MTLCommandQueue> queue, 
   if (takes && takes->count) {
     out.hidden = calloc(count, 1);
     for (uint32_t i = 0; i < takes->count; ++i)
-      if (takes->items[i].prim < nPrims) out.hidden[takes->items[i].prim] = 1;
+      for (uint32_t k = 0; k < takes->items[i].primCount; ++k)
+        if (takes->items[i].prims[k] < nPrims) out.hidden[takes->items[i].prims[k]] = 1;
   }
   NSMutableArray<id<MTLAccelerationStructure>> *blases = [NSMutableArray arrayWithCapacity:count];
   NSMutableArray<MTLPrimitiveAccelerationStructureDescriptor *> *descs = [NSMutableArray arrayWithCapacity:count];
@@ -446,6 +447,7 @@ static HwRtAccel build_hwrt_accel(id<MTLDevice> dev, id<MTLCommandQueue> queue, 
       info->roughTex = mesh_texture(&meshes, paths[3], nil, nil, nil, NO, paths[3].length != 0);
       info->flags = MESH_INSTANCE | (bits_f32(sc[p + 10u]) != 0 ? MESH_SMOOTH : 0) |
                     (info->roughTex >= 0 ? MESH_ROUGH_RED : 0);
+      mesh_apply_material_maps(&meshes, info, sc, pi, NO);
       out.totalTris += geo.triangleCount;
       out.meshInstances++;
       continue;

@@ -284,6 +284,7 @@ static uint32_t session_blas(const uint32_t *sc, uint32_t pi, NSArray<NSArray<NS
     info->roughTex = mesh_texture(&S.upload, paths[3], nil, nil, nil, NO, paths[3].length != 0);
     info->flags = MESH_INSTANCE | (bits_f32(sc[p + 10u]) != 0 ? MESH_SMOOTH : 0) |
                   (info->roughTex >= 0 ? MESH_ROUGH_RED : 0);
+    mesh_apply_material_maps(&S.upload, info, sc, pi, NO);
     if (hit) { S.blasReused++; return hit.unsignedIntValue; }
     S.uploadDirty = YES;
     S.meshByKey[key] = [NSData dataWithBytes:info length:sizeof(*info)];
@@ -477,6 +478,7 @@ static int session_load(NSString *scene, NSString *assetDir, NSMutableDictionary
   memcpy(&cam0, (const char *)exported.bytes + sceneBytes, sizeof(cam0));
   BOOL hasMeshes = exported.length > sceneBytes + camBytes;
   NSArray *assets = hasMeshes ? mesh_paths(exported, sceneBytes + camBytes, assetDir) : @[];
+  material_maps_parse(scene.fileSystemRepresentation, assetDir);
   // Take playback (.cfxtake bodies) is a film-renderer feature; a session would trace the template only.
   NSError *takeErr = nil;
   NSRegularExpression *takeLine = [NSRegularExpression regularExpressionWithPattern:@"^\\s*take\\s" options:NSRegularExpressionAnchorsMatchLines error:&takeErr];

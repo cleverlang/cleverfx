@@ -11,3 +11,5 @@ __pycache__/
 
 .worktrees/
 .overnight/
+
+examples/volume_dust_test/assets/
