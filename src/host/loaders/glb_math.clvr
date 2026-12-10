@@ -1,0 +1,221 @@
+package cleverfx
+import std.*
+
+// Small-matrix and quaternion helpers of the glTF loader (obj_glb.clvr, gltf_skin.clvr).
+// Matrices are column-major, as glTF and simd store them: element (row r, column c) is
+// `m[c * 4 + r]`. 4x4 products run in F32 like the renderer's simd_float4x4; inverses and
+// normal matrices run in F64 like its simd_double3x3 path.
+
+data GlbM4(val m: Array<F32, 16>)
+
+// a 3x3 linear part in F64, column-major: (r, c) is `m[c * 3 + r]`
+data GlbM3(val m: Array<F64, 9>)
+
+data GlbQuat(val x: F32, val y: F32, val z: F32, val w: F32)
+
+fun glbM4Identity(): GlbM4 {
+  var a = [0.0f32; 16]
+  a[0] = 1.0f32
+  a[5] = 1.0f32
+  a[10] = 1.0f32
+  a[15] = 1.0f32
+  GlbM4(a)
+}
+
+// a * b (apply b first)
+fun glbM4Mul(a: &GlbM4, b: &GlbM4): GlbM4 {
+  var r = [0.0f32; 16]
+  for (c in 0u64 until 4u64) {
+    for (row in 0u64 until 4u64) {
+      var s = 0.0f32
+      for (k in 0u64 until 4u64) { s = s + a.m[k * 4u64 + row] * b.m[c * 4u64 + k] }
+      r[c * 4u64 + row] = s
+    }
+  }
+  GlbM4(r)
+}
+
+// m * (x, y, z, 1), the xyz of it
+fun glbM4Point(m: &GlbM4, x: F32, y: F32, z: F32): Vec3f =
+  Vec3f(
+    m.m[0] * x + m.m[4] * y + m.m[8] * z + m.m[12],
+    m.m[1] * x + m.m[5] * y + m.m[9] * z + m.m[13],
+    m.m[2] * x + m.m[6] * y + m.m[10] * z + m.m[14]
+  )
+
+fun glbM4Linear(m: &GlbM4): GlbM3 {
+  var a = [0.0f64; 9]
+  for (c in 0u64 until 3u64) {
+    for (r in 0u64 until 3u64) { a[c * 3u64 + r] = m.m[c * 4u64 + r].toF64() }
+  }
+  GlbM3(a)
+}
+
+fun glbM3Det(a: &GlbM3): F64 =
+  a.m[0] * (a.m[4] * a.m[8] - a.m[7] * a.m[5]) - a.m[3] * (a.m[1] * a.m[8] - a.m[7] * a.m[2]) +
+    a.m[6] * (a.m[1] * a.m[5] - a.m[4] * a.m[2])
+
+// transpose(inverse(a)): the cofactor matrix over the determinant (which must not be 0)
+fun glbM3InverseTranspose(a: &GlbM3): GlbM3 {
+  val d = glbM3Det(a)
+  var c = [0.0f64; 9]
+  // cofactor of (r, c) lands at (r, c)
+  c[0] = (a.m[4] * a.m[8] - a.m[7] * a.m[5]) / d
+  c[1] = (a.m[6] * a.m[5] - a.m[3] * a.m[8]) / d
+  c[2] = (a.m[3] * a.m[7] - a.m[6] * a.m[4]) / d
+  c[3] = (a.m[7] * a.m[2] - a.m[1] * a.m[8]) / d
+  c[4] = (a.m[0] * a.m[8] - a.m[6] * a.m[2]) / d
+  c[5] = (a.m[6] * a.m[1] - a.m[0] * a.m[7]) / d
+  c[6] = (a.m[1] * a.m[5] - a.m[4] * a.m[2]) / d
+  c[7] = (a.m[3] * a.m[2] - a.m[0] * a.m[5]) / d
+  c[8] = (a.m[0] * a.m[4] - a.m[3] * a.m[1]) / d
+  GlbM3(c)
+}
+
+fun glbM3MulX(a: &GlbM3, x: F64, y: F64, z: F64): F64 = a.m[0] * x + a.m[3] * y + a.m[6] * z
+fun glbM3MulY(a: &GlbM3, x: F64, y: F64, z: F64): F64 = a.m[1] * x + a.m[4] * y + a.m[7] * z
+fun glbM3MulZ(a: &GlbM3, x: F64, y: F64, z: F64): F64 = a.m[2] * x + a.m[5] * y + a.m[8] * z
+
+// General 4x4 inverse by cofactors, computed in F64. A singular matrix gives non-finite
+// entries, as simd_inverse does.
+fun glbM4Inverse(a: &GlbM4): GlbM4 {
+  var m = [0.0f64; 16]
+  for (i in 0u64 until 16u64) { m[i] = a.m[i].toF64() }
+  var inv = [0.0f64; 16]
+  inv[0] = m[5] * m[10] * m[15] - m[5] * m[11] * m[14] - m[9] * m[6] * m[15] + m[9] * m[7] * m[14] +
+    m[13] * m[6] * m[11] - m[13] * m[7] * m[10]
+  inv[4] = 0.0f64 - m[4] * m[10] * m[15] + m[4] * m[11] * m[14] + m[8] * m[6] * m[15] -
+    m[8] * m[7] * m[14] - m[12] * m[6] * m[11] + m[12] * m[7] * m[10]
+  inv[8] = m[4] * m[9] * m[15] - m[4] * m[11] * m[13] - m[8] * m[5] * m[15] + m[8] * m[7] * m[13] +
+    m[12] * m[5] * m[11] - m[12] * m[7] * m[9]
+  inv[12] = 0.0f64 - m[4] * m[9] * m[14] + m[4] * m[10] * m[13] + m[8] * m[5] * m[14] -
+    m[8] * m[6] * m[13] - m[12] * m[5] * m[10] + m[12] * m[6] * m[9]
+  inv[1] = 0.0f64 - m[1] * m[10] * m[15] + m[1] * m[11] * m[14] + m[9] * m[2] * m[15] -
+    m[9] * m[3] * m[14] - m[13] * m[2] * m[11] + m[13] * m[3] * m[10]
+  inv[5] = m[0] * m[10] * m[15] - m[0] * m[11] * m[14] - m[8] * m[2] * m[15] + m[8] * m[3] * m[14] +
+    m[12] * m[2] * m[11] - m[12] * m[3] * m[10]
+  inv[9] = 0.0f64 - m[0] * m[9] * m[15] + m[0] * m[11] * m[13] + m[8] * m[1] * m[15] -
+    m[8] * m[3] * m[13] - m[12] * m[1] * m[11] + m[12] * m[3] * m[9]
+  inv[13] = m[0] * m[9] * m[14] - m[0] * m[10] * m[13] - m[8] * m[1] * m[14] + m[8] * m[2] * m[13] +
+    m[12] * m[1] * m[10] - m[12] * m[2] * m[9]
+  inv[2] = m[1] * m[6] * m[15] - m[1] * m[7] * m[14] - m[5] * m[2] * m[15] + m[5] * m[3] * m[14] +
+    m[13] * m[2] * m[7] - m[13] * m[3] * m[6]
+  inv[6] = 0.0f64 - m[0] * m[6] * m[15] + m[0] * m[7] * m[14] + m[4] * m[2] * m[15] -
+    m[4] * m[3] * m[14] - m[12] * m[2] * m[7] + m[12] * m[3] * m[6]
+  inv[10] = m[0] * m[5] * m[15] - m[0] * m[7] * m[13] - m[4] * m[1] * m[15] + m[4] * m[3] * m[13] +
+    m[12] * m[1] * m[7] - m[12] * m[3] * m[5]
+  inv[14] = 0.0f64 - m[0] * m[5] * m[14] + m[0] * m[6] * m[13] + m[4] * m[1] * m[14] -
+    m[4] * m[2] * m[13] - m[12] * m[1] * m[6] + m[12] * m[2] * m[5]
+  inv[3] = 0.0f64 - m[1] * m[6] * m[11] + m[1] * m[7] * m[10] + m[5] * m[2] * m[11] -
+    m[5] * m[3] * m[10] - m[9] * m[2] * m[7] + m[9] * m[3] * m[6]
+  inv[7] = m[0] * m[6] * m[11] - m[0] * m[7] * m[10] - m[4] * m[2] * m[11] + m[4] * m[3] * m[10] +
+    m[8] * m[2] * m[7] - m[8] * m[3] * m[6]
+  inv[11] = 0.0f64 - m[0] * m[5] * m[11] + m[0] * m[7] * m[9] + m[4] * m[1] * m[11] -
+    m[4] * m[3] * m[9] - m[8] * m[1] * m[7] + m[8] * m[3] * m[5]
+  inv[15] = m[0] * m[5] * m[10] - m[0] * m[6] * m[9] - m[4] * m[1] * m[10] + m[4] * m[2] * m[9] +
+    m[8] * m[1] * m[6] - m[8] * m[2] * m[5]
+  val det = m[0] * inv[0] + m[1] * inv[4] + m[2] * inv[8] + m[3] * inv[12]
+  var r = [0.0f32; 16]
+  for (i in 0u64 until 16u64) { r[i] = (inv[i] / det).toF32() }
+  GlbM4(r)
+}
+
+fun glbQuatNormalize(q: GlbQuat): GlbQuat {
+  val l = (q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w).sqrt()
+  if (!(l > 0.0f32)) { return GlbQuat(0.0f32, 0.0f32, 0.0f32, 1.0f32) }
+  GlbQuat(q.x / l, q.y / l, q.z / l, q.w / l)
+}
+
+// the rotation matrix of a unit quaternion (simd_matrix4x4(simd_quatf))
+fun glbM4FromQuat(q: GlbQuat): GlbM4 {
+  val xx = q.x * q.x
+  val yy = q.y * q.y
+  val zz = q.z * q.z
+  val xy = q.x * q.y
+  val xz = q.x * q.z
+  val yz = q.y * q.z
+  val wx = q.w * q.x
+  val wy = q.w * q.y
+  val wz = q.w * q.z
+  var a = [0.0f32; 16]
+  a[0] = 1.0f32 - 2.0f32 * (yy + zz)
+  a[1] = 2.0f32 * (xy + wz)
+  a[2] = 2.0f32 * (xz - wy)
+  a[4] = 2.0f32 * (xy - wz)
+  a[5] = 1.0f32 - 2.0f32 * (xx + zz)
+  a[6] = 2.0f32 * (yz + wx)
+  a[8] = 2.0f32 * (xz + wy)
+  a[9] = 2.0f32 * (yz - wx)
+  a[10] = 1.0f32 - 2.0f32 * (xx + yy)
+  a[15] = 1.0f32
+  GlbM4(a)
+}
+
+// translation * rotation(normalized r) * scale (skin_trs)
+fun glbM4FromTRS(t: Vec3f, r: GlbQuat, s: Vec3f): GlbM4 {
+  val rot = glbM4FromQuat(glbQuatNormalize(r))
+  var a = rot.m
+  for (k in 0u64 until 3u64) {
+    a[k] = a[k] * s.x
+    a[4u64 + k] = a[4u64 + k] * s.y
+    a[8u64 + k] = a[8u64 + k] * s.z
+  }
+  a[12] = t.x
+  a[13] = t.y
+  a[14] = t.z
+  a[15] = 1.0f32
+  GlbM4(a)
+}
+
+fun glbQuatMul(a: GlbQuat, b: GlbQuat): GlbQuat =
+  GlbQuat(
+    a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
+    a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
+    a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w,
+    a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z
+  )
+
+// rotation of `angle` radians about a unit axis
+fun glbQuatAxis(angle: F32, ax: F32, ay: F32, az: F32): GlbQuat {
+  val h = angle.toF64() * 0.5f64
+  val s = h.sin().toF32()
+  GlbQuat(ax * s, ay * s, az * s, h.cos().toF32())
+}
+
+// Shortest-arc spherical interpolation of unit quaternions (simd_slerp): the angle is
+// 2 atan2(|a - b|, |a + b|), the weights sin((1 - u) a) / sin a and sin(u a) / sin a.
+fun glbQuatSlerp(a: GlbQuat, b0: GlbQuat, u: F32): GlbQuat {
+  val d = a.x * b0.x + a.y * b0.y + a.z * b0.z + a.w * b0.w
+  val b = if (d < 0.0f32) GlbQuat(0.0f32 - b0.x, 0.0f32 - b0.y, 0.0f32 - b0.z, 0.0f32 - b0.w) else b0
+  val dx = (a.x - b.x).toF64()
+  val dy = (a.y - b.y).toF64()
+  val dz = (a.z - b.z).toF64()
+  val dw = (a.w - b.w).toF64()
+  val sx = (a.x + b.x).toF64()
+  val sy = (a.y + b.y).toF64()
+  val sz = (a.z + b.z).toF64()
+  val sw = (a.w + b.w).toF64()
+  val angle = 2.0f64 * (dx * dx + dy * dy + dz * dz + dw * dw).sqrt().atan2(
+    (sx * sx + sy * sy + sz * sz + sw * sw).sqrt())
+  val t = u.toF64()
+  var wa = 1.0f64 - t
+  var wb = t
+  val sn = angle.sin()
+  if (sn > 1e-9f64) {
+    wa = ((1.0f64 - t) * angle).sin() / sn
+    wb = (t * angle).sin() / sn
+  }
+  glbQuatNormalize(GlbQuat(
+    (wa * a.x.toF64() + wb * b.x.toF64()).toF32(), (wa * a.y.toF64() + wb * b.y.toF64()).toF32(),
+    (wa * a.z.toF64() + wb * b.z.toF64()).toF32(), (wa * a.w.toF64() + wb * b.w.toF64()).toF32()
+  ))
+}
+
+// (x, y, z) / |.|, with (0, 0, 1) for a zero vector (pen_mesh_normalize)
+fun glbUnit(x: F64, y: F64, z: F64): Vec3f {
+  val l = (x * x + y * y + z * z).sqrt()
+  if (l > 0.0f64) Vec3f((x / l).toF32(), (y / l).toF32(), (z / l).toF32())
+  else Vec3f(0.0f32, 0.0f32, 1.0f32)
+}
+
+fun glbFinite64(x: F64): Bool = (x.toBits() & 0x7ff0000000000000u64) != 0x7ff0000000000000u64

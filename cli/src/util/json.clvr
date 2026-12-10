@@ -1,0 +1,243 @@
+package cleverfx_cli
+import std.*
+
+// A streaming JSON writer with Python's compact layout (`json.dumps(separators=(",", ":"))`,
+// ASCII only). Commas are tracked on a stack, so callers only emit keys and values.
+
+data Json(val out: Bytes, val fresh: Buf<Bool>, val afterKey: Bool)
+
+fun jsonWriter(): Json = Json(Bytes(), Buf<Bool>(), false)
+
+fun Json.lead(&mut this) {
+  if (this.afterKey) {
+    this = this.copy(afterKey = false)
+    return
+  }
+  val n = this.fresh.len
+  if (n > 0u64) {
+    if (this.fresh[n - 1u64]) { this.fresh[n - 1u64] = false } else { this.out.push(44u8) }
+  }
+}
+
+fun Json.beginObj(&mut this) {
+  this.lead()
+  this.out.push(123u8)
+  this.fresh.push(true)
+}
+
+fun Json.endObj(&mut this) {
+  this.fresh.pop()
+  this.out.push(125u8)
+}
+
+fun Json.beginArr(&mut this) {
+  this.lead()
+  this.out.push(91u8)
+  this.fresh.push(true)
+}
+
+fun Json.endArr(&mut this) {
+  this.fresh.pop()
+  this.out.push(93u8)
+}
+
+private fun hexDigit(v: U32): U8 = if (v < 10u32) (48u32 + v).truncU8() else (87u32 + v).truncU8()
+
+private fun jsonEscape(out: &mut Buf<U8>, s: &Bytes) {
+  out.push(34u8)
+  var i = 0u64
+  while (i < s.len) decreases (s.len - i) {
+    val c = s[i]
+    if (c == 34u8) { out.append(b"\\\"") }
+    else if (c == 92u8) { out.append(b"\\\\") }
+    else if (c == 10u8) { out.append(b"\\n") }
+    else if (c == 13u8) { out.append(b"\\r") }
+    else if (c == 9u8) { out.append(b"\\t") }
+    else if (c == 8u8) { out.append(b"\\b") }
+    else if (c == 12u8) { out.append(b"\\f") }
+    else if (c < 32u8) { jsonU(out, c.toU32()) }
+    else if (c < 128u8) { out.push(c) }
+    else {
+      // non-ASCII: \uXXXX (surrogate pairs above the BMP), as ensure_ascii does
+      val d = utf8DecodeAt(s, i)
+      if (d == null) {
+        jsonU(out, 0xfffdu32)
+      } else {
+        val cp = d.c
+        if (cp >= 0x10000u32) {
+          val v = cp - 0x10000u32
+          jsonU(out, 0xd800u32 + (v >> 10u32))
+          jsonU(out, 0xdc00u32 + (v & 0x3ffu32))
+        } else {
+          jsonU(out, cp)
+        }
+        i = i + d.len - 1u64
+      }
+    }
+    i = i + 1u64
+  }
+  out.push(34u8)
+}
+
+private fun jsonU(out: &mut Buf<U8>, v: U32) {
+  out.append(b"\\u")
+  out.push(hexDigit((v >> 12u32) & 15u32))
+  out.push(hexDigit((v >> 8u32) & 15u32))
+  out.push(hexDigit((v >> 4u32) & 15u32))
+  out.push(hexDigit(v & 15u32))
+}
+
+fun Json.key(&mut this, k: &String) {
+  this.lead()
+  jsonEscape(this.out, k.utf8)
+  this.out.push(58u8)
+  this = this.copy(afterKey = true)
+}
+
+fun Json.str(&mut this, s: &String) {
+  this.lead()
+  jsonEscape(this.out, s.utf8)
+}
+
+fun Json.strBytes(&mut this, s: &Bytes) {
+  this.lead()
+  jsonEscape(this.out, s)
+}
+
+// a Python float
+fun Json.num(&mut this, x: F64) {
+  this.lead()
+  val s = pyRepr(x)
+  this.out.append(s.utf8)
+}
+
+// round(x, digits) as a Python float
+fun Json.rnd(&mut this, x: F64, digits: U32) { this.num(pyRound(x, digits)) }
+
+fun Json.int(&mut this, v: I64) {
+  this.lead()
+  val s = "$v"
+  this.out.append(s.utf8)
+}
+
+fun Json.uint(&mut this, v: U64) {
+  this.lead()
+  val s = "$v"
+  this.out.append(s.utf8)
+}
+
+fun Json.bool(&mut this, v: Bool) {
+  this.lead()
+  if (v) { this.out.append(b"true") } else { this.out.append(b"false") }
+}
+
+fun Json.nil(&mut this) {
+  this.lead()
+  this.out.append(b"null")
+}
+
+// already-serialized JSON
+fun Json.raw(&mut this, text: &Bytes) {
+  this.lead()
+  this.out.append(text)
+}
+
+// a parsed value, re-serialized (echoing request fields)
+fun Json.value(&mut this, v: &JsonValue) {
+  this.lead()
+  v.writeTo(this.out)
+}
+
+fun Json.vec(&mut this, v: V3, digits: U32) {
+  this.beginArr()
+  this.rnd(v.x, digits)
+  this.rnd(v.y, digits)
+  this.rnd(v.z, digits)
+  this.endArr()
+}
+
+// key + value shorthands
+fun Json.kStr(&mut this, k: &String, s: &String) {
+  this.key(k)
+  this.str(s)
+}
+fun Json.kNum(&mut this, k: &String, x: F64) {
+  this.key(k)
+  this.num(x)
+}
+fun Json.kRnd(&mut this, k: &String, x: F64, digits: U32) {
+  this.key(k)
+  this.rnd(x, digits)
+}
+fun Json.kInt(&mut this, k: &String, v: I64) {
+  this.key(k)
+  this.int(v)
+}
+fun Json.kUint(&mut this, k: &String, v: U64) {
+  this.key(k)
+  this.uint(v)
+}
+fun Json.kBool(&mut this, k: &String, v: Bool) {
+  this.key(k)
+  this.bool(v)
+}
+fun Json.kVec(&mut this, k: &String, v: V3, digits: U32) {
+  this.key(k)
+  this.vec(v, digits)
+}
+
+fun Json.text(&this): String = String.fromUtf8(this.out.share()) ?: ""
+
+// ---- reading requests ---------------------------------------------------------------------
+
+fun jStr(v: &JsonValue, key: &String): String? {
+  val f = v.get(key) ?: return null
+  f.asStr()
+}
+
+fun jNum(v: &JsonValue, key: &String): F64? {
+  val f = v.get(key) ?: return null
+  f.asF64()
+}
+
+fun jBool(v: &JsonValue, key: &String): Bool? {
+  val f = v.get(key) ?: return null
+  f.asBool()
+}
+
+fun jHas(v: &JsonValue, key: &String): Bool = v.get(key) != null
+
+fun jIsObj(v: &JsonValue): Bool = when (v.kind()) {
+  JsonKind.Obj -> true
+  else -> false
+}
+
+fun jIsArr(v: &JsonValue): Bool = when (v.kind()) {
+  JsonKind.Arr -> true
+  else -> false
+}
+
+fun jIsStr(v: &JsonValue): Bool = when (v.kind()) {
+  JsonKind.Str -> true
+  else -> false
+}
+
+fun jIsNum(v: &JsonValue): Bool = when (v.kind()) {
+  JsonKind.Num -> true
+  else -> false
+}
+
+fun jIsBool(v: &JsonValue): Bool = when (v.kind()) {
+  JsonKind.Bool -> true
+  else -> false
+}
+
+// `[a, b, c]` of finite numbers
+fun jVec3(v: &JsonValue): V3? {
+  if (!jIsArr(v) || v.size() != 3u64) { return null }
+  val a = (v.at(0u64) ?: return null).asF64() ?: return null
+  val b = (v.at(1u64) ?: return null).asF64() ?: return null
+  val c = (v.at(2u64) ?: return null).asF64() ?: return null
+  if (!finite(a) || !finite(b) || !finite(c)) { return null }
+  V3(a, b, c)
+}

@@ -163,20 +163,22 @@ fun takeInstances(@builtin(global_invocation_id) gid: UInt3,
     val index = frame.instanceBase +% i
     var mask = 0u32
     if ((cur.flags & 1u32) != 0u32) { mask = frame.mask }
-    instances[index] = userInstance(now, mask, body.blas, frame.userID)
+    instances[index] = userInstance(now, mask, body.blas, body.userID)
     shading[index] = shadingInstance(nowR, nowS, nowP, previous, moved)
 
     // Per-body material_id: index into the take's materials table (falls back to entry 0).
     val part = parts[minU(info.meshId, maxU(shutter.partCount, 1u32) -% 1u32)]
-    val material = shutter.materialBase +% minU(info.materialId, maxU(shutter.materialCount, 1u32) -% 1u32)
+    var slot = 0u32
+    if (info.materialId < shutter.materialCount) { slot = info.materialId }
+    val material = shutter.materialBase +% slot
     shade[index] = InstanceShade(shutter.triBase +% part.triOffset, shutter.vertexBase +% part.vertOffset,
                                  material, 1u32 | ((shutter.flags & 4u32) >> 1u32), info.colorRgba,
-                                 frame.userID, 0x00ffffffu32, bitU(moved))
+                                 body.userID, 0x00ffffffu32, bitU(moved))
 
     if ((frame.flags & 1u32) != 0u32) {
       val m = frame.motionBase +% i
       // Clamp border modes (0); keys at t = 0 (shutter open) and t = 1 (frame).
-      motion[m] = CfxMotionInstance(4u32, mask, 0u32, body.blas, frame.userID, m *% 2u32, 2u32,
+      motion[m] = CfxMotionInstance(4u32, mask, 0u32, body.blas, body.userID, m *% 2u32, 2u32,
                                     0u32, 0u32, 0.0, 1.0)
       val k = m *% 24u32
       motionKeys[k] = previous.c0.x

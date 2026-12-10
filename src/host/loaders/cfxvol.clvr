@@ -1,0 +1,160 @@
+package cleverfx
+import std.*
+
+// CFXV0001 (.cfxvol): volumetric 3D density grid archive, CLEVERFX_V3_CONTRACT.md section 1.B.
+//
+//   header 64 B   magic, version = 1, flags, nx ny nz, frame_count, fps num/den,
+//                 aabb_min f32[3] at 40, aabb_max f32[3] at 52
+//   frame f       at 64 + f * nx*ny*nz * voxel_bytes; voxel = f16 density (2 B) or
+//                 f16 density + f16 temperature (4 B); idx = x + nx * (y + ny * z)
+//
+// Density is a non-negative extinction coefficient in 1/m. The reader maps the file and
+// decodes voxels in place; nothing is copied.
+
+const CFXV_HEADER: U64 = 64u64
+const CFXV_F16_DENSITY: U32 = 1u32
+const CFXV_F16_TEMPERATURE: U32 = 2u32
+const CFXV_Z_UP: U32 = 4u32
+
+data CfxvFile(
+  val flags: U32, val nx: U32, val ny: U32, val nz: U32, val frameCount: U32,
+  val fpsNum: U32, val fpsDen: U32, val aabbMin: Vec3f, val aabbMax: Vec3f,
+  val voxelBytes: U64, val frameBytes: U64
+)
+
+fun CfxvFile.zUp(&this): Bool = (this.flags & CFXV_Z_UP) != 0u32
+fun CfxvFile.hasTemperature(&this): Bool = (this.flags & CFXV_F16_TEMPERATURE) != 0u32
+fun CfxvFile.fps(&this): F64 = this.fpsNum.toF64() / this.fpsDen.toF64()
+fun CfxvFile.voxels(&this): U64 = this.nx.toU64() * this.ny.toU64() * this.nz.toU64()
+
+fun cfxvOpen(b: &Bytes): Result<CfxvFile, String> {
+  if (b.len < CFXV_HEADER) { return Err("file is shorter than its 64-byte header") }
+  if (!hasMagic(b, 0u64, b"CFXV0001") || leU32(b, 8u64) != 1u32) {
+    return Err("not a CFXV0001 version 1 volume")
+  }
+  val flags = leU32(b, 12u64)
+  if ((flags & 0xfffffff8u32) != 0u32) { return Err("unknown flag bits are set") }
+  if ((flags & CFXV_F16_DENSITY) == 0u32) { return Err("density must be f16 (flags bit 0)") }
+  val nx = leU32(b, 16u64)
+  val ny = leU32(b, 20u64)
+  val nz = leU32(b, 24u64)
+  val frames = leU32(b, 28u64)
+  val fpsNum = leU32(b, 32u64)
+  val fpsDen = leU32(b, 36u64)
+  if (nx == 0u32 || ny == 0u32 || nz == 0u32 || frames == 0u32) {
+    return Err("volume has an empty grid or no frames")
+  }
+  if (nx > 4096u32 || ny > 4096u32 || nz > 4096u32) { return Err("grid axis exceeds 4096 voxels") }
+  if (fpsNum == 0u32 || fpsDen == 0u32) { return Err("volume has no frame rate") }
+  val lo = leVec3(b, 40u64)
+  val hi = leVec3(b, 52u64)
+  if (!finite32(lo.x) || !finite32(lo.y) || !finite32(lo.z) || !finite32(hi.x) || !finite32(hi.y) ||
+      !finite32(hi.z) || !(lo.x < hi.x) || !(lo.y < hi.y) || !(lo.z < hi.z)) {
+    return Err("world AABB is not finite with min < max")
+  }
+  val voxelBytes = if ((flags & CFXV_F16_TEMPERATURE) != 0u32) 4u64 else 2u64
+  // at most 4096^3 * 4 = 2^38: no overflow
+  val frameBytes = nx.toU64() * ny.toU64() * nz.toU64() * voxelBytes
+  if (!inRange(CFXV_HEADER, frames.toU64(), frameBytes, b.len)) {
+    return Err("frame payload is outside the file")
+  }
+  Ok(CfxvFile(flags, nx, ny, nz, frames, fpsNum, fpsDen, lo, hi, voxelBytes, frameBytes))
+}
+
+fun cfxvFrameOffset(v: &CfxvFile, f: U32): U64 = CFXV_HEADER + f.toU64() * v.frameBytes
+
+fun cfxvVoxelOffset(v: &CfxvFile, f: U32, x: U32, y: U32, z: U32): U64 =
+  cfxvFrameOffset(v, f) +
+    (x.toU64() + v.nx.toU64() * (y.toU64() + v.ny.toU64() * z.toU64())) * v.voxelBytes
+
+fun cfxvDensity(b: &Bytes, v: &CfxvFile, f: U32, x: U32, y: U32, z: U32): F32 =
+  leF16(b, cfxvVoxelOffset(v, f, x, y, z))
+
+// 0 when the volume has no temperature channel
+fun cfxvTemperature(b: &Bytes, v: &CfxvFile, f: U32, x: U32, y: U32, z: U32): F32 =
+  if (v.hasTemperature()) leF16(b, cfxvVoxelOffset(v, f, x, y, z) + 2u64) else 0.0f32
+
+private fun clampIdx(i: I64, n: U32): U32 =
+  if (i < 0i64) 0u32 else if (i >= n.toI64()) n - 1u32 else i.truncU64().truncU32()
+
+// Trilinear density at a world point, voxel centres at (i + 0.5) / n of the AABB; 0 outside.
+fun cfxvSample(b: &Bytes, v: &CfxvFile, f: U32, p: Vec3f): F32 {
+  if (p.x < v.aabbMin.x || p.x > v.aabbMax.x || p.y < v.aabbMin.y || p.y > v.aabbMax.y ||
+      p.z < v.aabbMin.z || p.z > v.aabbMax.z) {
+    return 0.0f32
+  }
+  val gx = (p.x - v.aabbMin.x) / (v.aabbMax.x - v.aabbMin.x) * v.nx.toF32() - 0.5f32
+  val gy = (p.y - v.aabbMin.y) / (v.aabbMax.y - v.aabbMin.y) * v.ny.toF32() - 0.5f32
+  val gz = (p.z - v.aabbMin.z) / (v.aabbMax.z - v.aabbMin.z) * v.nz.toF32() - 0.5f32
+  val fx = gx.floor()
+  val fy = gy.floor()
+  val fz = gz.floor()
+  val tx = gx - fx
+  val ty = gy - fy
+  val tz = gz - fz
+  val ix = fx.toF64().truncI64()
+  val iy = fy.toF64().truncI64()
+  val iz = fz.toF64().truncI64()
+  var sum = 0.0f32
+  for (k in 0u32 until 8u32) {
+    val dx = (k & 1u32).toI64()
+    val dy = ((k >> 1u32) & 1u32).toI64()
+    val dz = ((k >> 2u32) & 1u32).toI64()
+    val w = (if (dx == 1i64) tx else 1.0f32 - tx) * (if (dy == 1i64) ty else 1.0f32 - ty) *
+      (if (dz == 1i64) tz else 1.0f32 - tz)
+    sum = sum + w * cfxvDensity(b, v, f, clampIdx(ix + dx, v.nx), clampIdx(iy + dy, v.ny),
+      clampIdx(iz + dz, v.nz))
+  }
+  sum
+}
+
+// Largest and mean density of a frame (statistics for reports and ray-march step bounds).
+data CfxvStats(val maxDensity: F32, val meanDensity: F32, val occupied: U64, val negative: U64)
+
+fun cfxvFrameStats(b: &Bytes, v: &CfxvFile, f: U32): CfxvStats {
+  val base = cfxvFrameOffset(v, f)
+  val n = v.voxels()
+  var mx = 0.0f32
+  var sum = 0.0f64
+  var occ = 0u64
+  var neg = 0u64
+  for (i in 0u64 until n) {
+    val d = leF16(b, base + i * v.voxelBytes)
+    if (d > mx) { mx = d }
+    if (d > 0.0f32) { occ = occ + 1u64 }
+    if (d < 0.0f32) { neg = neg + 1u64 }
+    sum = sum + d.toF64()
+  }
+  CfxvStats(mx, (sum / n.toF64()).toF32(), occ, neg)
+}
+
+// ---- writer -------------------------------------------------------------------------------
+
+// The 64-byte header; `frame_count * nx*ny*nz` voxels follow, X fastest, appended with
+// `cfxvAppendVoxel`.
+fun cfxvBegin(out: &mut Buf<U8>, nx: U32, ny: U32, nz: U32, frameCount: U32, fpsNum: U32,
+  fpsDen: U32, lo: Vec3f, hi: Vec3f, temperature: Bool, zUp: Bool): Result<U32, String> {
+  if (nx == 0u32 || ny == 0u32 || nz == 0u32 || frameCount == 0u32 || fpsNum == 0u32 || fpsDen == 0u32) {
+    return Err("volume needs a grid, frames and a rate")
+  }
+  var flags = CFXV_F16_DENSITY
+  if (temperature) { flags = flags | CFXV_F16_TEMPERATURE }
+  if (zUp) { flags = flags | CFXV_Z_UP }
+  out.append(b"CFXV0001")
+  putU32(out, 1u32)
+  putU32(out, flags)
+  putU32(out, nx)
+  putU32(out, ny)
+  putU32(out, nz)
+  putU32(out, frameCount)
+  putU32(out, fpsNum)
+  putU32(out, fpsDen)
+  putVec3(out, lo)
+  putVec3(out, hi)
+  Ok(flags)
+}
+
+fun cfxvAppendVoxel(out: &mut Buf<U8>, density: F32, temperature: F32, withTemperature: Bool) {
+  putF16(out, if (density < 0.0f32) 0.0f32 else density)
+  if (withTemperature) { putF16(out, temperature) }
+}

@@ -1,0 +1,120 @@
+package cleverfx_cli
+import std.*
+import cleverfx.host.loaders.*
+import self.util.*
+
+// GLB geometry for the ask oracle, on the host GLB reader (src/host/loaders/obj_glb.clvr):
+// world-space positions in the node order and vertex order of tools/ask.py load_glb, in F64,
+// with rotations used as written, so answers agree with it to rounding.
+
+private fun mat4Mul(a: &Buf<F64>, b: &Buf<F64>): Buf<F64> {
+  var out = Buf<F64>()
+  for (c in 0u64 until 4u64) {
+    for (r in 0u64 until 4u64) {
+      var sum = 0.0f64
+      for (k in 0u64 until 4u64) { sum = sum + a[k * 4u64 + r] * b[c * 4u64 + k] }
+      out.push(sum)
+    }
+  }
+  out
+}
+
+data GlbVisit(val node: U64, val parent: Buf<F64>)
+
+partial fun askLoadGlb(bytes: &Bytes, part: &String, hasPart: Bool, verts: &mut Buf<V3>, tris: &mut Buf<U32>): Result<Bool, String> {
+  val doc = glbOpen(bytes)?
+  val j = doc.json.share()
+  val root = j.node()
+  var ident = Buf<F64>()
+  for (i in 0u64 until 16u64) { ident.push(if (i % 5u64 == 0u64) 1.0f64 else 0.0f64) }
+  // the scene's roots, or every node when the file has no scenes
+  var roots = Buf<U64>()
+  if (doc.hasScenes && doc.scenes.len > 0u64) {
+    val pick = glbNum(j, glbGet(j, root, "scene"), 0u64)
+    if (pick >= doc.scenes.len) { return Err("GLB scene ${pick} does not exist") }
+    val list = glbElements(j, glbGet(j, doc.scenes[pick], "nodes"))
+    for (i in 0u64 until list.len) { roots.push(glbNum(j, list[i], GLB_NONE)) }
+  } else {
+    for (i in 0u64 until doc.nodes.len) { roots.push(i) }
+  }
+  var stack = Buf<GlbVisit>()
+  var k = roots.len
+  while (k > 0u64) {
+    k = k - 1u64
+    stack.push(GlbVisit(roots[k], ident.share()))
+  }
+  var visits = 0u64
+  while (stack.len > 0u64) {
+    val top = stack.pop() ?: return Err("internal error")
+    visits = visits + 1u64
+    if (visits > 4000000u64) { return Err("GLB node graph does not end (a cycle?)") }
+    if (top.node >= doc.nodes.len) { return Err("GLB node ${top.node} does not exist") }
+    val node = doc.nodes[top.node]
+    val local = glbNodeMatrix(doc, top.node, false)?
+    val m = mat4Mul(top.parent, local)
+    val meshRef = glbGet(j, node, "mesh")
+    if (meshRef != GLB_NONE) {
+      val mesh = glbItem(j, doc.meshes, meshRef)
+      if (mesh == GLB_NONE) { return Err("GLB mesh of node ${top.node} does not exist") }
+      val prims = glbElements(j, glbGet(j, mesh, "primitives"))
+      for (p in 0u64 until prims.len) {
+        val prim = prims[p]
+        var keep = glbNum(j, glbGet(j, prim, "mode"), 4u64) == 4u64
+        if (keep && hasPart) {
+          val mi = glbNum(j, glbGet(j, prim, "material"), GLB_NONE)
+          var name = ""
+          var hasName = false
+          if (mi < doc.materials.len) {
+            val found = glbStr(j, glbGet(j, doc.materials[mi], "name"))
+            if (found != null) {
+              name = found
+              hasName = true
+            }
+          }
+          keep = glbPartMatches(name, hasName, part)?
+        }
+        if (keep) {
+          val attr = glbGet(j, glbGet(j, prim, "attributes"), "POSITION")
+          if (attr == GLB_NONE) { return Err("GLB primitive has no POSITION") }
+          val pos = glbAccessorF32(bytes, doc, glbNum(j, attr, GLB_NONE), 3u32)?
+          val base = verts.len
+          val count = pos.len / 3u64
+          for (i in 0u64 until count) {
+            val x = pos[i * 3u64].toF64()
+            val y = pos[i * 3u64 + 1u64].toF64()
+            val z = pos[i * 3u64 + 2u64].toF64()
+            val wx = m[0u64] * x + m[4u64] * y + m[8u64] * z + m[12u64]
+            val wy = m[1u64] * x + m[5u64] * y + m[9u64] * z + m[13u64]
+            val wz = m[2u64] * x + m[6u64] * y + m[10u64] * z + m[14u64]
+            verts.push(V3(wx, 0.0f64 - wz, wy))  // glTF +Y up -> CleverFX +Z up
+          }
+          val indices = glbGet(j, prim, "indices")
+          if (indices != GLB_NONE) {
+            val idx = glbAccessorU32(bytes, doc, glbNum(j, indices, GLB_NONE))?
+            var t = 0u64
+            while (t + 2u64 < idx.len) {
+              for (c in 0u64 until 3u64) {
+                if (idx[t + c].toU64() >= count) { return Err("GLB index is outside its vertices") }
+                tris.push((base + idx[t + c].toU64()).truncU32())
+              }
+              t = t + 3u64
+            }
+          } else {
+            var t = 0u64
+            while (t + 2u64 < count) {
+              for (c in 0u64 until 3u64) { tris.push((base + t + c).truncU32()) }
+              t = t + 3u64
+            }
+          }
+        }
+      }
+    }
+    val children = glbElements(j, glbGet(j, node, "children"))
+    var c = children.len
+    while (c > 0u64) {
+      c = c - 1u64
+      stack.push(GlbVisit(glbNum(j, children[c], GLB_NONE), m.share()))
+    }
+  }
+  Ok(true)
+}

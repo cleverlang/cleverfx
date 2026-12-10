@@ -1,0 +1,86 @@
+package cleverfx_cli
+import std.*
+import self.util.*
+
+// The launcher's helper: a loopback line service for what a CleverLang process cannot do
+// itself, which is starting other programs. `./cleverfx session|mcp` starts it and passes
+// CFX_HELPER_PORT and CFX_HELPER_TOKEN; without them the session serves what needs no other
+// process (.cfx scenes, ask, lint, tier planning) and reports the rest as unavailable.
+//
+// One request line `TOKEN \t verb \t arg...`, one reply line:
+//   ir   SCENE            -> ok \t RAW_IR_FILE \t hit|compiled \t MS       (compile a .clvr scene)
+//   gpu  JSON             -> the GPU daemon's reply line (out/cleverfx-rt --session)
+//   run  OUT ERR ARG...   -> status \t CODE                                (./cleverfx ARG...)
+
+data Bridge(val token: String, val state: Buf<U64>)  // state: [port, connection]
+
+fun bridgeOf(args: &Args): Bridge {
+  var state = Buf<U64>()
+  val port = args.envString("CFX_HELPER_PORT") ?: ""
+  state.push(toUint(port) ?: 0u64)
+  state.push(0u64)
+  Bridge(args.envString("CFX_HELPER_TOKEN") ?: "", state)
+}
+
+fun Bridge.available(&this): Bool = this.state[0u64] != 0u64
+
+fun noHelper(what: &String): String =
+  "${what} needs the launcher's helper (run through ./cleverfx session or ./cleverfx mcp)"
+
+// One request, one reply line (without its line break).
+partial fun Bridge.call(&mut this, net: &mut Net, line: &String): Result<String, String> {
+  if (!this.available()) { return Err(noHelper("this request")) }
+  if (this.state[1u64] == 0u64) {
+    var c = 0u64
+    var tries = 0u32
+    while (c == 0u64 && tries < 50u32) {
+      c = net.connectTimeout(b"127.0.0.1", this.state[0u64], 200u64)
+      tries = tries + 1u32
+    }
+    if (c == 0u64) { return Err("cannot reach the launcher's helper on port ${this.state[0u64]}") }
+    this.state[1u64] = c
+  }
+  val c = this.state[1u64]
+  var msg = Bytes()
+  msg.append(this.token.utf8)
+  msg.push(9u8)
+  msg.append(line.utf8)
+  msg.push(10u8)
+  var sent = 0u64
+  while (sent < msg.len) {
+    val n = net.send(c, msg.sub(sent, msg.len - sent))
+    if (n == 0u64 || n > msg.len - sent) {
+      this.state[1u64] = 0u64
+      return Err("the launcher's helper closed the connection")
+    }
+    sent = sent + n
+  }
+  var reply = Bytes()
+  var chunk = Bytes.zeros(65536u64)
+  while (true) {
+    val n = net.recv(c, chunk)
+    if (n == 0u64 || n > chunk.len) {
+      this.state[1u64] = 0u64
+      return Err("the launcher's helper closed the connection")
+    }
+    for (i in 0u64 until n) {
+      if (chunk[i] == 10u8) { return Ok(str(reply)) }
+      reply.push(chunk[i])
+    }
+  }
+  Err("unreachable")
+}
+
+fun tabFields(line: &String): Buf<String> {
+  var out = Buf<String>()
+  val b = line.utf8
+  var start = 0u64
+  for (i in 0u64 until b.len) {
+    if (b[i] == 9u8) {
+      out.push(strRange(b, start, i))
+      start = i + 1u64
+    }
+  }
+  out.push(strRange(b, start, b.len))
+  out
+}

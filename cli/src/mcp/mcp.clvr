@@ -1,0 +1,523 @@
+package cleverfx_cli
+import std.*
+import self.util.*
+import self.ir.*
+import self.lint.*
+import self.session.*
+
+// CleverFX's local stdio MCP server (tools/cleverfx_mcp.py): JSON-RPC 2.0, one message per
+// line. spec, inspect and ask are answered in this process; render_view and pick go through
+// the warm session; preview and render run `./cleverfx` through the launcher's helper.
+
+fun mcpVersionKnown(v: &String): Bool =
+  v == "2025-11-25" || v == "2025-06-18" || v == "2025-03-26" || v == "2024-11-05"
+
+private fun rpcError(id: &String, code: I64, message: &String): String {
+  var j = jsonWriter()
+  j.beginObj()
+  j.kStr("jsonrpc", "2.0")
+  j.key("id")
+  j.raw(id.utf8)
+  j.key("error")
+  j.beginObj()
+  j.kInt("code", code)
+  j.kStr("message", message)
+  j.endObj()
+  j.endObj()
+  j.text()
+}
+
+private fun rpcResult(id: &String, payload: &String): String {
+  var j = jsonWriter()
+  j.beginObj()
+  j.kStr("jsonrpc", "2.0")
+  j.key("id")
+  j.raw(id.utf8)
+  j.key("result")
+  j.raw(payload.utf8)
+  j.endObj()
+  j.text()
+}
+
+// a tool result with text content
+private fun textResult(text: &String, error: Bool): String {
+  var j = jsonWriter()
+  j.beginObj()
+  j.key("content")
+  j.beginArr()
+  j.beginObj()
+  j.kStr("type", "text")
+  j.kStr("text", text)
+  j.endObj()
+  j.endArr()
+  j.kBool("isError", error)
+  j.endObj()
+  j.text()
+}
+
+// a tool result with a JSON value: its compact text and the value itself
+private fun jsonResult(value: &String, error: Bool): String {
+  var j = jsonWriter()
+  j.beginObj()
+  j.key("content")
+  j.beginArr()
+  j.beginObj()
+  j.kStr("type", "text")
+  j.kStr("text", value)
+  j.endObj()
+  j.endArr()
+  j.key("structuredContent")
+  j.raw(value.utf8)
+  j.kBool("isError", error)
+  j.endObj()
+  j.text()
+}
+
+// argument kinds: 1 string, 2 integer, 3 boolean, 4 object, 5 array of queries,
+// 6 grade (none|film), 7 profile (fast|final|path); 0: not an argument of the tool
+private fun argKind(tool: &String, key: &String): U32 {
+  val scene = tool == "spec" || tool == "inspect" || tool == "preview" || tool == "render" || tool == "render_view" || tool == "ask"
+  if (scene && (key == "path" || key == "source")) { return 1u32 }
+  if (tool == "inspect" && key == "stream") { return 1u32 }
+  if ((tool == "preview" || tool == "render") && key == "frames") { return 2u32 }
+  if (tool == "render") {
+    if (key == "fps" || key == "spp") { return 2u32 }
+    if (key == "grade") { return 6u32 }
+    if (key == "wavefront" || key == "strict") { return 3u32 }
+    if (key == "out") { return 1u32 }
+  }
+  if (tool == "render_view") {
+    if (key == "view") { return 4u32 }
+    if (key == "profile") { return 7u32 }
+    if (key == "spp" || key == "w" || key == "h") { return 2u32 }
+    if (key == "out") { return 1u32 }
+    if (key == "continue") { return 3u32 }
+  }
+  if (tool == "pick" && (key == "x" || key == "y")) { return 2u32 }
+  if (tool == "ask") {
+    if (key == "queries") { return 5u32 }
+    if (key == "view") { return 4u32 }
+  }
+  0u32
+}
+
+fun mcpToolKnown(name: &String): Bool =
+  name == "spec" || name == "inspect" || name == "preview" || name == "render" || name == "render_view" ||
+  name == "pick" || name == "ask"
+
+private fun validate(tool: &String, args: &JsonValue): Result<Bool, String> {
+  if (!jIsObj(args)) { return Err("arguments must be an object") }
+  for (i in 0u64 until args.size()) {
+    val key = args.keyAt(i) ?: ""
+    val v = args.at(i) ?: return Err("arguments must be an object")
+    val kind = argKind(tool, key)
+    if (kind == 0u32) { return Err("unknown argument '${key}'") }
+    if (kind == 1u32) {
+      val s = if (jIsStr(v)) (v.asStr() ?: "") else ""
+      val blank = s.trim()
+      if (blank.utf8.len == 0u64 || s.contains("\0")) { return Err("${key} must be a nonempty string") }
+    }
+    if (kind == 2u32) {
+      val n = if (jIsNum(v)) (v.asF64() ?: -1.0f64) else -1.0f64
+      val least = if (key == "x" || key == "y") 0.0f64 else 1.0f64
+      if (!jIsNum(v) || n != n.floor() || n < least || n > 2147483647.0f64) {
+        return Err("${key} must be a positive 32-bit signed integer")
+      }
+    }
+    if (kind == 3u32 && !jIsBool(v)) { return Err("${key} must be a boolean") }
+    if (kind == 4u32 && !jIsObj(v)) { return Err("${key} must be a JSON object") }
+    if (kind == 5u32 && !jIsArr(v)) { return Err("${key} must be a JSON array") }
+    if (kind == 6u32) {
+      val s = if (jIsStr(v)) (v.asStr() ?: "") else ""
+      if (!(s == "none" || s == "film")) { return Err("${key} must be one of none, film") }
+    }
+    if (kind == 7u32) {
+      val s = if (jIsStr(v)) (v.asStr() ?: "") else ""
+      if (!(s == "fast" || s == "final" || s == "path")) { return Err("${key} must be one of fast, final, path") }
+    }
+  }
+  Ok(true)
+}
+
+// the package name of a complete .clvr program: its `package NAME` line
+private fun packageName(source: &String): String? {
+  val lines = splitLines(source.utf8)
+  for (i in 0u64 until lines.len) {
+    var text = lines[i].trim()
+    val comment = text.find("//")
+    if (comment != null) { text = strRange(text.utf8, 0u64, comment).trim() }
+    if (text.startsWith("package ") || text.startsWith("package\t")) {
+      val name = strRange(text.utf8, 8u64, text.utf8.len).trim()
+      val b = name.utf8
+      var ok = b.len > 0u64 && !(b[0u64] >= 48u8 && b[0u64] <= 57u8)
+      for (k in 0u64 until b.len) {
+        val c = b[k]
+        val word = (c >= 48u8 && c <= 57u8) || (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || c == 95u8
+        if (!word) { ok = false }
+      }
+      if (ok) { return name }
+    }
+  }
+  null
+}
+
+// An inline source becomes a stable package under out/session/inline, so the caches hit.
+private fun inlinePackage(source: &String, fs: &mut Fs, paths: &Paths): Result<String, String> {
+  val name = packageName(source) ?: return Err("expected a complete .clvr program with a package declaration")
+  val dir = "${paths.repo}/out/session/inline/${hex64(fnv64(source.utf8))}"
+  val entry = "${dir}/src/main.clvr"
+  if (!isFile(fs, paths, entry)) {
+    var j = jsonWriter()
+    j.str(paths.repo)
+    val toml = "[package]\nname = \"${name}\"\n\n[deps]\ncleverfx = { path = ${j.text()} }\n"
+    writeFile(fs, paths, "${dir}/clever.toml", toml.utf8)?
+    writeFile(fs, paths, entry, source.utf8)?
+  }
+  Ok(entry)
+}
+
+// exactly one of `path` (relative to the checkout) or `source`
+private fun scenePath(args: &JsonValue, fs: &mut Fs, paths: &Paths): Result<String, String> {
+  val path = jStr(args, "path")
+  val source = jStr(args, "source")
+  if ((path == null) == (source == null)) { return Err("provide exactly one of path or source") }
+  if (source != null) { return inlinePackage(source, fs, paths) }
+  Ok(absFrom(paths.repo, path ?: ""))
+}
+
+data Mcp(val session: Session, val n: Buf<U64>)  // n: [render counter, last render id]
+
+// `inspect`: the lint report of a scene, as JSON
+partial fun Mcp.inspect(&mut this, args: &JsonValue, net: &mut Net, fs: &mut Fs, paths: &Paths): Result<String, String> {
+  val scene = scenePath(args, fs, paths)?
+  var file = scene.share()
+  if (isDir(fs, paths, file)) { file = pathJoin(file, "src/main.clvr") }
+  if (!isFile(fs, paths, file)) { return Err("cleverfx: scene file does not exist: ${file}") }
+  val assetRoot = sceneAssetDir(fs, paths, scene)
+  if (file.endsWith(".clvr")) {
+    val reply = tabFields(this.session.bridge.call(net, "ir\t${file}")?)
+    if (reply.len < 3u64 || reply[0u64] != "ok") {
+      return Err(if (reply.len > 1u64) "cleverfx: ${reply[1u64]}" else "inspect failed")
+    }
+    file = reply[1u64].share()
+  }
+  val loaded = loadScene(fs, paths, file, assetRoot)
+  val sc = when (loaded) {
+    is Ok -> loaded.value.share()
+    is Err -> return Err("cleverfx: ${loaded.error}")
+  }
+  val parsed = lintParse(sc.ir, sc.assets, sc.assetRoot, fs, paths)
+  val model = when (parsed) {
+    is Ok -> parsed.value.share()
+    is Err -> return Err("cleverfx: ${parsed.error}")
+  }
+  var text = Bytes()
+  var hasStream = false
+  val streamArg = jStr(args, "stream")
+  if (streamArg != null) {
+    val f = readFile(fs, paths, absFrom(paths.repo, streamArg))
+    when (f) {
+      is Ok -> { text = f.value.share() }
+      is Err -> return Err("cleverfx: ${f.error}")
+    }
+    hasStream = true
+  } else if (!isBlank(sc.stream)) {
+    text = sc.stream.share()
+    hasStream = true
+  }
+  val res = lintInspect(model, text, hasStream, 0u64)
+  when (res) {
+    is Ok -> Ok(lintJson(res.value))
+    is Err -> Err("cleverfx: ${res.error}")
+  }
+}
+
+private fun lower(s: &String): String = s.toLowerAscii()
+
+// the last `limit` bytes of a file, trimmed
+private fun tailOf(fs: &mut Fs, paths: &Paths, file: &String, limit: U64): String {
+  val r = readFile(fs, paths, file)
+  when (r) {
+    is Ok -> {
+      val all = str(r.value).trim()
+      val b = all.utf8
+      if (b.len <= limit) all else strRange(b, b.len - limit, b.len)
+    }
+    is Err -> ""
+  }
+}
+
+// `preview` and `render`: `./cleverfx NAME SCENE --out ...` through the helper, with its
+// oracle verdict. The answer is a finished tool result.
+partial fun Mcp.film(&mut this, name: &String, args: &JsonValue, clock: &mut Clock, net: &mut Net, fs: &mut Fs, paths: &Paths): Result<String, String> {
+  val scene = scenePath(args, fs, paths)?
+  if (!this.session.bridge.available()) { return Err(noHelper("${name} (it runs ./cleverfx ${name})")) }
+  val t0 = clock.now()
+  val stamp = hex64(clock.wallNow())
+  val work = "${paths.repo}/out/mcp/${name}-${stamp}"
+  val outArg = jStr(args, "out")
+  val output = if (outArg == null) "${work}/${name}.mp4" else absFrom(paths.repo, outArg)
+  if (outArg == null) { makeDirs(fs, paths, work) }
+  val low = lower(output)
+  val still = low.endsWith(".png") || low.endsWith(".jpg") || low.endsWith(".jpeg") || low.endsWith(".ppm")
+  if (!still && !low.endsWith(".mp4")) { return Err("out must end in .mp4, .png, .jpg, .jpeg or .ppm") }
+  // logs and a still's intermediate movie stay out of the output directory
+  val logs = "${paths.repo}/out/mcp/logs"
+  makeDirs(fs, paths, logs)
+  val logOut = "${logs}/${name}-${stamp}.stdout.txt"
+  val logErr = "${logs}/${name}-${stamp}.stderr.txt"
+  val movie = if (still) "${logs}/${name}-${stamp}.still.mp4" else output.share()
+  var line = "run\t${logOut}\t${logErr}\t${name}\t${scene}\t--out\t${movie}\t--strict"
+  val frames = (jNum(args, "frames") ?: 0.0f64).truncU64()
+  if (frames > 0u64) {
+    line = "${line}\t--frames\t${frames}"
+  } else if (name == "preview" || still) {
+    line = "${line}\t--frames\t1"
+  }
+  if (name == "render") {
+    val spp = (jNum(args, "spp") ?: 64.0f64).truncU64()
+    line = "${line}\t--spp\t${spp}"
+  }
+  val fps = (jNum(args, "fps") ?: 0.0f64).truncU64()
+  if (fps > 0u64) { line = "${line}\t--fps\t${fps}" }
+  val grade = jStr(args, "grade") ?: ""
+  if (grade.utf8.len > 0u64) { line = "${line}\t--grade\t${grade}" }
+  if (jBool(args, "wavefront") ?: false) { line = "${line}\t--wavefront" }
+  if (still) { line = "${line}\t--dump-frame\t0\t${output}" }
+  val reply = tabFields(this.session.bridge.call(net, line)?)
+  val status = if (reply.len > 1u64 && reply[0u64] == "status") (toUint(reply[1u64]) ?: 99u64) else 99u64
+  val raw = readFile(fs, paths, logOut)
+  val oracleText = when (raw) {
+    is Ok -> str(raw.value).trim()
+    is Err -> ""
+  }
+  val oracle = parseJson(oracleText)
+  val verdict = when (oracle) {
+    is Ok -> oracle.value.share()
+    is Err -> {
+      val tail = tailOf(fs, paths, logErr, 1800u64)
+      return Ok(textResult(if (tail.utf8.len > 0u64) tail else "render did not return an oracle verdict", true))
+    }
+  }
+  val written = fileStamp(fs, paths, output)
+  val size = if (written == null) 0u64 else written.size
+  if (status > 1u64 || size == 0u64) {
+    val tail = tailOf(fs, paths, logErr, 1800u64)
+    return Ok(textResult(if (tail.utf8.len > 0u64) tail else "render did not write an output", true))
+  }
+  var j = jsonWriter()
+  j.beginObj()
+  j.kStr("path", output)
+  j.key("oracle")
+  j.value(verdict)
+  j.kUint("ms", ((clock.now() - t0) / 1000000u64))
+  j.endObj()
+  val strict = jBool(args, "strict") ?: true
+  Ok(jsonResult(j.text(), strict && !(jBool(verdict, "ok") ?: false)))
+}
+
+// a session reply without its id, as a tool result
+private fun sessionResult(reply: &String): String {
+  val parsed = parseJson(reply)
+  val v = when (parsed) {
+    is Ok -> parsed.value.share()
+    is Err -> return textResult(reply, true)
+  }
+  var j = jsonWriter()
+  j.beginObj()
+  for (i in 0u64 until v.size()) {
+    val k = v.keyAt(i) ?: ""
+    val e = v.at(i)
+    if (e != null && k != "id") {
+      j.key(k)
+      j.value(e)
+    }
+  }
+  j.endObj()
+  jsonResult(j.text(), !(jBool(v, "ok") ?: false))
+}
+
+// render_view, pick and ask through the warm session
+partial fun Mcp.sessionTool(&mut this, name: &String, args: &JsonValue, clock: &mut Clock, net: &mut Net, fs: &mut Fs, paths: &Paths): Result<String, String> {
+  var r = jsonWriter()
+  r.beginObj()
+  if (name == "pick") {
+    if (this.n[1u64] == 0u64) { return Err("pick needs a previous render_view") }
+    r.kStr("op", "pick")
+    val x = args.get("x") ?: return Err("missing argument 'x'")
+    val y = args.get("y") ?: return Err("missing argument 'y'")
+    r.key("x")
+    r.value(x)
+    r.key("y")
+    r.value(y)
+    r.endObj()
+    return Ok(sessionResult(this.session.handle(r.text(), clock, net, fs, paths)))
+  }
+  val scene = scenePath(args, fs, paths)?
+  if (name == "ask") {
+    r.kStr("op", "ask")
+    r.kStr("scene", scene)
+    r.key("queries")
+    val queries = args.get("queries")
+    if (queries == null) {
+      r.beginArr()
+      r.endArr()
+    } else {
+      r.value(queries)
+    }
+    val view = args.get("view")
+    if (view != null) {
+      r.key("view")
+      r.value(view)
+    }
+    r.endObj()
+    return Ok(sessionResult(this.session.handle(r.text(), clock, net, fs, paths)))
+  }
+  this.n[0u64] = this.n[0u64] + 1u64
+  val id = this.n[0u64]
+  r.kStr("op", "render")
+  r.kUint("id", id)
+  r.kStr("scene", scene)
+  for (i in 0u64 until args.size()) {
+    val k = args.keyAt(i) ?: ""
+    val v = args.at(i)
+    if (v != null && (k == "view" || k == "profile" || k == "spp" || k == "w" || k == "h" || k == "out")) {
+      r.key(k)
+      r.value(v)
+    }
+  }
+  if ((jBool(args, "continue") ?: false) && this.n[1u64] > 0u64) { r.kUint("continue_from", this.n[1u64]) }
+  r.endObj()
+  val reply = this.session.handle(r.text(), clock, net, fs, paths)
+  val parsed = parseJson(reply)
+  when (parsed) {
+    is Ok -> {
+      if (jBool(parsed.value, "ok") ?: false) { this.n[1u64] = id }
+    }
+    is Err -> {}
+  }
+  Ok(sessionResult(reply))
+}
+
+partial fun Mcp.callTool(&mut this, name: &String, args: &JsonValue, clock: &mut Clock, net: &mut Net, fs: &mut Fs, paths: &Paths): String {
+  val checked = validate(name, args)
+  when (checked) {
+    is Err -> return textResult(checked.error, true)
+    is Ok -> {}
+  }
+  if (name == "spec") {
+    if (jHas(args,"path")) {
+      if (jHas(args,"source")) { return textResult("provide exactly one of path or source",true) }
+      val path = absFrom(paths.repo,jStr(args,"path") ?: "")
+      val encoded = jsonStr(path).stringify()
+      val reply = this.session.bridge.call(net,"spec\t${encoded}")
+      when (reply) {
+        is Err -> return textResult(reply.error,true)
+        is Ok -> {
+          val parsed = parseJson(reply.value)
+          when (parsed) {
+            is Err -> return textResult("invalid plugin spec reply",true)
+            is Ok -> {
+              val doc = jStr(parsed.value,"text")
+              if (doc != null) { return textResult(doc,false) }
+              return textResult(jStr(parsed.value,"error") ?: "could not read plugin spec",true)
+            }
+          }
+        }
+      }
+    }
+    val specPath = "${paths.repo}/SPEC.md"
+    val spec = readFile(fs, paths, specPath)
+    return when (spec) {
+      is Ok -> textResult(str(spec.value), false)
+      is Err -> textResult(spec.error, true)
+    }
+  }
+  val r = if (name == "inspect") {
+      val report = this.inspect(args, net, fs, paths)
+      when (report) {
+        is Ok -> Ok(jsonResult(report.value, false))
+        is Err -> Err(report.error.share())
+      }
+    }
+    else if (name == "preview" || name == "render") this.film(name, args, clock, net, fs, paths)
+    else this.sessionTool(name, args, clock, net, fs, paths)
+  when (r) {
+    is Ok -> r.value.share()
+    is Err -> textResult(r.error, true)
+  }
+}
+
+// One message to its response; an empty string for a notification.
+partial fun Mcp.dispatch(&mut this, line: &String, clock: &mut Clock, net: &mut Net, fs: &mut Fs, paths: &Paths): String {
+  val parsed = parseJson(line)
+  val msg = when (parsed) {
+    is Ok -> parsed.value.share()
+    is Err -> return rpcError("null", -32700i64, "Parse error")
+  }
+  if (!jIsObj(msg) || (jStr(msg, "jsonrpc") ?: "") != "2.0") { return rpcError("null", -32600i64, "Invalid Request") }
+  val methodValue = msg.get("method")
+  if (methodValue == null || !jIsStr(methodValue)) { return rpcError("null", -32600i64, "Invalid Request") }
+  val idValue = msg.get("id") ?: return ""
+  var idOk = jIsStr(idValue)
+  if (jIsNum(idValue)) {
+    val n = idValue.asF64() ?: 0.5f64
+    idOk = n == n.floor()
+  }
+  if (!idOk) { return rpcError("null", -32600i64, "Invalid Request") }
+  val id = idValue.stringify()
+  val method = methodValue.asStr() ?: ""
+  val empty = parseJson("{}")
+  val none = when (empty) {
+    is Ok -> empty.value.share()
+    is Err -> return rpcError(id, -32603i64, "Internal error")
+  }
+  val given = msg.get("params")
+  val params = if (given == null) none.share() else given.share()
+  if (!jIsObj(params)) { return rpcError(id, -32602i64, "Invalid params") }
+  if (method == "initialize") {
+    val vv = params.get("protocolVersion")
+    if (vv == null || !jIsStr(vv)) { return rpcError(id, -32602i64, "protocolVersion must be a string") }
+    val version = vv.asStr() ?: ""
+    var j = jsonWriter()
+    j.beginObj()
+    j.kStr("protocolVersion", if (mcpVersionKnown(version)) version else "2025-11-25")
+    j.key("serverInfo")
+    j.beginObj()
+    j.kStr("name", "cleverfx")
+    j.kStr("version", "3.0.0")
+    j.endObj()
+    j.key("capabilities")
+    j.beginObj()
+    j.key("tools")
+    j.beginObj()
+    j.endObj()
+    j.endObj()
+    j.endObj()
+    return rpcResult(id, j.text())
+  }
+  if (method == "ping") { return rpcResult(id, "{}") }
+  if (method == "tools/list") { return rpcResult(id, mcpToolsJson()) }
+  if (method == "tools/call") {
+    val name = jStr(params, "name") ?: ""
+    if (!mcpToolKnown(name)) { return rpcError(id, -32602i64, "Unknown tool") }
+    val a = params.get("arguments")
+    val args = if (a == null) none.share() else a.share()
+    return rpcResult(id, this.callTool(name, args, clock, net, fs, paths))
+  }
+  rpcError(id, -32601i64, "Method not found")
+}
+
+// `cleverfx-cli mcp`: messages on standard input, responses on the reply stream.
+partial fun mcpMain(reply: &mut Out, inp: &mut In, clock: &mut Clock, net: &mut Net, fs: &mut Fs, paths: &Paths, args: &Args): U8 {
+  var n = Buf<U64>()
+  n.push(0u64)
+  n.push(0u64)
+  var mcp = Mcp(sessionNew(args), n)
+  var line = Buf<U8>()
+  while (readLine(inp, line)) {
+    val response = mcp.dispatch(str(line), clock, net, fs, paths)
+    if (response.utf8.len > 0u64) { puts(reply, response) }
+  }
+  0u8
+}

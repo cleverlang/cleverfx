@@ -827,6 +827,7 @@ int main(int argc, char **argv) {
     }
     // The many-light tree: every analytic light and emissive mesh triangle, sampled in O(log N).
     LightTree lightTree = {0};
+    uint32_t lightTreeRebuilds = 0;
     BOOL restirOn = NO;
     {
       BOOL emissiveMesh = NO;
@@ -848,13 +849,13 @@ int main(int argc, char **argv) {
       if (want && !useHwRt) die("the light tree requires hardware ray tracing");
       if (want && useWavefront) die("the light tree renders in the optical megakernel: drop --wavefront");
       if (want) {
-        lightTree = build_light_tree(dev, sceneWords, &hwrt);
+        lightTree = build_light_tree(dev, sceneWords, &hwrt, 0);
         optics.defaults.flags |= OPT_LIGHTTREE;
         fprintf(stderr, "  light tree: %u emitters (%u lights, %u mesh triangles), %u nodes, built in %.1f ms\n",
                 lightTree.params.emitters, lightTree.params.analytic, lightTree.meshEmitters,
                 lightTree.params.nodes, lightTree.buildMs);
       } else if (useHwRt) {
-        lightTree = build_light_tree(dev, (uint32_t[66]){0}, NULL); // bound but unused
+        lightTree = build_light_tree(dev, (uint32_t[66]){0}, NULL, 0); // bound but unused
         if (sceneWords[1] > 16u)
           fprintf(stderr, "cleverfx-rt: warning: %u lights but --light-tree off: only the first 16 are sampled\n",
                   sceneWords[1]);
@@ -899,7 +900,7 @@ int main(int argc, char **argv) {
     {
       BOOL wantLT = !strcmp(causticsName, "lt"), autoLT = !strcmp(causticsName, "auto");
       if (!wantLT && !autoLT && strcmp(causticsName, "path")) die("--caustics must be auto, lt or path");
-      uint32_t found = (wantLT || autoLT) && useHwRt ? caustic_setup(&caustic.params, sceneWords, &hwrt) : 0;
+      uint32_t found = (wantLT || autoLT) && useHwRt ? caustic_setup(&caustic.params, sceneWords, &hwrt, 0) : 0;
       if (found) {
         const char *why = useWavefront || motionBlur || optics.shutter > 0 || optics.endShutter > 0
                               ? "renders in the optical megakernel without motion blur"
@@ -973,6 +974,7 @@ int main(int argc, char **argv) {
     id<MTLComputePipelineState> psoAdaptRes   = load_pso(dev, @"out/build/cleverfx_fx_bridge.metallib", @"cleverfx_adapt_resolve");
     int useAgx = !strcmp(gradeName, "agx") || !strcmp(gradeName, "film-agx");
     int useGrade = modeOidn && (!strcmp(gradeName, "film") || !strcmp(gradeName, "film-agx"));
+    if (linearDumps.count && modeMfx) die("--dump-linear requires --denoiser none or oidn");
     if (useAgx && modeMfx) die("--grade agx needs --denoiser oidn or none");
     uint32_t agxLutSize = 0;
     id<MTLBuffer> agxLut = useAgx ? agx_load_lut(dev, &agxLutSize) : nil;
@@ -991,7 +993,8 @@ int main(int argc, char **argv) {
 
     size_t npix = (size_t)inW * (size_t)inH;
     size_t rgbBytes = npix * 3 * sizeof(float);
-    id<MTLBuffer> bufAcc  = [dev newBufferWithLength:rgbBytes options:MTLResourceStorageModePrivate];
+    BOOL validateRadiance = getenv("CFX_VALIDATE_RADIANCE") != NULL;
+    id<MTLBuffer> bufAcc = [dev newBufferWithLength:rgbBytes options:validateRadiance ? MTLResourceStorageModeShared : MTLResourceStorageModePrivate];
     id<MTLBuffer> bufOdd  = [dev newBufferWithLength:rgbBytes options:MTLResourceStorageModePrivate];
     id<MTLBuffer> bufCnts = [dev newBufferWithLength:npix * 2 * sizeof(uint32_t) options:MTLResourceStorageModePrivate];
     id<MTLBuffer> bufTileFlags = [dev newBufferWithLength:((npix + 31u) / 32u) * sizeof(uint32_t) options:MTLResourceStorageModePrivate];
@@ -1265,11 +1268,16 @@ int main(int argc, char **argv) {
       frameScene[61] = f32_bits(filmTime);
       write_cam_to_scene(frameScene, curCam, prevCam,
                          inW, inH, jx, jy, modeMfx ? 1 : 0, nearPlane, &w2v, &v2c);
-      if ((optics.defaults.flags & OPT_LIGHTTREE) && light_tree_stale(&lightTree, frameScene)) {
-        LightTree rebuilt = build_light_tree(dev, frameScene, &hwrt);
+      if ((optics.defaults.flags & OPT_LIGHTTREE) && streamPath && light_tree_stale(&lightTree, frameScene, &hwrt, slot)) {
+        LightTree rebuilt = build_light_tree(dev, frameScene, &hwrt, slot);
         light_tree_free(&lightTree);
         lightTree = rebuilt;
+        ++lightTreeRebuilds;
+        // Reservoir samples contain world-space points on the previous emitters.
+        restir.samples = 0;
       }
+
+      if (stream.resetHistory) restir.samples = 0;
 
       CVPixelBufferRef pb = NULL;
       CVMetalTextureRef cvTex = NULL;
@@ -1459,7 +1467,7 @@ int main(int argc, char **argv) {
         }
       }
       if (causticOn) {
-        if (dynamicTlas) caustic_setup(&caustic.params, frameScene, traceHw); // glass may have moved
+        if (dynamicTlas) caustic_setup(&caustic.params, frameScene, traceHw, slot); // glass may have moved
         encode_caustics(cb1, &caustic, traceHw, opt, slot, bufScene[slot], bufAcc, inW, inH, spp, step + 1u,
                         &causticPasses);
       }
@@ -1652,15 +1660,31 @@ int main(int argc, char **argv) {
         }
       }
 
+      // The raw path reuses one linear buffer. Finish a requested readback before
+      // the next frame can overwrite it.
+      if (!isWarmup && (validateRadiance || linearDumps[@(f)])) {
+        if (postSubmitted) dispatch_group_wait(postSubmitted, DISPATCH_TIME_FOREVER);
+        [finalCB waitUntilCompleted];
+        if (finalCB.status != MTLCommandBufferStatusCompleted) die("linear frame readback failed");
+        if (validateRadiance) {
+          const float *radiance = bufAcc.contents;
+          for (size_t i = 0; i < 3 * npix; ++i) {
+            if (!isfinite(radiance[i])) {
+              fprintf(stderr, "frame %u, pixel %zu, channel %zu\n", f, i / 3, i % 3);
+              die("nonfinite path radiance");
+            }
+          }
+          fprintf(stderr, "  frame %u: %zu finite radiance values before postprocessing\n", f, 3 * npix);
+        }
+        if (linearDumps[@(f)]) {
+          save_pfm((modeOidn ? bufOidnOut[postSlot] : bufOidnCol[postSlot]).contents, inW, inH,
+                   linearDumps[@(f)].fileSystemRepresentation);
+        }
+      }
       // Retire the previous frame in encode order before its slot can be reused.
       if (pendingCB) {
         finish_frame(pendingCB, pendingRTCB, pendingTlasCB, pendingPost, pendingFrame, pendingPB, pendingCvTex,
                      writer, vInput, adaptor, fps, frameDumps ? frameDumps[@(pendingFrame)] : nil, &encWaitS);
-        if (linearDumps[@(pendingFrame)]) {
-          int ps = pipelineOidn ? pendingSlot : 0;
-          save_pfm((modeOidn ? bufOidnOut[ps] : bufOidnCol[ps]).contents, inW, inH,
-                   linearDumps[@(pendingFrame)].fileSystemRepresentation);
-        }
         if (dynamicTlas && pendingFrame >= 0) tlasUpdateMs += hwrt_update_ms(&hwrt, pendingSlot, pendingTlasCB);
         if (streamPath && pendingFrame >= 0) skin_collect(&hwrt.skins, pendingSlot);
         if (useAdaptive && pendingFrame >= 0) {
@@ -1688,11 +1712,6 @@ int main(int argc, char **argv) {
     if (pendingCB) {
       finish_frame(pendingCB, pendingRTCB, pendingTlasCB, pendingPost, pendingFrame, pendingPB, pendingCvTex,
                    writer, vInput, adaptor, fps, frameDumps ? frameDumps[@(pendingFrame)] : nil, &encWaitS);
-      if (linearDumps[@(pendingFrame)]) {
-        int ps = pipelineOidn ? pendingSlot : 0;
-        save_pfm((modeOidn ? bufOidnOut[ps] : bufOidnCol[ps]).contents, inW, inH,
-                 linearDumps[@(pendingFrame)].fileSystemRepresentation);
-      }
       if (dynamicTlas && pendingFrame >= 0) tlasUpdateMs += hwrt_update_ms(&hwrt, pendingSlot, pendingTlasCB);
       if (streamPath && pendingFrame >= 0) skin_collect(&hwrt.skins, pendingSlot);
       if (useAdaptive && pendingFrame >= 0) {
@@ -1732,6 +1751,7 @@ int main(int argc, char **argv) {
       (tSetupEnd - tStart) * 1000.0, hwrtBuildMs, (unsigned long long)hwrt.totalTris, encWaitS * 1000.0, (tAllEnd - tRenderEnd) * 1000.0,
       renderWallS, (renderWallS * 1000.0) / (double)frames, (double)frames / renderWallS,
       wallS, (wallS * 1000.0) / (double)frames);
+    if (lightTreeRebuilds) fprintf(stderr, "  light tree: %u animation rebuilds\n", lightTreeRebuilds);
     if (dynamicTlas) fprintf(stderr, "  tlas_update_ms: %.3f (GPU average per frame, %u TLAS instances)\n",
                              tlasUpdateMs / frames, (unsigned)hwrt.desc[0].instanceCount);
     if (volumes.count) {

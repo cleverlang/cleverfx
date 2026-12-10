@@ -36,7 +36,7 @@ fun main(io: Io): U8 {
     floor(z = -0.35f32, half = 20f32, mat = stone)
     box(Box(c = v3(0f32,1f32,-0.14f32), half = v3(8f32,8f32,0.14f32), mat = pool))
     val lamps = emit(Emit(rad = rgb(18f32,10f32,4f32)))
-    triMesh(lanterns(), lamps, smooth = false)
+    val lanternField = triMesh(lanterns(), lamps, smooth = false)
     val brass = metal(Metal(col = rgb(0.95f32,0.74f32,0.42f32), rough = 0.3f32, aniso = 0.9f32, anisoAxis = v3(0f32,0f32,1f32)))
     cyl(Cyl(a = v3(-1.4f32,0.7f32,0f32), b = v3(-1.4f32,0.7f32,1.5f32), r = 0.18f32, mat = brass))
     val jade = plastic(Plastic(col = rgb(0.22f32,0.62f32,0.38f32), rough = 0.12f32, subsurface = 1f32,
@@ -73,6 +73,7 @@ fun main(io: Io): U8 {
     }
     animate(3u32,24u32) { _, t ->
       camera(cam)
+      set(lanternField, Pose(pos = v3(0.4f32 * t, 0f32, 0f32)))
       canvas2d {
         text("CLEVERFX", 1320f32, 82f32, 60f32, rgb(0.98f32,0.84f32,0.58f32), 0.9f32)
       }

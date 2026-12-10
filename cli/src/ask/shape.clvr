@@ -1,0 +1,367 @@
+package cleverfx_cli
+import std.*
+import self.util.*
+
+// World-space geometry for the ask oracle: axis-aligned bounds, signed distance, ray hits,
+// closest points and surface samples (the Shape classes of tools/ask.py). Analytic
+// primitives are exact; meshes use their triangles.
+
+data Box3(val lo: V3, val hi: V3)
+
+enum Shape {
+  Sphere(val c: V3, val r: F64),
+  // rounded box; r = 0 for a sharp one
+  Box(val c: V3, val half: V3, val r: F64),
+  Cyl(val a: V3, val b: V3, val r: F64, val center: V3, val len: F64, val axis: V3),
+  Torus(val c: V3, val axis: U32, val major: F64, val minor: F64),
+  // two-sided quad c +- u +- v
+  Rect(val c: V3, val u: V3, val v: V3, val n: V3),
+  // index into the scene's meshes
+  Mesh(val mesh: U64)
+}
+
+fun shapeBox(c: V3, half: V3, r: F64): Shape = Shape.Box(c, half, fmin(r, vminc(half)))
+
+fun shapeCyl(a: V3, b: V3, r: F64): Shape {
+  val axis = vsub(b, a)
+  Shape.Cyl(a, b, r, vmul(vadd(a, b), 0.5f64), vlen(axis) * 0.5f64, vnorm(axis))
+}
+
+fun shapeRect(c: V3, u: V3, v: V3): Shape = Shape.Rect(c, u, v, vnorm(vcross(u, v)))
+
+fun isRect(s: &Shape): Bool = when (s) {
+  is Shape.Rect -> true
+  else -> false
+}
+
+private fun boxSdf(q: V3, half: V3): F64 {
+  val d = V3(q.x.abs() - half.x, q.y.abs() - half.y, q.z.abs() - half.z)
+  val mx = fmax(d.x, 0.0f64)
+  val my = fmax(d.y, 0.0f64)
+  val mz = fmax(d.z, 0.0f64)
+  (mx * mx + my * my + mz * mz).sqrt() + fmin(vmaxc(d), 0.0f64)
+}
+
+private fun rectCorner(c: V3, u: V3, v: V3, k: U32): V3 =
+  if (k == 0u32) vsub(vsub(c, u), v) else if (k == 1u32) vsub(vadd(c, u), v)
+  else if (k == 2u32) vadd(vadd(c, u), v) else vsub(vadd(c, v), u)
+
+// the mesh must not be empty
+fun shapeAabb(s: &Shape, meshes: &Buf<MeshShape>): Box3 = when (s) {
+  is Shape.Sphere -> Box3(vsub(s.c, V3(s.r, s.r, s.r)), vadd(s.c, V3(s.r, s.r, s.r)))
+  is Shape.Box -> Box3(vsub(s.c, s.half), vadd(s.c, s.half))
+  is Shape.Cyl -> {
+    val ex = s.r * fmax(0.0f64, 1.0f64 - s.axis.x * s.axis.x).sqrt()
+    val ey = s.r * fmax(0.0f64, 1.0f64 - s.axis.y * s.axis.y).sqrt()
+    val ez = s.r * fmax(0.0f64, 1.0f64 - s.axis.z * s.axis.z).sqrt()
+    Box3(V3(fmin(s.a.x, s.b.x) - ex, fmin(s.a.y, s.b.y) - ey, fmin(s.a.z, s.b.z) - ez),
+      V3(fmax(s.a.x, s.b.x) + ex, fmax(s.a.y, s.b.y) + ey, fmax(s.a.z, s.b.z) + ez))
+  }
+  is Shape.Torus -> {
+    val w = s.major + s.minor
+    val half = V3(if (s.axis == 0u32) s.minor else w, if (s.axis == 1u32) s.minor else w,
+      if (s.axis == 2u32) s.minor else w)
+    Box3(vsub(s.c, half), vadd(s.c, half))
+  }
+  is Shape.Rect -> {
+    var lo = rectCorner(s.c, s.u, s.v, 0u32)
+    var hi = lo
+    for (k in 1u32 until 4u32) {
+      val p = rectCorner(s.c, s.u, s.v, k)
+      lo = vmin(lo, p)
+      hi = vmax(hi, p)
+    }
+    Box3(lo, hi)
+  }
+  is Shape.Mesh -> Box3(meshes[s.mesh].nlo[0u64], meshes[s.mesh].nhi[0u64])
+}
+
+private fun rectLocalS(c: V3, u: V3, p: V3): F64 {
+  val uu = vdot(u, u)
+  if (uu != 0.0f64) vdot(vsub(p, c), u) / uu else 0.0f64
+}
+
+private fun rectClosest(c: V3, u: V3, v: V3, p: V3): V3 {
+  val s = fclamp(rectLocalS(c, u, p), -1.0f64, 1.0f64)
+  val t = fclamp(rectLocalS(c, v, p), -1.0f64, 1.0f64)
+  vadd(c, vadd(vmul(u, s), vmul(v, t)))
+}
+
+partial fun shapeSdf(s: &Shape, meshes: &Buf<MeshShape>, p: V3): F64 = when (s) {
+  is Shape.Sphere -> vlen(vsub(p, s.c)) - s.r
+  is Shape.Box -> boxSdf(vsub(p, s.c), V3(s.half.x - s.r, s.half.y - s.r, s.half.z - s.r)) - s.r
+  is Shape.Cyl -> {
+    val q = vsub(p, s.center)
+    val axial = vdot(q, s.axis)
+    val radial = vlen(vsub(q, vmul(s.axis, axial)))
+    val r = radial - s.r
+    val z = axial.abs() - s.len
+    hypot2(fmax(r, 0.0f64), fmax(z, 0.0f64)) + fmin(fmax(r, z), 0.0f64)
+  }
+  is Shape.Torus -> {
+    val q = vsub(p, s.c)
+    val radial = if (s.axis == 0u32) hypot2(q.y, q.z) else if (s.axis == 1u32) hypot2(q.x, q.z) else hypot2(q.x, q.y)
+    hypot2(radial - s.major, vget(q, s.axis)) - s.minor
+  }
+  is Shape.Rect -> vlen(vsub(p, rectClosest(s.c, s.u, s.v, p)))  // unsigned: a rect has no inside
+  is Shape.Mesh -> meshSdf(meshes[s.mesh], p)
+}
+
+// central differences of the distance field
+private partial fun numericGrad(s: &Shape, meshes: &Buf<MeshShape>, p: V3): V3 {
+  val h = 1.0e-5f64
+  vnorm(V3(
+    shapeSdf(s, meshes, V3(p.x + h, p.y, p.z)) - shapeSdf(s, meshes, V3(p.x - h, p.y, p.z)),
+    shapeSdf(s, meshes, V3(p.x, p.y + h, p.z)) - shapeSdf(s, meshes, V3(p.x, p.y - h, p.z)),
+    shapeSdf(s, meshes, V3(p.x, p.y, p.z + h)) - shapeSdf(s, meshes, V3(p.x, p.y, p.z - h))
+  ))
+}
+
+partial fun shapeGrad(s: &Shape, meshes: &Buf<MeshShape>, p: V3): V3 = when (s) {
+  is Shape.Sphere -> vnorm(vsub(p, s.c))
+  is Shape.Box -> {
+    if (s.r > 0.0f64) {
+      numericGrad(s, meshes, p)
+    } else {
+      val q = vsub(p, s.c)
+      val rx = if (s.half.x > 0.0f64) q.x.abs() / s.half.x else 0.0f64
+      val ry = if (s.half.y > 0.0f64) q.y.abs() / s.half.y else 0.0f64
+      val rz = if (s.half.z > 0.0f64) q.z.abs() / s.half.z else 0.0f64
+      // the first largest ratio
+      var axis = 0u32
+      var best = rx
+      if (ry > best) {
+        axis = 1u32
+        best = ry
+      }
+      if (rz > best) { axis = 2u32 }
+      vset(vzero(), axis, if (vget(q, axis) >= 0.0f64) 1.0f64 else -1.0f64)
+    }
+  }
+  else -> numericGrad(s, meshes, p)
+}
+
+private partial fun normalToward(s: &Shape, meshes: &Buf<MeshShape>, p: V3, d: V3): V3 {
+  val n = shapeGrad(s, meshes, p)
+  if (vdot(n, d) <= 0.0f64) n else vmul(n, -1.0f64)
+}
+
+// closest surface point (exact for the exact distance fields used here)
+partial fun shapeClosest(s: &Shape, meshes: &Buf<MeshShape>, p: V3): V3 {
+  when (s) {
+    is Shape.Rect -> return rectClosest(s.c, s.u, s.v, p)
+    is Shape.Mesh -> return meshClosest(meshes[s.mesh], p)
+    else -> {}
+  }
+  var q = p
+  for (i in 0u32 until 4u32) {
+    val d = shapeSdf(s, meshes, q)
+    if (d.abs() < 1.0e-9f64) { return q }
+    q = vsub(q, vmul(shapeGrad(s, meshes, q), d))
+  }
+  q
+}
+
+data Span(val ok: Bool, val t0: F64, val t1: F64)
+
+fun slab(box: Box3, o: V3, d: V3): Span {
+  var t0 = 0.0f64 - INF
+  var t1 = INF
+  var first = true
+  for (i in 0u32 until 3u32) {
+    val di = vget(d, i)
+    val oi = vget(o, i)
+    if (di.abs() < 1.0e-15f64) {
+      if (oi < vget(box.lo, i) || oi > vget(box.hi, i)) { return Span(false, 0.0f64, 0.0f64) }
+    } else {
+      var a = (vget(box.lo, i) - oi) / di
+      var b = (vget(box.hi, i) - oi) / di
+      if (a > b) {
+        val s = a
+        a = b
+        b = s
+      }
+      t0 = if (first) a else fmax(t0, a)
+      t1 = if (first) b else fmin(t1, b)
+      first = false
+      if (t0 > t1) { return Span(false, 0.0f64, 0.0f64) }
+    }
+  }
+  // a ray with no direction inside the box spans everything
+  if (first) Span(true, 0.0f64 - INF * 10.0f64, INF * 10.0f64) else Span(true, t0, t1)
+}
+
+// Sphere-trace the distance field inside the bounds' slab interval.
+private partial fun traceSdf(s: &Shape, meshes: &Buf<MeshShape>, o: V3, d: V3, tmax: F64): Hit {
+  val span = slab(shapeAabb(s, meshes), o, d)
+  if (!span.ok) { return noHit() }
+  val t0 = fmax(span.t0, 0.0f64)
+  val t1 = fmin(span.t1, tmax)
+  if (t0 > t1) { return noHit() }
+  var t = t0
+  val inside = shapeSdf(s, meshes, vadd(o, vmul(d, t))) < 0.0f64
+  for (i in 0u32 until 512u32) {
+    val p = vadd(o, vmul(d, t))
+    val dist = shapeSdf(s, meshes, p)
+    if (dist.abs() < 1.0e-7f64) { return Hit(true, t, normalToward(s, meshes, p, d)) }
+    val step = dist.abs()
+    t = t + fmax(step, 1.0e-7f64)
+    if (t > t1 + 1.0e-6f64) { return noHit() }
+    if ((dist < 0.0f64) != inside) {  // crossed: bisect
+      var lo = t - step
+      var hi = t
+      for (k in 0u32 until 60u32) {
+        val mid = 0.5f64 * (lo + hi)
+        if ((shapeSdf(s, meshes, vadd(o, vmul(d, mid))) < 0.0f64) == inside) { lo = mid } else { hi = mid }
+      }
+      return Hit(true, hi, normalToward(s, meshes, vadd(o, vmul(d, hi)), d))
+    }
+  }
+  noHit()
+}
+
+// nearest hit with 0 <= t <= tmax; the normal faces the ray origin
+partial fun shapeIntersect(s: &Shape, meshes: &Buf<MeshShape>, o: V3, d: V3, tmax: F64): Hit {
+  when (s) {
+    is Shape.Sphere -> {
+      val oc = vsub(o, s.c)
+      val a = vdot(d, d)
+      val b = vdot(oc, d)
+      val disc = b * b - a * (vdot(oc, oc) - s.r * s.r)
+      if (disc < 0.0f64) { return noHit() }
+      val q = disc.sqrt()
+      val ta = (0.0f64 - b - q) / a
+      if (0.0f64 <= ta && ta <= tmax) { return Hit(true, ta, normalToward(s, meshes, vadd(o, vmul(d, ta)), d)) }
+      val tb = (0.0f64 - b + q) / a
+      if (0.0f64 <= tb && tb <= tmax) { return Hit(true, tb, normalToward(s, meshes, vadd(o, vmul(d, tb)), d)) }
+      return noHit()
+    }
+    is Shape.Box -> {
+      if (s.r > 0.0f64) { return traceSdf(s, meshes, o, d, tmax) }
+      val span = slab(shapeAabb(s, meshes), o, d)
+      if (!span.ok) { return noHit() }
+      if (0.0f64 <= span.t0 && span.t0 <= tmax) {
+        return Hit(true, span.t0, normalToward(s, meshes, vadd(o, vmul(d, span.t0)), d))
+      }
+      if (0.0f64 <= span.t1 && span.t1 <= tmax) {
+        return Hit(true, span.t1, normalToward(s, meshes, vadd(o, vmul(d, span.t1)), d))
+      }
+      return noHit()
+    }
+    is Shape.Rect -> {
+      val denom = vdot(d, s.n)
+      if (denom.abs() < 1.0e-15f64) { return noHit() }
+      val t = vdot(vsub(s.c, o), s.n) / denom
+      if (!(0.0f64 <= t && t <= tmax)) { return noHit() }
+      val p = vadd(o, vmul(d, t))
+      if (rectLocalS(s.c, s.u, p).abs() > 1.0f64 || rectLocalS(s.c, s.v, p).abs() > 1.0f64) { return noHit() }
+      return Hit(true, t, if (denom < 0.0f64) s.n else vmul(s.n, -1.0f64))
+    }
+    is Shape.Mesh -> return meshIntersect(meshes[s.mesh], o, d, tmax)
+    else -> {}
+  }
+  traceSdf(s, meshes, o, d, tmax)
+}
+
+private fun boxSurface(c: V3, half: V3, r: F64, raw: V3): V3 {
+  val inner = V3(fmax(half.x - r, 0.0f64), fmax(half.y - r, 0.0f64), fmax(half.z - r, 0.0f64))
+  val clamped = V3(fclamp(raw.x, 0.0f64 - inner.x, inner.x), fclamp(raw.y, 0.0f64 - inner.y, inner.y),
+    fclamp(raw.z, 0.0f64 - inner.z, inner.z))
+  val diff = vsub(raw, clamped)
+  val dl = vlen(diff)
+  if (r > 0.0f64 && dl > 1.0e-9f64) vadd(c, vadd(clamped, vmul(diff, r / dl))) else vadd(c, raw)
+}
+
+private fun ceilCount(x: F64): U64 {
+  val c = x.ceil()
+  if (!(c > 2.0f64)) { return 2u64 }
+  if (c >= 200.0f64) { return 200u64 }
+  c.truncU64()
+}
+
+// surface points, appended to `out`
+fun shapeSamples(s: &Shape, meshes: &Buf<MeshShape>, out: &mut Buf<V3>) {
+  when (s) {
+    is Shape.Sphere -> {
+      val n = 48u64
+      for (i in 0u64 until n / 2u64 + 1u64) {
+        val th = PI * i.toF64() / (n / 2u64).toF64()
+        for (j in 0u64 until n) {
+          val ph = 2.0f64 * PI * j.toF64() / n.toF64()
+          out.push(vadd(s.c, vmul(V3(th.sin() * ph.cos(), th.sin() * ph.sin(), th.cos()), s.r)))
+        }
+      }
+    }
+    is Shape.Box -> {
+      // area-uniform grid on the six faces, about 3000 points in all
+      val h = s.half
+      val area = 8.0f64 * (h.x * h.y + h.y * h.z + h.x * h.z)
+      val spacing = (fmax(area, 1.0e-12f64) / 3000.0f64).sqrt()
+      for (ax in 0u32 until 3u32) {
+        val a1 = (ax + 1u32) % 3u32
+        val a2 = (ax + 2u32) % 3u32
+        val n1 = ceilCount(2.0f64 * vget(h, a1) / spacing)
+        val n2 = ceilCount(2.0f64 * vget(h, a2) / spacing)
+        for (side in 0u32 until 2u32) {
+          val sgn = if (side == 0u32) -1.0f64 else 1.0f64
+          for (i in 0u64 until n1 + 1u64) {
+            for (j in 0u64 until n2 + 1u64) {
+              var raw = vzero()
+              raw = vset(raw, ax, sgn * vget(h, ax))
+              raw = vset(raw, a1, (2.0f64 * i.toF64() / n1.toF64() - 1.0f64) * vget(h, a1))
+              raw = vset(raw, a2, (2.0f64 * j.toF64() / n2.toF64() - 1.0f64) * vget(h, a2))
+              out.push(boxSurface(s.c, s.half, s.r, raw))
+            }
+          }
+        }
+      }
+    }
+    is Shape.Cyl -> {
+      val tmp = if (s.axis.z.abs() < 0.9f64) V3(0.0f64, 0.0f64, 1.0f64) else V3(1.0f64, 0.0f64, 0.0f64)
+      val u = vnorm(vcross(tmp, s.axis))
+      val v = vcross(s.axis, u)
+      val n = 48u64
+      for (i in 0u64 until n) {
+        val ph = 2.0f64 * PI * i.toF64() / n.toF64()
+        val ring = vadd(vmul(u, ph.cos()), vmul(v, ph.sin()))
+        for (k in 0u64 until 13u64) {
+          val t = k.toF64() / 12.0f64
+          out.push(vadd(vadd(s.a, vmul(vsub(s.b, s.a), t)), vmul(ring, s.r)))
+        }
+        for (k in 1u64 until 6u64) {
+          out.push(vadd(s.a, vmul(ring, s.r * k.toF64() / 6.0f64)))
+          out.push(vadd(s.b, vmul(ring, s.r * k.toF64() / 6.0f64)))
+        }
+      }
+      out.push(s.a)
+      out.push(s.b)
+    }
+    is Shape.Torus -> {
+      val o0 = if (s.axis == 0u32) 1u32 else 0u32
+      val o1 = if (s.axis == 2u32) 1u32 else 2u32
+      for (iu in 0u64 until 48u64) {
+        val u = 2.0f64 * PI * iu.toF64() / 48.0f64
+        for (iv in 0u64 until 16u64) {
+          val v = 2.0f64 * PI * iv.toF64() / 16.0f64
+          val rr = s.major + s.minor * v.cos()
+          var p = vzero()
+          p = vset(p, o0, rr * u.cos())
+          p = vset(p, o1, rr * u.sin())
+          p = vset(p, s.axis, s.minor * v.sin())
+          out.push(vadd(s.c, p))
+        }
+      }
+    }
+    is Shape.Rect -> {
+      // 0, the 24 cell centres and 1 along each side
+      for (i in 0u64 until 26u64) {
+        val a = if (i == 0u64) 0.0f64 else if (i == 25u64) 1.0f64 else (i.toF64() - 0.5f64) / 24.0f64
+        for (j in 0u64 until 26u64) {
+          val b = if (j == 0u64) 0.0f64 else if (j == 25u64) 1.0f64 else (j.toF64() - 0.5f64) / 24.0f64
+          out.push(vadd(s.c, vadd(vmul(s.u, 2.0f64 * a - 1.0f64), vmul(s.v, 2.0f64 * b - 1.0f64))))
+        }
+      }
+    }
+    is Shape.Mesh -> meshSamples(meshes[s.mesh], out)
+  }
+}

@@ -40,7 +40,7 @@ CONTRACT = {
                                "endTime": 40}),
     "HwRtInstance": (208, {"inv0": 0, "inv3": 48, "nrm0": 64, "nrm2": 96, "prev0": 112, "prev3": 160,
                            "origin": 176, "moved": 192}),
-    "CfxTakeBody": (16, {"blas": 0, "sx": 4}),
+    "CfxTakeBody": (20, {"blas": 0, "sx": 4, "userID": 16}),
     "CfxTakeFrame": (64, {"bodyCount": 0, "stride": 16, "prev1": 32, "motionBase": 44, "curAlpha": 48,
                           "teleport": 60}),
     "SkinVertexIn": (96, {"pos": 0, "nrm": 16, "tan": 32, "joints": 48, "weights": 64, "morphStart": 80,

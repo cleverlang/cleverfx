@@ -1,0 +1,325 @@
+package cleverfx_cli
+import std.*
+import self.util.*
+import self.ir.*
+import self.askglb.*
+import self.lint.*
+
+// The ask oracle's view of a scene: its selectable objects, lazily built world-space shapes
+// and the camera (classes Object, Camera and Scene of tools/ask.py).
+
+data AskObj(
+  val index: U64, val kind: String, val ordinal: U64, val line: U64,
+  val mat: String, val hasMat: Bool, val name: String, val hasName: Bool,
+  val take: String, val isTake: Bool,
+  val light: Bool, val nocam: Bool, val noshadow: Bool,
+  val fields: Fields
+)
+
+data AskCam(val pos: V3, val target: V3, val lens: F64, val shiftX: F64, val shiftY: F64, val roll: F64)
+
+data AskScene(
+  val objects: Buf<AskObj>, val camera: AskCam, val assets: IrAssets, val assetRoot: String,
+  // per object: 0 not built, 1 built (shape index in `shapeOf`), 2 failed (`errors`)
+  val state: Buf<U32>, val shapeOf: Buf<U64>, val errors: Buf<String>,
+  val shapes: Buf<Shape>, val meshes: Buf<MeshShape>, val plugins: PluginRecords
+)
+
+// A camera with its frame: pixel projection as the renderer's pinhole (36 mm film width).
+data Camera(
+  val pos: V3, val target: V3, val lens: F64, val shiftX: F64, val shiftY: F64, val roll: F64,
+  val w: F64, val h: F64, val fwd: V3, val right: V3, val up: V3, val tx: F64, val ty: F64
+)
+
+fun makeCamera(c: AskCam, w: F64, h: F64): Camera {
+  val fwd = vnorm(vsub(c.target, c.pos))
+  var right = vcross(fwd, V3(0.0f64, 0.0f64, 1.0f64))
+  right = if (vlen(right) > 0.0f64) vnorm(right) else V3(1.0f64, 0.0f64, 0.0f64)
+  var up = vcross(right, fwd)
+  if (c.roll != 0.0f64) {
+    val cs = c.roll.cos()
+    val sn = c.roll.sin()
+    val r2 = vsub(vmul(right, cs), vmul(up, sn))
+    val u2 = vadd(vmul(up, cs), vmul(right, sn))
+    right = r2
+    up = u2
+  }
+  val tx = 18.0f64 / c.lens
+  Camera(c.pos, c.target, c.lens, c.shiftX, c.shiftY, c.roll, w, h, fwd, right, up, tx, tx * h / w)
+}
+
+data Pixel(val ok: Bool, val x: F64, val y: F64)
+
+// pixel coordinates (x right, y down); not ok when behind the camera
+fun Camera.project(&this, p: V3): Pixel {
+  val rel = vsub(p, this.pos)
+  val z = vdot(rel, this.fwd)
+  if (z <= 1.0e-6f64) { return Pixel(false, 0.0f64, 0.0f64) }
+  val ndx = vdot(rel, this.right) / (z * this.tx) - this.shiftX
+  val ndy = vdot(rel, this.up) / (z * this.ty) - this.shiftY
+  Pixel(true, (ndx + 1.0f64) * 0.5f64 * this.w, (1.0f64 - ndy) * 0.5f64 * this.h)
+}
+
+// `# name: hero` after the first `#` of the raw line
+private fun commentName(text: &String): String? {
+  val at = text.find("#") ?: return null
+  val comment = strRange(text.utf8, at + 1u64, text.utf8.len).trim()
+  if (!comment.startsWith("name:")) { return null }
+  strRange(comment.utf8, 5u64, comment.utf8.len).trim()
+}
+
+// Parse IR into objects. Statement errors are fatal, as in the Python tool.
+fun askParse(ir: &Bytes, assets: IrAssets, assetRoot: &String): Result<AskScene, String> {
+  var objects = Buf<AskObj>()
+  var camera = AskCam(V3(0.0f64, -5.0f64, 1.0f64), V3(0.0f64, 0.0f64, 1.0f64), 50.0f64, 0.0f64, 0.0f64, 0.0f64)
+  var counts = [0u64; 8]
+  var plugins = pluginRecords()
+  var takePrims = Buf<U64>()
+  var takePaths = Buf<String>()
+  val lines = splitLines(ir)
+  for (i in 0u64 until lines.len) {
+    val line = i + 1u64
+    val text = lines[i].share()
+    plugins.readLine(text)?
+    val tokens = shlexSplit(text, true)?
+    if (tokens.len > 0u64 && tokens[0u64] == "take") {
+      // dict(zip(tokens[1::2], tokens[2::2])): later duplicates win
+      var prim: String? = null
+      var prims: String? = null
+      var path = ""
+      var k = 1u64
+      while (k + 1u64 < tokens.len) decreases (tokens.len - k) {
+        if (tokens[k] == "prim") { prim = tokens[k + 1u64].share() }
+        if (tokens[k] == "prims") { prims = tokens[k + 1u64].share() }
+        if (tokens[k] == "path") { path = tokens[k + 1u64].share() }
+        k = k + 2u64
+      }
+      val ids = (prims ?: prim ?: "").split(",")
+      for (id in 0u64 until ids.size()) {
+        val primText = ids.at(id)
+        if (primText != "") {
+          val n = toUint(primText.trim()) ?: return Err("invalid literal for int() with base 10: ${pyQuote(primText)}")
+          var at = takePrims.len
+          for (j in 0u64 until takePrims.len) {
+            if (takePrims[j] == n) { at = j }
+          }
+          if (at == takePrims.len) {
+            takePrims.push(n)
+            takePaths.push(path.share())
+          } else {
+            takePaths[at] = path.share()
+          }
+        }
+      }
+    } else if (tokens.len > 0u64 && allowedKeys(tokens[0u64]) != null && tokens[0u64] != "material") {
+      val kind = tokens[0u64].share()
+      val parsed = irFields(kind, tokens, 1u64)
+      val f = when (parsed) {
+        is Ok -> parsed.value.share()
+        is Err -> return Err(if (parsed.error.missingKey) "missing option table entry '${parsed.error.msg}'" else parsed.error.msg.share())
+      }
+      if (kind == "camera") {
+        val pos = f.vec("pos") ?: return Err("camera requires 'pos'")
+        val target = f.vec("target") ?: return Err("camera requires 'target'")
+        val shift = f.pair("shift") ?: Pair2(0.0f64, 0.0f64)
+        camera = AskCam(pos, target, f.numOr("lens", 50.0f64), shift.a, shift.b, f.numOr("roll", 0.0f64))
+      } else if (isPrimitive(kind)) {
+        val code = kindCode(kind)
+        val ordinal = counts[code.toU64()]
+        counts[code.toU64()] = ordinal + 1u64
+        val nameText = commentName(text) ?: ""
+        val matText = f.text("mat") ?: ""
+        val area = code == K_AREALIGHT
+        val hasMat = matText.utf8.len > 0u64
+        val hasName = nameText.utf8.len > 0u64
+        objects.push(AskObj(objects.len, kind, ordinal, line, matText, hasMat, nameText, hasName, "", false,
+          area || f.has("light"), area || f.has("nocam"), !area && f.has("noshadow"), f))
+      }
+    }
+  }
+  // A take(...) template only lends its material to the .cfxtake bodies and is never traced.
+  for (j in 0u64 until takePrims.len) {
+    val prim = takePrims[j]
+    if (prim < objects.len) {
+      val o = objects[prim].share()
+      objects[prim] = AskObj(o.index, o.kind.share(), o.ordinal, o.line, o.mat.share(), o.hasMat, o.name.share(),
+        o.hasName, takePaths[j].share(), true, o.light, true, true, o.fields.share())
+    }
+  }
+  var state = Buf<U32>()
+  var shapeOf = Buf<U64>()
+  var errors = Buf<String>()
+  for (j in 0u64 until objects.len) {
+    state.push(0u32)
+    shapeOf.push(0u64)
+    errors.push("")
+  }
+  Ok(AskScene(objects, camera, assets, assetRoot.share(), state, shapeOf, errors, Buf<Shape>(), Buf<MeshShape>(), plugins))
+}
+
+private fun need(f: &Fields, key: &String): Result<V3, String> {
+  val v = f.vec(key) ?: return Err("missing argument ${pyQuote(key)}")
+  Ok(v)
+}
+
+private fun needN(f: &Fields, key: &String): Result<F64, String> {
+  val v = f.num(key) ?: return Err("missing argument ${pyQuote(key)}")
+  Ok(v)
+}
+
+// The world-space shape of object `i` (`Scene.shape`).
+private partial fun buildShape(scene: &mut AskScene, i: U64, fs: &mut Fs, paths: &Paths): Result<Shape, String> {
+  val o = scene.objects[i].share()
+  if (o.isTake) {
+    return Err("take template: its bodies are animated from ${o.take}; geometry queries do not cover take bodies")
+  }
+  val f = o.fields.share()
+  val kind = kindCode(o.kind)
+  if (kind == K_SPHERE) { return Ok(Shape.Sphere(need(f, "c")?, needN(f, "r")?)) }
+  if (kind == K_BOX) {
+    if (f.has("lo")) {
+      val lo = need(f, "lo")?
+      val hi = need(f, "hi")?
+      return Ok(shapeBox(vmul(vadd(lo, hi), 0.5f64), vmul(vsub(hi, lo), 0.5f64), 0.0f64))
+    }
+    return Ok(shapeBox(need(f, "c")?, vmul(need(f, "size")?, 0.5f64), 0.0f64))
+  }
+  if (kind == K_RBOX) {
+    val half = if (f.has("half")) need(f, "half")? else vmul(need(f, "size")?, 0.5f64)
+    return Ok(shapeBox(need(f, "c")?, half, needN(f, "r")?))
+  }
+  if (kind == K_CYL) { return Ok(shapeCyl(need(f, "a")?, need(f, "b")?, needN(f, "r")?)) }
+  if (kind == K_TORUS) {
+    val axis = f.text("axis") ?: "z"
+    return Ok(Shape.Torus(need(f, "c")?, if (axis == "x") 0u32 else if (axis == "y") 1u32 else 2u32,
+      needN(f, "major")?, needN(f, "minor")?))
+  }
+  if (kind == K_RECT) { return Ok(shapeRect(need(f, "c")?, need(f, "u")?, need(f, "v")?)) }
+  if (kind == K_AREALIGHT) {
+    val loc = need(f, "loc")?
+    val target = need(f, "target")?
+    val z = vnorm(vsub(loc, target))
+    val x = vnorm(vcross(V3(0.0f64, 0.0f64, 1.0f64), z))
+    val y = vcross(z, x)
+    val size = f.pair("size") ?: return Err("missing argument 'size'")
+    return Ok(shapeRect(loc, vmul(x, size.a * 0.5f64), vmul(y, size.b * 0.5f64)))
+  }
+  // mesh
+  val raw = f.text("path") ?: return Err("missing argument 'path'")
+  var verts = Buf<V3>()
+  var tris = Buf<U32>()
+  if (raw.startsWith("@cleverfx-obj/")) {
+    // key = path.split("/", 1)[1].rsplit(".", 1)[0]
+    val rest = strRange(raw.utf8, 14u64, raw.utf8.len)
+    val dot = rest.rfind(".")
+    val key = if (dot == null) rest.share() else strRange(rest.utf8, 0u64, dot)
+    val at = scene.assets.find(key) ?: return Err("missing argument ${pyQuote(key)}")
+    askLoadObj(scene.assets.texts[at], verts, tris)?
+  } else {
+    val hash = raw.find("#")
+    val path = if (hash == null) raw.share() else strRange(raw.utf8, 0u64, hash)
+    val part = if (hash == null) "" else strRange(raw.utf8, hash + 1u64, raw.utf8.len)
+    val file = absFrom(scene.assetRoot, path)
+    val isGlb = endsWithNoCase(file, ".glb")
+    if (hash != null && !isGlb) { return Err("a '#part' selector needs a .glb with named materials") }
+    if (!isFile(fs, paths, file)) { return Err("[Errno 2] No such file or directory: ${pyQuote(file)}") }
+    val bytes = readFile(fs, paths, file)?
+    if (isGlb) {
+      askLoadGlb(bytes, part, hash != null, verts, tris)?
+    } else {
+      askLoadObj(bytes, verts, tris)?
+    }
+  }
+  val rot = rotation(f.vecOr("rot", vzero()))
+  val scale = f.vecOr("scale", vone())
+  val pos = f.vecOr("pos", vzero())
+  var world = Buf<V3>()
+  for (k in 0u64 until verts.len) {
+    val v = verts[k]
+    world.push(vadd(matvec(rot, V3(v.x * scale.x, v.y * scale.y, v.z * scale.z)), pos))
+  }
+  val mesh = meshBuild(world, tris)?
+  if (mesh.empty()) { return Err("mesh has no triangles") }
+  scene.meshes.push(mesh)
+  Ok(Shape.Mesh(scene.meshes.len - 1u64))
+}
+
+// Build object `i`'s shape once; its error is remembered and repeated.
+partial fun AskScene.ensure(&mut this, i: U64, fs: &mut Fs, paths: &Paths): Result<U64, String> {
+  if (this.state[i] == 1u32) { return Ok(this.shapeOf[i]) }
+  if (this.state[i] == 2u32) { return Err(this.errors[i].share()) }
+  val built = buildShape(this, i, fs, paths)
+  when (built) {
+    is Ok -> {
+      this.shapes.push(built.value)
+      this.state[i] = 1u32
+      this.shapeOf[i] = this.shapes.len - 1u64
+      Ok(this.shapeOf[i])
+    }
+    is Err -> {
+      this.state[i] = 2u32
+      this.errors[i] = built.error.share()
+      Err(built.error.share())
+    }
+  }
+}
+
+// Objects matching a selector: an index (`3`, `#3`), `kind#n`, `line:N`, a name, a material
+// or `all`. `shown` is the selector as Python would repr it in the error.
+fun AskScene.select(&this, selector: &String, shown: &String): Result<Buf<U64>, String> {
+  val sel = selector.trim()
+  var found = Buf<U64>()
+  if (sel == "all") {
+    for (i in 0u64 until this.objects.len) {
+      if (!this.objects[i].isTake) { found.push(i) }
+    }
+    return Ok(found)
+  }
+  var bare = sel.share()
+  while (bare.startsWith("#")) decreases (bare.utf8.len) { bare = strRange(bare.utf8, 1u64, bare.utf8.len) }
+  if (isDigits(bare)) {
+    val i = toUint(bare)
+    if (i != null && i < this.objects.len) {
+      found.push(i)
+      return Ok(found)
+    }
+  } else if (sel.startsWith("line:") && isDigits(strRange(sel.utf8, 5u64, sel.utf8.len))) {
+    val n = toUint(strRange(sel.utf8, 5u64, sel.utf8.len))
+    for (i in 0u64 until this.objects.len) {
+      if (n != null && this.objects[i].line == n) { found.push(i) }
+    }
+    if (found.len > 0u64) { return Ok(found) }
+  } else if (sel.contains("#")) {
+    val at = sel.find("#") ?: 0u64
+    val kind = strRange(sel.utf8, 0u64, at)
+    val n = strRange(sel.utf8, at + 1u64, sel.utf8.len)
+    for (i in 0u64 until this.objects.len) {
+      val ordinal = "${this.objects[i].ordinal}"
+      if (this.objects[i].kind == kind && ordinal == n) { found.push(i) }
+    }
+    if (found.len > 0u64) { return Ok(found) }
+  } else {
+    for (i in 0u64 until this.objects.len) {
+      if (this.objects[i].hasName && this.objects[i].name == sel) { found.push(i) }
+    }
+    if (found.len == 0u64) {
+      for (i in 0u64 until this.objects.len) {
+        if (this.objects[i].hasMat && this.objects[i].mat == sel) { found.push(i) }
+      }
+    }
+    if (found.len > 0u64) { return Ok(found) }
+  }
+  Err("no object matches ${shown}; use an index, kind#n, line:N, a name, a material or all")
+}
+
+fun describe(j: &mut Json, o: &AskObj) {
+  j.beginObj()
+  j.kUint("index", o.index)
+  j.kStr("id", "${o.kind}#${o.ordinal}")
+  j.kUint("line", o.line)
+  j.kStr("kind", o.kind)
+  if (o.hasMat) { j.kStr("mat", o.mat) }
+  if (o.hasName) { j.kStr("name", o.name) }
+  if (o.isTake) { j.kStr("take", o.take) }
+  j.endObj()
+}

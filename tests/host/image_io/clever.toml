@@ -1,0 +1,5 @@
+[package]
+name = "image_io_test"
+
+[deps]
+cleverfx = { path = "../../.." }

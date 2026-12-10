@@ -1,0 +1,453 @@
+package cleverfx_cli
+import std.*
+import cleverfx.host.loaders.*
+import self.util.*
+
+// `cleverfx-cli probe FILE [--part NAME] [--t SECONDS]`: what the host loaders read from an
+// asset, as JSON. The format is recognized by its magic: CGEO0001, CFXT0001, CFXV0001, glTF
+// binary, Radiance HDR, PNG, OpenEXR; a Wavefront OBJ by its extension.
+// `cleverfx-cli gen cgeo|cfxtake|cfxvol OUT`: a small deterministic file from the
+// CleverLang writers, for the round-trip tests.
+
+private fun vecJson(j: &mut Json, k: &String, v: Vec3f) {
+  j.key(k)
+  j.beginArr()
+  j.num(v.x.toF64())
+  j.num(v.y.toF64())
+  j.num(v.z.toF64())
+  j.endArr()
+}
+
+private fun probeCgeo(j: &mut Json, b: &Bytes): Result<Bool, String> {
+  val g = cgeoOpen(b)?
+  j.kStr("format", "cgeo")
+  j.kUint("flags", g.flags.toU64())
+  j.kUint("vertices", g.vertexCount.toU64())
+  j.kUint("triangles", g.triCount.toU64())
+  j.kUint("meshlets", g.meshletCount.toU64())
+  j.kUint("parts", g.partCount.toU64())
+  j.kUint("file_parts", g.filePartCount.toU64())
+  j.kUint("bonds", g.bondCount.toU64())
+  j.kBool("relative_indices", g.relative)
+  vecJson(j, "aabb_min", g.aabbMin)
+  vecJson(j, "aabb_max", g.aabbMax)
+  var lo = [0.0f64, 0.0f64, 0.0f64]
+  var hi = [0.0f64, 0.0f64, 0.0f64]
+  var sum = 0.0f64
+  var uvSum = 0.0f64
+  for (i in 0u32 until g.vertexCount) {
+    val v = cgeoVertex(b, g, i)
+    val p = [v.p.x.toF64(), v.p.y.toF64(), v.p.z.toF64()]
+    for (k in 0u64 until 3u64) {
+      if (i == 0u32 || p[k] < lo[k]) { lo[k] = p[k] }
+      if (i == 0u32 || p[k] > hi[k]) { hi[k] = p[k] }
+      sum = sum + p[k]
+    }
+    uvSum = uvSum + v.u.toF64() + v.v.toF64() + v.n.x.toF64() + v.n.y.toF64() + v.n.z.toF64()
+  }
+  j.key("min")
+  j.beginArr()
+  for (k in 0u64 until 3u64) { j.num(lo[k]) }
+  j.endArr()
+  j.key("max")
+  j.beginArr()
+  for (k in 0u64 until 3u64) { j.num(hi[k]) }
+  j.endArr()
+  j.kNum("position_sum", sum)
+  j.kNum("normal_uv_sum", uvSum)
+  j.key("part_table")
+  j.beginArr()
+  for (p in 0u32 until g.partCount) {
+    val part = cgeoPart(b, g, p)
+    var indexSum = 0u64
+    for (t in 0u32 until part.triCount) {
+      for (k in 0u32 until 3u32) { indexSum = indexSum + cgeoPartVertex(b, g, part, t, k).toU64() }
+    }
+    j.beginObj()
+    j.kUint("vert_offset", part.vertOffset.toU64())
+    j.kUint("vert_count", part.vertCount.toU64())
+    j.kUint("tri_offset", part.triOffset.toU64())
+    j.kUint("tri_count", part.triCount.toU64())
+    j.kUint("material", part.materialId.toU64())
+    j.kNum("mass", part.mass.toF64())
+    j.kNum("volume", part.volume.toF64())
+    vecJson(j, "com", part.com)
+    j.kUint("global_index_sum", indexSum)
+    j.endObj()
+  }
+  j.endArr()
+  Ok(true)
+}
+
+private fun poseJson(j: &mut Json, p: &BodyPose) {
+  j.beginObj()
+  vecJson(j, "p", p.p)
+  j.key("q")
+  j.beginArr()
+  j.num(p.qx.toF64())
+  j.num(p.qy.toF64())
+  j.num(p.qz.toF64())
+  j.num(p.qw.toF64())
+  j.endArr()
+  vecJson(j, "v", p.v)
+  j.kNum("scale", p.scale.toF64())
+  j.kUint("flags", p.flags.toU64())
+  j.endObj()
+}
+
+private fun probeCfxt(j: &mut Json, b: &Bytes, seconds: F64): Result<Bool, String> {
+  val t = cfxtOpen(b)?
+  j.kStr("format", "cfxtake")
+  j.kUint("flags", t.flags.toU64())
+  j.kUint("bodies", t.bodyCount.toU64())
+  j.kUint("frames", t.frameCount.toU64())
+  j.kUint("fps_num", t.fpsNum.toU64())
+  j.kUint("fps_den", t.fpsDen.toU64())
+  j.kUint("pose_stride", t.poseStride.toU64())
+  j.kBool("indexed", t.frameIndexOffset != 0u64)
+  j.key("body_table")
+  j.beginArr()
+  val shown = if (t.bodyCount < 4u32) t.bodyCount else 4u32
+  for (i in 0u32 until shown) {
+    val body = cfxtBody(b, i)
+    j.beginObj()
+    j.kUint("body_id", body.bodyId.toU64())
+    j.kUint("mesh_id", body.meshId.toU64())
+    j.kUint("material_id", body.materialId.toU64())
+    j.kUint("flags", body.flags.toU64())
+    vecJson(j, "half_extents", body.halfExtents)
+    j.kUint("color", body.color.toU64())
+    j.endObj()
+  }
+  j.endArr()
+  // every pose of the first, middle and last frame, summed, and their last body's pose
+  j.key("frame_checks")
+  j.beginArr()
+  for (k in 0u32 until 3u32) {
+    val f = if (k == 0u32) 0u32 else if (k == 1u32) t.frameCount / 2u32 else t.frameCount - 1u32
+    var sum = 0.0f64
+    var flags = 0u64
+    for (i in 0u32 until t.bodyCount) {
+      val p = cfxtPose(b, t, f, i)
+      sum = sum + p.p.x.toF64() + p.p.y.toF64() + p.p.z.toF64() + p.qx.toF64() + p.qy.toF64() + p.qz.toF64() +
+        p.qw.toF64() + p.v.x.toF64() + p.v.y.toF64() + p.v.z.toF64() + p.scale.toF64()
+      flags = flags + p.flags.toU64()
+    }
+    j.beginObj()
+    j.kUint("frame", f.toU64())
+    j.kNum("sum", sum)
+    j.kUint("flag_sum", flags)
+    j.key("last_body")
+    poseJson(j, cfxtPose(b, t, f, t.bodyCount - 1u32))
+    j.endObj()
+  }
+  j.endArr()
+  j.kNum("sample_t", seconds)
+  j.key("sample")
+  poseJson(j, cfxtSample(b, t, seconds, 0u32))
+  Ok(true)
+}
+
+private fun probeCfxv(j: &mut Json, b: &Bytes): Result<Bool, String> {
+  val v = cfxvOpen(b)?
+  j.kStr("format", "cfxvol")
+  j.kUint("flags", v.flags.toU64())
+  j.kUint("nx", v.nx.toU64())
+  j.kUint("ny", v.ny.toU64())
+  j.kUint("nz", v.nz.toU64())
+  j.kUint("frames", v.frameCount.toU64())
+  j.kUint("fps_num", v.fpsNum.toU64())
+  j.kUint("fps_den", v.fpsDen.toU64())
+  j.kUint("voxel_bytes", v.voxelBytes)
+  j.kBool("z_up", v.zUp())
+  vecJson(j, "aabb_min", v.aabbMin)
+  vecJson(j, "aabb_max", v.aabbMax)
+  j.key("frame_checks")
+  j.beginArr()
+  for (k in 0u32 until 2u32) {
+    val f = if (k == 0u32) 0u32 else v.frameCount - 1u32
+    val s = cfxvFrameStats(b, v, f)
+    var sum = 0.0f64
+    var temp = 0.0f64
+    for (z in 0u32 until v.nz) {
+      for (y in 0u32 until v.ny) {
+        for (x in 0u32 until v.nx) {
+          sum = sum + cfxvDensity(b, v, f, x, y, z).toF64()
+          if (v.hasTemperature()) { temp = temp + cfxvTemperature(b, v, f, x, y, z).toF64() }
+        }
+      }
+    }
+    j.beginObj()
+    j.kUint("frame", f.toU64())
+    j.kNum("density_sum", sum)
+    j.kNum("temperature_sum", temp)
+    j.kNum("max_density", s.maxDensity.toF64())
+    j.kNum("mean_density", s.meanDensity.toF64())
+    j.kUint("occupied", s.occupied)
+    j.kUint("negative", s.negative)
+    j.kNum("corner", cfxvDensity(b, v, f, v.nx - 1u32, 0u32, v.nz - 1u32).toF64())
+    val mid = Vec3f(0.5f32 * (v.aabbMin.x + v.aabbMax.x), 0.5f32 * (v.aabbMin.y + v.aabbMax.y),
+      0.5f32 * (v.aabbMin.z + v.aabbMax.z))
+    j.kNum("center_sample", cfxvSample(b, v, f, mid).toF64())
+    j.endObj()
+  }
+  j.endArr()
+  Ok(true)
+}
+
+private fun meshJson(j: &mut Json, m: &HostMesh) {
+  j.kUint("vertices", m.vertexCount())
+  j.kUint("triangles", m.triCount())
+  j.kUint("primitives", m.prims.len)
+  var lo = [0.0f64, 0.0f64, 0.0f64]
+  var hi = [0.0f64, 0.0f64, 0.0f64]
+  val n = m.pos.len / 3u64
+  for (i in 0u64 until n) {
+    for (k in 0u64 until 3u64) {
+      val x = m.pos[i * 3u64 + k].toF64()
+      if (i == 0u64 || x < lo[k]) { lo[k] = x }
+      if (i == 0u64 || x > hi[k]) { hi[k] = x }
+    }
+  }
+  j.key("min")
+  j.beginArr()
+  for (k in 0u64 until 3u64) { j.num(lo[k]) }
+  j.endArr()
+  j.key("max")
+  j.beginArr()
+  for (k in 0u64 until 3u64) { j.num(hi[k]) }
+  j.endArr()
+  j.kBool("has_uv", m.uv.len > 0u64)
+  j.kBool("has_tangents", m.tan.len > 0u64)
+}
+
+private fun isMagic(b: &Bytes, m: &Bytes): Bool = b.len >= m.len && bytesAt(b, 0u64, m)
+
+fun probeFile(j: &mut Json, path: &String, b: &Bytes, part: &String, seconds: F64): Result<Bool, String> {
+  if (isMagic(b, b"CGEO0001")) { return probeCgeo(j, b) }
+  if (isMagic(b, b"CFXT0001")) { return probeCfxt(j, b, seconds) }
+  if (isMagic(b, b"CFXV0001")) { return probeCfxv(j, b) }
+  if (isMagic(b, b"glTF")) {
+    val mesh = glbLoad(b, part)?
+    j.kStr("format", "glb")
+    meshJson(j, mesh)
+    j.kBool("empty_part", mesh.emptyPart)
+    val doc = glbOpen(b)?
+    j.kUint("skins", doc.skins.len)
+    j.kUint("animations", doc.animations.len)
+    if (doc.skins.len > 0u64) {
+      val rig = glbRigLoad(b)?
+      val clips = rigClipNames(rig)
+      j.key("clips")
+      j.beginArr()
+      for (i in 0u64 until clips.len) { j.str(clips[i]) }
+      j.endArr()
+    }
+    return Ok(true)
+  }
+  if (isMagic(b, b"#?RADIANCE") || isMagic(b, b"#?RGBE")) {
+    val img = hdrDecode(b)?
+    j.kStr("format", "hdr")
+    j.kUint("w", img.w.toU64())
+    j.kUint("h", img.h.toU64())
+    j.kUint("channels", img.channels.toU64())
+    var sum = 0.0f64
+    for (i in 0u64 until img.px.len) { sum = sum + img.px[i].toF64() }
+    j.kNum("mean", if (img.px.len > 0u64) sum / img.px.len.toF64() else 0.0f64)
+    return Ok(true)
+  }
+  if (isMagic(b, b"\x89PNG")) {
+    val img = pngDecode(b)?
+    j.kStr("format", "png")
+    j.kUint("w", img.w.toU64())
+    j.kUint("h", img.h.toU64())
+    j.kUint("channels", img.channels.toU64())
+    return Ok(true)
+  }
+  if (isMagic(b, b"\x76\x2f\x31\x01")) {
+    val img = exrRead(b)?
+    j.kStr("format", "exr")
+    j.kUint("w", img.w.toU64())
+    j.kUint("h", img.h.toU64())
+    j.kUint("compression", img.compression.toU64())
+    j.key("channels")
+    j.beginArr()
+    for (i in 0u64 until img.names.len) { j.str(img.names[i]) }
+    j.endArr()
+    return Ok(true)
+  }
+  if (endsWithNoCase(path, ".obj")) {
+    val mesh = objLoad(b)?
+    j.kStr("format", "obj")
+    meshJson(j, mesh)
+    return Ok(true)
+  }
+  Err("unrecognized asset (CGEO0001, CFXT0001, CFXV0001, .glb, .obj, .hdr, .png or .exr)")
+}
+
+partial fun probeMain(out: &mut Out, eout: &mut Out, fs: &mut Fs, paths: &Paths, args: &Buf<String>): U8 {
+  var file = ""
+  var part = ""
+  var seconds = 0.0f64
+  var i = 0u64
+  while (i < args.len) {
+    if ((args[i] == "--part" || args[i] == "--t") && i + 1u64 < args.len) {
+      if (args[i] == "--part") { part = args[i + 1u64].share() } else { seconds = pyFloat(args[i + 1u64]) ?: 0.0f64 }
+      i = i + 1u64
+    } else if (file.utf8.len == 0u64) {
+      file = args[i].share()
+    }
+    i = i + 1u64
+  }
+  if (file.utf8.len == 0u64) {
+    puts(eout, "usage: cleverfx-cli probe FILE [--part NAME] [--t SECONDS]")
+    return 2u8
+  }
+  val abs = paths.abs(file)
+  var failure = ""
+  var j = jsonWriter()
+  j.beginObj()
+  // large assets are mapped, not copied
+  val mapped = paths.fs(abs)
+  var done = false
+  if (mapped != null) {
+    val got = fs.withMappedFile(mapped) { view ->
+      val r = probeFile(j, abs, view, part, seconds)
+      when (r) {
+        is Ok -> {}
+        is Err -> { failure = r.error.share() }
+      }
+      done = true
+      1u64
+    }
+  }
+  if (!done) { failure = "cannot read ${abs}" }
+  if (failure.utf8.len > 0u64) {
+    puts(eout, "cleverfx: ${file}: ${failure}")
+    return 1u8
+  }
+  j.endObj()
+  puts(out, j.text())
+  0u8
+}
+
+// ---- deterministic files from the writers ------------------------------------------------------
+
+private fun genCgeo(out: &mut Buf<U8>): Result<Bool, String> {
+  // two parts: a 4x3 grid sheet and a tetrahedron, 8 floats a vertex
+  var verts = Buf<F32>()
+  var tris = Buf<U32>()
+  for (y in 0u32 until 3u32) {
+    for (x in 0u32 until 4u32) {
+      verts.push(x.toF32() * 0.5f32)
+      verts.push(y.toF32() * 0.25f32)
+      verts.push((x * y).toF32() * 0.125f32)
+      verts.push(0.0f32)
+      verts.push(0.0f32)
+      verts.push(1.0f32)
+      verts.push(x.toF32() / 3.0f32)
+      verts.push(y.toF32() / 2.0f32)
+    }
+  }
+  for (y in 0u32 until 2u32) {
+    for (x in 0u32 until 3u32) {
+      val a = y * 4u32 + x
+      tris.push(a)
+      tris.push(a + 1u32)
+      tris.push(a + 5u32)
+      tris.push(a)
+      tris.push(a + 5u32)
+      tris.push(a + 4u32)
+    }
+  }
+  for (k in 0u32 until 4u32) {
+    verts.push(if (k == 1u32) 3.0f32 else 2.0f32)
+    verts.push(if (k == 2u32) 1.0f32 else 0.0f32)
+    verts.push(if (k == 3u32) -1.5f32 else 0.0f32)
+    verts.push(0.0f32)
+    verts.push(1.0f32)
+    verts.push(0.0f32)
+    verts.push(0.25f32 * k.toF32())
+    verts.push(1.0f32 - 0.25f32 * k.toF32())
+  }
+  val face = [12u32, 13u32, 14u32, 12u32, 14u32, 15u32, 12u32, 15u32, 13u32, 13u32, 15u32, 14u32]
+  for (k in 0u64 until 12u64) { tris.push(face[k]) }
+  var parts = Buf<CgeoPart>()
+  val z = Vec3f(0.0f32, 0.0f32, 0.0f32)
+  parts.push(CgeoPart(0u32, 12u32, 0u32, 12u32, Vec3f(0.75f32, 0.25f32, 0.125f32), 2.5f32, Vec3f(1.0f32, 2.0f32, 3.0f32),
+    0.5f32, z, 7u32))
+  parts.push(CgeoPart(12u32, 4u32, 12u32, 4u32, Vec3f(2.25f32, 0.25f32, -0.375f32), 1.25f32, Vec3f(0.5f32, 0.5f32, 0.5f32),
+    0.25f32, z, 3u32))
+  cgeoWrite(out, CgeoSource(verts, tris, parts), CGEO_HAS_UVS)?
+  Ok(true)
+}
+
+private fun genCfxt(out: &mut Buf<U8>): Result<Bool, String> {
+  var bodies = Buf<CfxtBody>()
+  for (i in 0u32 until 5u32) {
+    bodies.push(CfxtBody(100u32 + i, i % 2u32, 3u32 + i, i, Vec3f(0.5f32 + i.toF32(), 0.25f32, 0.125f32 * i.toF32()),
+      0x10203040u32 + i))
+  }
+  val frames = 7u32
+  cfxtBegin(out, bodies, frames, 30u32, 1u32, true)?
+  for (f in 0u32 until frames) {
+    for (i in 0u32 until 5u32) {
+      val a = 0.1f32 * f.toF32() + 0.3f32 * i.toF32()
+      val s = (a.toF64() * 0.5f64).sin().toF32()
+      val c = (a.toF64() * 0.5f64).cos().toF32()
+      val pose = BodyPose(Vec3f(i.toF32() + 0.5f32 * f.toF32(), 0.25f32 * f.toF32(), 2.0f32 - 0.125f32 * (f * i).toF32()),
+        0.0f32, 0.0f32, s, c, Vec3f(0.5f32, -0.25f32 * i.toF32(), 0.0f32 - f.toF32()), 1.0f32 + 0.5f32 * i.toF32(),
+        if ((f + i) % 3u32 == 0u32) 3u32 else 1u32)
+      cfxtAppendPose(out, pose)
+    }
+  }
+  Ok(true)
+}
+
+private fun genCfxv(out: &mut Buf<U8>): Result<Bool, String> {
+  val nx = 6u32
+  val ny = 4u32
+  val nz = 5u32
+  cfxvBegin(out, nx, ny, nz, 3u32, 24u32, 1u32, Vec3f(-1.0f32, 0.0f32, -2.0f32), Vec3f(2.0f32, 1.5f32, 3.0f32), true, true)?
+  for (f in 0u32 until 3u32) {
+    for (z in 0u32 until nz) {
+      for (y in 0u32 until ny) {
+        for (x in 0u32 until nx) {
+          val d = (x + 2u32 * y + 3u32 * z + f).toF32() * 0.0625f32
+          cfxvAppendVoxel(out, if ((x + y + z) % 4u32 == 0u32) 0.0f32 else d, 300.0f32 + (x * y).toF32() + f.toF32() * 0.5f32, true)
+        }
+      }
+    }
+  }
+  Ok(true)
+}
+
+partial fun genMain(out: &mut Out, eout: &mut Out, fs: &mut Fs, paths: &Paths, args: &Buf<String>): U8 {
+  if (args.len != 2u64) {
+    puts(eout, "usage: cleverfx-cli gen cgeo|cfxtake|cfxvol OUT")
+    return 2u8
+  }
+  var buf = Buf<U8>()
+  val kind = args[0u64].share()
+  val r = if (kind == "cgeo") genCgeo(buf) else if (kind == "cfxtake") genCfxt(buf)
+    else if (kind == "cfxvol") genCfxv(buf)
+    else Err("unknown kind ${kind}")
+  when (r) {
+    is Ok -> {}
+    is Err -> {
+      puts(eout, "cleverfx: ${r.error}")
+      return 1u8
+    }
+  }
+  val w = writeFile(fs, paths, paths.abs(args[1u64]), buf)
+  when (w) {
+    is Ok -> {
+      puts(out, "wrote ${args[1u64]} (${buf.len} bytes)")
+      0u8
+    }
+    is Err -> {
+      puts(eout, "cleverfx: ${w.error}")
+      1u8
+    }
+  }
+}

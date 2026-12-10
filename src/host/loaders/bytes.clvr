@@ -1,0 +1,108 @@
+package cleverfx
+import std.*
+
+// Little-endian views over byte buffers: the one place the host loaders turn bytes into
+// numbers. Every reader takes the buffer and an absolute byte offset; callers establish the
+// range first with `inRange`, so a short or corrupt file is an `Err`, never a trap.
+
+fun leU16(b: &Bytes, at: U64): U32 = b[at].toU32() | (b[at + 1u64].toU32() << 8u32)
+
+fun leU32(b: &Bytes, at: U64): U32 =
+  b[at].toU32() | (b[at + 1u64].toU32() << 8u32) | (b[at + 2u64].toU32() << 16u32) |
+    (b[at + 3u64].toU32() << 24u32)
+
+fun leU64(b: &Bytes, at: U64): U64 = leU32(b, at).toU64() | (leU32(b, at + 4u64).toU64() << 32u64)
+
+fun leF32(b: &Bytes, at: U64): F32 = F32.fromBits(leU32(b, at))
+
+fun leF16(b: &Bytes, at: U64): F32 = f16ToF32(leU16(b, at).truncU16())
+
+fun beU16(b: &Bytes, at: U64): U32 = (b[at].toU32() << 8u32) | b[at + 1u64].toU32()
+
+fun beU32(b: &Bytes, at: U64): U32 =
+  (b[at].toU32() << 24u32) | (b[at + 1u64].toU32() << 16u32) | (b[at + 2u64].toU32() << 8u32) |
+    b[at + 3u64].toU32()
+
+fun putU16(out: &mut Buf<U8>, v: U32) {
+  out.push((v & 255u32).truncU8())
+  out.push(((v >> 8u32) & 255u32).truncU8())
+}
+
+fun putU32(out: &mut Buf<U8>, v: U32) {
+  out.push((v & 255u32).truncU8())
+  out.push(((v >> 8u32) & 255u32).truncU8())
+  out.push(((v >> 16u32) & 255u32).truncU8())
+  out.push((v >> 24u32).truncU8())
+}
+
+fun putU64(out: &mut Buf<U8>, v: U64) {
+  putU32(out, (v & 0xffffffffu64).truncU32())
+  putU32(out, (v >> 32u64).truncU32())
+}
+
+fun putF32(out: &mut Buf<U8>, v: F32) { putU32(out, v.toBits()) }
+
+fun putF16(out: &mut Buf<U8>, v: F32) { putU16(out, f32ToF16(v).toU32()) }
+
+fun putBeU32(out: &mut Buf<U8>, v: U32) {
+  out.push((v >> 24u32).truncU8())
+  out.push(((v >> 16u32) & 255u32).truncU8())
+  out.push(((v >> 8u32) & 255u32).truncU8())
+  out.push((v & 255u32).truncU8())
+}
+
+fun setU32(out: &mut Buf<U8>, at: U64, v: U32) {
+  out[at] = (v & 255u32).truncU8()
+  out[at + 1u64] = ((v >> 8u32) & 255u32).truncU8()
+  out[at + 2u64] = ((v >> 16u32) & 255u32).truncU8()
+  out[at + 3u64] = (v >> 24u32).truncU8()
+}
+
+fun setU64(out: &mut Buf<U8>, at: U64, v: U64) {
+  setU32(out, at, (v & 0xffffffffu64).truncU32())
+  setU32(out, at + 4u64, (v >> 32u64).truncU32())
+}
+
+fun putZeros(out: &mut Buf<U8>, n: U64) {
+  for (i in 0u64 until n) { out.push(0u8) }
+}
+
+// zero padding up to the next multiple of 16 bytes
+fun padTo16(out: &mut Buf<U8>) {
+  val pad = (16u64 - out.len % 16u64) % 16u64
+  putZeros(out, pad)
+}
+
+fun align16(x: U64): U64 = (x + 15u64) & 0xfffffffffffffff0u64
+
+// `count` records of `size` bytes at `offset` lie inside the first `limit` bytes. Written
+// with a division so that no product can overflow on hostile counts.
+fun inRange(offset: U64, count: U64, size: U64, limit: U64): Bool =
+  offset <= limit && (size == 0u64 || count <= (limit - offset) / size)
+
+fun hasMagic(b: &Bytes, at: U64, magic: &Bytes): Bool {
+  if (!inRange(at, magic.len, 1u64, b.len)) { return false }
+  for (i in 0u64 until magic.len) {
+    if (b[at + i] != magic[i]) { return false }
+  }
+  true
+}
+
+fun finite32(x: F32): Bool = (x.toBits() & 0x7f800000u32) != 0x7f800000u32
+
+// a copy of bytes [from, to) as text; invalid UTF-8 gives the empty string
+fun textOf(b: &Bytes, from: U64, to: U64): String {
+  var c = Bytes()
+  if (from < to && to <= b.len) { c.append(b.sub(from, to - from)) }
+  String.fromUtf8(c) ?: ""
+}
+
+data Vec3f(val x: F32, val y: F32, val z: F32)
+
+fun leVec3(b: &Bytes, at: U64): Vec3f = Vec3f(leF32(b, at), leF32(b, at + 4u64), leF32(b, at + 8u64))
+
+fun putVec3(out: &mut Buf<U8>, v: Vec3f) {
+  putF32(out, v.x)
+  putF32(out, v.y)
+  putF32(out, v.z)
+}

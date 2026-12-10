@@ -38,12 +38,12 @@ PROCEDURAL_GEOMETRY = {"domino_box", "box"}  # take bodies built by the renderer
 ASSET_ARGS = {"path", "tex", "norm", "albedomap", "normalmap", "roughmap"}
 OPTIONS = {
     **dict.fromkeys("pos target focus zenith nadir col emit absorb sss_col transtint c lo hi half a b u v loc rad "
-                    "scale sundir suncolor color patcol2".split(), 3),
+                    "scale sundir suncolor color patcol2 anisoaxis sheencol sssradius".split(), 3),
     **dict.fromkeys("lens fstop bokeh roll diffuse glossy transmission total clamp rr rough ior coat coatrough "
                     "waveamp wavescale flowspeed sss bump bumpscale r rib major minor power mat axis "
                     "shutter path tex norm strength sunradius turbidity clouds exposure density heightfalloff "
                     "sunscatter pattern patscale wetness filmnm abbe filmior filmvar trans leafvar "
-                    "albedomap normalmap roughmap texscale triplanar".split(), 1),
+                    "albedomap normalmap roughmap texscale triplanar aniso anisorot anisomode sheen sheenrough subsurface sssscale sssaniso".split(), 1),
     "shift": 2,
     **dict.fromkeys("light flip norefl noshadow caustics nocam oneside nosmooth".split(), 0),
 }
@@ -57,7 +57,7 @@ ALLOWED = {
     "bounces": "diffuse glossy transmission total clamp rr",
     "material": "col rough emit ior coat coatrough absorb waveamp wavescale flowspeed sss sss_col bump bumpscale "
                 "pattern patscale patcol2 wetness filmnm abbe filmior filmvar trans transtint leafvar "
-                "albedomap normalmap roughmap texscale triplanar",
+                "albedomap normalmap roughmap texscale triplanar aniso anisorot anisomode sheen sheenrough subsurface sssscale sssaniso anisoaxis sheencol sssradius",
     "group": "lo hi",
     "end": "",
     "arealight": "loc target size power col",
@@ -111,7 +111,7 @@ def fields(kind, tokens):
             raise ValueError(f"'{key}' needs {count} value(s)")
         if count == 0:
             value = True
-        elif key in ASSET_ARGS | {"mat", "axis"} or (kind == "mesh" and key == "rough"):
+        elif key in ASSET_ARGS | {"mat", "axis", "anisomode"} or (kind == "mesh" and key == "rough"):
             value = values[0]
         elif count == 1:
             value = number(values[0])

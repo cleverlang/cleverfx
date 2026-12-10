@@ -67,7 +67,7 @@ package cleverfx_gpu
     val prev0: Float3, val prev1: Float3, val prev2: Float3, val prev3: Float3,
     val origin: Float3, val moved: U32)                                               // 208 B
 // Per-body constants uploaded once at load time (cfxtake_shared.h).
-@gpu data CfxTakeBody(val blas: U32, val sx: F32, val sy: F32, val sz: F32)          // 16 B
+@gpu data CfxTakeBody(val blas: U32, val sx: F32, val sy: F32, val sz: F32, val userID: U32) // 20 B
 // Per-frame take parameters (cfxtake_shared.h). The v3 kernel reads pose blocks through four
 // bindings that the host offsets to cur0/cur1/prev0/prev1; the byte offsets stay for the host.
 @gpu data CfxTakeFrame(val bodyCount: U32, val instanceBase: U32, val userID: U32, val mask: U32,

@@ -12,6 +12,7 @@ typedef struct LightTree {
   uint32_t meshEmitters;  // emissive mesh triangles
   uint32_t *lightWords;   // the light table it was built from (a rebuild check)
   uint32_t lightWordCount;
+  NSData *meshLightState;
   double buildMs;
 } LightTree;
 
@@ -153,10 +154,28 @@ static void light_tree_free(LightTree *t) {
   *t = (LightTree){0};
 }
 
+// Mesh lights can move or change radiance without changing the analytic light table.
+static NSData *mesh_light_state(const uint32_t *sc, const HwRtAccel *hw, int slot) {
+  if (!hw || !hw->mesh.vertices) return nil;
+  NSMutableData *state = [NSMutableData data];
+  const MTLAccelerationStructureUserIDInstanceDescriptor *inst = hw->desc[slot].instanceDescriptorBuffer.contents;
+  for (uint32_t pi = 0; pi < MIN(sc[0], hw->primInstances); ++pi) {
+    uint32_t pb = 64u + pi * PEN_PRIM_WORDS;
+    uint32_t mb = sc[5] + sc[pb + 1] * PEN_MAT_WORDS;
+    if (sc[pb] != HWRT_MESH_TYPE || sc[mb] != 4u) continue;
+    [state appendBytes:&pi length:sizeof(pi)];
+    [state appendBytes:sc + mb + 5 length:3 * sizeof(uint32_t)];
+    [state appendBytes:&inst[pi].mask length:sizeof(inst[pi].mask)];
+    [state appendBytes:&inst[pi].transformationMatrix length:sizeof(inst[pi].transformationMatrix)];
+  }
+  return state;
+}
+
 // sc: the packed scene; hw: the accel (mesh instances and their transforms), or NULL.
-static LightTree build_light_tree(id<MTLDevice> dev, const uint32_t *sc, const HwRtAccel *hw) {
+static LightTree build_light_tree(id<MTLDevice> dev, const uint32_t *sc, const HwRtAccel *hw, int slot) {
   double t0 = now_s();
   LightTree tree = {0};
+  tree.meshLightState = mesh_light_state(sc, hw, slot);
   uint32_t nLights = sc[1], lightBase = sc[4];
   uint32_t instances = hw ? hw->primInstances : 0;
   NSMutableData *emitterData = [NSMutableData dataWithLength:nLights * sizeof(LtEmitter)];
@@ -187,14 +206,14 @@ static LightTree build_light_tree(id<MTLDevice> dev, const uint32_t *sc, const H
   }
 
   // Emissive meshes: every triangle of every instance, in world space.
-  if (hw && hw->mesh.vertices && hw->desc[0]) {
+  if (hw && hw->mesh.vertices && hw->desc[slot]) {
     const MeshVert *verts = hw->mesh.vertices.contents;
     const simd_uint4 *tris = hw->mesh.triangles.contents;
     const MeshInfo *infos = hw->mesh.instances.contents;
-    const MTLAccelerationStructureUserIDInstanceDescriptor *inst = hw->desc[0].instanceDescriptorBuffer.contents;
+    const MTLAccelerationStructureUserIDInstanceDescriptor *inst = hw->desc[slot].instanceDescriptorBuffer.contents;
     for (uint32_t pi = 0; pi < sc[0] && pi < instances; ++pi) {
       uint32_t pb = 64u + pi * 20u;
-      if (sc[pb] != HWRT_MESH_TYPE || (hw->hidden && hw->hidden[pi])) continue;
+      if (!inst[pi].mask || sc[pb] != HWRT_MESH_TYPE || (hw->hidden && hw->hidden[pi])) continue;
       uint32_t mb = sc[5] + sc[pb + 1u] * 12u;
       if (sc[mb] != 4u) continue; // EMIT
       simd_float3 rad = sc_v3(sc, mb + 5u);
@@ -247,6 +266,7 @@ static LightTree build_light_tree(id<MTLDevice> dev, const uint32_t *sc, const H
     LtNode none = {.child = LT_LEAF, .parent = LT_ROOT};
     tree.nodes = [dev newBufferWithBytes:&none length:sizeof(none) options:MTLResourceStorageModeShared];
   }
+  if (!count) [emitterData increaseLengthBy:sizeof(LtEmitter)];
   tree.emitters = [dev newBufferWithBytes:emitterData.bytes length:MAX(emitterData.length, sizeof(LtEmitter))
                                   options:MTLResourceStorageModeShared];
   tree.instances = [dev newBufferWithBytes:instanceBase length:MAX(instances, 1u) * sizeof(uint32_t)
@@ -260,9 +280,10 @@ static LightTree build_light_tree(id<MTLDevice> dev, const uint32_t *sc, const H
   return tree;
 }
 
-// The analytic lights move with streamed or animated scenes: rebuild when the table changes.
-static BOOL light_tree_stale(const LightTree *t, const uint32_t *sc) {
-  return sc[1] * 20u != t->lightWordCount ||
+// Analytic lights and emissive mesh instances can both move between frames.
+static BOOL light_tree_stale(const LightTree *t, const uint32_t *sc, const HwRtAccel *hw, int slot) {
+  return (t->meshLightState && ![t->meshLightState isEqualToData:mesh_light_state(sc, hw, slot)]) ||
+         sc[1] * 20u != t->lightWordCount ||
          memcmp(t->lightWords, sc + sc[4], t->lightWordCount * sizeof(uint32_t)) != 0;
 }
 

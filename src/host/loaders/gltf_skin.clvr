@@ -1,0 +1,955 @@
+package cleverfx
+import std.*
+
+// glTF characters in pure CleverLang: the CPU side of runtime/skinning.h (rig setup, matrix
+// palette, morph weights, animation clips and their sampling, lipsync curves) and a CPU
+// reference of the runtime/skinning.metal deform kernel.
+//
+//   val rig = glbRigLoad(bytes)?                  // skins, morph targets, every animation
+//   rigClipNames(rig)                             // Buf<String>, "?" for an unnamed clip
+//   val clip = rigClipIndex(rig, "walk")?         // by name, else a decimal ordinal; "" = 0
+//   val ct = rigClipTime(rig, clip, t, start, speed, loop)   // scene seconds -> clip seconds
+//   rigPose(rig, clip, ct, palette, weights)      // palette: 16 F32 per entry, column-major,
+//                                                 // already in CleverFX +Z-up axes
+//   skinDeform(rig, palette, weights, pos, nrm, tan)         // deformed vertex streams
+//
+// `rig.mesh` is the rest pose as glbLoad would return it (Z-up), except that the mesh of a
+// skinned node stays in bind space, as glTF defines it. The streams the deform reads are in
+// glTF axes: bindPos / bindNrm / bindTan, four palette slots and weights a vertex, and a
+// sparse list of morph deltas a vertex (morphFirst[v] .. morphFirst[v + 1]).
+//
+// A vertex of an unskinned node, and a skinned vertex without positive weights, follows its
+// node rigidly through a palette slot of its own. Characters take no `#part`.
+//
+// Unlike the C loader, which reads only the clip a scene selects, every animation is read at
+// load; a malformed clip fails the load even when another one would have been played. The
+// `?clip=..&t=..&speed=..&loop=..&lipsync=..` query string is the caller's to parse: its
+// values are the arguments of rigClipIndex, rigClipTime and rigCurvesLoad.
+
+const RIG_NONE: U32 = 0xffffffffu32
+
+data Rig(
+  val mesh: HostMesh,
+  val bindPos: Buf<F32>, val bindNrm: Buf<F32>, val bindTan: Buf<F32>,
+  val joints: Buf<U32>, val weights: Buf<F32>,
+  val morphFirst: Buf<U32>, val morphSlot: Buf<U32>, val morphDP: Buf<F32>, val morphDN: Buf<F32>,
+  // skeleton: every glTF node
+  val nodeParent: Buf<I32>, val nodeT: Buf<F32>, val nodeR: Buf<F32>, val nodeS: Buf<F32>,
+  val nodeMatrix: Buf<GlbM4>, val nodeHasMatrix: Buf<U8>, val nodeNames: Buf<String>,
+  val nodeOrder: Buf<U32>,          // every node, parents before children
+  val nodeWeightBase: Buf<U32>,     // first morph weight of a node's mesh, RIG_NONE without targets
+  // palette entry p is axes * global[paletteNode[p]] * paletteBind[p]
+  val paletteNode: Buf<U32>, val paletteBind: Buf<GlbM4>,
+  val weightDefault: Buf<F32>, val weightNames: Buf<String>,
+  // clips: clip c owns channels clipFirst[c] .. clipFirst[c + 1]
+  val clipNames: Buf<String>, val clipDuration: Buf<F32>, val clipFirst: Buf<U32>,
+  // channel: target node, path (0 T, 1 R, 2 S, 3 weights), interpolation (0 LINEAR, 1 STEP,
+  // 2 CUBICSPLINE), floats per value, key count, and where its times and values start
+  val chNode: Buf<U32>, val chPath: Buf<U32>, val chInterp: Buf<U32>, val chWidth: Buf<U32>,
+  val chKeys: Buf<U32>, val chTimeAt: Buf<U64>, val chValueAt: Buf<U64>,
+  val times: Buf<F32>, val values: Buf<F32>
+)
+
+fun Rig.vertexCount(&this): U64 = this.bindPos.len / 3u64
+fun Rig.paletteCount(&this): U64 = this.paletteNode.len
+fun Rig.weightCount(&this): U64 = this.weightDefault.len
+fun Rig.clipCount(&this): U64 = this.clipNames.len
+
+// Lipsync curves (skin_load_curves): one value a frame for a morph weight or for an additive
+// rotation of a bone about one glTF axis (0 pitch +X, 1 yaw +Y, 2 roll +Z, radians).
+data RigCurves(
+  val fps: F32, val frames: U32,
+  val slot: Buf<U32>,     // morph weight, RIG_NONE for a bone curve
+  val node: Buf<U32>, val axis: Buf<U32>,
+  val values: Buf<F32>    // `frames` per curve
+)
+
+fun rigCurvesNone(): RigCurves = RigCurves(0.0f32, 0u32, Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<F32>())
+
+// ============================================================================ load
+
+private data RigBuild(
+  val joints: Buf<U32>, val weights: Buf<F32>,
+  val morphFirst: Buf<U32>, val morphSlot: Buf<U32>, val morphDP: Buf<F32>, val morphDN: Buf<F32>,
+  val nodeParent: Buf<I32>, val nodeT: Buf<F32>, val nodeR: Buf<F32>, val nodeS: Buf<F32>,
+  val nodeMatrix: Buf<GlbM4>, val nodeHasMatrix: Buf<U8>, val nodeNames: Buf<String>,
+  val nodeOrder: Buf<U32>, val restGlobal: Buf<GlbM4>,
+  val nodeWeightBase: Buf<U32>, val skinBase: Buf<U32>, val rigidSlot: Buf<U32>,
+  val paletteNode: Buf<U32>, val paletteBind: Buf<GlbM4>,
+  val weightDefault: Buf<F32>, val weightNames: Buf<String>,
+  val clipNames: Buf<String>, val clipDuration: Buf<F32>, val clipFirst: Buf<U32>,
+  val chNode: Buf<U32>, val chPath: Buf<U32>, val chInterp: Buf<U32>, val chWidth: Buf<U32>,
+  val chKeys: Buf<U32>, val chTimeAt: Buf<U64>, val chValueAt: Buf<U64>,
+  val times: Buf<F32>, val values: Buf<F32>
+)
+
+private fun rigBuildNew(): RigBuild = RigBuild(
+  Buf<U32>(), Buf<F32>(), Buf<U32>(), Buf<U32>(), Buf<F32>(), Buf<F32>(),
+  Buf<I32>(), Buf<F32>(), Buf<F32>(), Buf<F32>(), Buf<GlbM4>(), Buf<U8>(), Buf<String>(),
+  Buf<U32>(), Buf<GlbM4>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<GlbM4>(),
+  Buf<F32>(), Buf<String>(), Buf<String>(), Buf<F32>(), Buf<U32>(),
+  Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U64>(), Buf<U64>(),
+  Buf<F32>(), Buf<F32>()
+)
+
+private fun rigFloats(j: &JsonValue, n: U64, count: U64, out: &mut Buf<F32>): Bool {
+  val e = glbElements(j, n)
+  if (e.len != count) { return false }
+  for (i in 0u64 until count) {
+    val x = j.f64Of(e[i]) ?: return false
+    val f = x.toF32()
+    if (!finite32(f)) { return false }
+    out.push(f)
+  }
+  true
+}
+
+private fun rigNodeLocal(st: &RigBuild, i: U64): GlbM4 {
+  if (st.nodeHasMatrix[i] != 0u8) { return st.nodeMatrix[i] }
+  glbM4FromTRS(
+    Vec3f(st.nodeT[i * 3u64], st.nodeT[i * 3u64 + 1u64], st.nodeT[i * 3u64 + 2u64]),
+    GlbQuat(st.nodeR[i * 4u64], st.nodeR[i * 4u64 + 1u64], st.nodeR[i * 4u64 + 2u64], st.nodeR[i * 4u64 + 3u64]),
+    Vec3f(st.nodeS[i * 3u64], st.nodeS[i * 3u64 + 1u64], st.nodeS[i * 3u64 + 2u64])
+  )
+}
+
+// Rest transforms, parents, names, a parents-first order and rest globals (skin_init_nodes).
+private fun rigInitNodes(doc: &GlbDoc, st: &mut RigBuild): Result<Bool, String> {
+  val n = doc.nodes.len
+  if (n > 0x7fffffffu64) { return Err("too many nodes") }
+  for (i in 0u64 until n) {
+    st.nodeParent.push(-1i32)
+    st.nodeWeightBase.push(RIG_NONE)
+    st.rigidSlot.push(RIG_NONE)
+  }
+  for (i in 0u64 until doc.skins.len) { st.skinBase.push(RIG_NONE) }
+  for (i in 0u64 until n) {
+    val node = doc.nodes[i]
+    var hasMatrix = false
+    var matrix = glbM4Identity()
+    val mn = glbGet(doc.json, node, "matrix")
+    if (mn != GLB_NONE) {
+      var m = Buf<F32>()
+      if (!rigFloats(doc.json, mn, 16u64, m)) { return Err("invalid node matrix") }
+      var a = [0.0f32; 16]
+      for (k in 0u64 until 16u64) { a[k] = m[k] }
+      matrix = GlbM4(a)
+      hasMatrix = true
+    }
+    st.nodeMatrix.push(matrix)
+    st.nodeHasMatrix.push(if (hasMatrix) 1u8 else 0u8)
+    val tn = glbGet(doc.json, node, "translation")
+    val rn = glbGet(doc.json, node, "rotation")
+    val sn = glbGet(doc.json, node, "scale")
+    if (tn == GLB_NONE) {
+      for (k in 0u64 until 3u64) { st.nodeT.push(0.0f32) }
+    } else if (!rigFloats(doc.json, tn, 3u64, st.nodeT)) { return Err("invalid node transform") }
+    if (rn == GLB_NONE) {
+      for (k in 0u64 until 3u64) { st.nodeR.push(0.0f32) }
+      st.nodeR.push(1.0f32)
+    } else if (!rigFloats(doc.json, rn, 4u64, st.nodeR)) { return Err("invalid node transform") }
+    if (sn == GLB_NONE) {
+      for (k in 0u64 until 3u64) { st.nodeS.push(1.0f32) }
+    } else if (!rigFloats(doc.json, sn, 3u64, st.nodeS)) { return Err("invalid node transform") }
+    val kids = glbElements(doc.json, glbGet(doc.json, node, "children"))
+    for (k in 0u64 until kids.len) {
+      val c = glbNum(doc.json, kids[k], GLB_NONE)
+      if (c >= n || st.nodeParent[c] >= 0i32) { return Err("invalid node hierarchy") }
+      st.nodeParent[c] = i.truncU32().toI64().truncI32()
+    }
+    val name = glbStr(doc.json, glbGet(doc.json, node, "name"))
+    st.nodeNames.push(name ?: "node$i")
+  }
+  // Reject cycles: walk each parent chain at most `n` steps.
+  for (i in 0u64 until n) {
+    var p = st.nodeParent[i]
+    var steps = 0u64
+    while (p >= 0i32 && steps <= n) decreases (n + 1u64 - steps) {
+      p = st.nodeParent[p.toI64().truncU64()]
+      steps = steps + 1u64
+    }
+    if (p >= 0i32) { return Err("node hierarchy has a cycle") }
+  }
+  // parents first: climb from each node to its first placed ancestor, then place downwards
+  var placed = Buf<U8>()
+  for (i in 0u64 until n) { placed.push(0u8) }
+  var chain = Buf<U32>()
+  for (i in 0u64 until n) {
+    chain.clear()
+    var at = i
+    var steps = 0u64
+    while (placed[at] == 0u8 && steps <= n) decreases (n + 1u64 - steps) {
+      chain.push(at.truncU32())
+      placed[at] = 1u8
+      val p = st.nodeParent[at]
+      if (p < 0i32) { break }
+      at = p.toI64().truncU64()
+      steps = steps + 1u64
+    }
+    for (k in 0u64 until chain.len) { st.nodeOrder.push(chain[chain.len - 1u64 - k]) }
+  }
+  for (i in 0u64 until n) { st.restGlobal.push(glbM4Identity()) }
+  for (k in 0u64 until n) {
+    val i = st.nodeOrder[k].toU64()
+    val local = rigNodeLocal(st, i)
+    val p = st.nodeParent[i]
+    st.restGlobal[i] = if (p >= 0i32) glbM4Mul(st.restGlobal[p.toI64().truncU64()], local) else local
+  }
+  Ok(true)
+}
+
+private fun rigMat(v: &Buf<F32>, at: U64): GlbM4 {
+  var a = [0.0f32; 16]
+  for (k in 0u64 until 16u64) { a[k] = v[at + k] }
+  GlbM4(a)
+}
+
+// the first palette slot of skin `skinIndex`, adding its joints on first use
+private fun rigPaletteForSkin(b: &Bytes, doc: &GlbDoc, skinIndex: U64, st: &mut RigBuild): Result<U32, String> {
+  if (skinIndex >= doc.skins.len || !glbIsObj(doc.json, doc.skins[skinIndex])) { return Err("skin has no joints") }
+  if (st.skinBase[skinIndex] != RIG_NONE) { return Ok(st.skinBase[skinIndex]) }
+  val skin = doc.skins[skinIndex]
+  val joints = glbElements(doc.json, glbGet(doc.json, skin, "joints"))
+  if (joints.len == 0u64) { return Err("skin has no joints") }
+  var ibm = Buf<F32>()
+  val ibmId = glbGet(doc.json, skin, "inverseBindMatrices")
+  if (ibmId != GLB_NONE) {
+    val a = glbItem(doc.json, doc.accessors, ibmId)
+    val r = glbReadFloats(b, doc, a, 16u32)
+    when (r) {
+      is Ok -> { ibm = r.value.share() }
+      is Err -> { return Err("invalid inverseBindMatrices") }
+    }
+    if (ibm.len / 16u64 < joints.len) { return Err("invalid inverseBindMatrices") }
+  }
+  if (st.paletteNode.len + joints.len > 0x7fffffffu64) { return Err("too many joints") }
+  val base = st.paletteNode.len.truncU32()
+  for (k in 0u64 until joints.len) {
+    val node = glbNum(doc.json, joints[k], GLB_NONE)
+    if (node >= doc.nodes.len) { return Err("skin joint is not a node") }
+    st.paletteNode.push(node.truncU32())
+    st.paletteBind.push(if (ibm.len > 0u64) rigMat(ibm, k * 16u64) else glbM4Identity())
+  }
+  st.skinBase[skinIndex] = base
+  Ok(base)
+}
+
+// the first morph weight of node `ni`'s mesh, allocating `targets` weights on first use
+// (skin_weight_base)
+private fun rigWeightBase(doc: &GlbDoc, ni: U64, mesh: U64, targets: U64, st: &mut RigBuild): U32 {
+  if (st.nodeWeightBase[ni] != RIG_NONE) { return st.nodeWeightBase[ni] }
+  val base = st.weightDefault.len.truncU32()
+  val names = glbElements(doc.json, glbGet(doc.json, glbGet(doc.json, mesh, "extras"), "targetNames"))
+  val nodeWeights = glbGet(doc.json, doc.nodes[ni], "weights")
+  val defaults = glbElements(doc.json,
+    if (glbIsArr(doc.json, nodeWeights)) nodeWeights else glbGet(doc.json, mesh, "weights"))
+  for (k in 0u64 until targets) {
+    var w = 0.0f32
+    if (k < defaults.len) { w = (doc.json.f64Of(defaults[k]) ?: 0.0f64).toF32() }
+    st.weightDefault.push(w)
+    val name = if (k < names.len) glbStr(doc.json, names[k]) else null
+    st.weightNames.push(name ?: "target$k")
+  }
+  st.nodeWeightBase[ni] = base
+  base
+}
+
+private fun rigAttr(b: &Bytes, doc: &GlbDoc, id: U64, width: U32, count: U64, what: &String): Result<Buf<F32>, String> {
+  val r = glbReadFloats(b, doc, glbItem(doc.json, doc.accessors, id), width)
+  when (r) {
+    is Ok -> {
+      if (r.value.len != count * width.toU64()) { return Err("invalid $what") }
+      Ok(r.value.share())
+    }
+    is Err -> Err("invalid $what")
+  }
+}
+
+// Skin influences and morph deltas of one flattened primitive (skin_hook).
+private fun rigHook(b: &Bytes, doc: &GlbDoc, p: GlbPrim, st: &mut RigBuild): Result<Bool, String> {
+  val ni = p.node.toU64()
+  if (ni >= doc.nodes.len) { return Err("a character needs its meshes on glTF nodes") }
+  val node = doc.nodes[ni]
+  val mesh = glbItem(doc.json, doc.meshes, glbGet(doc.json, node, "mesh"))
+  val attr = glbGet(doc.json, p.prim, "attributes")
+  val count = p.vertexCount.toU64()
+  if (p.firstVertex.toU64() != st.joints.len / 4u64) { return Err("skin vertex streams out of order") }
+  val skinId = glbGet(doc.json, node, "skin")
+  val jointsId = glbGet(doc.json, attr, "JOINTS_0")
+  val weightsId = glbGet(doc.json, attr, "WEIGHTS_0")
+  val skinned = skinId != GLB_NONE && jointsId != GLB_NONE && weightsId != GLB_NONE
+  var paletteBase = 0u32
+  var joints = Buf<F32>()
+  var weights = Buf<F32>()
+  var jointLimit = 0u64
+  if (skinned) {
+    val skinIndex = glbNum(doc.json, skinId, GLB_NONE)
+    paletteBase = rigPaletteForSkin(b, doc, skinIndex, st)?
+    joints = rigAttr(b, doc, jointsId, 4u32, count, "JOINTS_0/WEIGHTS_0")?
+    weights = rigAttr(b, doc, weightsId, 4u32, count, "JOINTS_0/WEIGHTS_0")?
+    jointLimit = glbLen(doc.json, glbGet(doc.json, doc.skins[skinIndex], "joints"))
+  }
+  // Rigid (unskinned) nodes and any zero-weight skinned vertex follow the node itself.
+  if (st.rigidSlot[ni] == RIG_NONE) {
+    if (st.paletteNode.len >= 0x7fffffffu64) { return Err("too many joints") }
+    st.rigidSlot[ni] = st.paletteNode.len.truncU32()
+    st.paletteNode.push(ni.truncU32())
+    st.paletteBind.push(glbM4Inverse(st.restGlobal[ni]))
+  }
+  val rigid = st.rigidSlot[ni]
+
+  // Morph targets: sparse per-vertex lists of (slot, dp, dn). Rigid nodes carry their rest
+  // transform.
+  val targets = glbElements(doc.json, glbGet(doc.json, p.prim, "targets"))
+  val weightBase = if (targets.len > 0u64) rigWeightBase(doc, ni, mesh, targets.len, st) else 0u32
+  val world = if (skinned) glbM4Identity() else st.restGlobal[ni]
+  val linear = glbM4Linear(world)
+  val normalMatrix = if (targets.len > 0u64) glbM3InverseTranspose(linear) else linear
+  // The deltas that are not negligible, target by target, then gathered per vertex: memory
+  // follows what the file stores, not targets * vertices.
+  var perVertex = Buf<U32>()
+  for (i in 0u64 until count) { perVertex.push(0u32) }
+  var tv = Buf<U32>()
+  var tslot = Buf<U32>()
+  var tdp = Buf<F32>()
+  var tdn = Buf<F32>()
+  for (k in 0u64 until targets.len) {
+    val pid = glbGet(doc.json, targets[k], "POSITION")
+    val nid = glbGet(doc.json, targets[k], "NORMAL")
+    var dp = Buf<F32>()
+    var dn = Buf<F32>()
+    if (pid != GLB_NONE) { dp = rigAttr(b, doc, pid, 3u32, count, "morph POSITION")? }
+    if (nid != GLB_NONE) { dn = rigAttr(b, doc, nid, 3u32, count, "morph NORMAL")? }
+    if (dp.len > 0u64 || dn.len > 0u64) {
+      for (i in 0u64 until count) {
+        val at = i * 3u64
+        val ax = if (dp.len > 0u64) dp[at] else 0.0f32
+        val ay = if (dp.len > 0u64) dp[at + 1u64] else 0.0f32
+        val az = if (dp.len > 0u64) dp[at + 2u64] else 0.0f32
+        val bx = if (dn.len > 0u64) dn[at] else 0.0f32
+        val by = if (dn.len > 0u64) dn[at + 1u64] else 0.0f32
+        val bz = if (dn.len > 0u64) dn[at + 2u64] else 0.0f32
+        if (!(ax * ax + ay * ay + az * az < 1e-14f32 && bx * bx + by * by + bz * bz < 1e-10f32)) {
+          if (st.morphSlot.len + tv.len >= 0x7fffffffu64) { return Err("too many morph deltas") }
+          tv.push(i.truncU32())
+          tslot.push(weightBase + k.truncU32())
+          tdp.push(glbM3MulX(linear, ax.toF64(), ay.toF64(), az.toF64()).toF32())
+          tdp.push(glbM3MulY(linear, ax.toF64(), ay.toF64(), az.toF64()).toF32())
+          tdp.push(glbM3MulZ(linear, ax.toF64(), ay.toF64(), az.toF64()).toF32())
+          tdn.push(glbM3MulX(normalMatrix, bx.toF64(), by.toF64(), bz.toF64()).toF32())
+          tdn.push(glbM3MulY(normalMatrix, bx.toF64(), by.toF64(), bz.toF64()).toF32())
+          tdn.push(glbM3MulZ(normalMatrix, bx.toF64(), by.toF64(), bz.toF64()).toF32())
+          perVertex[i] = perVertex[i] + 1u32
+        }
+      }
+    }
+  }
+
+  var cursor = Buf<U32>()        // per vertex: where its next delta goes
+  var next = st.morphSlot.len.truncU32()
+  for (i in 0u64 until count) {
+    var wsum = 0.0f32
+    var js = [0u32; 4]
+    var ws = [0.0f32; 4]
+    if (skinned) {
+      for (c in 0u64 until 4u64) {
+        val w = weights[i * 4u64 + c]
+        if (w > 0.0f32) {
+          val jf = joints[i * 4u64 + c]
+          val j = if (jf >= 0.0f32 && jf < 4294967040.0f32) jf.truncU64() else GLB_NONE
+          if (j >= jointLimit) { return Err("JOINTS_0 index outside the skin") }
+          js[c] = paletteBase + j.truncU32()
+          ws[c] = w
+          wsum = wsum + w
+        }
+      }
+    }
+    if (wsum > 0.0f32) {
+      for (c in 0u64 until 4u64) { ws[c] = ws[c] / wsum }
+    } else {
+      js = [rigid, rigid, rigid, rigid]
+      ws = [1.0f32, 0.0f32, 0.0f32, 0.0f32]
+    }
+    for (c in 0u64 until 4u64) {
+      st.joints.push(js[c])
+      st.weights.push(ws[c])
+    }
+    st.morphFirst.push(next)
+    cursor.push(next)
+    next = next + perVertex[i]
+  }
+  for (e in 0u64 until tv.len) {
+    st.morphSlot.push(0u32)
+    for (c in 0u64 until 3u64) {
+      st.morphDP.push(0.0f32)
+      st.morphDN.push(0.0f32)
+    }
+  }
+  // target-major entries land in each vertex's run in target order
+  for (e in 0u64 until tv.len) {
+    val v = tv[e].toU64()
+    val at = cursor[v].toU64()
+    cursor[v] = cursor[v] + 1u32
+    st.morphSlot[at] = tslot[e]
+    for (c in 0u64 until 3u64) {
+      st.morphDP[at * 3u64 + c] = tdp[e * 3u64 + c]
+      st.morphDN[at * 3u64 + c] = tdn[e * 3u64 + c]
+    }
+  }
+  Ok(true)
+}
+
+// One animation's channels (skin_load_clip).
+private fun rigLoadClip(b: &Bytes, doc: &GlbDoc, anim: U64, st: &mut RigBuild): Result<Bool, String> {
+  val channels = glbElements(doc.json, glbGet(doc.json, anim, "channels"))
+  val samplers = glbElements(doc.json, glbGet(doc.json, anim, "samplers"))
+  var duration = 0.0f32
+  for (ci in 0u64 until channels.len) {
+    val ch = channels[ci]
+    val target = glbGet(doc.json, ch, "target")
+    val sampler = glbItem(doc.json, samplers, glbGet(doc.json, ch, "sampler"))
+    val node = glbNum(doc.json, glbGet(doc.json, target, "node"), GLB_NONE)
+    val pathNode = glbGet(doc.json, target, "path")
+    if (sampler == GLB_NONE || node >= doc.nodes.len) { return Err("invalid animation channel") }
+    var path = RIG_NONE
+    var width = 0u32
+    if (glbStrIs(doc.json, pathNode, "translation")) {
+      path = 0u32
+      width = 3u32
+    } else if (glbStrIs(doc.json, pathNode, "rotation")) {
+      path = 1u32
+      width = 4u32
+    } else if (glbStrIs(doc.json, pathNode, "scale")) {
+      path = 2u32
+      width = 3u32
+    } else if (glbStrIs(doc.json, pathNode, "weights") && st.nodeWeightBase[node] != RIG_NONE) {
+      path = 3u32
+      val mesh = glbItem(doc.json, doc.meshes, glbGet(doc.json, doc.nodes[node], "mesh"))
+      val prims = glbElements(doc.json, glbGet(doc.json, mesh, "primitives"))
+      if (prims.len > 0u64) { width = glbLen(doc.json, glbGet(doc.json, prims[0u64], "targets")).truncU32() }
+    }
+    // KHR_animation_pointer and other paths, and weights for a mesh without targets, are skipped
+    if (path != RIG_NONE) {
+      val interpNode = glbGet(doc.json, sampler, "interpolation")
+      val interp = if (glbStrIs(doc.json, interpNode, "STEP")) 1u32
+        else if (glbStrIs(doc.json, interpNode, "CUBICSPLINE")) 2u32 else 0u32
+      val inA = glbItem(doc.json, doc.accessors, glbGet(doc.json, sampler, "input"))
+      val outA = glbItem(doc.json, doc.accessors, glbGet(doc.json, sampler, "output"))
+      val outWidth = glbTypeWidth(doc.json, glbGet(doc.json, outA, "type"))
+      val tr = glbReadFloats(b, doc, inA, 1u32)
+      val vr = glbReadFloats(b, doc, outA, outWidth)
+      var times = Buf<F32>()
+      var values = Buf<F32>()
+      when (tr) {
+        is Ok -> { times = tr.value.share() }
+        is Err -> { return Err("invalid animation sampler") }
+      }
+      when (vr) {
+        is Ok -> { values = vr.value.share() }
+        is Err -> { return Err("invalid animation sampler") }
+      }
+      val keys = times.len
+      val per = (if (interp == 2u32) 3u64 else 1u64) * width.toU64()
+      if (keys == 0u64 || width == 0u32 || keys > 0x7fffffffu64 || values.len != keys * per) {
+        return Err("invalid animation sampler")
+      }
+      for (k in 1u64 until keys) {
+        if (!(times[k] >= times[k - 1u64])) { return Err("animation times must increase") }
+      }
+      if (times[keys - 1u64] > duration) { duration = times[keys - 1u64] }
+      st.chNode.push(node.truncU32())
+      st.chPath.push(path)
+      st.chInterp.push(interp)
+      st.chWidth.push(width)
+      st.chKeys.push(keys.truncU32())
+      st.chTimeAt.push(st.times.len)
+      st.chValueAt.push(st.values.len)
+      for (k in 0u64 until keys) { st.times.push(times[k]) }
+      for (k in 0u64 until values.len) { st.values.push(values[k]) }
+    }
+  }
+  st.clipDuration.push(duration)
+  Ok(true)
+}
+
+private fun rigCopyF32(v: &Buf<F32>): Buf<F32> {
+  var out = Buf<F32>.withCapacity(v.len)
+  for (i in 0u64 until v.len) { out.push(v[i]) }
+  out
+}
+
+// A character: the flattened mesh with its skins, morph targets and every animation.
+fun glbRigLoad(b: &Bytes): Result<Rig, String> {
+  val doc = glbOpen(b)?
+  var st = rigBuildNew()
+  rigInitNodes(doc, st)?
+  var build = glbBuildNew()
+  glbFlatten(b, doc, true, build)?
+  if (build.idx.len == 0u64) { return Err("GLB has no triangles") }
+  for (i in 0u64 until build.prims.len) { rigHook(b, doc, build.prims[i], st)? }
+  val nv = build.pos.len / 3u64
+  if (st.joints.len / 4u64 != nv) { return Err("skin streams do not cover the mesh") }
+  st.morphFirst.push(st.morphSlot.len.truncU32())
+  if (doc.animations.len > 0x7fffffffu64) { return Err("too many animations") }
+  for (i in 0u64 until doc.animations.len) {
+    st.clipFirst.push(st.chNode.len.truncU32())
+    val name = glbStr(doc.json, glbGet(doc.json, doc.animations[i], "name"))
+    st.clipNames.push(name ?: "?")
+    rigLoadClip(b, doc, doc.animations[i], st)?
+  }
+  st.clipFirst.push(st.chNode.len.truncU32())
+  val bindPos = rigCopyF32(build.pos)
+  val bindNrm = rigCopyF32(build.nrm)
+  val mesh = glbFinish(doc, build, "")?
+  // The bind-space tangents are the frame the static path derived for shading, back in glTF
+  // axes (skin_set_tangents): the inverse of (x, y, z) -> (x, -z, y).
+  var bindTan = Buf<F32>.withCapacity(nv * 4u64)
+  for (i in 0u64 until nv) {
+    bindTan.push(mesh.tan[i * 4u64])
+    bindTan.push(mesh.tan[i * 4u64 + 2u64])
+    bindTan.push(0.0f32 - mesh.tan[i * 4u64 + 1u64])
+    bindTan.push(mesh.tan[i * 4u64 + 3u64])
+  }
+  Ok(Rig(mesh, bindPos, bindNrm, bindTan, st.joints.share(), st.weights.share(),
+    st.morphFirst.share(), st.morphSlot.share(), st.morphDP.share(), st.morphDN.share(),
+    st.nodeParent.share(), st.nodeT.share(), st.nodeR.share(), st.nodeS.share(),
+    st.nodeMatrix.share(), st.nodeHasMatrix.share(), st.nodeNames.share(), st.nodeOrder.share(),
+    st.nodeWeightBase.share(), st.paletteNode.share(), st.paletteBind.share(),
+    st.weightDefault.share(), st.weightNames.share(),
+    st.clipNames.share(), st.clipDuration.share(), st.clipFirst.share(),
+    st.chNode.share(), st.chPath.share(), st.chInterp.share(), st.chWidth.share(),
+    st.chKeys.share(), st.chTimeAt.share(), st.chValueAt.share(), st.times.share(), st.values.share()))
+}
+
+// ============================================================================ clips
+
+// the clip names in file order ("?" for an animation without a name)
+fun rigClipNames(rig: &Rig): Buf<String> = rig.clipNames.share()
+
+// The clip a `clip=NAME` query selects (skin_load_clip): the last animation with that name,
+// else NAME as a decimal ordinal; "" is the first clip. An Err lists the names. A rig without
+// animations has nothing to select: Ok(0), and rigPose holds the rest pose.
+fun rigClipIndex(rig: &Rig, name: &String): Result<U64, String> {
+  val n = rig.clipNames.len
+  if (n == 0u64 || name.utf8.len == 0u64) { return Ok(0u64) }
+  var found = GLB_NONE
+  for (i in 0u64 until n) {
+    val have = rig.clipNames[i].share()
+    if (have.utf8 == name.utf8) { found = i }
+  }
+  if (found == GLB_NONE) {
+    val nb = name.utf8
+    var digits = true
+    var v = 0u64
+    for (i in 0u64 until nb.len) {
+      if (nb[i] < 48u8 || nb[i] > 57u8) { digits = false } else if (v < 0xffffffffu64) {
+        v = v * 10u64 + (nb[i] - 48u8).toU64()
+      }
+    }
+    if (digits) { found = v }
+  }
+  if (found >= n) {
+    var list = ""
+    for (i in 0u64 until n) {
+      val have = rig.clipNames[i].share()
+      list = if (i == 0u64) have else "$list, $have"
+    }
+    return Err("no animation named $name (have: $list)")
+  }
+  Ok(found)
+}
+
+fun rigClipDuration(rig: &Rig, clip: U64): F32 =
+  if (clip < rig.clipDuration.len) rig.clipDuration[clip] else 0.0f32
+
+private fun rigFmod(a: F64, d: F64): F64 {
+  val q = a / d
+  if (!glbFinite64(q) || q.abs() > 9.0e15f64) { return 0.0f64 }
+  val whole = if (q >= 0.0f64) q.floor() else 0.0f64 - (0.0f64 - q).floor()
+  a - whole * d
+}
+
+// Scene seconds to clip seconds (skin_pose): `t * speed + start`, wrapped into the clip when
+// it loops, clamped to it otherwise.
+fun rigClipTime(rig: &Rig, clip: U64, t: F32, start: F32, speed: F32, loop: Bool): F32 {
+  val clipT = t * speed + start
+  val duration = rigClipDuration(rig, clip)
+  if (!(duration > 0.0f32)) { return clipT }
+  if (loop) {
+    val d = duration.toF64()
+    return rigFmod((rigFmod(clipT.toF64(), d).toF32() + duration).toF64(), d).toF32()
+  }
+  if (!(clipT > 0.0f32)) { return 0.0f32 }
+  if (clipT > duration) duration else clipT
+}
+
+// channel `c` at clip time `t`: chWidth[c] floats into `out` (skin_sample)
+fun rigSample(rig: &Rig, c: U64, t: F32, out: &mut Buf<F32>) {
+  out.clear()
+  val w = rig.chWidth[c].toU64()
+  val cubic = rig.chInterp[c] == 2u32
+  val stride = if (cubic) 3u64 * w else w
+  val off = if (cubic) w else 0u64
+  val keys = rig.chKeys[c].toU64()
+  val ta = rig.chTimeAt[c]
+  val va = rig.chValueAt[c]
+  if (keys == 1u64 || t <= rig.times[ta]) {
+    for (i in 0u64 until w) { out.push(rig.values[va + off + i]) }
+    return
+  }
+  if (t >= rig.times[ta + keys - 1u64]) {
+    for (i in 0u64 until w) { out.push(rig.values[va + (keys - 1u64) * stride + off + i]) }
+    return
+  }
+  var lo = 0u64
+  var hi = keys - 1u64
+  while (hi - lo > 1u64) decreases (hi - lo) {
+    val mid = (lo + hi) / 2u64
+    if (rig.times[ta + mid] <= t) { lo = mid } else { hi = mid }
+  }
+  val t0 = rig.times[ta + lo]
+  val t1 = rig.times[ta + hi]
+  val dt = t1 - t0
+  val u = if (dt > 0.0f32) (t - t0) / dt else 0.0f32
+  val a = va + lo * stride
+  val b = va + hi * stride
+  if (rig.chInterp[c] == 1u32) {
+    for (i in 0u64 until w) { out.push(rig.values[a + i]) }
+    return
+  }
+  val rotation = rig.chPath[c] == 1u32
+  if (cubic) {
+    val u2 = u * u
+    val u3 = u2 * u
+    val h00 = 2.0f32 * u3 - 3.0f32 * u2 + 1.0f32
+    val h10 = u3 - 2.0f32 * u2 + u
+    val h01 = 3.0f32 * u2 - 2.0f32 * u3
+    val h11 = u3 - u2
+    for (i in 0u64 until w) {
+      out.push(h00 * rig.values[a + w + i] + h10 * dt * rig.values[a + 2u64 * w + i] +
+        h01 * rig.values[b + w + i] + h11 * dt * rig.values[b + i])
+    }
+  } else if (rotation) {
+    val q = glbQuatSlerp(
+      GlbQuat(rig.values[a], rig.values[a + 1u64], rig.values[a + 2u64], rig.values[a + 3u64]),
+      GlbQuat(rig.values[b], rig.values[b + 1u64], rig.values[b + 2u64], rig.values[b + 3u64]), u)
+    out.push(q.x)
+    out.push(q.y)
+    out.push(q.z)
+    out.push(q.w)
+    return
+  } else {
+    for (i in 0u64 until w) { out.push(rig.values[a + i] + (rig.values[b + i] - rig.values[a + i]) * u) }
+  }
+  if (rotation) {
+    val q = glbQuatNormalize(GlbQuat(out[0u64], out[1u64], out[2u64], out[3u64]))
+    out[0u64] = q.x
+    out[1u64] = q.y
+    out[2u64] = q.z
+    out[3u64] = q.w
+  }
+}
+
+// ============================================================================ lipsync curves
+
+private fun rigBoneMatches(node: &String, bone: &String): Bool {
+  val n = node.toLowerAscii()
+  val b = bone.toLowerAscii()
+  if (n.utf8 == b.utf8) { return true }
+  // mixamorig:Head, Armature_Head, Rig.head
+  n.endsWith(":$b") || n.endsWith("_$b") || n.endsWith(".$b")
+}
+
+private fun rigCurveValues(j: &JsonValue, n: U64, frames: U64, out: &mut Buf<F32>): Bool {
+  val e = glbElements(j, n)
+  if (e.len != frames) { return false }
+  for (i in 0u64 until frames) { out.push((j.f64Of(e[i]) ?: 0.0f64).toF32()) }
+  true
+}
+
+// The curves of a lipsync JSON file ({"fps", "frames", "morph": {target: [..]}, "bones":
+// {bone: {"pitch" | "yaw" | "roll": [..]}}}) bound to a rig (skin_load_curves): morph names
+// match weight names ignoring ASCII case, bone names match a node name or its suffix after
+// ':', '_' or '.'; unmatched entries are dropped.
+fun rigCurvesLoad(rig: &Rig, json: &Bytes): Result<RigCurves, String> {
+  val parsed = parseJsonBytes(json)
+  when (parsed) {
+    is Ok -> rigCurvesFrom(rig, parsed.value)
+    is Err -> Err("could not read lipsync curves")
+  }
+}
+
+private fun rigCurvesFrom(rig: &Rig, j: &JsonValue): Result<RigCurves, String> {
+  val root = j.node()
+  if (!glbIsObj(j, root)) { return Err("could not read lipsync curves") }
+  val fps = glbF64(j, glbGet(j, root, "fps"), 0.0f64).toF32()
+  val frames = glbNum(j, glbGet(j, root, "frames"), 0u64)
+  if (!(fps > 0.0f32) || frames == 0u64 || frames == GLB_NONE) { return Err("lipsync curves need fps and frames") }
+  var slot = Buf<U32>()
+  var node = Buf<U32>()
+  var axis = Buf<U32>()
+  var values = Buf<F32>()
+  val morph = glbGet(j, root, "morph")
+  if (glbIsObj(j, morph) && j.sizeOf(morph) > 0u64) {
+    val count = j.sizeOf(morph)
+    var p = j.firstOf(morph)
+    for (i in 0u64 until count) {
+      val name = (j.keyOf(p) ?: "").toLowerAscii()
+      for (k in 0u64 until rig.weightNames.len) {
+        val have = rig.weightNames[k].toLowerAscii()
+        if (have.utf8 == name.utf8) {
+          if (!rigCurveValues(j, p, frames, values)) { return Err("lipsync curve length differs from frames") }
+          slot.push(k.truncU32())
+          node.push(RIG_NONE)
+          axis.push(0u32)
+        }
+      }
+      if (i + 1u64 < count) { p = j.nextOf(p) }
+    }
+  }
+  val bones = glbGet(j, root, "bones")
+  if (glbIsObj(j, bones) && j.sizeOf(bones) > 0u64) {
+    val count = j.sizeOf(bones)
+    var p = j.firstOf(bones)
+    for (i in 0u64 until count) {
+      val bone = j.keyOf(p) ?: ""
+      var hit = RIG_NONE
+      for (k in 0u64 until rig.nodeNames.len) {
+        if (hit == RIG_NONE && rigBoneMatches(rig.nodeNames[k], bone)) { hit = k.truncU32() }
+      }
+      if (hit != RIG_NONE) {
+        for (a in 0u32 until 3u32) {
+          val key = if (a == 0u32) "pitch" else if (a == 1u32) "yaw" else "roll"
+          val curve = glbGet(j, p, key)
+          if (curve != GLB_NONE) {
+            if (!rigCurveValues(j, curve, frames, values)) { return Err("lipsync curve length differs from frames") }
+            slot.push(RIG_NONE)
+            node.push(hit)
+            axis.push(a)
+          }
+        }
+      }
+      if (i + 1u64 < count) { p = j.nextOf(p) }
+    }
+  }
+  Ok(RigCurves(fps, frames.truncU32(), slot, node, axis, values))
+}
+
+private fun rigCurveAt(c: &RigCurves, k: U64, t: F32): F32 {
+  val frames = c.frames.toU64()
+  val at = k * frames
+  val x = t * c.fps
+  if (!(x > 0.0f32)) { return c.values[at] }
+  if (x >= (frames - 1u64).toF32()) { return c.values[at + frames - 1u64] }
+  val i = x.truncU64()
+  val u = x - i.toF32()
+  c.values[at + i] + (c.values[at + i + 1u64] - c.values[at + i]) * u
+}
+
+// ============================================================================ pose
+
+// The palette (16 floats an entry, column-major, CleverFX axes) and the morph weights of clip
+// `clip` at clip time `clipT` (see rigClipTime), with lipsync curves evaluated at scene time
+// `sceneT` (skin_pose). A clip the rig does not have gives the rest pose.
+fun rigPoseWith(rig: &Rig, clip: U64, clipT: F32, curves: &RigCurves, sceneT: F32,
+  palette: &mut Buf<F32>, weights: &mut Buf<F32>) {
+  val n = rig.nodeParent.len
+  var t = rigCopyF32(rig.nodeT)
+  var r = rigCopyF32(rig.nodeR)
+  var s = rigCopyF32(rig.nodeS)
+  weights.clear()
+  for (i in 0u64 until rig.weightDefault.len) { weights.push(rig.weightDefault[i]) }
+  var value = Buf<F32>()
+  if (clip < rig.clipNames.len) {
+    for (c in rig.clipFirst[clip].toU64() until rig.clipFirst[clip + 1u64].toU64()) {
+      rigSample(rig, c, clipT, value)
+      val node = rig.chNode[c].toU64()
+      val path = rig.chPath[c]
+      if (path == 0u32) {
+        for (k in 0u64 until 3u64) { t[node * 3u64 + k] = value[k] }
+      } else if (path == 1u32) {
+        for (k in 0u64 until 4u64) { r[node * 4u64 + k] = value[k] }
+      } else if (path == 2u32) {
+        for (k in 0u64 until 3u64) { s[node * 3u64 + k] = value[k] }
+      } else {
+        val base = rig.nodeWeightBase[node].toU64()
+        for (k in 0u64 until value.len) {
+          if (base + k < weights.len) { weights[base + k] = value[k] }
+        }
+      }
+    }
+  }
+  var over = Buf<F32>()          // per node: additive pitch, yaw, roll
+  if (curves.slot.len > 0u64) {
+    for (i in 0u64 until n * 3u64) { over.push(0.0f32) }
+    for (k in 0u64 until curves.slot.len) {
+      // curves follow scene (audio) time, not the clip offset
+      val v = rigCurveAt(curves, k, sceneT)
+      if (curves.node[k] != RIG_NONE) {
+        val at = curves.node[k].toU64() * 3u64 + curves.axis[k].toU64()
+        if (at < over.len) { over[at] = over[at] + v }
+      } else if (curves.slot[k].toU64() < weights.len) {
+        weights[curves.slot[k].toU64()] = v
+      }
+    }
+  }
+  var global = Buf<GlbM4>()
+  for (i in 0u64 until n) { global.push(glbM4Identity()) }
+  for (k in 0u64 until n) {
+    val i = rig.nodeOrder[k].toU64()
+    var g = if (rig.nodeHasMatrix[i] != 0u8) rig.nodeMatrix[i] else glbM4FromTRS(
+      Vec3f(t[i * 3u64], t[i * 3u64 + 1u64], t[i * 3u64 + 2u64]),
+      GlbQuat(r[i * 4u64], r[i * 4u64 + 1u64], r[i * 4u64 + 2u64], r[i * 4u64 + 3u64]),
+      Vec3f(s[i * 3u64], s[i * 3u64 + 1u64], s[i * 3u64 + 2u64]))
+    val p = rig.nodeParent[i]
+    if (p >= 0i32) { g = glbM4Mul(global[p.toI64().truncU64()], g) }
+    if (over.len > 0u64 && (over[i * 3u64] != 0.0f32 || over[i * 3u64 + 1u64] != 0.0f32 || over[i * 3u64 + 2u64] != 0.0f32)) {
+      // Additive rotation about the joint, in model (glTF) axes: pitch +X, yaw +Y, roll +Z.
+      val q = glbQuatMul(glbQuatAxis(over[i * 3u64 + 1u64], 0.0f32, 1.0f32, 0.0f32),
+        glbQuatMul(glbQuatAxis(over[i * 3u64], 1.0f32, 0.0f32, 0.0f32),
+          glbQuatAxis(over[i * 3u64 + 2u64], 0.0f32, 0.0f32, 1.0f32)))
+      var a = g.m
+      val px = a[12]
+      val py = a[13]
+      val pz = a[14]
+      a[12] = 0.0f32
+      a[13] = 0.0f32
+      a[14] = 0.0f32
+      a[15] = 1.0f32
+      var m = glbM4Mul(glbM4FromQuat(q), GlbM4(a)).m
+      m[12] = px
+      m[13] = py
+      m[14] = pz
+      m[15] = 1.0f32
+      g = GlbM4(m)
+    }
+    global[i] = g
+  }
+  palette.clear()
+  for (p in 0u64 until rig.paletteNode.len) {
+    val m = glbM4Mul(global[rig.paletteNode[p].toU64()], rig.paletteBind[p])
+    // axes * m: (x, y, z) -> (x, -z, y) on every column
+    for (c in 0u64 until 4u64) {
+      palette.push(m.m[c * 4u64])
+      palette.push(0.0f32 - m.m[c * 4u64 + 2u64])
+      palette.push(m.m[c * 4u64 + 1u64])
+      palette.push(m.m[c * 4u64 + 3u64])
+    }
+  }
+}
+
+fun rigPose(rig: &Rig, clip: U64, clipT: F32, palette: &mut Buf<F32>, weights: &mut Buf<F32>) {
+  val none = rigCurvesNone()
+  rigPoseWith(rig, clip, clipT, none, 0.0f32, palette, weights)
+}
+
+// ============================================================================ deform
+
+// The CPU reference of runtime/skinning.metal skin_deform: morph deltas, the weighted palette
+// matrix, cofactor-transformed normals and re-orthogonalized tangents. Fills `pos`/`nrm`
+// (3 a vertex) and `tan` (4 a vertex) in CleverFX axes; a vertex without a tangent keeps the
+// rest mesh's. false (and nothing written) when `palette` is shorter than the rig's.
+fun skinDeform(rig: &Rig, palette: &Buf<F32>, weights: &Buf<F32>,
+  pos: &mut Buf<F32>, nrm: &mut Buf<F32>, tan: &mut Buf<F32>): Bool {
+  if (palette.len < rig.paletteNode.len * 16u64) { return false }
+  val nv = rig.bindPos.len / 3u64
+  pos.clear()
+  nrm.clear()
+  tan.clear()
+  for (i in 0u64 until nv) {
+    var px = rig.bindPos[i * 3u64]
+    var py = rig.bindPos[i * 3u64 + 1u64]
+    var pz = rig.bindPos[i * 3u64 + 2u64]
+    var nx = rig.bindNrm[i * 3u64]
+    var ny = rig.bindNrm[i * 3u64 + 1u64]
+    var nz = rig.bindNrm[i * 3u64 + 2u64]
+    for (k in rig.morphFirst[i].toU64() until rig.morphFirst[i + 1u64].toU64()) {
+      val slot = rig.morphSlot[k].toU64()
+      val w = if (slot < weights.len) weights[slot] else 0.0f32
+      if (w != 0.0f32) {
+        px = px + w * rig.morphDP[k * 3u64]
+        py = py + w * rig.morphDP[k * 3u64 + 1u64]
+        pz = pz + w * rig.morphDP[k * 3u64 + 2u64]
+        nx = nx + w * rig.morphDN[k * 3u64]
+        ny = ny + w * rig.morphDN[k * 3u64 + 1u64]
+        nz = nz + w * rig.morphDN[k * 3u64 + 2u64]
+      }
+    }
+    var m = [0.0f32; 16]
+    for (c in 0u64 until 4u64) {
+      val w = rig.weights[i * 4u64 + c]
+      if (c == 0u64 || w != 0.0f32) {
+        val at = rig.joints[i * 4u64 + c].toU64() * 16u64
+        for (e in 0u64 until 16u64) { m[e] = m[e] + w * palette[at + e] }
+      }
+    }
+    pos.push(m[0] * px + m[4] * py + m[8] * pz + m[12])
+    pos.push(m[1] * px + m[5] * py + m[9] * pz + m[13])
+    pos.push(m[2] * px + m[6] * py + m[10] * pz + m[14])
+    // Cofactor = det * inverse-transpose: correct for non-uniform bone scale.
+    val c0x = m[5] * m[10] - m[6] * m[9]
+    val c0y = m[6] * m[8] - m[4] * m[10]
+    val c0z = m[4] * m[9] - m[5] * m[8]
+    val c1x = m[9] * m[2] - m[10] * m[1]
+    val c1y = m[10] * m[0] - m[8] * m[2]
+    val c1z = m[8] * m[1] - m[9] * m[0]
+    val c2x = m[1] * m[6] - m[2] * m[5]
+    val c2y = m[2] * m[4] - m[0] * m[6]
+    val c2z = m[0] * m[5] - m[1] * m[4]
+    var ox = c0x * nx + c1x * ny + c2x * nz
+    var oy = c0y * nx + c1y * ny + c2y * nz
+    var oz = c0z * nx + c1z * ny + c2z * nz
+    val nl = ox * ox + oy * oy + oz * oz
+    if (nl > 1e-30f32) {
+      val inv = 1.0f32 / nl.sqrt()
+      ox = ox * inv
+      oy = oy * inv
+      oz = oz * inv
+    } else {
+      ox = 0.0f32
+      oy = 0.0f32
+      oz = 1.0f32
+    }
+    nrm.push(ox)
+    nrm.push(oy)
+    nrm.push(oz)
+    val tw = rig.bindTan[i * 4u64 + 3u64]
+    if (tw != 0.0f32) {
+      val bx = rig.bindTan[i * 4u64]
+      val by = rig.bindTan[i * 4u64 + 1u64]
+      val bz = rig.bindTan[i * 4u64 + 2u64]
+      var tx = m[0] * bx + m[4] * by + m[8] * bz
+      var ty = m[1] * bx + m[5] * by + m[9] * bz
+      var tz = m[2] * bx + m[6] * by + m[10] * bz
+      val tl = tx * tx + ty * ty + tz * tz
+      if (tl > 1e-30f32) {
+        val inv = 1.0f32 / tl.sqrt()
+        tx = tx * inv
+        ty = ty * inv
+        tz = tz * inv
+      } else {
+        tx = 1.0f32
+        ty = 0.0f32
+        tz = 0.0f32
+      }
+      val d = ox * tx + oy * ty + oz * tz
+      val ux = tx - ox * d
+      val uy = ty - oy * d
+      val uz = tz - oz * d
+      val ul = ux * ux + uy * uy + uz * uz
+      if (ul > 1e-30f32) {
+        val inv = 1.0f32 / ul.sqrt()
+        tx = ux * inv
+        ty = uy * inv
+        tz = uz * inv
+      }
+      tan.push(tx)
+      tan.push(ty)
+      tan.push(tz)
+      tan.push(tw)
+    } else {
+      for (c in 0u64 until 4u64) { tan.push(rig.mesh.tan[i * 4u64 + c]) }
+    }
+  }
+  true
+}

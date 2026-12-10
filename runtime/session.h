@@ -52,6 +52,8 @@ typedef struct {
   PenStreamCam baseCam;
   BOOL hasMeshes, plainGlass;
   Optics optics;
+  LightTree emptyTree;
+  id<MTLBuffer> emptyReservoir;
   uint64_t sceneVersion;
   NSData *order;        // packed index -> source ordinal (lazy)
   // acceleration
@@ -286,6 +288,7 @@ static uint32_t session_blas(const uint32_t *sc, uint32_t pi, NSArray<NSArray<NS
                   (info->roughTex >= 0 ? MESH_ROUGH_RED : 0);
     mesh_apply_material_maps(&S.upload, info, sc, pi, NO);
     if (hit) { S.blasReused++; return hit.unsignedIntValue; }
+    info->triangleCount = (uint32_t)geo.triangleCount;
     S.uploadDirty = YES;
     S.meshByKey[key] = [NSData dataWithBytes:info length:sizeof(*info)];
     S.hw.uniqueMeshTris += geo.triangleCount;
@@ -693,6 +696,8 @@ static NSDictionary *session_render(NSDictionary *r) {
       S.plainGlass ? @"out/build/cleverfx_gbuf_plain.metallib" : @"out/build/cleverfx_gbuf_hwrt.metallib",
       @"clever_metal_cleverfx_rt___rt__renderPrimaryGbuf_k2");
   OpticsFrame frameOptics = optics_frame(&S.optics, cam, 0.0f, w, h, nil);
+  frameOptics.tree = &S.emptyTree;
+  frameOptics.restirFinal = S.emptyReservoir;
   NSUInteger tg = MIN((NSUInteger)64, pso.maxTotalThreadsPerThreadgroup);
 
   double tTrace0 = now_s();
@@ -875,6 +880,8 @@ static int session_main(int argc, char **argv) {
     double t0 = now_s();
     S.dev = MTLCreateSystemDefaultDevice();
     if (!S.dev || !S.dev.supportsRaytracing) die("session needs a Metal device with hardware ray tracing");
+    S.emptyTree = build_light_tree(S.dev, (uint32_t[66]){0}, NULL, 0);
+    S.emptyReservoir = [S.dev newBufferWithLength:sizeof(RestirReservoir) options:MTLResourceStorageModeShared];
     S.queue = [S.dev newCommandQueue];
     S.queue.label = @"CleverFX session";
     S.psos = [NSMutableDictionary dictionary];

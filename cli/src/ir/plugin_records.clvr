@@ -1,0 +1,104 @@
+package cleverfx_cli
+import std.*
+import self.util.*
+
+// Evaluated SDK records are shared by the CLI, session and MCP geometry/lint oracles.
+data PluginEntry(val name: String, val version: String, val kinds: Buf<String>)
+data PluginRecords(val entries: Buf<PluginEntry>, val queries: Buf<String>, val facts: Buf<JsonValue>,
+                   val findings: Buf<JsonValue>)
+
+fun PluginRecords.readLine(&mut this, line: &String): Result<Bool, String> {
+  val prefix = "#@cleverfx-plugin "
+  if (!line.startsWith(prefix)) { return Ok(true) }
+  val parsed = parseJson(strRange(line.utf8, prefix.utf8.len, line.utf8.len))
+  val rec = when (parsed) {
+    is Ok -> parsed.value.share()
+    is Err -> return Err("malformed plugin record")
+  }
+  if ((jNum(rec, "v") ?: 0.0f64) != 1.0f64) { return Ok(true) }
+  val name = jStr(rec, "plugin") ?: ""
+  val op = jStr(rec, "op") ?: ""
+  var index = this.entries.len
+  for (i in 0u64 until this.entries.len) {
+    if (this.entries[i].name == name) { index = i }
+  }
+  if (index == this.entries.len) {
+    this.entries.push(PluginEntry(name.share(), jStr(rec, "version") ?: "", Buf<String>()))
+  }
+  val kind = if (op == "use") (jStr(rec, "kind") ?: "") else if (op == "lint" || op == "fact") "oracle"
+             else if (op == "pass" || op == "shader") op.share() else ""
+  if (kind != "") {
+    var entry = this.entries[index].share()
+    var seen = false
+    for (i in 0u64 until entry.kinds.len) { if (entry.kinds[i] == kind) { seen = true } }
+    if (!seen) { entry.kinds.push(kind); this.entries[index] = entry }
+  }
+  if (op == "fact") {
+    val query = jStr(rec, "query") ?: return Err("plugin fact needs a query")
+    val answer = rec.get("answer")
+    var fact = jsonObject().with("plugin", jsonStr(name.share())).with("doc", jsonStr(jStr(rec, "doc") ?: ""))
+    fact = if (answer == null) fact.with("unknown", jsonBool(true)) else fact.with("answer", answer)
+    for (i in 0u64 until this.queries.len) {
+      if (this.queries[i] == query) { this.facts[i] = fact; return Ok(true) }
+    }
+    this.queries.push(query)
+    this.facts.push(fact)
+  } else if (op == "lint") {
+    val list = rec.get("findings") ?: return Ok(true)
+    for (i in 0u64 until list.size()) {
+      val finding = list.at(i)
+      if (finding != null) { this.findings.push(finding.with("plugin", jsonStr(name.share()))) }
+    }
+  }
+  Ok(true)
+}
+
+fun pluginRecords(): PluginRecords = PluginRecords(Buf<PluginEntry>(), Buf<String>(), Buf<JsonValue>(), Buf<JsonValue>())
+
+fun PluginRecords.writeEntries(&this, j: &mut Json) {
+  j.key("plugins")
+  j.beginArr()
+  for (i in 0u64 until this.entries.len) {
+    val e = this.entries[i].share()
+    j.beginObj()
+    j.kStr("name", e.name)
+    j.kStr("version", e.version)
+    j.key("kinds")
+    j.beginArr()
+    for (k in 0u64 until e.kinds.len) { j.str(e.kinds[k]) }
+    j.endArr()
+    j.endObj()
+  }
+  j.endArr()
+}
+
+fun PluginRecords.answer(&this, j: &mut Json, name: &String): Result<Bool, String> {
+  if (name == "") {
+    this.writeEntries(j)
+    j.key("facts")
+    j.beginObj()
+    for (i in 0u64 until this.queries.len) { j.key(this.queries[i]); j.value(this.facts[i]) }
+    j.endObj()
+    j.key("findings")
+    j.beginArr()
+    for (i in 0u64 until this.findings.len) { j.value(this.findings[i]) }
+    j.endArr()
+    return Ok(true)
+  }
+  var known = ""
+  for (i in 0u64 until this.queries.len) {
+    val query = this.queries[i].share()
+    if (query == name) {
+      val fact = this.facts[i].share()
+      val plugin = jStr(fact, "plugin") ?: ""
+      val answer = fact.get("answer") ?: return Err("plugin ${pyQuote(plugin)} does not know the query ${pyQuote(name)}")
+      j.kStr("plugin", plugin)
+      j.key("answer")
+      j.value(answer)
+      return Ok(true)
+    }
+    known = if (known == "") query.share() else "${known}, ${query}"
+  }
+  if (known == "") { known = "none" }
+  Err("no plugin answers ${pyQuote(name)} in this scene (baked queries: ${known}); bake one with askOracle(plugin, \"${name}\")")
+}

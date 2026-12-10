@@ -127,7 +127,7 @@ static void bindAccel(id<MTLComputeCommandEncoder> e, Accel a, NSUInteger index)
 // ---------------------------------------------------------------- v3 records (types.clvr)
 typedef struct { float px, py, pz, qx, qy, qz, qw, vx, vy, vz, scale; uint32_t flags; } BodyPose48;
 typedef struct { uint32_t bodyId, meshId, materialId, flags; float hx, hy, hz; uint32_t color; } CfxtBody;
-typedef struct { uint32_t blas; float sx, sy, sz; } TakeBody;
+typedef struct { uint32_t blas; float sx, sy, sz; uint32_t userID; } TakeBody;
 typedef struct {
   uint32_t bodyCount, instanceBase, userID, mask, stride, cur0, cur1, prev0, prev1, hasPrev, flags, motionBase;
   float curAlpha, prevAlpha, dt, teleport;
@@ -258,7 +258,7 @@ static void testTake(id<MTLLibrary> L, id<MTLLibrary> legacy, uint32_t flags) {
     }
   }
   TakeBody bodies[B];
-  for (uint32_t i = 0; i < B; i++) bodies[i] = (TakeBody){rnd() % 4, frand(0.2f, 3), frand(0.2f, 3), frand(0.2f, 3)};
+  for (uint32_t i = 0; i < B; i++) bodies[i] = (TakeBody){rnd() % 4, frand(0.2f, 3), frand(0.2f, 3), frand(0.2f, 3), 7u + meta[i].materialId};
   TakeFrame fr = {B, base, 7, 0xff, 48, (uint32_t)cur0, (uint32_t)cur1, (uint32_t)prev0, (uint32_t)prev1, 1, flags, mbase,
                   0.3f, 0.6f, 1.0f / 24.0f, 1.0f};
   TakeShutter sh = {1.0f, 2, 5, 4, 100, 200, 3, 0};
@@ -311,8 +311,8 @@ static void testTake(id<MTLLibrary> L, id<MTLLibrary> legacy, uint32_t flags) {
   int matBad = 0;
   const InstanceShade *s = shade.contents;
   for (uint32_t i = 0; i < B; i++) {
-    uint32_t want = 2 + (meta[i].materialId < 4 ? meta[i].materialId : 4);
-    if (s[base + i].materialId != want || s[base + i].tint != meta[i].color ||
+    uint32_t want = 2 + (meta[i].materialId < 5 ? meta[i].materialId : 0);
+    if (s[base + i].materialId != want || s[base + i].tint != meta[i].color || s[base + i].userID != bodies[i].userID ||
         s[base + i].vertOffset != 100 + 10 * meta[i].meshId || s[base + i].triOffset != 200 + 20 * meta[i].meshId) matBad++;
   }
   printf("  instance xform max rel diff %.2e, words mismatched %d; shading xform %.2e, moved mismatched %d; "

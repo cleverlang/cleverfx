@@ -1,0 +1,168 @@
+package cleverfx_cli
+import std.*
+
+// Numbers as Python prints and rounds them. The tools this binary replaces are Python and
+// their JSON is the contract agents already parse, so floats are laid out as `repr(float)`
+// (`1.0`, `1e-05`, `1e+22`) and rounded as `round(x, n)` (exact value, ties to even).
+
+// The shortest round-trip digits of |x| and the power of ten of the first digit, read back
+// from the ECMAScript layout that F64.toStr produces.
+private fun pyDigits(js: &Bytes, digits: &mut Buf<U8>): I64 {
+  var i = 0u64
+  if (i < js.len && js[i] == 45u8) { i = i + 1u64 }
+  var exp = 0i64
+  var seenPoint = false
+  var intDigits = 0i64
+  var leadingZeros = 0i64
+  var started = false
+  var e = 0i64
+  var k = i
+  for (j in i until js.len) {
+    val c = js[j]
+    if (c == 101u8 || c == 69u8) {
+      // exponent
+      var sign = 1i64
+      var q = j + 1u64
+      if (q < js.len && (js[q] == 43u8 || js[q] == 45u8)) {
+        if (js[q] == 45u8) { sign = -1i64 }
+        q = q + 1u64
+      }
+      var v = 0i64
+      for (r in q until js.len) { v = v * 10i64 + (js[r] - 48u8).toI64() }
+      e = sign * v
+      k = js.len
+      break
+    }
+    if (c == 46u8) {
+      seenPoint = true
+    } else if (c >= 48u8 && c <= 57u8) {
+      if (!started && c == 48u8) {
+        if (seenPoint) { leadingZeros = leadingZeros + 1i64 }
+      } else {
+        started = true
+        digits.push(c)
+        if (!seenPoint) { intDigits = intDigits + 1i64 }
+      }
+    }
+  }
+  if (digits.len == 0u64) {
+    digits.push(48u8)
+    return 0i64
+  }
+  // trailing zeros of an integer-form number are not significant digits
+  var n = digits.len
+  while (n > 1u64 && digits[n - 1u64] == 48u8) decreases (n) { n = n - 1u64 }
+  digits.truncate(n)
+  exp = if (intDigits > 0i64) intDigits - 1i64 else 0i64 - leadingZeros - 1i64
+  exp + e
+}
+
+// `repr(x)` of a Python float.
+fun pyRepr(x: F64): String {
+  if (x != x) { return "NaN" }
+  if (!finite(x)) { return if (x < 0.0f64) "-Infinity" else "Infinity" }
+  val js = x.toStr()
+  var digits = Bytes()
+  val exp = pyDigits(js.utf8, digits)
+  var o = Bytes()
+  if ((x.toBits() >> 63u64) == 1u64) { o.push(45u8) }
+  val n = digits.len
+  if (exp >= -4i64 && exp < 16i64) {
+    if (exp < 0i64) {
+      o.append(b"0.")
+      val zeros = (0i64 - exp - 1i64).truncU64()
+      for (i in 0u64 until zeros) { o.push(48u8) }
+      o.append(digits)
+    } else {
+      val whole = exp.truncU64() + 1u64
+      for (i in 0u64 until whole) {
+        o.push(if (i < n) digits[i] else 48u8)
+      }
+      o.push(46u8)
+      if (n > whole) {
+        for (i in whole until n) { o.push(digits[i]) }
+      } else {
+        o.push(48u8)
+      }
+    }
+  } else {
+    o.push(digits[0u64])
+    if (n > 1u64) {
+      o.push(46u8)
+      for (i in 1u64 until n) { o.push(digits[i]) }
+    }
+    o.push(101u8)
+    val a = if (exp < 0i64) 0i64 - exp else exp
+    o.push(if (exp < 0i64) 45u8 else 43u8)
+    if (a < 10i64) { o.push(48u8) }
+    val s = "$a"
+    o.append(s.utf8)
+  }
+  String.fromUtf8(o) ?: ""
+}
+
+// `'%.{digits}f' % x`: the exact binary value in fixed notation, ties to even. `toFixed`
+// rounds the exact value half away from zero, so only exact ties differ; a tie at `digits`
+// decimals means x * 2^(digits+1) is an odd integer.
+fun pyFixed(x: F64, digits: U32): String {
+  val text = pyFixedDigits(x, digits)
+  // Python keeps the sign of a negative value that rounds to zero: '-0.0000'
+  val negative = x < 0.0f64 || (x == 0.0f64 && 1.0f64 / x < 0.0f64)
+  if (negative && finite(x) && !text.startsWith("-")) "-${text}" else text
+}
+
+fun pyFixedDigits(x: F64, digits: U32): String {
+  if (!finite(x)) { return pyRepr(x) }
+  val ax = x.abs()
+  val text = x.toFixed(digits)
+  if (ax >= 1.0e15f64) { return text }
+  val t = ax.scaleB(digits.toI64() + 1i64)
+  if (t < 9.0e15f64 && t == t.floor() && (t.truncU64() & 1u64) == 1u64) {
+    // exact tie: the expansion to digits + 1 decimals is exact and ends in 5
+    val exact = x.toFixed(digits + 1u32)
+    val eb = exact.utf8
+    // the digit that would be kept last (skipping the point when digits == 0)
+    var at = eb.len - 2u64
+    if (eb[at] == 46u8) { at = at - 1u64 }
+    if ((eb[at] - 48u8) % 2u8 == 0u8) {
+      // even: truncate instead of rounding away
+      var cut = Bytes()
+      val keep = if (digits == 0u32) eb.len - 2u64 else eb.len - 1u64
+      for (i in 0u64 until keep) { cut.push(eb[i]) }
+      return String.fromUtf8(cut) ?: text
+    }
+  }
+  text
+}
+
+// `round(x, digits)` of a Python float.
+fun pyRound(x: F64, digits: U32): F64 {
+  if (!finite(x) || x.abs() >= 1.0e16f64) { return x }
+  val text = pyFixed(x, digits)
+  val r = parseF64(text)
+  when (r) {
+    is Ok -> r.value
+    is Err -> x
+  }
+}
+
+// `float(text)` for scene tokens: Python accepts surrounding whitespace and underscores are
+// rare enough to refuse. NaN and infinities parse (callers check finiteness).
+fun pyFloat(s: &String): F64? {
+  val t = s.trim()
+  if (t.utf8.len == 0u64) { return null }
+  val r = parseF64(t)
+  when (r) {
+    is Ok -> r.value
+    is Err -> null
+  }
+}
+
+// `%g`-style compact number for messages (`10000` not `10000.0`).
+fun gNum(x: F64): String {
+  if (finite(x) && x == x.floor() && x.abs() < 1.0e15f64) {
+    val i = x.truncI64()
+    return "$i"
+  }
+  x.toStr()
+}

@@ -1,0 +1,602 @@
+package cleverfx
+import std.*
+
+// Image I/O for the host: Radiance .hdr (RGBE) and PNG, decoded and encoded in CleverLang.
+// (OpenEXR is in exr.clvr, zlib/DEFLATE and the checksums in inflate.clvr.)
+//
+//   hdrDecode / hdrEncode    Radiance RGBE: new-style per-channel RLE scanlines, old flat and
+//                            run-packet scanlines, every `[+-]Y h [+-]X w` orientation, as
+//                            runtime/hdri_loader.h reads them. Three channels, top row first.
+//   pngDecode / pngDecode16  PNG: colour types 0, 2, 3, 4, 6 at every legal bit depth, filters
+//                            0-4, tRNS, every chunk CRC and the zlib checksum verified.
+//                            Adam7-interlaced files are refused with an error.
+//   pngEncode                8-bit grey, grey+alpha, RGB or RGBA; Sub-filtered rows in one
+//                            zlib stream (fixed-Huffman LZ77), replacing runtime/fastpng.h.
+//
+// Decoders take the whole file as bytes (map it with `Fs.withMappedFile`) and answer an
+// `Err` with the reason for anything malformed, truncated or over the size limits.
+
+// row-major, top row first, `channels` interleaved floats a pixel
+data ImageF32(val w: U32, val h: U32, val channels: U32, val px: Buf<F32>)
+// row-major, top row first, `channels` interleaved bytes a pixel
+data Image8(val w: U32, val h: U32, val channels: U32, val px: Bytes)
+// the same with 16-bit samples
+data Image16(val w: U32, val h: U32, val channels: U32, val px: Buf<U16>)
+
+// largest image either decoder accepts (pixels)
+const IMG_MAX_PIXELS: U64 = 268435456u64
+
+// ---- Radiance RGBE ------------------------------------------------------------------------
+
+// the end of the line starting at `at` (index of its `\n`, or `b.len`)
+private fun hdrLineEnd(b: &Bytes, at: U64): U64 {
+  var i = at
+  while (i < b.len && b[i] != 10u8) decreases (b.len - i) { i = i + 1u64 }
+  i
+}
+
+private fun hdrStarts(b: &Bytes, at: U64, end: U64, text: &Bytes): Bool {
+  if (end - at < text.len) { return false }
+  for (i in 0u64 until text.len) {
+    if (b[at + i] != text[i]) { return false }
+  }
+  true
+}
+
+// an unsigned decimal at `pos` (skipping blanks first); null when there is none or it is huge
+private fun hdrNumber(b: &Bytes, pos: &mut U64, end: U64): U64? {
+  while (pos < end && (b[pos] == 32u8 || b[pos] == 9u8)) decreases (end - pos) { pos = pos + 1u64 }
+  var v = 0u64
+  var digits = 0u64
+  while (pos < end && b[pos] >= 48u8 && b[pos] <= 57u8) decreases (end - pos) {
+    if (v > 100000000u64) { return null }
+    v = v * 10u64 + (b[pos] - 48u8).toU64()
+    digits = digits + 1u64
+    pos = pos + 1u64
+  }
+  if (digits == 0u64) null else v
+}
+
+// a `+X` / `-Y` axis token: sign (43 or 45) << 8 | letter (88 or 89)
+private fun hdrAxis(b: &Bytes, pos: &mut U64, end: U64): U64? {
+  while (pos < end && (b[pos] == 32u8 || b[pos] == 9u8)) decreases (end - pos) { pos = pos + 1u64 }
+  if (end - pos < 2u64) { return null }
+  val s = b[pos]
+  val a = b[pos + 1u64]
+  if ((s != 43u8 && s != 45u8) || (a != 88u8 && a != 89u8)) { return null }
+  pos = pos + 2u64
+  (s.toU64() << 8u64) | a.toU64()
+}
+
+// One scanline of `n` RGBE pixels at `pos` into `row` (4n bytes). False on malformed data.
+private fun hdrScanline(b: &Bytes, pos: &mut U64, row: &mut Buf<U8>, n: U64): Bool {
+  if (!inRange(pos, 4u64, 1u64, b.len)) { return false }
+  var f0 = b[pos]
+  var f1 = b[pos + 1u64]
+  var f2 = b[pos + 2u64]
+  var f3 = b[pos + 3u64]
+  pos = pos + 4u64
+  if (n >= 8u64 && n <= 32767u64 && f0 == 2u8 && f1 == 2u8 && (f2 & 128u8) == 0u8) {
+    if (f2.toU64() * 256u64 + f3.toU64() != n) { return false }
+    for (channel in 0u64 until 4u64) {
+      var x = 0u64
+      while (x < n) decreases (n - x) {
+        if (pos >= b.len) { return false }
+        val code = b[pos].toU64()
+        pos = pos + 1u64
+        if (code == 0u64) { return false }
+        val count = if (code > 128u64) code - 128u64 else code
+        if (count > n - x) { return false }
+        if (code > 128u64) {
+          if (pos >= b.len) { return false }
+          val value = b[pos]
+          pos = pos + 1u64
+          for (k in 0u64 until count) { row[(x + k) * 4u64 + channel] = value }
+        } else {
+          if (!inRange(pos, count, 1u64, b.len)) { return false }
+          for (k in 0u64 until count) { row[(x + k) * 4u64 + channel] = b[pos + k] }
+          pos = pos + count
+        }
+        x = x + count
+      }
+    }
+    return true
+  }
+  // Old Radiance files use interleaved pixels and may contain legacy run packets.
+  var x = 0u64
+  var shift = 0u64
+  var steps = n * 5u64 + 8u64
+  while (steps > 0u64) decreases (steps) {
+    steps = steps - 1u64
+    if (f0 == 1u8 && f1 == 1u8 && f2 == 1u8) {
+      if (x == 0u64 || shift >= 32u64) { return false }
+      val count = f3.toU64() << shift
+      if (count > n - x) { return false }
+      for (k in 0u64 until count) {
+        for (c in 0u64 until 4u64) {
+          val v = row[(x - 1u64) * 4u64 + c]
+          row[x * 4u64 + c] = v
+        }
+        x = x + 1u64
+      }
+      shift = shift + 8u64
+    } else {
+      row[x * 4u64] = f0
+      row[x * 4u64 + 1u64] = f1
+      row[x * 4u64 + 2u64] = f2
+      row[x * 4u64 + 3u64] = f3
+      x = x + 1u64
+      shift = 0u64
+    }
+    if (x == n) { return true }
+    if (!inRange(pos, 4u64, 1u64, b.len)) { return false }
+    f0 = b[pos]
+    f1 = b[pos + 1u64]
+    f2 = b[pos + 2u64]
+    f3 = b[pos + 3u64]
+    pos = pos + 4u64
+  }
+  false
+}
+
+// A Radiance picture as linear RGB floats (value = mantissa * 2^(e - 136), 0 when e is 0).
+fun hdrDecode(b: &Bytes): Result<ImageF32, String> {
+  var end = hdrLineEnd(b, 0u64)
+  if (!hdrStarts(b, 0u64, end, b"#?RADIANCE") && !hdrStarts(b, 0u64, end, b"#?RGBE")) {
+    return Err("not a Radiance picture (no #?RADIANCE signature)")
+  }
+  var at = end + 1u64
+  var format = false
+  var blank = false
+  var lines = 4096u64
+  while (!blank && at < b.len && lines > 0u64) decreases (lines) {
+    lines = lines - 1u64
+    end = hdrLineEnd(b, at)
+    if (end == at || (end == at + 1u64 && b[at] == 13u8)) {
+      blank = true
+    } else if (hdrStarts(b, at, end, b"FORMAT=32-bit_rle_rgbe")) {
+      val after = at + 22u64
+      if (after == end || (b[after] == 13u8 && after + 1u64 == end)) { format = true }
+    }
+    at = end + 1u64
+  }
+  if (!blank || !format) { return Err("header has no FORMAT=32-bit_rle_rgbe line") }
+  if (at >= b.len) { return Err("file ends before the resolution line") }
+  end = hdrLineEnd(b, at)
+  var p = at
+  val a = hdrAxis(b, p, end) ?: return Err("malformed resolution line")
+  val major = hdrNumber(b, p, end) ?: return Err("malformed resolution line")
+  val c = hdrAxis(b, p, end) ?: return Err("malformed resolution line")
+  val minor = hdrNumber(b, p, end) ?: return Err("malformed resolution line")
+  while (p < end && (b[p] == 32u8 || b[p] == 9u8 || b[p] == 13u8)) decreases (end - p) { p = p + 1u64 }
+  val aX = (a & 255u64) == 88u64
+  val cX = (c & 255u64) == 88u64
+  if (p != end || aX == cX || major == 0u64 || minor == 0u64 || major > 16384u64 || minor > 16384u64 ||
+      major * minor > 33554432u64) {
+    return Err("resolution line is invalid or over 32 megapixels")
+  }
+  val w = if (aX) major else minor
+  val h = if (aX) minor else major
+  val xSign = if (aX) a >> 8u64 else c >> 8u64
+  val ySign = if (aX) c >> 8u64 else a >> 8u64
+  // 2^(e - 136) for every exponent byte
+  var scale = Buf<F32>()
+  scale.push(0.0f32)
+  for (e in 1u64 until 256u64) { scale.push((1.0f64).scaleB(e.truncI64() - 136i64).toF32()) }
+  var px = Buf<F32>()
+  for (i in 0u64 until w * h * 3u64) { px.push(0.0f32) }
+  var row = Bytes.zeros(minor * 4u64)
+  var pos = end + 1u64
+  for (i in 0u64 until major) {
+    if (!hdrScanline(b, pos, row, minor)) { return Err("scanline $i is truncated or malformed") }
+    for (j in 0u64 until minor) {
+      val ix = if (aX) i else j
+      val iy = if (aX) j else i
+      val x = if (xSign == 43u64) ix else w - 1u64 - ix
+      val y = if (ySign == 45u64) iy else h - 1u64 - iy
+      val s = scale[row[j * 4u64 + 3u64].toU64()]
+      val d = (y * w + x) * 3u64
+      px[d] = row[j * 4u64].toF32() * s
+      px[d + 1u64] = row[j * 4u64 + 1u64].toF32() * s
+      px[d + 2u64] = row[j * 4u64 + 2u64].toF32() * s
+    }
+  }
+  Ok(ImageF32(w.truncU32(), h.truncU32(), 3u32, px))
+}
+
+// the RGBE bytes of one linear colour appended to `row`
+private fun hdrPack(row: &mut Buf<U8>, r: F32, g: F32, bl: F32) {
+  var v = if (r > g) r else g
+  if (bl > v) { v = bl }
+  if (!(v > 1.0e-32f32) || !finite32(v)) {
+    putZeros(row, 4u64)
+    return
+  }
+  // v = m * 2^e with m in [0.5, 1)
+  val bits = v.toBits()
+  var e = ((bits >> 23u32) & 255u32).toI64() - 126i64
+  var k = (256.0f64).scaleB(0i64 - e)
+  var top = (v.toF64() * k).truncI64()
+  if (top > 255i64) {
+    e = e + 1i64
+    k = (256.0f64).scaleB(0i64 - e)
+  }
+  if (e + 128i64 > 255i64 || e + 128i64 < 1i64) {
+    putZeros(row, 4u64)
+    return
+  }
+  row.push(hdrByte(r.toF64() * k))
+  row.push(hdrByte(g.toF64() * k))
+  row.push(hdrByte(bl.toF64() * k))
+  row.push((e + 128i64).truncU64().truncU8())
+}
+
+private fun hdrByte(x: F64): U8 {
+  if (!(x > 0.0f64)) { return 0u8 }
+  if (x >= 255.0f64) { return 255u8 }
+  x.truncU64().truncU8()
+}
+
+// A Radiance picture of `img` (its first three channels; one channel is written as grey):
+// `-Y h +X w`, new-style run-length scanlines when the width allows them (8..32767).
+fun hdrEncode(out: &mut Buf<U8>, img: &ImageF32) {
+  out.append(b"#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y ")
+  val hs = "${img.h}"
+  val ws = "${img.w}"
+  out.append(hs.utf8)
+  out.append(b" +X ")
+  out.append(ws.utf8)
+  out.push(10u8)
+  val w = img.w.toU64()
+  val ch = img.channels.toU64()
+  var row = Bytes()
+  for (y in 0u64 until img.h.toU64()) {
+    row.clear()
+    for (x in 0u64 until w) {
+      val at = (y * w + x) * ch
+      if (ch >= 3u64) { hdrPack(row, img.px[at], img.px[at + 1u64], img.px[at + 2u64]) }
+      else { hdrPack(row, img.px[at], img.px[at], img.px[at]) }
+    }
+    if (w < 8u64 || w > 32767u64) {
+      out.append(row)
+    } else {
+      out.push(2u8)
+      out.push(2u8)
+      out.push((w >> 8u64).truncU8())
+      out.push((w & 255u64).truncU8())
+      for (c in 0u64 until 4u64) {
+        var x = 0u64
+        while (x < w) decreases (w - x) {
+          // a run of at least 4 equal bytes becomes a run packet, anything else literals
+          var run = 1u64
+          while (x + run < w && run < 127u64 && row[(x + run) * 4u64 + c] == row[x * 4u64 + c])
+            decreases (w - x - run) { run = run + 1u64 }
+          if (run >= 4u64) {
+            out.push((128u64 + run).truncU8())
+            out.push(row[x * 4u64 + c])
+            x = x + run
+          } else {
+            var n = 0u64
+            var stop = false
+            while (!stop && x + n < w && n < 128u64) decreases (w - x - n) {
+              val i = x + n
+              if (i + 3u64 < w && row[i * 4u64 + c] == row[(i + 1u64) * 4u64 + c] &&
+                  row[i * 4u64 + c] == row[(i + 2u64) * 4u64 + c] &&
+                  row[i * 4u64 + c] == row[(i + 3u64) * 4u64 + c]) {
+                stop = true
+              } else {
+                n = n + 1u64
+              }
+            }
+            out.push(n.truncU8())
+            for (k in 0u64 until n) { out.push(row[(x + k) * 4u64 + c]) }
+            x = x + n
+          }
+        }
+      }
+    }
+  }
+}
+
+// ---- PNG decode -----------------------------------------------------------------------------
+
+// What a PNG holds before conversion: the header, the palette and the unfiltered scanlines.
+data PngRaw(
+  val w: U64, val h: U64, val depth: U64, val colorType: U64,
+  // samples a pixel in the file (1 for palette indices)
+  val samples: U64,
+  // bytes a row, without the filter byte
+  val stride: U64,
+  // unfiltered rows, `stride` bytes each
+  val rows: Bytes,
+  // RGB triples; alpha of entry i in `paletteAlpha` (255 when tRNS has no entry)
+  val palette: Bytes, val paletteAlpha: Bytes,
+  // tRNS colour key for grey (1 sample) or RGB (3 samples), at the file's bit depth
+  val hasKey: Bool, val key0: U32, val key1: U32, val key2: U32
+)
+
+private fun pngPaeth(a: I64, b: I64, c: I64): I64 {
+  val p = a + b - c
+  val pa = if (p > a) p - a else a - p
+  val pb = if (p > b) p - b else b - p
+  val pc = if (p > c) p - c else c - p
+  if (pa <= pb && pa <= pc) a else if (pb <= pc) b else c
+}
+
+// Parse the chunks, inflate and unfilter.
+fun pngRead(b: &Bytes): Result<PngRaw, String> {
+  if (!hasMagic(b, 0u64, x"89504e470d0a1a0a")) { return Err("not a PNG file") }
+  val table = crcTable()
+  var at = 8u64
+  var w = 0u64
+  var h = 0u64
+  var depth = 0u64
+  var colorType = 0u64
+  var samples = 0u64
+  var stride = 0u64
+  var seenHeader = false
+  var seenEnd = false
+  var idat = Bytes()
+  var palette = Bytes()
+  var paletteAlpha = Bytes()
+  var hasKey = false
+  var key0 = 0u32
+  var key1 = 0u32
+  var key2 = 0u32
+  while (!seenEnd && at < b.len) decreases (b.len - at) {
+    if (!inRange(at, 12u64, 1u64, b.len)) { return Err("chunk header is truncated") }
+    val len = beU32(b, at).toU64()
+    if (len > 0x7fffffffu64 || !inRange(at + 8u64, len + 4u64, 1u64, b.len)) {
+      return Err("chunk runs past the end of the file")
+    }
+    val body = at + 8u64
+    if (crcUpdate(table, 0u32, b, at + 4u64, body + len) != beU32(b, body + len)) {
+      return Err("chunk checksum mismatch")
+    }
+    val isHeader = hasMagic(b, at + 4u64, b"IHDR")
+    if (!seenHeader && !isHeader) { return Err("first chunk is not IHDR") }
+    if (isHeader) {
+      if (seenHeader || len != 13u64) { return Err("malformed IHDR") }
+      seenHeader = true
+      w = beU32(b, body).toU64()
+      h = beU32(b, body + 4u64).toU64()
+      depth = b[body + 8u64].toU64()
+      colorType = b[body + 9u64].toU64()
+      if (w == 0u64 || h == 0u64 || w > 0x7fffffffu64 || h > 0x7fffffffu64 || w > IMG_MAX_PIXELS / h) {
+        return Err("image size is zero or over the 268 megapixel limit")
+      }
+      if (b[body + 10u64] != 0u8 || b[body + 11u64] != 0u8) {
+        return Err("unknown compression or filter method")
+      }
+      if (b[body + 12u64] == 1u8) { return Err("Adam7 interlaced PNG is not supported") }
+      if (b[body + 12u64] != 0u8) { return Err("unknown interlace method") }
+      val okDepth =
+        if (colorType == 0u64) depth == 1u64 || depth == 2u64 || depth == 4u64 || depth == 8u64 || depth == 16u64
+        else if (colorType == 3u64) depth == 1u64 || depth == 2u64 || depth == 4u64 || depth == 8u64
+        else if (colorType == 2u64 || colorType == 4u64 || colorType == 6u64) depth == 8u64 || depth == 16u64
+        else false
+      if (!okDepth) { return Err("invalid colour type and bit depth") }
+      samples = if (colorType == 2u64) 3u64 else if (colorType == 4u64) 2u64
+        else if (colorType == 6u64) 4u64 else 1u64
+      stride = (w * samples * depth + 7u64) / 8u64
+    } else if (hasMagic(b, at + 4u64, b"PLTE")) {
+      if (len % 3u64 != 0u64 || len == 0u64 || len > 768u64 || palette.len != 0u64) {
+        return Err("malformed PLTE")
+      }
+      palette.append(b.sub(body, len))
+    } else if (hasMagic(b, at + 4u64, b"tRNS")) {
+      if (colorType == 3u64) {
+        if (len > palette.len / 3u64) { return Err("tRNS has more entries than the palette") }
+        paletteAlpha.append(b.sub(body, len))
+      } else if (colorType == 0u64 && len == 2u64) {
+        hasKey = true
+        key0 = beU16(b, body)
+      } else if (colorType == 2u64 && len == 6u64) {
+        hasKey = true
+        key0 = beU16(b, body)
+        key1 = beU16(b, body + 2u64)
+        key2 = beU16(b, body + 4u64)
+      } else {
+        return Err("malformed tRNS")
+      }
+    } else if (hasMagic(b, at + 4u64, b"IDAT")) {
+      idat.append(b.sub(body, len))
+    } else if (hasMagic(b, at + 4u64, b"IEND")) {
+      seenEnd = true
+    } else if ((b[at + 4u64] & 32u8) == 0u8) {
+      return Err("unknown critical chunk")
+    }
+    at = body + len + 4u64
+  }
+  if (!seenHeader) { return Err("file has no IHDR") }
+  if (!seenEnd) { return Err("file ends before IEND") }
+  if (colorType == 3u64 && palette.len == 0u64) { return Err("palette image has no PLTE") }
+  if (idat.len == 0u64) { return Err("file has no image data") }
+  val expect = h * (stride + 1u64)
+  var raw = Bytes.withCapacity(expect)
+  val r = zlibInflate(idat, 0u64, idat.len, raw, expect)
+  when (r) {
+    is Err -> { return Err("image data: ${r.error}") }
+    is Ok -> {}
+  }
+  if (raw.len != expect) { return Err("image data is shorter than the image") }
+  // unfilter in place, compacting the rows (the filter byte is dropped)
+  var bpp = samples * depth / 8u64
+  if (bpp == 0u64) { bpp = 1u64 }
+  var px = Bytes.zeros(h * stride)
+  for (y in 0u64 until h) {
+    val src = y * (stride + 1u64)
+    val filter = raw[src]
+    if (filter > 4u8) { return Err("row $y uses an unknown filter") }
+    val dst = y * stride
+    for (i in 0u64 until stride) {
+      val x = raw[src + 1u64 + i].toI64()
+      val a = if (i >= bpp) px[dst + i - bpp].toI64() else 0i64
+      val up = if (y > 0u64) px[dst - stride + i].toI64() else 0i64
+      val c = if (y > 0u64 && i >= bpp) px[dst - stride + i - bpp].toI64() else 0i64
+      val v =
+        if (filter == 0u8) x
+        else if (filter == 1u8) x + a
+        else if (filter == 2u8) x + up
+        else if (filter == 3u8) x + (a + up) / 2i64
+        else x + pngPaeth(a, up, c)
+      px[dst + i] = (v & 255i64).truncU64().truncU8()
+    }
+  }
+  while (paletteAlpha.len < palette.len / 3u64) decreases (palette.len / 3u64 - paletteAlpha.len) {
+    paletteAlpha.push(255u8)
+  }
+  Ok(PngRaw(w, h, depth, colorType, samples, stride, px, palette, paletteAlpha, hasKey, key0, key1, key2))
+}
+
+// sample `i` of row `y` at the file's bit depth
+private fun pngSample(p: &PngRaw, y: U64, i: U64): U32 {
+  val row = y * p.stride
+  if (p.depth == 8u64) { return p.rows[row + i].toU32() }
+  if (p.depth == 16u64) { return beU16(p.rows, row + i * 2u64) }
+  val bit = i * p.depth
+  val byte = p.rows[row + bit / 8u64].toU32()
+  val shift = (8u64 - p.depth - bit % 8u64).truncU32()
+  (byte >> shift) & ((1u32 << p.depth.truncU32()) - 1u32)
+}
+
+// channels of the converted image: grey 1, grey+alpha 2, RGB 3, RGBA 4 (a tRNS chunk adds
+// the alpha channel; a palette becomes RGB or RGBA)
+fun pngChannels(p: &PngRaw): U32 {
+  var hasAlpha = p.colorType == 4u64 || p.colorType == 6u64 || p.hasKey
+  if (p.colorType == 3u64) {
+    for (i in 0u64 until p.paletteAlpha.len) {
+      if (p.paletteAlpha[i] != 255u8) { hasAlpha = true }
+    }
+  }
+  val color = p.colorType == 2u64 || p.colorType == 3u64 || p.colorType == 6u64
+  (if (color) 3u32 else 1u32) + (if (hasAlpha) 1u32 else 0u32)
+}
+
+// The image as 16-bit samples: lower bit depths are scaled to the full range (8-bit v * 257).
+fun pngConvert16(p: &PngRaw): Image16 {
+  val ch = pngChannels(p).toU64()
+  var out = Buf<U16>()
+  val max = ((1u64 << p.depth) - 1u64).truncU32()
+  val alphaOut = ch == 2u64 || ch == 4u64
+  for (y in 0u64 until p.h) {
+    for (x in 0u64 until p.w) {
+      if (p.colorType == 3u64) {
+        var i = pngSample(p, y, x).toU64()
+        if (i * 3u64 + 2u64 >= p.palette.len) {
+          // an index past the palette is an error in the file; decode it as opaque black
+          out.push(0u16)
+          out.push(0u16)
+          out.push(0u16)
+          if (alphaOut) { out.push(65535u16) }
+        } else {
+          out.push((p.palette[i * 3u64].toU32() * 257u32).truncU16())
+          out.push((p.palette[i * 3u64 + 1u64].toU32() * 257u32).truncU16())
+          out.push((p.palette[i * 3u64 + 2u64].toU32() * 257u32).truncU16())
+          if (alphaOut) { out.push((p.paletteAlpha[i].toU32() * 257u32).truncU16()) }
+        }
+      } else {
+        val base = x * p.samples
+        val s0 = pngSample(p, y, base)
+        val colors = if (p.colorType == 2u64 || p.colorType == 6u64) 3u64 else 1u64
+        for (k in 0u64 until colors) {
+          out.push((pngSample(p, y, base + k) * 65535u32 / max).truncU16())
+        }
+        if (p.colorType == 4u64 || p.colorType == 6u64) {
+          out.push((pngSample(p, y, base + colors) * 65535u32 / max).truncU16())
+        } else if (p.hasKey) {
+          val hit = if (colors == 1u64) s0 == p.key0
+            else s0 == p.key0 && pngSample(p, y, base + 1u64) == p.key1 &&
+              pngSample(p, y, base + 2u64) == p.key2
+          out.push(if (hit) 0u16 else 65535u16)
+        }
+      }
+    }
+  }
+  Image16(p.w.truncU32(), p.h.truncU32(), ch.truncU32(), out)
+}
+
+// The image as 8-bit samples: 16-bit files keep their high byte, lower depths are scaled.
+fun pngConvert8(p: &PngRaw): Image8 {
+  val ch = pngChannels(p).toU64()
+  // the common case is already in the output layout
+  if (p.depth == 8u64 && p.colorType != 3u64 && !p.hasKey) {
+    return Image8(p.w.truncU32(), p.h.truncU32(), ch.truncU32(), p.rows.share())
+  }
+  val wide = pngConvert16(p)
+  var out = Bytes.withCapacity(wide.px.len)
+  if (p.depth == 16u64) {
+    for (i in 0u64 until wide.px.len) { out.push((wide.px[i] >> 8u16).truncU8()) }
+  } else {
+    // v * 257 came from an 8-bit (or scaled) value: dividing by 257 is exact
+    for (i in 0u64 until wide.px.len) { out.push(((wide.px[i].toU32() + 128u32) / 257u32).truncU8()) }
+  }
+  Image8(wide.w, wide.h, wide.channels, out)
+}
+
+fun pngDecode(b: &Bytes): Result<Image8, String> {
+  val r = pngRead(b)
+  when (r) {
+    is Err -> Err(r.error.share())
+    is Ok -> Ok(pngConvert8(r.value))
+  }
+}
+
+fun pngDecode16(b: &Bytes): Result<Image16, String> {
+  val r = pngRead(b)
+  when (r) {
+    is Err -> Err(r.error.share())
+    is Ok -> Ok(pngConvert16(r.value))
+  }
+}
+
+// ---- PNG encode -----------------------------------------------------------------------------
+
+private fun pngChunk(out: &mut Buf<U8>, table: &Buf<U32>, kind: &Bytes, payload: &Bytes) {
+  putBeU32(out, payload.len.truncU32())
+  val start = out.len
+  out.append(kind)
+  out.append(payload)
+  val crc = crcUpdate(table, 0u32, out, start, out.len)
+  putBeU32(out, crc)
+}
+
+// `img` as an 8-bit PNG appended to `out`: how many bytes. One, two, three or four channels
+// are grey, grey+alpha, RGB and RGBA. `compress` false stores the rows uncompressed.
+fun pngEncodeWith(out: &mut Buf<U8>, img: &Image8, compress: Bool): Result<U64, String> {
+  val w = img.w.toU64()
+  val h = img.h.toU64()
+  val ch = img.channels.toU64()
+  if (w == 0u64 || h == 0u64 || ch == 0u64 || ch > 4u64) { return Err("image needs a size and 1 to 4 channels") }
+  if (w > IMG_MAX_PIXELS / h) { return Err("image is over the 268 megapixel limit") }
+  if (img.px.len != w * h * ch) { return Err("pixel data does not match the image size") }
+  val start = out.len
+  val table = crcTable()
+  out.append(x"89504e470d0a1a0a")
+  var head = Bytes()
+  putBeU32(head, img.w)
+  putBeU32(head, img.h)
+  head.push(8u8)
+  head.push(if (ch == 1u64) 0u8 else if (ch == 2u64) 4u8 else if (ch == 3u64) 2u8 else 6u8)
+  putZeros(head, 3u64)
+  pngChunk(out, table, b"IHDR", head)
+  // Sub filter: each byte minus the same channel of the pixel to its left
+  val stride = w * ch
+  var raw = Bytes.withCapacity(h * (stride + 1u64))
+  for (y in 0u64 until h) {
+    raw.push(1u8)
+    val row = y * stride
+    for (i in 0u64 until stride) {
+      val left = if (i >= ch) img.px[row + i - ch] else 0u8
+      raw.push(img.px[row + i] -% left)
+    }
+  }
+  var z = Bytes.withCapacity(raw.len / 4u64 + 64u64)
+  if (compress) { zlibDeflate(z, raw, 0u64, raw.len) } else { zlibStore(z, raw, 0u64, raw.len) }
+  if (z.len > 0x7fffffffu64) { return Err("compressed image is over 2 GiB") }
+  pngChunk(out, table, b"IDAT", z)
+  pngChunk(out, table, b"IEND", b"")
+  Ok(out.len - start)
+}
+
+fun pngEncode(out: &mut Buf<U8>, img: &Image8): Result<U64, String> = pngEncodeWith(out, img, true)

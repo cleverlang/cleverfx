@@ -29,7 +29,7 @@ static float caustic_scale(MTLPackedFloat4x3 m) {
 // Lights flagged `caustics` (by power) and bounding spheres of the glass they can reach (by the solid
 // angle they subtend from those lights). Returns how many caustic lights the scene has; the photons
 // cover them only when that is 1..CAUSTIC_MAX_LIGHTS (the camera paths drop paths into all of them).
-static uint32_t caustic_setup(CausticParams *cp, const uint32_t *sc, const HwRtAccel *hw) {
+static uint32_t caustic_setup(CausticParams *cp, const uint32_t *sc, const HwRtAccel *hw, int slot) {
   uint32_t mode = cp->mode, found = 0;
   memset(cp, 0, sizeof(*cp));
   cp->mode = mode;
@@ -56,7 +56,7 @@ static uint32_t caustic_setup(CausticParams *cp, const uint32_t *sc, const HwRtA
   cp->lightCdf[cp->nLights - 1] = 1.0f;
 
   const MTLAccelerationStructureUserIDInstanceDescriptor *inst =
-      hw && hw->desc[0] ? hw->desc[0].instanceDescriptorBuffer.contents : NULL;
+      hw && hw->desc[slot] ? hw->desc[slot].instanceDescriptorBuffer.contents : NULL;
   const MeshVert *verts = hw && hw->mesh.vertices ? hw->mesh.vertices.contents : NULL;
   const simd_uint4 *tris = hw && hw->mesh.triangles ? hw->mesh.triangles.contents : NULL;
   const MeshInfo *infos = hw && hw->mesh.instances ? hw->mesh.instances.contents : NULL;

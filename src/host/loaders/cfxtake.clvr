@@ -1,0 +1,216 @@
+package cleverfx
+import std.*
+
+// CFXT0001 (.cfxtake): rational-time rigid-body pose archive, frozen by clever-world SPEC.md
+// section 2 and CLEVERFX_V3_CONTRACT.md section 1.A.
+//
+//   header   64 B   magic, version, flags, body/frame counts, fps num/den, pose stride,
+//                   mesh table offset, u64 frame index offset, 16 reserved bytes
+//   bodies   32 B   body_id mesh_id material_id flags  half_extents[3]  packed colour / seed
+//   frames          body_count * pose_stride bytes each, at frame_index[f] when the header
+//                   names a frame index, else contiguous after the body table
+//   pose     48 B   px py pz  qx qy qz qw  vx vy vz  scale  flags   (32 B without velocities)
+//
+// `cfxtOpen` validates everything the renderer relies on and returns offsets; accessors read
+// poses in place from the mapped bytes.
+
+const CFXT_HEADER: U64 = 64u64
+const CFXT_BODY: U64 = 32u64
+const CFXT_HAS_VELOCITIES: U32 = 1u32
+const CFXT_HAS_ACTIVE_MASK: U32 = 2u32
+const CFXT_DELTA_KEYFRAME32: U32 = 4u32
+
+const POSE_VISIBLE: U32 = 1u32
+const POSE_SLEEPING: U32 = 2u32
+const POSE_FRACTURED: U32 = 4u32
+
+data CfxtFile(
+  val flags: U32, val bodyCount: U32, val frameCount: U32, val fpsNum: U32, val fpsDen: U32,
+  val poseStride: U32, val meshTableOffset: U32,
+  // 0: frames are contiguous from `firstFrame`
+  val frameIndexOffset: U64, val firstFrame: U64
+)
+
+data CfxtBody(
+  val bodyId: U32, val meshId: U32, val materialId: U32, val flags: U32,
+  val halfExtents: Vec3f,
+  // 0xRRGGBBAA; alpha 0 marks a palette seed instead of a colour
+  val color: U32
+)
+
+data BodyPose(
+  val p: Vec3f, val qx: F32, val qy: F32, val qz: F32, val qw: F32, val v: Vec3f,
+  val scale: F32, val flags: U32
+)
+
+fun CfxtFile.fps(&this): F64 = this.fpsNum.toF64() / this.fpsDen.toF64()
+
+fun CfxtFile.frameBytes(&this): U64 = this.bodyCount.toU64() * this.poseStride.toU64()
+
+// byte offset of frame `f`'s pose block
+fun cfxtFrameOffset(b: &Bytes, t: &CfxtFile, f: U32): U64 =
+  if (t.frameIndexOffset != 0u64) leU64(b, t.frameIndexOffset + f.toU64() * 8u64)
+  else t.firstFrame + f.toU64() * t.frameBytes()
+
+fun cfxtOpen(b: &Bytes): Result<CfxtFile, String> {
+  if (b.len < CFXT_HEADER) { return Err("file is shorter than its 64-byte header") }
+  if (!hasMagic(b, 0u64, b"CFXT0001") || leU32(b, 8u64) != 1u32) {
+    return Err("not a CFXT0001 version 1 take")
+  }
+  val flags = leU32(b, 12u64)
+  if ((flags & CFXT_DELTA_KEYFRAME32) != 0u32) {
+    return Err("keyframe-32 delta takes must be decoded to BodyPose48 frames (flags & 4) first")
+  }
+  val bodies = leU32(b, 16u64)
+  val frames = leU32(b, 20u64)
+  val fpsNum = leU32(b, 24u64)
+  val fpsDen = leU32(b, 28u64)
+  val stride = leU32(b, 32u64)
+  val want = if ((flags & CFXT_HAS_VELOCITIES) != 0u32) 48u32 else 32u32
+  if (stride != want) {
+    return Err("pose_stride must be 48 with velocities (flags bit 0) or 32 without")
+  }
+  if (bodies == 0u32 || frames == 0u32 || fpsNum == 0u32 || fpsDen == 0u32) {
+    return Err("take has no bodies, frames or rate")
+  }
+  if (!inRange(CFXT_HEADER, bodies.toU64(), CFXT_BODY, b.len)) {
+    return Err("body metadata is outside the file")
+  }
+  val index = leU64(b, 40u64)
+  if (index != 0u64) {
+    if (index % 8u64 != 0u64 || !inRange(index, frames.toU64(), 8u64, b.len)) {
+      return Err("frame index is misaligned or outside the file")
+    }
+  }
+  if (b.len > 0xffffffffu64) { return Err("takes over 4 GiB are not supported") }
+  val t = CfxtFile(flags, bodies, frames, fpsNum, fpsDen, stride, leU32(b, 36u64), index,
+    CFXT_HEADER + bodies.toU64() * CFXT_BODY)
+  val block = t.frameBytes()
+  for (f in 0u32 until frames) {
+    val at = cfxtFrameOffset(b, t, f)
+    if (at % 4u64 != 0u64 || at < CFXT_HEADER || !inRange(at, 1u64, block, b.len)) {
+      return Err("pose block of frame $f is misaligned or outside the file")
+    }
+  }
+  Ok(t)
+}
+
+fun cfxtBody(b: &Bytes, i: U32): CfxtBody {
+  val at = CFXT_HEADER + i.toU64() * CFXT_BODY
+  CfxtBody(leU32(b, at), leU32(b, at + 4u64), leU32(b, at + 8u64), leU32(b, at + 12u64),
+    leVec3(b, at + 16u64), leU32(b, at + 28u64))
+}
+
+// Pose of body `i` in frame `f`. A 32-byte pose has no velocity or scale: its u32 flags sit at
+// byte 28 (runtime/cfxtake.metal read_pose).
+fun cfxtPose(b: &Bytes, t: &CfxtFile, f: U32, i: U32): BodyPose {
+  val at = cfxtFrameOffset(b, t, f) + i.toU64() * t.poseStride.toU64()
+  val p = leVec3(b, at)
+  val qx = leF32(b, at + 12u64)
+  val qy = leF32(b, at + 16u64)
+  val qz = leF32(b, at + 20u64)
+  val qw = leF32(b, at + 24u64)
+  if (t.poseStride == 48u32) {
+    BodyPose(p, qx, qy, qz, qw, leVec3(b, at + 28u64), leF32(b, at + 40u64), leU32(b, at + 44u64))
+  } else {
+    BodyPose(p, qx, qy, qz, qw, Vec3f(0.0f32, 0.0f32, 0.0f32), 1.0f32, leU32(b, at + 28u64))
+  }
+}
+
+private fun lerp32(a: F32, b: F32, t: F32): F32 = a + (b - a) * t
+
+// The pose at take time `seconds`: frame f -> f+1 interpolation, position lerp and
+// quaternion nlerp along the shorter arc, clamped to the take's ends (the renderer's rule).
+fun cfxtSample(b: &Bytes, t: &CfxtFile, seconds: F64, i: U32): BodyPose {
+  val last = t.frameCount - 1u32
+  var x = seconds * t.fps()
+  if (!(x > 0.0f64)) { x = 0.0f64 }
+  if (x >= last.toF64()) { return cfxtPose(b, t, last, i) }
+  val f0 = x.floor().truncU64().truncU32()
+  val w = (x - f0.toF64()).toF32()
+  val a = cfxtPose(b, t, f0, i)
+  val c = cfxtPose(b, t, f0 + 1u32, i)
+  val d = a.qx * c.qx + a.qy * c.qy + a.qz * c.qz + a.qw * c.qw
+  val s = if (d < 0.0f32) -1.0f32 else 1.0f32
+  var qx = lerp32(a.qx, c.qx * s, w)
+  var qy = lerp32(a.qy, c.qy * s, w)
+  var qz = lerp32(a.qz, c.qz * s, w)
+  var qw = lerp32(a.qw, c.qw * s, w)
+  val n = (qx * qx + qy * qy + qz * qz + qw * qw).sqrt()
+  if (n > 0.0f32) {
+    qx = qx / n
+    qy = qy / n
+    qz = qz / n
+    qw = qw / n
+  } else {
+    qx = 0.0f32
+    qy = 0.0f32
+    qz = 0.0f32
+    qw = 1.0f32
+  }
+  BodyPose(
+    Vec3f(lerp32(a.p.x, c.p.x, w), lerp32(a.p.y, c.p.y, w), lerp32(a.p.z, c.p.z, w)),
+    qx, qy, qz, qw,
+    Vec3f(lerp32(a.v.x, c.v.x, w), lerp32(a.v.y, c.v.y, w), lerp32(a.v.z, c.v.z, w)),
+    lerp32(a.scale, c.scale, w), if (w < 0.5f32) a.flags else c.flags
+  )
+}
+
+// ---- writer -------------------------------------------------------------------------------
+
+// Start a take: header, body table and (with `indexed`) a zeroed frame index. Frames are
+// then appended in order with `cfxtAppendPose`, `frame_count * body_count` poses in all.
+data CfxtWriter(val start: U64, val bodyCount: U32, val frameCount: U32, val indexAt: U64,
+  val framesAt: U64)
+
+fun cfxtBegin(out: &mut Buf<U8>, bodies: &Buf<CfxtBody>, frameCount: U32, fpsNum: U32, fpsDen: U32,
+  indexed: Bool): Result<CfxtWriter, String> {
+  if (bodies.len == 0u64 || bodies.len > 0xffffffffu64 || frameCount == 0u32 || fpsNum == 0u32 ||
+      fpsDen == 0u32) {
+    return Err("take needs bodies, frames and a rate")
+  }
+  val start = out.len
+  val n = bodies.len.truncU32()
+  val meta = CFXT_HEADER + bodies.len * CFXT_BODY
+  val indexAt = if (indexed) (meta + 7u64) & 0xfffffffffffffff8u64 else 0u64
+  val framesAt = if (indexed) align16(indexAt + frameCount.toU64() * 8u64) else meta
+  out.append(b"CFXT0001")
+  putU32(out, 1u32)
+  putU32(out, CFXT_HAS_VELOCITIES)
+  putU32(out, n)
+  putU32(out, frameCount)
+  putU32(out, fpsNum)
+  putU32(out, fpsDen)
+  putU32(out, 48u32)
+  putU32(out, 0u32)
+  putU64(out, indexAt)
+  putZeros(out, 16u64)
+  for (i in 0u64 until bodies.len) {
+    val body = bodies[i]
+    putU32(out, body.bodyId)
+    putU32(out, body.meshId)
+    putU32(out, body.materialId)
+    putU32(out, body.flags)
+    putVec3(out, body.halfExtents)
+    putU32(out, body.color)
+  }
+  if (indexed) {
+    putZeros(out, framesAt - meta)
+    val block = bodies.len * 48u64
+    for (f in 0u64 until frameCount.toU64()) {
+      setU64(out, start + indexAt + f * 8u64, framesAt + f * block)
+    }
+  }
+  Ok(CfxtWriter(start, n, frameCount, indexAt, framesAt))
+}
+
+fun cfxtAppendPose(out: &mut Buf<U8>, p: &BodyPose) {
+  putVec3(out, p.p)
+  putF32(out, p.qx)
+  putF32(out, p.qy)
+  putF32(out, p.qz)
+  putF32(out, p.qw)
+  putVec3(out, p.v)
+  putF32(out, p.scale)
+  putU32(out, p.flags)
+}

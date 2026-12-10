@@ -1,0 +1,353 @@
+package image_io_test
+import std.*
+import cleverfx.host.loaders.*
+
+// Test driver for src/host/loaders/{image_io,exr,inflate}.clvr; tests/host/test_image_io.py
+// runs it and checks every result against independent decoders.
+//
+//   exr-aov OUT W H half|float none|zips|zip    the AOV set with the test pattern
+//   exr-generic OUT                              exrWrite: custom names, mixed types, a long name
+//   exr-dump FILE                                JSON: size, compression, channels, every sample
+//   hdr-raw FILE OUT                             decode; OUT = w*h*3 little-endian f32
+//   hdr-roundtrip FILE OUT                       decode and re-encode
+//   png-raw FILE OUT | png-raw16 FILE OUT        decode; OUT = samples (u8, or little-endian u16)
+//   png-encode W H CHANNELS RAW OUT [store]      encode raw 8-bit samples
+//   zlib d|c|s IN OUT                            inflate / deflate / store a zlib stream
+//   bench DIR                                    timings at 1920x1080 (writes into DIR)
+
+// the bench holds a 1080p frame's AOV planes (116 MiB of floats) and its files
+@limits(heap = 2048 MiB)
+
+fun say(o: &mut Out, s: &String) { o.println(s.utf8) }
+
+fun fail(e: &mut Out, s: &String): U8 {
+  e.write(b"image_io_test: ")
+  e.println(s.utf8)
+  1u8
+}
+
+fun num(a: &Bytes): U64 {
+  var v = 0u64
+  for (k in 0u64 until a.len) {
+    val c = a[k]
+    if (c < 48u8 || c > 57u8 || v > 100000000u64) { return 0u64 }
+    v = v * 10u64 + (c - 48u8).toU64()
+  }
+  v
+}
+
+fun readFile(fs: &mut Fs, path: &Bytes): Bytes? {
+  var input = Bytes()
+  val r = fs.withMappedFile(path) { view ->
+    input.append(view)
+    1u64
+  }
+  when (r) {
+    is FileMapping.Done -> input
+    FileMapping.Missing -> null
+    FileMapping.Failed -> null
+  }
+}
+
+fun writeFile(fs: &mut Fs, path: &Bytes, input: &Bytes): Bool {
+  val h = fs.open(path, 1u64)
+  if (h == 0u64) { return false }
+  var off = 0u64
+  var ok = true
+  while (ok && off < input.len) decreases (input.len - off) {
+    var n = input.len - off
+    if (n > 1048576u64) { n = 1048576u64 }
+    val k = fs.write(h, input.sub(off, n))
+    if (k == 0u64 || k > n) { ok = false } else { off = off + k }
+  }
+  fs.close(h)
+  ok
+}
+
+// the test pattern: exactly representable as a half float
+fun pat(c: U64, x: U64, y: U64): F32 = ((x * 3u64 + y * 5u64 + c * 7u64) % 64u64).toF32() / 16.0f32 - 1.0f32
+
+fun patDepth(x: U64, y: U64, w: U64): F32 = 1.0f32 + (y * w + x).toF32() * 0.37f32
+
+fun patId(x: U64, y: U64, w: U64): U32 = (((y * w + x) * 65537u64 + 7u64) & 0xffffffffu64).truncU32()
+
+fun makeAovs(w: U64, h: U64): ExrAovs {
+  var rgba = Buf<F32>()
+  var albedo = Buf<F32>()
+  var normal = Buf<F32>()
+  var depth = Buf<F32>()
+  var motion = Buf<F32>()
+  var ids = Buf<U32>()
+  var shadow = Buf<F32>()
+  for (y in 0u64 until h) {
+    for (x in 0u64 until w) {
+      for (c in 0u64 until 4u64) { rgba.push(pat(c, x, y)) }
+      for (c in 4u64 until 7u64) { albedo.push(pat(c, x, y)) }
+      for (c in 7u64 until 10u64) { normal.push(pat(c, x, y)) }
+      depth.push(patDepth(x, y, w))
+      motion.push(pat(10u64, x, y))
+      motion.push(pat(11u64, x, y))
+      ids.push(patId(x, y, w))
+      shadow.push(pat(12u64, x, y))
+    }
+  }
+  ExrAovs(w.truncU32(), h.truncU32(), rgba, 4u32, albedo, normal, depth, motion, ids, shadow)
+}
+
+fun compressionOf(a: &Bytes): U32 =
+  if (a == b"zip") EXR_ZIP else if (a == b"zips") EXR_ZIPS else EXR_NONE
+
+fun dumpExr(o: &mut Out, img: &ExrImage) {
+  var s = stringBuilder()
+  s.add("{\"w\":${img.w},\"h\":${img.h},\"compression\":${img.compression},\"channels\":[")
+  val pixels = img.w.toU64() * img.h.toU64()
+  for (c in 0u64 until img.names.len) {
+    if (c > 0u64) { s.add(",") }
+    s.add("{\"name\":\"")
+    s.add(img.names[c])
+    s.add("\",\"type\":${img.types[c]},\"values\":[")
+    for (i in 0u64 until pixels) {
+      if (i > 0u64) { s.add(",") }
+      s.addF64(img.planes[c * pixels + i].toF64())
+    }
+    s.add("]}")
+  }
+  s.add("]}")
+  val text = s.build()
+  o.println(text.utf8)
+}
+
+fun ms(a: U64, b: U64): String = ((b - a).toF64() / 1000000.0f64).toFixed(1u32)
+
+partial fun main(io: Io): U8 {
+  val (sout, serr, _, fs0, clock0, _, _, args) = io
+  var out = sout
+  var err = serr
+  var fs = fs0
+  var clock = clock0
+  val cmd = args.bytes(0u64)
+  val a1 = args.bytes(1u64)
+  val a2 = args.bytes(2u64)
+  val a3 = args.bytes(3u64)
+  val a4 = args.bytes(4u64)
+  val a5 = args.bytes(5u64)
+  if (cmd == b"exr-aov") {
+    val w = num(a2)
+    val h = num(a3)
+    val aovs = makeAovs(w, h)
+    var file = Bytes()
+    val r = exrWriteAovs(file, aovs, if (a4 == b"float") EXR_FLOAT else EXR_HALF, compressionOf(a5))
+    when (r) {
+      is Err -> { return fail(err, r.error) }
+      is Ok -> {}
+    }
+    if (!writeFile(fs, a1, file)) { return fail(err, "cannot write the output") }
+    say(out, "{\"bytes\":${file.len}}")
+    return 0u8
+  }
+  if (cmd == b"exr-generic") {
+    // 5 x 3: a float plane set (2 a pixel) and an id plane
+    val w = 5u64
+    val h = 3u64
+    var f = Buf<F32>()
+    var u = Buf<U32>()
+    for (y in 0u64 until h) {
+      for (x in 0u64 until w) {
+        f.push(pat(0u64, x, y))
+        f.push(patDepth(x, y, w))
+        u.push(patId(x, y, w))
+      }
+    }
+    var ch = Buf<ExrChannel>()
+    ch.push(ExrChannel("zeta", EXR_HALF, 0u32, 0u64, 2u64))
+    ch.push(ExrChannel("Y", EXR_FLOAT, 0u32, 1u64, 2u64))
+    ch.push(ExrChannel("id", EXR_UINT, 1u32, 0u64, 1u64))
+    ch.push(ExrChannel("id_as_float", EXR_FLOAT, 1u32, 0u64, 1u64))
+    ch.push(ExrChannel("a_channel_name_longer_than_thirty_one_bytes.V", EXR_UINT, 0u32, 1u64, 2u64))
+    var file = Bytes()
+    val r = exrWrite(file, 5u32, 3u32, ch, f, u, compressionOf(a2))
+    when (r) {
+      is Err -> { return fail(err, r.error) }
+      is Ok -> {}
+    }
+    if (!writeFile(fs, a1, file)) { return fail(err, "cannot write the output") }
+    say(out, "{\"bytes\":${file.len}}")
+    return 0u8
+  }
+  if (cmd == b"exr-bad") {
+    // writer validation: each case must be refused
+    var f = Buf<F32>()
+    for (i in 0u64 until 6u64) { f.push(0.5f32) }
+    val u = Buf<U32>()
+    var refused = 0u64
+    var dup = Buf<ExrChannel>()
+    dup.push(ExrChannel("R", EXR_HALF, 0u32, 0u64, 1u64))
+    dup.push(ExrChannel("R", EXR_HALF, 0u32, 0u64, 1u64))
+    var sink = Bytes()
+    if (exrWrite(sink, 3u32, 2u32, dup, f, u, EXR_NONE) is Err) { refused = refused + 1u64 }
+    var short = Buf<ExrChannel>()
+    short.push(ExrChannel("R", EXR_HALF, 0u32, 1u64, 1u64))
+    if (exrWrite(sink, 3u32, 2u32, short, f, u, EXR_NONE) is Err) { refused = refused + 1u64 }
+    var kind = Buf<ExrChannel>()
+    kind.push(ExrChannel("R", 9u32, 0u32, 0u64, 1u64))
+    if (exrWrite(sink, 3u32, 2u32, kind, f, u, EXR_NONE) is Err) { refused = refused + 1u64 }
+    var okc = Buf<ExrChannel>()
+    okc.push(ExrChannel("R", EXR_HALF, 0u32, 0u64, 1u64))
+    if (exrWrite(sink, 0u32, 2u32, okc, f, u, EXR_NONE) is Err) { refused = refused + 1u64 }
+    if (exrWrite(sink, 3u32, 2u32, okc, f, u, 1u32) is Err) { refused = refused + 1u64 }
+    say(out, "{\"refused\":$refused,\"of\":5}")
+    return 0u8
+  }
+  if (cmd == b"bench") {
+    val w = 1920u64
+    val h = 1080u64
+    val aovs = makeAovs(w, h)
+    var s = stringBuilder()
+    s.add("{")
+    var file = Bytes()
+    var t0 = clock.now()
+    exrWriteAovs(file, aovs, EXR_HALF, EXR_NONE)
+    var t1 = clock.now()
+    s.add("\"exr_aov_half_none_ms\":${ms(t0, t1)},\"exr_aov_half_none_bytes\":${file.len},")
+    file.clear()
+    t0 = clock.now()
+    exrWriteAovs(file, aovs, EXR_FLOAT, EXR_NONE)
+    t1 = clock.now()
+    s.add("\"exr_aov_float_none_ms\":${ms(t0, t1)},\"exr_aov_float_none_bytes\":${file.len},")
+    file.clear()
+    t0 = clock.now()
+    exrWriteAovs(file, aovs, EXR_HALF, EXR_ZIP)
+    t1 = clock.now()
+    s.add("\"exr_aov_half_zip_ms\":${ms(t0, t1)},\"exr_aov_half_zip_bytes\":${file.len},")
+    var path = Bytes()
+    path.append(a1)
+    path.append(b"/bench_aov_zip.exr")
+    writeFile(fs, path, file)
+    t0 = clock.now()
+    val back = exrRead(file)
+    t1 = clock.now()
+    s.add("\"exr_read_zip_ms\":${ms(t0, t1)},\"exr_read_ok\":${if (back is Ok) 1u64 else 0u64},")
+    // a 1080p RGB frame: smooth gradients with a little hash noise, as a render has
+    var px = Bytes.withCapacity(w * h * 3u64)
+    var seed = 12345u32
+    for (y in 0u64 until h) {
+      for (x in 0u64 until w) {
+        seed = seed *% 1664525u32 +% 1013904223u32
+        val n = ((seed >> 24u32) & 3u32).toU64()
+        px.push(((x * 255u64 / w + n) & 255u64).truncU8())
+        px.push(((y * 255u64 / h + n) & 255u64).truncU8())
+        px.push((((x + y) * 255u64 / (w + h) + n) & 255u64).truncU8())
+      }
+    }
+    val img = Image8(1920u32, 1080u32, 3u32, px)
+    var png = Bytes()
+    t0 = clock.now()
+    pngEncode(png, img)
+    t1 = clock.now()
+    s.add("\"png_encode_ms\":${ms(t0, t1)},\"png_bytes\":${png.len},")
+    t0 = clock.now()
+    val dec = pngDecode(png)
+    t1 = clock.now()
+    var same = 0u64
+    when (dec) {
+      is Ok -> { if (dec.value.px == img.px) { same = 1u64 } }
+      is Err -> {}
+    }
+    s.add("\"png_decode_ms\":${ms(t0, t1)},\"png_roundtrip_ok\":$same,")
+    var stored = Bytes()
+    t0 = clock.now()
+    pngEncodeWith(stored, img, false)
+    t1 = clock.now()
+    s.add("\"png_encode_stored_ms\":${ms(t0, t1)},\"png_stored_bytes\":${stored.len}}")
+    path.clear()
+    path.append(a1)
+    path.append(b"/bench_1080p.png")
+    writeFile(fs, path, png)
+    val text = s.build()
+    out.println(text.utf8)
+    return 0u8
+  }
+  var inPath = Bytes()
+  if (cmd == b"png-encode") { inPath.append(a4) } else if (cmd == b"zlib") { inPath.append(a2) } else { inPath.append(a1) }
+  val input = readFile(fs, inPath)
+  if (input == null) { return fail(err, "cannot read the input file") }
+  if (cmd == b"exr-dump") {
+    val r = exrRead(input)
+    when (r) {
+      is Err -> { return fail(err, r.error) }
+      is Ok -> { dumpExr(out, r.value) }
+    }
+    return 0u8
+  }
+  if (cmd == b"hdr-raw" || cmd == b"hdr-roundtrip") {
+    val r = hdrDecode(input)
+    when (r) {
+      is Err -> { return fail(err, r.error) }
+      is Ok -> {
+        var file = Bytes()
+        if (cmd == b"hdr-raw") {
+          for (i in 0u64 until r.value.px.len) { putF32(file, r.value.px[i]) }
+        } else {
+          hdrEncode(file, r.value)
+        }
+        if (!writeFile(fs, a2, file)) { return fail(err, "cannot write the output") }
+        say(out, "{\"w\":${r.value.w},\"h\":${r.value.h},\"channels\":${r.value.channels},\"bytes\":${file.len}}")
+      }
+    }
+    return 0u8
+  }
+  if (cmd == b"png-raw") {
+    val r = pngDecode(input)
+    when (r) {
+      is Err -> { return fail(err, r.error) }
+      is Ok -> {
+        if (!writeFile(fs, a2, r.value.px)) { return fail(err, "cannot write the output") }
+        say(out, "{\"w\":${r.value.w},\"h\":${r.value.h},\"channels\":${r.value.channels}}")
+      }
+    }
+    return 0u8
+  }
+  if (cmd == b"png-raw16") {
+    val r = pngDecode16(input)
+    when (r) {
+      is Err -> { return fail(err, r.error) }
+      is Ok -> {
+        var file = Bytes()
+        for (i in 0u64 until r.value.px.len) { putU16(file, r.value.px[i].toU32()) }
+        if (!writeFile(fs, a2, file)) { return fail(err, "cannot write the output") }
+        say(out, "{\"w\":${r.value.w},\"h\":${r.value.h},\"channels\":${r.value.channels}}")
+      }
+    }
+    return 0u8
+  }
+  if (cmd == b"png-encode") {
+    val img = Image8(num(a1).truncU32(), num(a2).truncU32(), num(a3).truncU32(), input)
+    var file = Bytes()
+    val r = pngEncodeWith(file, img, args.bytes(6u64) != b"store")
+    when (r) {
+      is Err -> { return fail(err, r.error) }
+      is Ok -> {}
+    }
+    if (!writeFile(fs, a5, file)) { return fail(err, "cannot write the output") }
+    say(out, "{\"bytes\":${file.len}}")
+    return 0u8
+  }
+  if (cmd == b"zlib") {
+    var file = Bytes()
+    if (a1 == b"d") {
+      val r = zlibInflate(input, 0u64, input.len, file, 1073741824u64)
+      when (r) {
+        is Err -> { return fail(err, r.error) }
+        is Ok -> {}
+      }
+    } else if (a1 == b"c") {
+      zlibDeflate(file, input, 0u64, input.len)
+    } else {
+      zlibStore(file, input, 0u64, input.len)
+    }
+    if (!writeFile(fs, a3, file)) { return fail(err, "cannot write the output") }
+    say(out, "{\"bytes\":${file.len}}")
+    return 0u8
+  }
+  fail(err, "unknown command")
+}

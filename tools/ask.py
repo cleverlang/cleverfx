@@ -823,6 +823,8 @@ class Scene:
 # ------------------------------------------------------------------ queries
 
 def union_aabb(objs):
+    if not objs:
+        raise ValueError("no objects selected for bounds")
     boxes = [o.shape.aabb() for o in objs]
     return (tuple(min(b[0][i] for b in boxes) for i in range(3)), tuple(max(b[1][i] for b in boxes) for i in range(3)))
 

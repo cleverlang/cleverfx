@@ -1,0 +1,218 @@
+package cleverfx_cli
+import std.*
+import self.util.*
+import self.ir.*
+
+// The session's dirty-tier cache, decided on scene IR before any GPU work (the rules of
+// runtime/session.h, which applies them to exported scene words):
+//   reused        nothing but the camera changed
+//   updated       materials, lights, sky or flags changed: no acceleration-structure work
+//   rebuilt_tlas  only instance placement changed: every local shape is already cached
+//   reloaded      at least one local shape is not in the BLAS cache and must be built
+// A shape key is the primitive relative to its pivot, so a moved object keeps its key; a mesh
+// is keyed by file, size and modification time (or the hash of its embedded OBJ text).
+
+const TIER_REUSED: U32 = 0u32
+const TIER_UPDATED: U32 = 1u32
+const TIER_REBUILT_TLAS: U32 = 2u32
+const TIER_RELOADED: U32 = 3u32
+
+fun tierName(t: U32): String =
+  if (t == TIER_REUSED) "reused" else if (t == TIER_UPDATED) "updated"
+  else if (t == TIER_REBUILT_TLAS) "rebuilt_tlas" else "reloaded"
+
+data TierCache(
+  // what the last planned scene looked like: non-geometry statements, instance placements
+  val other: Buf<String>, val inst: Buf<String>,
+  // every local shape built so far
+  val blas: Buf<String>,
+  // [0] has a scene, [1] BLAS built, [2] BLAS reused, [3] TLAS builds, [4..7] renders per tier
+  val n: Buf<U64>
+)
+
+fun tierCache(): TierCache {
+  var n = Buf<U64>()
+  for (i in 0u32 until 8u32) { n.push(0u64) }
+  TierCache(Buf<String>(), Buf<String>(), Buf<String>(), n)
+}
+
+// The daemon restarted: nothing is built any more. The counters keep running.
+fun TierCache.reset(&mut this) {
+  this.other = Buf<String>()
+  this.inst = Buf<String>()
+  this.blas = Buf<String>()
+  this.n[0u64] = 0u64
+}
+
+data TierPlan(val tier: U32, val built: U64, val reused: U64, val tlas: Bool, val prims: U64)
+
+fun fnv64(b: &Bytes): U64 {
+  var h = 0xcbf29ce484222325u64
+  for (i in 0u64 until b.len) { h = (h ^ b[i].toU64()) *% 0x100000001b3u64 }
+  h
+}
+
+fun hex64(v: U64): String {
+  var out = Bytes()
+  for (i in 0u64 until 16u64) {
+    val d = ((v >> ((15u64 - i) * 4u64)) & 15u64).truncU8()
+    out.push(if (d < 10u8) 48u8 + d else 87u8 + d)
+  }
+  str(out)
+}
+
+private fun showV(v: V3): String = "${pyRepr(v.x)},${pyRepr(v.y)},${pyRepr(v.z)}"
+
+private fun showField(f: &FVal): String = when (f) {
+  FVal.Flag -> "1"
+  is FVal.Num -> pyRepr(f.v)
+  is FVal.Vec -> showV(f.v)
+  is FVal.Pair -> "${pyRepr(f.a)},${pyRepr(f.b)}"
+  is FVal.Text -> f.s.share()
+}
+
+// keys that place or shape a primitive (everything else is shading)
+private fun isGeometryKey(k: &String): Bool =
+  k == "c" || k == "r" || k == "lo" || k == "hi" || k == "size" || k == "half" || k == "a" || k == "b" ||
+  k == "axis" || k == "major" || k == "minor" || k == "u" || k == "v" || k == "loc" || k == "target" ||
+  k == "path" || k == "pos" || k == "rot" || k == "scale" || k == "nocam" || k == "noshadow" || k == "flip"
+
+private fun shapeKey(kind: &String, f: &Fields, assets: &IrAssets, assetRoot: &String, fs: &mut Fs, paths: &Paths): Result<String, String> {
+  val z = vzero()
+  val r = pyRepr(f.numOr("r", 0.0f64))
+  if (kind == "sphere") { return Ok("sphere|${r}") }
+  if (kind == "box") {
+    val size = if (f.has("lo")) vsub(f.vecOr("hi", z), f.vecOr("lo", z)) else f.vecOr("size", z)
+    return Ok("box|${showV(size)}")
+  }
+  if (kind == "rbox") {
+    val half = if (f.has("half")) f.vecOr("half", z) else vmul(f.vecOr("size", z), 0.5f64)
+    return Ok("rbox|${showV(half)}|${r}")
+  }
+  if (kind == "cyl") {
+    val axis = vsub(f.vecOr("b", z), f.vecOr("a", z))
+    return Ok("cyl|${showV(axis)}|${r}")
+  }
+  if (kind == "torus") {
+    val axis = f.text("axis") ?: "z"
+    val major = pyRepr(f.numOr("major", 0.0f64))
+    val minor = pyRepr(f.numOr("minor", 0.0f64))
+    return Ok("torus|${axis}|${major}|${minor}")
+  }
+  if (kind == "rect") {
+    val u = showV(f.vecOr("u", z))
+    val v = showV(f.vecOr("v", z))
+    return Ok("rect|${u}|${v}")
+  }
+  if (kind == "arealight") {
+    val size = f.pair("size") ?: Pair2(0.0f64, 0.0f64)
+    return Ok("arealight|${pyRepr(size.a)},${pyRepr(size.b)}")
+  }
+  val raw = f.text("path") ?: return Err("mesh requires 'path'")
+  val inlineId = inlineAssetId(raw) ?: ""
+  if (inlineId.utf8.len > 0u64) {
+    val at = assets.find(inlineId) ?: return Err("missing embedded mesh ${inlineId}")
+    val digest = hex64(fnv64(assets.texts[at]))
+    val size = assets.texts[at].len
+    return Ok("mesh|inline|${digest}|${size}")
+  }
+  val q = raw.find("?")
+  val noQuery = if (q == null) raw.share() else strRange(raw.utf8, 0u64, q)
+  val hash = noQuery.find("#")
+  val file = absFrom(assetRoot, if (hash == null) noQuery.share() else strRange(noQuery.utf8, 0u64, hash))
+  val stamp = fileStamp(fs, paths, file) ?: return Err("mesh file is missing: ${file}")
+  val part = if (hash == null) "" else strRange(noQuery.utf8, hash, noQuery.utf8.len)
+  Ok("mesh|${file}${part}|${stamp.size}|${stamp.mtime}")
+}
+
+private fun sameList(a: &Buf<String>, b: &Buf<String>): Bool {
+  if (a.len != b.len) { return false }
+  for (i in 0u64 until a.len) {
+    if (a[i] != b[i]) { return false }
+  }
+  true
+}
+
+// Classify `ir` (asset-split scene IR) against the cache and commit it as the current scene.
+// `sameSource`: the scene text, path and asset directory are those of the last plan.
+fun TierCache.plan(&mut this, ir: &Bytes, assets: &IrAssets, assetRoot: &String, sameSource: Bool,
+  fs: &mut Fs, paths: &Paths): Result<TierPlan, String> {
+  if (sameSource && this.n[0u64] == 1u64) {
+    this.n[4u64] = this.n[4u64] + 1u64
+    return Ok(TierPlan(TIER_REUSED, 0u64, 0u64, false, this.inst.len))
+  }
+  var other = Buf<String>()
+  var inst = Buf<String>()
+  var keys = Buf<String>()
+  val lines = splitLines(ir)
+  for (i in 0u64 until lines.len) {
+    val tokens = shlexSplit(lines[i], true)?
+    if (tokens.len > 0u64) {
+      val kind = tokens[0u64].share()
+      if (kind == "take") {
+        return Err("scenes with take(...) render with ./cleverfx render, not the session daemon")
+      }
+      if (lines[i].contains("?rig=1")) {
+        return Err("scenes with character(...) render with ./cleverfx render, not the session daemon")
+      }
+      if (kind == "camera") {
+        // per-request state: never dirties the scene
+      } else if (isPrimitive(kind)) {
+        val parsed = irFields(kind, tokens, 1u64)
+        val f = when (parsed) {
+          is Ok -> parsed.value.share()
+          is Err -> {
+            val why = if (parsed.error.missingKey) "missing option table entry" else parsed.error.msg.share()
+            return Err("IR line ${i + 1u64}: ${why}")
+          }
+        }
+        var place = kind.share()
+        var shade = kind.share()
+        for (k in 0u64 until f.items.len) {
+          val name = f.items[k].key.share()
+          val shown = showField(f.items[k].value)
+          val text = " ${name}=${shown}"
+          if (isGeometryKey(f.items[k].key)) { place = "${place}${text}" } else { shade = "${shade}${text}" }
+        }
+        keys.push(shapeKey(kind, f, assets, assetRoot, fs, paths)?)
+        inst.push(place)
+        other.push(shade)
+      } else {
+        other.push(lines[i].trim())
+      }
+    }
+  }
+  var tier = TIER_RELOADED
+  if (this.n[0u64] == 1u64) {
+    tier = if (sameList(other, this.other) && sameList(inst, this.inst)) TIER_REUSED else TIER_UPDATED
+  }
+  var built = 0u64
+  var reused = 0u64
+  for (i in 0u64 until keys.len) {
+    var found = false
+    for (k in 0u64 until this.blas.len) {
+      if (this.blas[k] == keys[i]) { found = true }
+    }
+    if (found) {
+      reused = reused + 1u64
+    } else {
+      this.blas.push(keys[i].share())
+      built = built + 1u64
+    }
+  }
+  val tlas = this.n[0u64] == 0u64 || built > 0u64 || !sameList(inst, this.inst)
+  if (built > 0u64) {
+    tier = TIER_RELOADED
+  } else if (tlas && tier < TIER_REBUILT_TLAS) {
+    tier = TIER_REBUILT_TLAS
+  }
+  val prims = inst.len
+  this.other = other
+  this.inst = inst
+  this.n[0u64] = 1u64
+  this.n[1u64] = this.n[1u64] + built
+  this.n[2u64] = this.n[2u64] + reused
+  if (tlas) { this.n[3u64] = this.n[3u64] + 1u64 }
+  this.n[4u64 + tier.toU64()] = this.n[4u64 + tier.toU64()] + 1u64
+  Ok(TierPlan(tier, built, reused, tlas, prims))
+}

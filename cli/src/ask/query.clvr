@@ -1,0 +1,460 @@
+package cleverfx_cli
+import std.*
+import self.util.*
+import self.ir.*
+
+// The ask queries: objects, bounds, screen, ray, contact and auto_frame (tools/ask.py).
+// A query is a JSON object {"op": ..., ...}; its answer is a JSON object.
+
+const CONTACT_TOL: F64 = 1.0e-3f64  // |gap| within 1 mm counts as touching
+
+private fun rndVec(j: &mut Json, k: &String, v: V3, digits: U32) {
+  j.key(k)
+  j.beginArr()
+  j.rnd(v.x, digits)
+  j.rnd(v.y, digits)
+  j.rnd(v.z, digits)
+  j.endArr()
+}
+
+private fun describeAll(j: &mut Json, scene: &AskScene, objs: &Buf<U64>) {
+  j.key("objects")
+  j.beginArr()
+  for (i in 0u64 until objs.len) { describe(j, scene.objects[objs[i]]) }
+  j.endArr()
+}
+
+private fun viewJson(j: &mut Json, cam: &Camera) {
+  j.beginObj()
+  rndVec(j, "pos", cam.pos, 5u32)
+  rndVec(j, "target", cam.target, 5u32)
+  j.kRnd("lens", cam.lens, 5u32)
+  j.endObj()
+}
+
+// args[key] as Python's str() would show it, and as its repr for the error message
+data Selector(val text: String, val shown: String)
+
+private fun selectorArg(q: &JsonValue, key: &String): Result<Selector, String> {
+  val v = q.get(key) ?: return Err("missing argument ${pyQuote(key)}")
+  if (jIsStr(v)) {
+    val s = v.asStr() ?: ""
+    return Ok(Selector(s.share(), pyQuote(s)))
+  }
+  val shown = v.stringify()
+  Ok(Selector(shown.share(), shown))
+}
+
+private partial fun selectShapes(scene: &mut AskScene, q: &JsonValue, key: &String, fs: &mut Fs, paths: &Paths): Result<Buf<U64>, String> {
+  val sel = selectorArg(q, key)?
+  scene.select(sel.text, sel.shown)
+}
+
+// the union of the objects' bounds (every shape is built first)
+private partial fun unionAabb(scene: &mut AskScene, objs: &Buf<U64>, fs: &mut Fs, paths: &Paths): Result<Box3, String> {
+  if (objs.len == 0u64) { return Err("no objects selected for bounds") }
+  var lo = V3(INF, INF, INF)
+  var hi = V3(0.0f64 - INF, 0.0f64 - INF, 0.0f64 - INF)
+  for (i in 0u64 until objs.len) {
+    val s = scene.ensure(objs[i], fs, paths)?
+    val b = shapeAabb(scene.shapes[s], scene.meshes)
+    lo = vmin(lo, b.lo)
+    hi = vmax(hi, b.hi)
+  }
+  Ok(Box3(lo, hi))
+}
+
+private partial fun samplesOf(scene: &mut AskScene, objs: &Buf<U64>, fs: &mut Fs, paths: &Paths): Result<Buf<V3>, String> {
+  var pts = Buf<V3>()
+  for (i in 0u64 until objs.len) {
+    val s = scene.ensure(objs[i], fs, paths)?
+    shapeSamples(scene.shapes[s], scene.meshes, pts)
+  }
+  Ok(pts)
+}
+
+private fun screenOf(j: &mut Json, pts: &Buf<V3>, cam: &Camera) {
+  var front = 0u64
+  var inside = 0u64
+  var x0 = 0.0f64
+  var x1 = 0.0f64
+  var y0 = 0.0f64
+  var y1 = 0.0f64
+  for (i in 0u64 until pts.len) {
+    val q = cam.project(pts[i])
+    if (q.ok) {
+      if (front == 0u64) {
+        x0 = q.x
+        x1 = q.x
+        y0 = q.y
+        y1 = q.y
+      } else {
+        x0 = fmin(x0, q.x)
+        x1 = fmax(x1, q.x)
+        y0 = fmin(y0, q.y)
+        y1 = fmax(y1, q.y)
+      }
+      front = front + 1u64
+      if (0.0f64 <= q.x && q.x <= cam.w && 0.0f64 <= q.y && q.y <= cam.h) { inside = inside + 1u64 }
+    }
+  }
+  if (front == 0u64) {
+    j.kBool("visible", false)
+    j.kBool("behind_camera", true)
+    j.kNum("inside_fraction", 0.0f64)
+    j.kNum("coverage_pct", 0.0f64)
+    return
+  }
+  val cx0 = fmax(0.0f64, fmin(cam.w, x0))
+  val cx1 = fmax(0.0f64, fmin(cam.w, x1))
+  val cy0 = fmax(0.0f64, fmin(cam.h, y0))
+  val cy1 = fmax(0.0f64, fmin(cam.h, y1))
+  val full = fmax((x1 - x0) * (y1 - y0), 1.0e-12f64)
+  val clipped = (cx1 - cx0) * (cy1 - cy0)
+  val inFront = front.toF64() / pts.len.toF64()
+  val ins = inside.toF64() / pts.len.toF64()
+  j.kBool("visible", clipped > 0.0f64)
+  j.key("bbox_px")
+  j.beginArr()
+  j.rnd(x0, 1u32)
+  j.rnd(y0, 1u32)
+  j.rnd(x1, 1u32)
+  j.rnd(y1, 1u32)
+  j.endArr()
+  j.key("bbox_clipped_px")
+  j.beginArr()
+  j.rnd(cx0, 1u32)
+  j.rnd(cy0, 1u32)
+  j.rnd(cx1, 1u32)
+  j.rnd(cy1, 1u32)
+  j.endArr()
+  j.kRnd("coverage_pct", 100.0f64 * clipped / (cam.w * cam.h), 3u32)
+  if (clipped > 0.0f64) {
+    j.kRnd("fill", fmax((cx1 - cx0) / cam.w, (cy1 - cy0) / cam.h), 4u32)
+  } else {
+    j.kNum("fill", 0.0f64)
+  }
+  j.kRnd("inside_fraction", ins, 4u32)
+  j.key("bbox_inside_fraction")
+  if (front == pts.len) { j.rnd(fmin(1.0f64, clipped / full), 4u32) } else { j.nil() }
+  j.kBool("behind_camera", front < pts.len)
+  j.kBool("cropped", ins < 0.999f64)
+}
+
+private fun imageJson(j: &mut Json, cam: &Camera) {
+  j.key("image")
+  j.beginArr()
+  j.num(cam.w)
+  j.num(cam.h)
+  j.endArr()
+}
+
+// `vec_arg`: three finite numbers as an array or a "x y z" / "x,y,z" string
+private fun vecArg(q: &JsonValue, key: &String): Result<V3, String> {
+  val v = q.get(key) ?: return Err("missing argument ${pyQuote(key)}")
+  var a = [0.0f64, 0.0f64, 0.0f64]
+  var n = 0u64
+  if (jIsStr(v)) {
+    val s = v.asStr() ?: ""
+    val parts = shlexSplit(s.replace(",", " "), false)?
+    for (i in 0u64 until parts.len) {
+      val word = parts[i].share()
+      if (word.utf8.len > 0u64) {
+        val x = pyFloat(word) ?: return Err("could not convert string to float: ${pyQuote(word)}")
+        if (n < 3u64) { a[n] = x }
+        n = n + 1u64
+      }
+    }
+  } else if (jIsArr(v)) {
+    for (i in 0u64 until v.size()) {
+      val e = v.at(i) ?: return Err("expected three finite numbers")
+      var x = 0.0f64
+      if (jIsNum(e)) {
+        x = e.asF64() ?: 0.0f64
+      } else if (jIsStr(e)) {
+        val word = e.asStr() ?: ""
+        x = pyFloat(word) ?: return Err("could not convert string to float: ${pyQuote(word)}")
+      } else {
+        return Err("expected three finite numbers")
+      }
+      if (n < 3u64) { a[n] = x }
+      n = n + 1u64
+    }
+  } else {
+    return Err("expected three finite numbers")
+  }
+  if (n != 3u64 || !finite(a[0]) || !finite(a[1]) || !finite(a[2])) { return Err("expected three finite numbers") }
+  Ok(V3(a[0], a[1], a[2]))
+}
+
+// Python truthiness of a JSON value
+private fun truthy(v: &JsonValue): Bool {
+  if (jIsBool(v)) { return v.asBool() ?: false }
+  if (jIsNum(v)) { return (v.asF64() ?: 0.0f64) != 0.0f64 }
+  if (jIsStr(v)) {
+    val s = v.asStr() ?: ""
+    return s.utf8.len > 0u64
+  }
+  if (jIsArr(v) || jIsObj(v)) { return v.size() > 0u64 }
+  false
+}
+
+private partial fun qBounds(j: &mut Json, scene: &mut AskScene, q: &JsonValue, fs: &mut Fs, paths: &Paths): Result<Bool, String> {
+  val objs = selectShapes(scene, q, "object", fs, paths)?
+  val box = unionAabb(scene, objs, fs, paths)?
+  describeAll(j, scene, objs)
+  rndVec(j, "min", box.lo, 5u32)
+  rndVec(j, "max", box.hi, 5u32)
+  rndVec(j, "center", vmul(vadd(box.lo, box.hi), 0.5f64), 5u32)
+  rndVec(j, "size", vsub(box.hi, box.lo), 5u32)
+  Ok(true)
+}
+
+private partial fun qScreen(j: &mut Json, scene: &mut AskScene, q: &JsonValue, cam: &Camera, fs: &mut Fs, paths: &Paths): Result<Bool, String> {
+  val objs = selectShapes(scene, q, "object", fs, paths)?
+  val pts = samplesOf(scene, objs, fs, paths)?
+  screenOf(j, pts, cam)
+  describeAll(j, scene, objs)
+  imageJson(j, cam)
+  Ok(true)
+}
+
+private partial fun qRay(j: &mut Json, scene: &mut AskScene, q: &JsonValue, fs: &mut Fs, paths: &Paths): Result<Bool, String> {
+  val o = vecArg(q, "origin")?
+  val d = vnorm(vecArg(q, "dir")?)
+  if (veq(d, vzero())) { return Err("ray direction must be nonzero") }
+  val hiddenArg = q.get("include_hidden")
+  val hidden = if (hiddenArg == null) false else truthy(hiddenArg)
+  var best = noHit()
+  var bestObj = 0u64
+  for (i in 0u64 until scene.objects.len) {
+    if (!scene.objects[i].nocam || hidden) {
+      val s = scene.ensure(i, fs, paths)?
+      val hit = shapeIntersect(scene.shapes[s], scene.meshes, o, d, if (best.ok) best.t else INF)
+      if (hit.ok && hit.t >= 0.0f64 && (!best.ok || hit.t < best.t)) {
+        best = hit
+        bestObj = i
+      }
+    }
+  }
+  j.kBool("hit", best.ok)
+  if (!best.ok) { return Ok(true) }
+  j.key("object")
+  describe(j, scene.objects[bestObj])
+  j.kRnd("distance", best.t, 6u32)
+  rndVec(j, "point", vadd(o, vmul(d, best.t)), 6u32)
+  rndVec(j, "normal", best.n, 5u32)
+  Ok(true)
+}
+
+private partial fun qContact(j: &mut Json, scene: &mut AskScene, q: &JsonValue, fs: &mut Fs, paths: &Paths): Result<Bool, String> {
+  val aObjs = selectShapes(scene, q, "a", fs, paths)?
+  val bObjs = selectShapes(scene, q, "b", fs, paths)?
+  if (aObjs.len != 1u64 || bObjs.len != 1u64) { return Err("contact needs exactly one object on each side") }
+  val sa = scene.ensure(aObjs[0u64], fs, paths)?
+  val sb = scene.ensure(bObjs[0u64], fs, paths)?
+  // best: signed distance of a sample of one shape to the other
+  var d = 0.0f64
+  var p = vzero()
+  var fromA = true
+  var any = false
+  for (side in 0u32 until 2u32) {
+    val src = if (side == 0u32) sa else sb
+    val other = if (side == 0u32) sb else sa
+    var pts = Buf<V3>()
+    shapeSamples(scene.shapes[src], scene.meshes, pts)
+    for (k in 0u64 until pts.len) {
+      val dist = shapeSdf(scene.shapes[other], scene.meshes, pts[k])
+      if (!any || dist < d) {
+        any = true
+        d = dist
+        p = pts[k]
+        fromA = side == 0u32
+      }
+    }
+  }
+  if (!any) { return Err("contact shapes have no surface samples") }
+  val src = if (fromA) sa else sb
+  val other = if (fromA) sb else sa
+  var qp = vzero()
+  if (d > 0.0f64) {
+    // Alternate projections between the two surfaces to converge on the closest pair.
+    var go = true
+    var round = 0u32
+    while (go && round < 24u32) {
+      val q1 = shapeClosest(scene.shapes[other], scene.meshes, p)
+      val p2 = shapeClosest(scene.shapes[src], scene.meshes, q1)
+      if (vlen(vsub(p2, p)) < 1.0e-10f64) { go = false } else { p = p2 }
+      round = round + 1u32
+    }
+    qp = shapeClosest(scene.shapes[other], scene.meshes, p)
+    d = fmin(d, vlen(vsub(p, qp)))
+  } else {
+    qp = shapeClosest(scene.shapes[other], scene.meshes, p)
+  }
+  val status = if (d.abs() <= CONTACT_TOL) "touching" else if (d > 0.0f64) "floating" else "penetrating"
+  j.key("a")
+  describe(j, scene.objects[aObjs[0u64]])
+  j.key("b")
+  describe(j, scene.objects[bObjs[0u64]])
+  j.kRnd("gap_m", d, 6u32)
+  j.kRnd("penetration_m", fmax(0.0f64, 0.0f64 - d), 6u32)
+  j.kStr("status", status)
+  rndVec(j, "point_a", if (fromA) p else qp, 5u32)
+  rndVec(j, "point_b", if (fromA) qp else p, 5u32)
+  j.kNum("tolerance_m", CONTACT_TOL)
+  j.kBool("signed", !(isRect(scene.shapes[sa]) || isRect(scene.shapes[sb])))
+  Ok(true)
+}
+
+data Measure(val fill: F64, val cam: Camera)
+
+private fun measure(pts: &Buf<V3>, cam: &Camera, center: V3, dist: F64): Measure {
+  val trial = makeCamera(AskCam(vsub(center, vmul(cam.fwd, dist)), center, cam.lens, cam.shiftX, cam.shiftY, cam.roll),
+    cam.w, cam.h)
+  var x0 = 0.0f64
+  var x1 = 0.0f64
+  var y0 = 0.0f64
+  var y1 = 0.0f64
+  var offX = 0.0f64
+  var offY = 0.0f64
+  for (i in 0u64 until pts.len) {
+    val q = trial.project(pts[i])
+    if (!q.ok) { return Measure(INF, trial) }
+    if (i == 0u64) {
+      x0 = q.x
+      x1 = q.x
+      y0 = q.y
+      y1 = q.y
+    } else {
+      x0 = fmin(x0, q.x)
+      x1 = fmax(x1, q.x)
+      y0 = fmin(y0, q.y)
+      y1 = fmax(y1, q.y)
+    }
+    offX = fmax(offX, (q.x - cam.w / 2.0f64).abs())
+    offY = fmax(offY, (q.y - cam.h / 2.0f64).abs())
+  }
+  val spread = fmax((x1 - x0) / cam.w, (y1 - y0) / cam.h)
+  // keep the box centered: the larger half-extent from frame center decides the fill
+  val off = fmax(offX * 2.0f64 / cam.w, offY * 2.0f64 / cam.h)
+  Measure(fmax(spread, off), trial)
+}
+
+private partial fun qAutoFrame(j: &mut Json, scene: &mut AskScene, q: &JsonValue, cam: &Camera, fs: &mut Fs, paths: &Paths): Result<Bool, String> {
+  val objs = selectShapes(scene, q, "object", fs, paths)?
+  var fill = 0.6f64
+  val fillArg = q.get("fill")
+  if (fillArg != null) {
+    if (jIsNum(fillArg)) {
+      fill = fillArg.asF64() ?: 0.6f64
+    } else if (jIsStr(fillArg)) {
+      val word = fillArg.asStr() ?: ""
+      fill = pyFloat(word) ?: return Err("could not convert string to float: ${pyQuote(word)}")
+    } else if (jIsBool(fillArg)) {
+      fill = if (fillArg.asBool() ?: false) 1.0f64 else 0.0f64
+    } else {
+      return Err("fill must be a number")
+    }
+  }
+  if (!(0.02f64 <= fill && fill <= 1.0f64)) { return Err("fill must be between 0.02 and 1") }
+  val box = unionAabb(scene, objs, fs, paths)?
+  val center = vmul(vadd(box.lo, box.hi), 0.5f64)
+  val radius = 0.5f64 * vlen(vsub(box.hi, box.lo))
+  val pts = samplesOf(scene, objs, fs, paths)?
+  if (pts.len == 0u64) { return Err("objects have no surface samples") }
+  var near = radius * 1.0e-3f64 + 0.05f64
+  var far = fmax(radius, 0.1f64) * 4000.0f64
+  for (i in 0u32 until 80u32) {
+    val mid = (near * far).sqrt()
+    if (measure(pts, cam, center, mid).fill > fill) { near = mid } else { far = mid }
+  }
+  val m = measure(pts, cam, center, far)
+  describeAll(j, scene, objs)
+  j.kNum("fill_target", fill)
+  j.kRnd("fill", m.fill, 4u32)
+  j.kRnd("distance", far, 5u32)
+  j.key("view")
+  viewJson(j, m.cam)
+  j.key("screen")
+  j.beginObj()
+  screenOf(j, pts, m.cam)
+  j.endObj()
+  val pos = m.cam.pos
+  j.kStr("clvr", "camera(Cam(pos = v3(${pyFixed(pos.x, 4u32)}f32, ${pyFixed(pos.y, 4u32)}f32, ${pyFixed(pos.z, 4u32)}f32), target = v3(${pyFixed(center.x, 4u32)}f32, ${pyFixed(center.y, 4u32)}f32, ${pyFixed(center.z, 4u32)}f32), lens = ${pyFixed(cam.lens, 2u32)}f32))")
+  Ok(true)
+}
+
+// Write the answer's members into the open object `j`.
+private partial fun runQuery(j: &mut Json, scene: &mut AskScene, q: &JsonValue, cam: &Camera, fs: &mut Fs, paths: &Paths): Result<Bool, String> {
+  if (!jIsObj(q)) { return Err("a query must be a JSON object") }
+  val opv = q.get("op")
+  val op = if (opv != null && jIsStr(opv)) (opv.asStr() ?: "") else ""
+  if (op == "plugin") { return scene.plugins.answer(j,jStr(q,"name") ?: "") }
+  if (op == "objects") {
+    var all = Buf<U64>()
+    for (i in 0u64 until scene.objects.len) { all.push(i) }
+    describeAll(j, scene, all)
+    j.key("camera")
+    viewJson(j, cam)
+    imageJson(j, cam)
+    return Ok(true)
+  }
+  if (op == "bounds") { return qBounds(j, scene, q, fs, paths) }
+  if (op == "screen") { return qScreen(j, scene, q, cam, fs, paths) }
+  if (op == "ray") { return qRay(j, scene, q, fs, paths) }
+  if (op == "contact") { return qContact(j, scene, q, fs, paths) }
+  if (op == "auto_frame") { return qAutoFrame(j, scene, q, cam, fs, paths) }
+  val shown = if (opv == null) "None" else if (jIsStr(opv)) pyQuote(op) else opv.stringify()
+  Err("unknown query ${shown}")
+}
+
+// One answer object: {"query": q, "ok": true, ...} or {"query": q, "ok": false, "error": ...}.
+partial fun askAnswer(j: &mut Json, scene: &mut AskScene, q: &JsonValue, cam: &Camera, fs: &mut Fs, paths: &Paths): Bool {
+  var body = jsonWriter()
+  body.beginObj()
+  body.key("query")
+  body.value(q)
+  body.kBool("ok", true)
+  val r = runQuery(body, scene, q, cam, fs, paths)
+  when (r) {
+    is Ok -> {
+      body.endObj()
+      j.raw(body.out)
+      true
+    }
+    is Err -> {
+      j.beginObj()
+      j.key("query")
+      j.value(q)
+      j.kBool("ok", false)
+      j.kStr("error", r.error)
+      j.endObj()
+      false
+    }
+  }
+}
+
+// The camera for a batch: the scene's, overridden by `view` keys pos/target/lens/shift/roll.
+fun askCamera(scene: &AskScene, view: &JsonValue, hasView: Bool, w: F64, h: F64): Result<Camera, String> {
+  var c = scene.camera
+  if (hasView && jIsObj(view)) {
+    val pos = view.get("pos")
+    if (pos != null) { c = c.copy(pos = jVec3(pos) ?: return Err("view.pos must be three numbers")) }
+    val target = view.get("target")
+    if (target != null) { c = c.copy(target = jVec3(target) ?: return Err("view.target must be three numbers")) }
+    val lens = view.get("lens")
+    if (lens != null) { c = c.copy(lens = lens.asF64() ?: return Err("view.lens must be a number")) }
+    val roll = view.get("roll")
+    if (roll != null) { c = c.copy(roll = roll.asF64() ?: return Err("view.roll must be a number")) }
+    val shift = view.get("shift")
+    if (shift != null) {
+      val sx = shift.at(0u64) ?: return Err("view.shift must be two numbers")
+      val sy = shift.at(1u64) ?: return Err("view.shift must be two numbers")
+      c = c.copy(shiftX = sx.asF64() ?: return Err("view.shift must be two numbers"),
+        shiftY = sy.asF64() ?: return Err("view.shift must be two numbers"))
+    }
+  }
+  if (c.lens == 0.0f64) { return Err("float division by zero") }
+  Ok(makeCamera(c, w, h))
+}

@@ -1,0 +1,529 @@
+package cleverfx
+import std.*
+
+// OpenEXR 2 scanline files (single part), written and read in CleverLang.
+//
+// WRITER. `exrWrite` takes any set of named channels, each HALF (16-bit float), FLOAT
+// (32-bit float) or UINT (32-bit unsigned), and writes one scanline image:
+//
+//   magic 76 2f 31 01, version 2 (bit 10 set when a name is longer than 31 bytes)
+//   header attributes: channels (chlist), compression, dataWindow, displayWindow, lineOrder
+//     (INCREASING_Y), pixelAspectRatio, screenWindowCenter, screenWindowWidth
+//   offset table: one u64 a chunk
+//   chunks: i32 y, i32 byte count, then the rows; within a row the channels follow each
+//     other in the header's order (sorted by name, bytewise, as the format requires), each
+//     channel's `w` samples together, little-endian
+//
+// Compression is NONE (one row a chunk), ZIPS (one row a chunk) or ZIP (16 rows a chunk):
+// the ZIP forms split the bytes into odd and even halves, delta-code them and deflate the
+// result (inflate.clvr); a chunk that does not shrink is stored raw, as OpenEXR does.
+//
+// AOVS. `exrWriteAovs` writes a render's planes under the channel names that OpenImageIO,
+// Blender, Nuke and ffmpeg group into layers (`layer.component`):
+//
+//   R G B A                      beauty (A only when `rgbaChannels` is 4)
+//   albedo.R albedo.G albedo.B   first-hit base colour
+//   normal.X normal.Y normal.Z   world-space shading normal
+//   depth.Z                      camera distance in metres, always FLOAT
+//   motion.X motion.Y            screen-space motion in pixels
+//   object_id                    UINT instance id (exact; never converted through a float)
+//   shadow_catcher               shadow-catcher weight
+//
+// Colour-like planes are HALF or FLOAT as the caller chooses. An empty buffer leaves that
+// AOV out. Readers that know only RGBA (ffmpeg, ImageIO/sips) see the beauty channels;
+// OpenImageIO, the OpenEXR library and Blender see every channel.
+//
+// READER. `exrRead` reads single-part scanline files with NONE, ZIPS or ZIP compression and
+// HALF, FLOAT or UINT channels (sampling 1) into float planes: enough for this writer's
+// files and for the ZIP files Blender, OpenImageIO and ffmpeg write.
+
+const EXR_UINT: U32 = 0u32
+const EXR_HALF: U32 = 1u32
+const EXR_FLOAT: U32 = 2u32
+
+const EXR_NONE: U32 = 0u32
+const EXR_ZIPS: U32 = 2u32
+const EXR_ZIP: U32 = 3u32
+
+// One channel to write. Its sample at pixel (x, y) is `buffer[offset + (y * w + x) * stride]`,
+// where the buffer is `fdata` (source 0) or `udata` (source 1) of `exrWrite`. A float source
+// written as UINT is truncated (negative and NaN give 0); a `udata` source written as HALF
+// or FLOAT is converted to the nearest float.
+data ExrChannel(val name: String, val pixelType: U32, val source: U32, val offset: U64, val stride: U64)
+
+// A render's AOV planes, row-major with the top row first. Interleaved: `rgba` holds
+// `rgbaChannels` (3 or 4) floats a pixel, `albedo` and `normal` 3, `motion` 2, the others 1.
+// Empty buffers are left out of the file.
+data ExrAovs(
+  val w: U32, val h: U32,
+  val rgba: Buf<F32>, val rgbaChannels: U32,
+  val albedo: Buf<F32>, val normal: Buf<F32>, val depth: Buf<F32>, val motion: Buf<F32>,
+  val objectId: Buf<U32>, val shadowCatcher: Buf<F32>
+)
+
+// A decoded file: `names` and `types` in the file's (sorted) channel order; plane `c` is
+// `planes[c * w * h ..]`, row-major, top row first. UINT samples are converted to float
+// (exact up to 2^24).
+data ExrImage(val w: U32, val h: U32, val compression: U32, val names: Buf<String>,
+  val types: Buf<U32>, val planes: Buf<F32>)
+
+private fun exrNameLess(a: &String, b: &String): Bool {
+  val x = a.utf8
+  val y = b.utf8
+  val n = if (x.len < y.len) x.len else y.len
+  for (i in 0u64 until n) {
+    if (x[i] != y[i]) { return x[i] < y[i] }
+  }
+  x.len < y.len
+}
+
+private fun exrHasZero(s: &Bytes): Bool {
+  for (i in 0u64 until s.len) {
+    if (s[i] == 0u8) { return true }
+  }
+  false
+}
+
+private fun exrTypeSize(t: U32): U64 = if (t == EXR_HALF) 2u64 else 4u64
+
+private fun exrText(out: &mut Buf<U8>, s: &Bytes) {
+  out.append(s)
+  out.push(0u8)
+}
+
+private fun exrAttr(out: &mut Buf<U8>, name: &Bytes, kind: &Bytes, size: U64) {
+  exrText(out, name)
+  exrText(out, kind)
+  putU32(out, size.truncU32())
+}
+
+// UINT from a float plane: truncate, clamping what does not fit (negative and NaN give 0)
+private fun exrToUint(v: F32): U32 {
+  val x = v.toF64()
+  if (!(x >= 1.0f64)) 0u32 else if (x >= 4294967295.0f64) 0xffffffffu32 else x.truncU64().truncU32()
+}
+
+private fun exrSet16(dst: &mut Buf<U8>, at: U64, v: U32) {
+  dst[at] = (v & 255u32).truncU8()
+  dst[at + 1u64] = (v >> 8u32).truncU8()
+}
+
+// Row `y` of channel `c` into `dst` at byte `at` (the buffer is already that long): how many
+// bytes the row takes.
+private fun exrRowF(dst: &mut Buf<U8>, at: U64, src: &Buf<F32>, c: &ExrChannel, y: U64, w: U64): U64 {
+  val base = c.offset + y * w * c.stride
+  val stride = c.stride
+  if (c.pixelType == EXR_HALF) {
+    for (x in 0u64 until w) { exrSet16(dst, at + x * 2u64, f32ToF16(src[base + x * stride]).toU32()) }
+    return w * 2u64
+  }
+  if (c.pixelType == EXR_FLOAT) {
+    for (x in 0u64 until w) { setU32(dst, at + x * 4u64, src[base + x * stride].toBits()) }
+  } else {
+    for (x in 0u64 until w) { setU32(dst, at + x * 4u64, exrToUint(src[base + x * stride])) }
+  }
+  w * 4u64
+}
+
+private fun exrRowU(dst: &mut Buf<U8>, at: U64, src: &Buf<U32>, c: &ExrChannel, y: U64, w: U64): U64 {
+  val base = c.offset + y * w * c.stride
+  val stride = c.stride
+  if (c.pixelType == EXR_HALF) {
+    for (x in 0u64 until w) { exrSet16(dst, at + x * 2u64, f32ToF16(src[base + x * stride].toF32()).toU32()) }
+    return w * 2u64
+  }
+  if (c.pixelType == EXR_UINT) {
+    for (x in 0u64 until w) { setU32(dst, at + x * 4u64, src[base + x * stride]) }
+  } else {
+    for (x in 0u64 until w) { setU32(dst, at + x * 4u64, src[base + x * stride].toF32().toBits()) }
+  }
+  w * 4u64
+}
+
+// how many samples channel `c` reads from its buffer for a w x h image
+private fun exrNeeds(c: &ExrChannel, pixels: U64): U64 = c.offset + (pixels - 1u64) * c.stride + 1u64
+
+// OpenEXR's ZIP preprocessing of one chunk: bytes at even offsets, then bytes at odd offsets,
+// each stored as the difference from its predecessor (biased by 128)
+private fun exrZipPack(raw: &Bytes, tmp: &mut Buf<U8>) {
+  tmp.clear()
+  var i = 0u64
+  while (i < raw.len) decreases (raw.len - i) {
+    tmp.push(raw[i])
+    i = i + 2u64
+  }
+  i = 1u64
+  while (i < raw.len) decreases (raw.len - i) {
+    tmp.push(raw[i])
+    i = i + 2u64
+  }
+  var prev = if (tmp.len > 0u64) tmp[0u64] else 0u8
+  for (k in 1u64 until tmp.len) {
+    val cur = tmp[k]
+    tmp[k] = cur -% prev +% 128u8
+    prev = cur
+  }
+}
+
+private fun exrZipUnpack(tmp: &mut Buf<U8>, raw: &mut Buf<U8>) {
+  for (k in 1u64 until tmp.len) { tmp[k] = tmp[k - 1u64] +% tmp[k] -% 128u8 }
+  val half = (tmp.len + 1u64) / 2u64
+  for (i in 0u64 until tmp.len) {
+    raw.push(if (i % 2u64 == 0u64) tmp[i / 2u64] else tmp[half + i / 2u64])
+  }
+}
+
+// The writer proper. Sources 0..5 are float buffers, source 6 the U32 buffer.
+private fun exrWriteImpl(out: &mut Buf<U8>, w32: U32, h32: U32, channels: &Buf<ExrChannel>, compression: U32,
+  f0: &Buf<F32>, f1: &Buf<F32>, f2: &Buf<F32>, f3: &Buf<F32>, f4: &Buf<F32>, f5: &Buf<F32>,
+  u: &Buf<U32>): Result<U64, String> {
+  val w = w32.toU64()
+  val h = h32.toU64()
+  if (w == 0u64 || h == 0u64 || w > 0x7fffffffu64 || h > 0x7fffffffu64 || w > IMG_MAX_PIXELS / h) {
+    return Err("image size is zero or over the 268 megapixel limit")
+  }
+  if (channels.len == 0u64 || channels.len > 1024u64) { return Err("EXR needs 1 to 1024 channels") }
+  if (compression != EXR_NONE && compression != EXR_ZIPS && compression != EXR_ZIP) {
+    return Err("compression must be EXR_NONE, EXR_ZIPS or EXR_ZIP")
+  }
+  val pixels = w * h
+  var longNames = false
+  var rowBytes = 0u64
+  for (i in 0u64 until channels.len) {
+    val c = channels[i].share()
+    val n = c.name.utf8.len
+    if (n == 0u64 || n > 255u64) { return Err("channel names must be 1 to 255 bytes") }
+    if (exrHasZero(c.name.utf8)) { return Err("channel names cannot contain a zero byte") }
+    if (n > 31u64) { longNames = true }
+    if (c.pixelType > EXR_FLOAT) { return Err("channel ${c.name} has an unknown pixel type") }
+    if (c.stride == 0u64 || c.stride > 64u64 || c.offset > 0xffffffffu64) {
+      return Err("channel ${c.name} has an invalid offset or stride")
+    }
+    val have = if (c.source == 0u32) f0.len else if (c.source == 1u32) f1.len
+      else if (c.source == 2u32) f2.len else if (c.source == 3u32) f3.len
+      else if (c.source == 4u32) f4.len else if (c.source == 5u32) f5.len
+      else if (c.source == 6u32) u.len else 0u64
+    if (c.source > 6u32 || exrNeeds(c, pixels) > have) {
+      return Err("channel ${c.name} reads past the end of its plane")
+    }
+    rowBytes = rowBytes + w * exrTypeSize(c.pixelType)
+  }
+  // channel order of the file: sorted by name
+  var order = Buf<U64>()
+  for (i in 0u64 until channels.len) {
+    order.push(i)
+    var k = i
+    while (k > 0u64 && exrNameLess(channels[order[k]].name, channels[order[k - 1u64]].name)) decreases (k) {
+      val t = order[k]
+      order[k] = order[k - 1u64]
+      order[k - 1u64] = t
+      k = k - 1u64
+    }
+  }
+  for (i in 1u64 until order.len) {
+    if (!exrNameLess(channels[order[i - 1u64]].name, channels[order[i]].name)) {
+      return Err("channel ${channels[order[i]].name} is named twice")
+    }
+  }
+  val start = out.len
+  putU32(out, 20000630u32)
+  putU32(out, if (longNames) 0x402u32 else 2u32)
+  var chlist = Bytes()
+  for (i in 0u64 until order.len) {
+    val c = channels[order[i]].share()
+    exrText(chlist, c.name.utf8)
+    putU32(chlist, c.pixelType)
+    putU32(chlist, 0u32) // pLinear and three reserved bytes
+    putU32(chlist, 1u32)
+    putU32(chlist, 1u32)
+  }
+  chlist.push(0u8)
+  exrAttr(out, b"channels", b"chlist", chlist.len)
+  out.append(chlist)
+  exrAttr(out, b"compression", b"compression", 1u64)
+  out.push(compression.truncU8())
+  exrAttr(out, b"dataWindow", b"box2i", 16u64)
+  putU32(out, 0u32)
+  putU32(out, 0u32)
+  putU32(out, w32 - 1u32)
+  putU32(out, h32 - 1u32)
+  exrAttr(out, b"displayWindow", b"box2i", 16u64)
+  putU32(out, 0u32)
+  putU32(out, 0u32)
+  putU32(out, w32 - 1u32)
+  putU32(out, h32 - 1u32)
+  exrAttr(out, b"lineOrder", b"lineOrder", 1u64)
+  out.push(0u8)
+  exrAttr(out, b"pixelAspectRatio", b"float", 4u64)
+  putF32(out, 1.0f32)
+  exrAttr(out, b"screenWindowCenter", b"v2f", 8u64)
+  putF32(out, 0.0f32)
+  putF32(out, 0.0f32)
+  exrAttr(out, b"screenWindowWidth", b"float", 4u64)
+  putF32(out, 1.0f32)
+  out.push(0u8)
+  val rowsPerChunk = if (compression == EXR_ZIP) 16u64 else 1u64
+  val chunks = (h + rowsPerChunk - 1u64) / rowsPerChunk
+  val tableAt = out.len
+  putZeros(out, chunks * 8u64)
+  var raw = Bytes.zeros(rowBytes * rowsPerChunk)
+  var tmp = Bytes()
+  var packed = Bytes()
+  for (chunk in 0u64 until chunks) {
+    val y0 = chunk * rowsPerChunk
+    var y1 = y0 + rowsPerChunk
+    if (y1 > h) { y1 = h }
+    if ((y1 - y0) * rowBytes != raw.len) { raw.truncate((y1 - y0) * rowBytes) }
+    var at = 0u64
+    for (y in y0 until y1) {
+      for (i in 0u64 until order.len) {
+        val k = order[i]
+        val source = channels[k].source
+        at = at + (
+          if (source == 0u32) exrRowF(raw, at, f0, channels[k], y, w)
+          else if (source == 1u32) exrRowF(raw, at, f1, channels[k], y, w)
+          else if (source == 2u32) exrRowF(raw, at, f2, channels[k], y, w)
+          else if (source == 3u32) exrRowF(raw, at, f3, channels[k], y, w)
+          else if (source == 4u32) exrRowF(raw, at, f4, channels[k], y, w)
+          else if (source == 5u32) exrRowF(raw, at, f5, channels[k], y, w)
+          else exrRowU(raw, at, u, channels[k], y, w)
+        )
+      }
+    }
+    setU64(out, tableAt + chunk * 8u64, out.len - start)
+    putU32(out, y0.truncU32())
+    var stored = compression == EXR_NONE
+    if (!stored) {
+      exrZipPack(raw, tmp)
+      packed.clear()
+      zlibDeflate(packed, tmp, 0u64, tmp.len)
+      if (packed.len < raw.len) {
+        putU32(out, packed.len.truncU32())
+        out.append(packed)
+      } else {
+        stored = true
+      }
+    }
+    if (stored) {
+      putU32(out, raw.len.truncU32())
+      out.append(raw)
+    }
+  }
+  Ok(out.len - start)
+}
+
+// A scanline OpenEXR file of `channels` appended to `out`: how many bytes were written.
+// `fdata` feeds the channels with source 0, `udata` those with source 1.
+fun exrWrite(out: &mut Buf<U8>, w: U32, h: U32, channels: &Buf<ExrChannel>, fdata: &Buf<F32>,
+  udata: &Buf<U32>, compression: U32): Result<U64, String> {
+  var mapped = Buf<ExrChannel>()
+  for (i in 0u64 until channels.len) {
+    val c = channels[i].share()
+    if (c.source > 1u32) { return Err("channel ${c.name} has an unknown source") }
+    mapped.push(ExrChannel(c.name.share(), c.pixelType, if (c.source == 1u32) 6u32 else 0u32, c.offset, c.stride))
+  }
+  val none = Buf<F32>()
+  exrWriteImpl(out, w, h, mapped, compression, fdata, none, none, none, none, none, udata)
+}
+
+// The AOV planes of a render as one OpenEXR file (channel names in the header comment).
+// `colorType` (EXR_HALF or EXR_FLOAT) is the type of every plane but `depth.Z` (FLOAT) and
+// `object_id` (UINT).
+fun exrWriteAovs(out: &mut Buf<U8>, a: &ExrAovs, colorType: U32, compression: U32): Result<U64, String> {
+  if (colorType != EXR_HALF && colorType != EXR_FLOAT) { return Err("colour planes are EXR_HALF or EXR_FLOAT") }
+  val pixels = a.w.toU64() * a.h.toU64()
+  var ch = Buf<ExrChannel>()
+  if (a.rgba.len != 0u64) {
+    if (a.rgbaChannels != 3u32 && a.rgbaChannels != 4u32) { return Err("rgba holds 3 or 4 floats a pixel") }
+    val n = a.rgbaChannels.toU64()
+    if (a.rgba.len != pixels * n) { return Err("rgba does not match the image size") }
+    ch.push(ExrChannel("R", colorType, 0u32, 0u64, n))
+    ch.push(ExrChannel("G", colorType, 0u32, 1u64, n))
+    ch.push(ExrChannel("B", colorType, 0u32, 2u64, n))
+    if (n == 4u64) { ch.push(ExrChannel("A", colorType, 0u32, 3u64, n)) }
+  }
+  if (a.albedo.len != 0u64) {
+    if (a.albedo.len != pixels * 3u64) { return Err("albedo does not match the image size") }
+    ch.push(ExrChannel("albedo.R", colorType, 1u32, 0u64, 3u64))
+    ch.push(ExrChannel("albedo.G", colorType, 1u32, 1u64, 3u64))
+    ch.push(ExrChannel("albedo.B", colorType, 1u32, 2u64, 3u64))
+  }
+  if (a.normal.len != 0u64) {
+    if (a.normal.len != pixels * 3u64) { return Err("normal does not match the image size") }
+    ch.push(ExrChannel("normal.X", colorType, 2u32, 0u64, 3u64))
+    ch.push(ExrChannel("normal.Y", colorType, 2u32, 1u64, 3u64))
+    ch.push(ExrChannel("normal.Z", colorType, 2u32, 2u64, 3u64))
+  }
+  if (a.depth.len != 0u64) {
+    if (a.depth.len != pixels) { return Err("depth does not match the image size") }
+    ch.push(ExrChannel("depth.Z", EXR_FLOAT, 3u32, 0u64, 1u64))
+  }
+  if (a.motion.len != 0u64) {
+    if (a.motion.len != pixels * 2u64) { return Err("motion does not match the image size") }
+    ch.push(ExrChannel("motion.X", colorType, 4u32, 0u64, 2u64))
+    ch.push(ExrChannel("motion.Y", colorType, 4u32, 1u64, 2u64))
+  }
+  if (a.objectId.len != 0u64) {
+    if (a.objectId.len != pixels) { return Err("object_id does not match the image size") }
+    ch.push(ExrChannel("object_id", EXR_UINT, 6u32, 0u64, 1u64))
+  }
+  if (a.shadowCatcher.len != 0u64) {
+    if (a.shadowCatcher.len != pixels) { return Err("shadow_catcher does not match the image size") }
+    ch.push(ExrChannel("shadow_catcher", colorType, 5u32, 0u64, 1u64))
+  }
+  if (ch.len == 0u64) { return Err("no AOV plane to write") }
+  exrWriteImpl(out, a.w, a.h, ch, compression, a.rgba, a.albedo, a.normal, a.depth, a.motion,
+    a.shadowCatcher, a.objectId)
+}
+
+// ---- reader ---------------------------------------------------------------------------------
+
+// the end of the zero-terminated text at `at` (index of its 0), or null past `limit` bytes
+private fun exrTextEnd(b: &Bytes, at: U64, limit: U64): U64? {
+  var i = at
+  while (i < b.len && i - at <= limit) decreases (b.len - i) {
+    if (b[i] == 0u8) { return i }
+    i = i + 1u64
+  }
+  null
+}
+
+// index of channel `name` in a decoded file
+fun exrChannelIndex(img: &ExrImage, name: &String): U64? {
+  for (i in 0u64 until img.names.len) {
+    if (img.names[i].utf8 == name.utf8) { return i }
+  }
+  null
+}
+
+fun exrRead(b: &Bytes): Result<ExrImage, String> {
+  if (b.len < 8u64 || leU32(b, 0u64) != 20000630u32) { return Err("not an OpenEXR file") }
+  val version = leU32(b, 4u64)
+  if ((version & 255u32) != 2u32) { return Err("unsupported OpenEXR version") }
+  if ((version & 0x1a00u32) != 0u32) { return Err("tiled, deep and multi-part files are not supported") }
+  var at = 8u64
+  var names = Buf<String>()
+  var types = Buf<U32>()
+  var compression = 0xffu32
+  var haveWindow = false
+  var xMin = 0i64
+  var yMin = 0i64
+  var xMax = 0i64
+  var yMax = 0i64
+  var done = false
+  var attrs = 4096u64
+  while (!done && attrs > 0u64) decreases (attrs) {
+    attrs = attrs - 1u64
+    if (at >= b.len) { return Err("header is truncated") }
+    if (b[at] == 0u8) {
+      done = true
+      at = at + 1u64
+    } else {
+      val nameEnd = exrTextEnd(b, at, 255u64) ?: return Err("header attribute name is truncated")
+      val typeEnd = exrTextEnd(b, nameEnd + 1u64, 255u64) ?: return Err("header attribute type is truncated")
+      if (!inRange(typeEnd + 1u64, 4u64, 1u64, b.len)) { return Err("header is truncated") }
+      val size = leU32(b, typeEnd + 1u64).toU64()
+      val value = typeEnd + 5u64
+      if (!inRange(value, size, 1u64, b.len)) { return Err("header attribute runs past the file") }
+      if (hasMagic(b, at, b"channels\0")) {
+        var p = value
+        val end = value + size
+        var more = true
+        while (more && p < end) decreases (end - p) {
+          if (b[p] == 0u8) {
+            more = false
+          } else {
+            val e = exrTextEnd(b, p, 255u64) ?: return Err("channel name is truncated")
+            if (!inRange(e + 1u64, 16u64, 1u64, end)) { return Err("channel list is truncated") }
+            val t = leU32(b, e + 1u64)
+            if (t > EXR_FLOAT) { return Err("channel has an unknown pixel type") }
+            if (leU32(b, e + 9u64) != 1u32 || leU32(b, e + 13u64) != 1u32) {
+              return Err("subsampled channels are not supported")
+            }
+            names.push(textOf(b, p, e))
+            types.push(t)
+            p = e + 17u64
+          }
+        }
+      } else if (hasMagic(b, at, b"compression\0")) {
+        if (size != 1u64) { return Err("malformed compression attribute") }
+        compression = b[value].toU32()
+      } else if (hasMagic(b, at, b"dataWindow\0")) {
+        if (size != 16u64) { return Err("malformed dataWindow attribute") }
+        xMin = leU32(b, value).truncI32().toI64()
+        yMin = leU32(b, value + 4u64).truncI32().toI64()
+        xMax = leU32(b, value + 8u64).truncI32().toI64()
+        yMax = leU32(b, value + 12u64).truncI32().toI64()
+        haveWindow = true
+      }
+      at = value + size
+    }
+  }
+  if (!done) { return Err("header does not end") }
+  if (names.len == 0u64 || !haveWindow) { return Err("header has no channels or no dataWindow") }
+  if (compression != EXR_NONE && compression != EXR_ZIPS && compression != EXR_ZIP) {
+    return Err("only NONE, ZIPS and ZIP compression are supported")
+  }
+  if (xMax < xMin || yMax < yMin) { return Err("dataWindow is empty") }
+  val w = (xMax - xMin + 1i64).truncU64()
+  val h = (yMax - yMin + 1i64).truncU64()
+  if (w > IMG_MAX_PIXELS / h || names.len > 1024u64 || w * h > IMG_MAX_PIXELS / names.len) {
+    return Err("image is over the size limit")
+  }
+  var rowBytes = 0u64
+  for (i in 0u64 until types.len) { rowBytes = rowBytes + w * exrTypeSize(types[i]) }
+  val rowsPerChunk = if (compression == EXR_ZIP) 16u64 else 1u64
+  val chunks = (h + rowsPerChunk - 1u64) / rowsPerChunk
+  if (!inRange(at, chunks, 8u64, b.len)) { return Err("offset table is truncated") }
+  val pixels = w * h
+  var planes = Buf<F32>()
+  for (i in 0u64 until pixels * names.len) { planes.push(0.0f32) }
+  var raw = Bytes()
+  var tmp = Bytes()
+  for (chunk in 0u64 until chunks) {
+    val off = leU64(b, at + chunk * 8u64)
+    if (!inRange(off, 8u64, 1u64, b.len)) { return Err("chunk $chunk is outside the file") }
+    val y = leU32(b, off).truncI32().toI64() - yMin
+    val size = leU32(b, off + 4u64).toU64()
+    if (!inRange(off + 8u64, size, 1u64, b.len)) { return Err("chunk $chunk is truncated") }
+    if (y < 0i64 || y.truncU64() >= h || y.truncU64() % rowsPerChunk != 0u64) {
+      return Err("chunk $chunk has an invalid scanline")
+    }
+    val y0 = y.truncU64()
+    var rows = h - y0
+    if (rows > rowsPerChunk) { rows = rowsPerChunk }
+    val expect = rows * rowBytes
+    raw.clear()
+    if (size == expect) {
+      raw.append(b.sub(off + 8u64, size))
+    } else {
+      if (compression == EXR_NONE || size > expect) { return Err("chunk $chunk has the wrong size") }
+      tmp.clear()
+      val r = zlibInflate(b, off + 8u64, off + 8u64 + size, tmp, expect)
+      when (r) {
+        is Err -> { return Err("chunk $chunk: ${r.error}") }
+        is Ok -> {}
+      }
+      if (tmp.len != expect) { return Err("chunk $chunk inflates to the wrong size") }
+      exrZipUnpack(tmp, raw)
+    }
+    var p = 0u64
+    for (row in 0u64 until rows) {
+      for (c in 0u64 until types.len) {
+        val dst = c * pixels + (y0 + row) * w
+        val t = types[c]
+        if (t == EXR_HALF) {
+          for (x in 0u64 until w) { planes[dst + x] = leF16(raw, p + x * 2u64) }
+          p = p + w * 2u64
+        } else if (t == EXR_FLOAT) {
+          for (x in 0u64 until w) { planes[dst + x] = leF32(raw, p + x * 4u64) }
+          p = p + w * 4u64
+        } else {
+          for (x in 0u64 until w) { planes[dst + x] = leU32(raw, p + x * 4u64).toF32() }
+          p = p + w * 4u64
+        }
+      }
+    }
+  }
+  Ok(ExrImage(w.truncU32(), h.truncU32(), compression, names, types, planes))
+}

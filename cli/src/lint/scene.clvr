@@ -1,0 +1,453 @@
+package cleverfx_cli
+import std.*
+import self.util.*
+import self.ir.*
+
+// The lint model of a scene: primitives with conservative bounds and exact signed distances,
+// materials in declaration order, lights and the camera (tools/lint.py parse_scene).
+
+const SCENE_WORDS: I64 = 65568i64
+const RESERVED_WORDS: I64 = 2080i64  // 2048 blue-noise words + 32 buffer padding words
+const CLEARANCE: F64 = 0.05f64
+const WORLD_LIMIT: F64 = 10000.0f64
+const CONTACT: F64 = 0.001f64
+const F32_TINY: F64 = 2.938735877055719e-39f64  // 1 / F32 max
+
+const K_BOX: U32 = 0u32
+const K_RBOX: U32 = 1u32
+const K_SPHERE: U32 = 2u32
+const K_CYL: U32 = 3u32
+const K_TORUS: U32 = 4u32
+const K_RECT: U32 = 5u32
+const K_AREALIGHT: U32 = 6u32
+const K_MESH: U32 = 7u32
+
+fun kindCode(kind: &String): U32 =
+  if (kind == "box") K_BOX else if (kind == "rbox") K_RBOX else if (kind == "sphere") K_SPHERE
+  else if (kind == "cyl") K_CYL else if (kind == "torus") K_TORUS else if (kind == "rect") K_RECT
+  else if (kind == "arealight") K_AREALIGHT else K_MESH
+
+fun kindName(code: U32): String =
+  if (code == K_BOX) "box" else if (code == K_RBOX) "rbox" else if (code == K_SPHERE) "sphere"
+  else if (code == K_CYL) "cyl" else if (code == K_TORUS) "torus" else if (code == K_RECT) "rect"
+  else if (code == K_AREALIGHT) "arealight" else "mesh"
+
+data Prim(
+  val kind: U32, val line: U64, val mat: String, val center: V3, val half: V3,
+  // rbox: s0 = radius. cyl: axis, s0 = half length, s1 = radius. torus: axisIndex, s0 = major,
+  // s1 = minor.
+  val axis: V3, val axisIndex: U32, val s0: F64, val s1: F64,
+  val light: Bool, val radiates: Bool, val solid: Bool, val flipped: Bool,
+  val allowOverlap: Bool, val valid: Bool
+)
+
+fun boxDistance(d: V3): F64 =
+  hypot3(fmax(0.0f64, d.x), fmax(0.0f64, d.y), fmax(0.0f64, d.z)) + fmin(0.0f64, vmaxc(d))
+
+// signed distance in object space
+fun Prim.distance(&this, p: V3): F64 {
+  if (this.kind == K_BOX || this.kind == K_RBOX) {
+    val radius = if (this.kind == K_RBOX) this.s0 else 0.0f64
+    return boxDistance(V3(p.x.abs() - this.half.x + radius, p.y.abs() - this.half.y + radius,
+      p.z.abs() - this.half.z + radius)) - radius
+  }
+  if (this.kind == K_SPHERE) { return vlen(p) - this.half.x }
+  if (this.kind == K_CYL) {
+    val axial = vdot(p, this.axis)
+    val radial = vlen(vsub(p, vmul(this.axis, axial)))
+    val r = radial - this.s1
+    val z = axial.abs() - this.s0
+    return hypot2(fmax(0.0f64, r), fmax(0.0f64, z)) + fmin(0.0f64, fmax(r, z))
+  }
+  val a = this.axisIndex
+  val radial = if (a == 0u32) hypot2(p.y, p.z) else if (a == 1u32) hypot2(p.x, p.z) else hypot2(p.x, p.y)
+  hypot2(radial - this.s0, vget(p, a)) - this.s1
+}
+
+data MatEntry(val name: U64, val line: U64, val kind: String, val emission: Bool)
+
+data LintCam(val pos: V3, val target: V3, val lens: F64, val fstop: F64, val shutter: F64)
+
+data LintScene(
+  val prims: Buf<Prim>,
+  // material names in first-declaration order, and every declaration
+  val matNames: Buf<String>, val mats: Buf<MatEntry>,
+  val sky: Bool, val sun: Bool, val hdri: Bool,
+  val camera: LintCam, val endCamera: LintCam, val hasEnd: Bool, val plugins: PluginRecords
+)
+
+fun LintScene.matIndex(&this, name: &String): U64? {
+  for (i in 0u64 until this.matNames.len) {
+    if (this.matNames[i] == name) { return i }
+  }
+  null
+}
+
+// the first declaration of material `name`
+fun LintScene.firstMat(&this, name: U64): U64? {
+  for (i in 0u64 until this.mats.len) {
+    if (this.mats[i].name == name) { return i }
+  }
+  null
+}
+
+fun LintScene.addMat(&mut this, name: &String, line: U64, kind: String, emission: Bool, replace: Bool) {
+  var idx = this.matIndex(name)
+  if (idx == null) {
+    this.matNames.push(name.share())
+    this.mats.push(MatEntry(this.matNames.len - 1u64, line, kind, emission))
+    return
+  }
+  val at = idx ?: 0u64
+  if (replace) {
+    var kept = Buf<MatEntry>()
+    for (i in 0u64 until this.mats.len) {
+      if (this.mats[i].name != at) { kept.push(this.mats[i].share()) }
+    }
+    this = this.copy(plugins = this.plugins.share(), mats = kept)
+  }
+  this.mats.push(MatEntry(at, line, kind, emission))
+}
+
+fun defaultCam(): LintCam =
+  LintCam(V3(0.0f64, -5.0f64, 1.0f64), V3(0.0f64, 0.0f64, 1.0f64), 50.0f64, 0.0f64, 0.0f64)
+
+private fun mkPrim(kind: U32, line: U64, mat: String, center: V3, half: V3): Prim =
+  Prim(kind, line, mat, center, half, vzero(), 2u32, 0.0f64, 0.0f64, false, false, true, false, false, true)
+
+// One primitive statement (`primitive` in tools/lint.py). Required keys are read in the
+// Python order so that the first missing one is reported.
+fun lintPrimitive(kindName: &String, f: &Fields, line: U64, allowOverlap: Bool): Result<Prim, Fail> {
+  val kind = kindCode(kindName)
+  if (kind == K_AREALIGHT) {
+    val center = f.needVec("loc")?
+    val size = f.pair("size") ?: return Err(missing("size"))
+    val target = f.needVec("target")?
+    val axis = vsub(target, center)
+    val span = vlen(vcross(axis, V3(0.0f64, 0.0f64, 1.0f64)))
+    val power = f.needNum("power")?
+    val rad = power > 0.0f64 && vmaxc(f.vecOr("col", vone())) > 0.0f64
+    val h = fmax(size.a, size.b) / 2.0f64
+    val p = mkPrim(kind, line, "@area${line}", center, V3(h, h, h))
+    return Ok(p.copy(light = true, radiates = rad, solid = false,
+      valid = fmin(size.a, fmin(size.b, span)) > 0.0f64))
+  }
+  if (kind == K_MESH) {
+    val s = f.vecOr("scale", vone())
+    val valid = s.x.abs() >= F32_TINY && s.y.abs() >= F32_TINY && s.z.abs() >= F32_TINY
+    val mat = f.text("mat") ?: "@mesh${line}"
+    val p = mkPrim(kind, line, mat, f.vecOr("pos", vzero()), vzero())
+    return Ok(p.copy(solid = false, valid = valid))
+  }
+  var center = vzero()
+  var half = vzero()
+  var axis = vzero()
+  var axisIndex = 2u32
+  var s0 = 0.0f64
+  var s1 = 0.0f64
+  var valid = true
+  if (kind == K_BOX || kind == K_RBOX) {
+    if (kind == K_BOX && f.has("lo")) {
+      val lo = f.needVec("lo")?
+      val hi = f.needVec("hi")?
+      center = vmul(vadd(lo, hi), 0.5f64)
+      half = vmul(vsub(hi, lo), 0.5f64)
+    } else {
+      center = f.needVec("c")?
+      if (f.has("half")) {
+        half = f.needVec("half")?
+      } else {
+        val size = f.needVec("size")?
+        half = vmul(size, 0.5f64)
+      }
+    }
+    if (kind == K_RBOX) {
+      s0 = f.needNum("r")?
+      valid = 0.0f64 < s0 && s0 <= vminc(half)
+    }
+  } else if (kind == K_CYL) {
+    val a = f.needVec("a")?
+    val b = f.needVec("b")?
+    center = vmul(vadd(a, b), 0.5f64)
+    val direction = vsub(b, center)
+    val length = vlen(direction)
+    val radius = f.needNum("r")?
+    valid = length > 0.0f64 && radius > 0.0f64
+    axis = if (length != 0.0f64) vmul(direction, 1.0f64 / length) else vzero()
+    half = V3(
+      direction.x.abs() + radius * fmax(0.0f64, 1.0f64 - axis.x * axis.x).sqrt(),
+      direction.y.abs() + radius * fmax(0.0f64, 1.0f64 - axis.y * axis.y).sqrt(),
+      direction.z.abs() + radius * fmax(0.0f64, 1.0f64 - axis.z * axis.z).sqrt()
+    )
+    s0 = length
+    s1 = radius
+  } else {
+    center = f.needVec("c")?
+    if (kind == K_SPHERE) {
+      val r = f.needNum("r")?
+      half = V3(r, r, r)
+    } else if (kind == K_TORUS) {
+      val name = f.text("axis") ?: "z"
+      axisIndex = if (name == "x") 0u32 else if (name == "y") 1u32 else 2u32
+      s0 = f.needNum("major")?
+      s1 = f.needNum("minor")?
+      half = V3(if (axisIndex == 0u32) s1 else s0 + s1, if (axisIndex == 1u32) s1 else s0 + s1,
+        if (axisIndex == 2u32) s1 else s0 + s1)
+      valid = s0 > 0.0f64 && s1 > 0.0f64
+    } else {
+      val u = f.needVec("u")?
+      val v = f.needVec("v")?
+      half = vadd(vabs(u), vabs(v))
+      valid = vlen(vcross(u, v)) > 0.0f64
+    }
+  }
+  val solid = kind != K_RECT
+  val light = f.has("light")
+  var radiates = false
+  if (light) {
+    if (kind == K_SPHERE && f.has("power")) {
+      val power = f.needNum("power")?
+      radiates = power > 0.0f64 && vmaxc(f.vecOr("col", vone())) > 0.0f64
+    } else {
+      val rad = f.needVec("rad")?
+      radiates = vmaxc(rad) > 0.0f64
+    }
+  }
+  val mat = f.needText("mat")?
+  Ok(Prim(kind, line, mat, center, half, axis, axisIndex, s0, s1, light, radiates, solid,
+    f.has("flip"), allowOverlap, valid && (!solid || vminc(half) > 0.0f64)))
+}
+
+// `# lint: allow-overlap` at the end of the raw line
+private fun allowsOverlap(text: &String): Bool {
+  val t = text.trimEnd()
+  val mark = "lint: allow-overlap"
+  if (!t.endsWith(mark)) { return false }
+  val b = t.utf8
+  var i = b.len - mark.utf8.len
+  while (i > 0u64 && (b[i - 1u64] == 32u8 || b[i - 1u64] == 9u8)) decreases (i) { i = i - 1u64 }
+  i > 0u64 && b[i - 1u64] == 35u8
+}
+
+// Check one asset reference of a mesh statement.
+private fun lintMeshAsset(name: &String, raw: &String, assets: &IrAssets, assetRoot: &String,
+  fs: &mut Fs, paths: &Paths): Result<Bool, Fail> {
+  var path = raw.share()
+  val isPath = name == "path"
+  if (isPath) {
+    val q = path.find("?")
+    if (q != null) {  // a rigged character: settings ride as a query
+      val file = strRange(path.utf8, 0u64, q)
+      val query = strRange(path.utf8, q + 1u64, path.utf8.len)
+      val lower = file.toLowerAscii()
+      val deform = lower.endsWith(".cfxdeform")
+      if (!deform && !lower.endsWith(".glb") && !lower.endsWith(".gltf")) {
+        return Err(bad("a rigged character must be glTF (.glb): ${pyQuote(file)}"))
+      }
+      val kvs = query.split("&")
+      for (i in 0u64 until kvs.size()) {
+        val kv = kvs.at(i)
+        val eq = kv.find("=")
+        val key = if (eq == null) kv.share() else strRange(kv.utf8, 0u64, eq)
+        val value = if (eq == null) "" else strRange(kv.utf8, eq + 1u64, kv.utf8.len)
+        val valid = if (deform) (key == "deform" || key == "t" || key == "rebuild")
+          else (key == "rig" || key == "clip" || key == "audio" || key == "lipsync" || key == "t" ||
+              key == "speed" || key == "loop" || key == "rebuild")
+        if (!valid) {
+          return Err(bad("unknown character setting ${pyQuote(key)} in ${pyQuote(raw)}"))
+        }
+        if (key == "audio" && !isFile(fs, paths, absFrom(assetRoot, value))) {
+          return Err(bad("character audio does not exist: ${pyQuote(value)}"))
+        }
+      }
+      path = file
+    }
+  }
+  val inline = if (isPath) inlineAssetId(path) else null
+  if (isPath && (isProceduralGeometry(path) || path.startsWith("@cleverfx-sim/"))) { return Ok(true) }
+  if (isPath) {
+    val h = path.rfind("#")
+    if (h != null) { path = strRange(path.utf8, 0u64, h) }  // `file.glb#part`
+  }
+  val exists = if (inline != null) assets.find(inline) != null
+    else isFile(fs, paths, absFrom(assetRoot, path))
+  if (!exists) { return Err(bad("mesh asset does not exist: ${pyQuote(path)}")) }
+  Ok(true)
+}
+
+private fun lintTake(args: &Buf<String>, assetRoot: &String, fs: &mut Fs, paths: &Paths): Result<Bool, Fail> {
+  val n = args.len - 1u64
+  if (n % 2u64 != 0u64) { return Err(bad("take expects KEY VALUE pairs")) }
+  // later duplicates win, as dict(zip(..)) does
+  var keys = Buf<String>()
+  var vals = Buf<String>()
+  var i = 1u64
+  while (i + 1u64 < args.len) decreases (args.len - i) {
+    var at = keys.len
+    for (k in 0u64 until keys.len) {
+      if (keys[k] == args[i]) { at = k }
+    }
+    if (at == keys.len) {
+      keys.push(args[i].share())
+      vals.push(args[i + 1u64].share())
+    } else {
+      vals[at] = args[i + 1u64].share()
+    }
+    i = i + 2u64
+  }
+  var unknown = ""
+  var hasUnknown = false
+  for (k in 0u64 until keys.len) {
+    if (!isTakeKey(keys[k])) {
+      if (!hasUnknown || keys[k] < unknown) { unknown = keys[k].share() }
+      hasUnknown = true
+    }
+  }
+  if (hasUnknown) { return Err(bad("unknown take option ${pyQuote(unknown)}")) }
+  var path: String? = null
+  var fallback: String? = null
+  var hasGeometry = false
+  var hasPrim = false
+  var speed = 1.0f64
+  for (k in 0u64 until keys.len) {
+    if (keys[k] == "path") { path = vals[k].share() }
+    if (keys[k] == "fallback") { fallback = vals[k].share() }
+    if (keys[k] == "geometry") { hasGeometry = true }
+    if (keys[k] == "prim") { hasPrim = true }
+    if (keys[k] == "speed") {
+      speed = pyFloat(vals[k]) ?: return Err(bad("could not convert string to float: ${pyQuote(vals[k])}"))
+    }
+  }
+  val p = path
+  if (p == null || !hasGeometry || !hasPrim || !(speed > 0.0f64)) {
+    return Err(bad("take needs path, geometry, prim and speed > 0"))
+  }
+  var found = isFile(fs, paths, absFrom(assetRoot, p))
+  val fb = fallback
+  if (!found && fb != null) { found = isFile(fs, paths, absFrom(assetRoot, fb)) }
+  if (!found) { return Err(bad("take file does not exist: ${pyQuote(p)}")) }
+  Ok(true)
+}
+
+// One IR line into the scene. `groups` holds the lines of the open `group` statements.
+private fun lintLine(scene: &mut LintScene, groups: &mut Buf<U64>, text: &String, line: U64,
+  tokens: &Buf<String>, assets: &IrAssets, assetRoot: &String, fs: &mut Fs, paths: &Paths): Result<Bool, Fail> {
+  val kind = tokens[0u64].share()
+  if (kind == "overlay") {
+    if (tokens.len < 2u64 || !isOverlayKind(tokens[1u64])) {
+      return Err(bad("overlay needs text, badge, bar or panel"))
+    }
+    return Ok(true)
+  }
+  if (kind == "take") { return lintTake(tokens, assetRoot, fs, paths) }
+  if (allowedKeys(kind) == null) { return Err(bad("unknown statement '${kind}'")) }
+  if (kind == "material") {
+    if (tokens.len < 3u64 || !isMaterialType(tokens[2u64])) {
+      return Err(bad("expected material NAME and a valid TYPE"))
+    }
+    val material = tokens[2u64].share()
+    val f = irFields(kind, tokens, 3u64)?
+    val emission = !(material == "glass" || material == "water" || material == "clay") &&
+      vmaxc(f.vecOr("emit", vzero())) > 0.0f64
+    scene.addMat(tokens[1u64], line, material, emission, false)
+    return Ok(true)
+  }
+  val f = irFields(kind, tokens, 1u64)?
+  if (kind == "volume" && !f.has("path")) { return Err(bad("volume needs a path")) }
+  if (kind == "dustpuff" && !f.has("pos")) { return Err(bad("dustpuff needs pos")) }
+  if (kind == "volume" || kind == "dustpuffs") {
+    val path = f.text("path")
+    if (path != null && !f.has("fallback") && !isFile(fs, paths, absFrom(assetRoot,path))) {
+      return Err(bad("${kind} file does not exist: ${pyQuote(path)}"))
+    }
+  }
+  val shutter = f.num("shutter")
+  if (shutter != null && !(0.0f64 <= shutter && shutter <= 1.0f64)) {
+    return Err(bad("shutter must be between 0 and 1"))
+  }
+  if (kind == "camera") {
+    val pos = f.needVec("pos")?
+    val target = f.needVec("target")?
+    scene = scene.copy(plugins = scene.plugins.share(), camera = LintCam(pos, target, f.numOr("lens", 50.0f64), f.numOr("fstop", 0.0f64), 0.0f64))
+  } else if (kind == "animate") {
+    val c = scene.camera
+    scene = scene.copy(plugins = scene.plugins.share(), hasEnd = true, endCamera = LintCam(f.vecOr("pos", c.pos), f.vecOr("target", c.target),
+      f.numOr("lens", c.lens), c.fstop, 0.0f64))
+  } else if (kind == "sky") {
+    val z = f.vecOr("zenith", vzero())
+    val n = f.vecOr("nadir", vzero())
+    scene = scene.copy(plugins = scene.plugins.share(), sky = fmax(vmaxc(z), vmaxc(n)) > 0.0f64)
+  } else if (kind == "sunsky") {
+    scene = scene.copy(plugins = scene.plugins.share(), sun = f.numOr("exposure", 1.0f64) > 0.0f64)
+  } else if (kind == "hdri") {
+    val on = f.numOr("strength", 1.0f64) > 0.0f64
+    scene = scene.copy(plugins = scene.plugins.share(), hdri = on)
+    if (on) {
+      val path = f.needText("path")?
+      if (!isFile(fs, paths, absFrom(assetRoot, path))) {
+        return Err(bad("HDRI asset does not exist: ${pyQuote(path)}"))
+      }
+    }
+  } else if (kind == "group") {
+    if (!f.has("lo")) { return Err(missing("lo")) }
+    if (!f.has("hi")) { return Err(missing("hi")) }
+    groups.push(line)
+  } else if (kind == "end") {
+    if (groups.len == 0u64) { return Err(bad("end without group")) }
+    groups.pop()
+  } else if (isPrimitive(kind)) {
+    val item = lintPrimitive(kind, f, line, allowsOverlap(text))?
+    if (item.kind == K_AREALIGHT) {
+      scene.addMat(item.mat, line, "emit", item.radiates, true)
+    } else if (item.kind == K_MESH) {
+      for (i in 0u64 until 4u64) {
+        val name = if (i == 0u64) "path" else if (i == 1u64) "tex" else if (i == 2u64) "norm" else "rough"
+        if (i == 0u64 || f.has(name)) {
+          val raw = f.needText(name)?
+          lintMeshAsset(name, raw, assets, assetRoot, fs, paths)?
+        }
+      }
+      if (!f.has("mat")) { scene.addMat(item.mat, line, "plastic", false, true) }
+    }
+    if (scene.matIndex(item.mat) == null) {
+      return Err(bad("declare material '${item.mat}' before use"))
+    }
+    scene.prims.push(item)
+  }
+  Ok(true)
+}
+
+// Parse scene IR (already split from its embedded assets).
+fun lintParse(ir: &Bytes, assets: &IrAssets, assetRoot: &String, fs: &mut Fs, paths: &Paths): Result<LintScene, String> {
+  var scene = LintScene(Buf<Prim>(), Buf<String>(), Buf<MatEntry>(), false, false, false,
+    defaultCam(), defaultCam(), false, pluginRecords())
+  var groups = Buf<U64>()
+  val lines = splitLines(ir)
+  for (i in 0u64 until lines.len) {
+    val line = i + 1u64
+    val text = lines[i].share()
+    scene.plugins.readLine(text)?
+    val split = shlexSplit(text, true)
+    val tokens = when (split) {
+      is Ok -> split.value.share()
+      is Err -> return Err("IR line ${line}: ${split.error}")
+    }
+    if (tokens.len > 0u64) {
+      val r = lintLine(scene, groups, text, line, tokens, assets, assetRoot, fs, paths)
+      when (r) {
+        is Ok -> {}
+        is Err -> {
+          if (r.error.missingKey) {
+            return Err("IR line ${line}: ${tokens[0u64]} requires '${r.error.msg}'")
+          }
+          return Err("IR line ${line}: ${r.error.msg}")
+        }
+      }
+    }
+  }
+  if (groups.len > 0u64) {
+    val last = groups[groups.len - 1u64]
+    return Err("IR line ${last}: close group with 'end'")
+  }
+  Ok(scene)
+}

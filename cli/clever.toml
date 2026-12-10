@@ -1,0 +1,5 @@
+[package]
+name = "cleverfx_cli"
+
+[deps]
+cleverfx = { path = ".." }
