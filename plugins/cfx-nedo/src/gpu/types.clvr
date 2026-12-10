@@ -36,7 +36,7 @@ package cfx_nedo_gpu
   val maxLogScale: F32,  // log(0.5 * gamma * query_radius) with DAT, +inf otherwise
   val minLogScale: F32,  // -20
   val time: F32,         // simulation time at the start of the step (s)
-  val pad0: F32,
+  val nEnergyParts: U32, // ceil(max(n, nPairs) / 256): energy reduction partials
   val pad1: F32,
   val pad2: F32
 )

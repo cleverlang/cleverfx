@@ -20,7 +20,9 @@ typedef struct {
     uint32_t n, nTiles, nParts, nColliders, nPairs, nVT, useDat, mode;
     float dt, velScale, gravity, mu, bulk, slope, tetMu, tetLam;
     float bodyRadius, bodyK, bodyFriction, clothRadius, clothK, clothFriction, frictionEps, edgeEps;
-    float datGamma, datRadius, maxLogScale, minLogScale, time, pad0, pad1, pad2;
+    float datGamma, datRadius, maxLogScale, minLogScale, time;
+    uint32_t nEnergyParts;
+    float pad1, pad2;
 } NedoParams;
 _Static_assert(sizeof(NedoParams) == 128, "SimParams layout (src/gpu/types.clvr)");
 
@@ -213,7 +215,7 @@ static void *nedo_ptr(NedoGpu *g, NSString *name) {
 }
 static id<MTLBuffer> nedo_upload(NedoGpu *g, NSString *name, const void *data, size_t bytes) {
     id<MTLBuffer> b = nedo_buffer(g, name, bytes);
-    if (bytes) memcpy(b.contents, data, bytes);
+    if (bytes && data) memcpy(b.contents, data, bytes);
     return b;
 }
 
