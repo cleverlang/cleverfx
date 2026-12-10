@@ -1,0 +1,187 @@
+package cfx_example_wave
+import std.*
+import cleverfx.*
+
+// ============================================================================
+// cfx-example-wave: the reference CleverFX plugin.
+// A damped 2D wave equation on an n x n grid of spheres, solved on the CPU while the
+// scene is evaluated. One value, `WaveSim`, is a `SimPlugin` (the solver) and an
+// `OraclePlugin` (energy, peak and stability queries plus a stability lint).
+//
+//   var sim = WaveSim(n = 10u32, mat = metal(Metal()))
+//   simulate(sim, 72u32, 24u32) { s, f, t -> camera(Cam(..)) }
+//   oracle(sim)
+// ============================================================================
+
+/// A damped wave pool of `n` x `n` spheres, `spacing` metres apart, centred on the scene
+/// origin at height `z`. `speed` is the wave speed in m/s, `damping` the velocity decay in
+/// 1/s, `amp` the height in metres of the initial bump at the pool's centre, `radius` the
+/// sphere radius and `mat` their material (the enclosing `withMat` when null).
+data WaveSim(
+  val n: U32 = 10u32,
+  val spacing: F32 = 0.42f32,
+  val speed: F32 = 2.4f32,
+  val damping: F32 = 0.35f32,
+  val amp: F32 = 0.55f32,
+  val radius: F32 = 0.16f32,
+  val z: F32 = 0.6f32,
+  val mat: Mat? = null,
+  val h: Buf<F32> = Buf<F32>(),
+  val vel: Buf<F32> = Buf<F32>(),
+  val objs: Buf<U32> = Buf<U32>(), // ids of the spheres, row by row
+  val clock: Buf<F32> = Buf<F32>() // [0] = solver time (s), [1] = last step's dt (s)
+)
+
+/// Largest stable Courant number of the explicit 2D scheme: 1 / sqrt(2).
+const WAVE_CFL_LIMIT: F32 = 0.70710678f32
+
+private fun waveInfo(): PluginInfo =
+  PluginInfo("cfx-example-wave", "0.1.0", "Damped 2D wave pool: SimPlugin + OraclePlugin reference")
+
+impl WaveSim {
+  fun cells(&this): U64 = this.n.toU64() * this.n.toU64()
+
+  /// Height (m) of cell (`ix`, `iy`) above rest; edges mirror, so the pool's rim is free.
+  fun height(&this, ix: U32, iy: U32): F32 {
+    val x = if (ix >= this.n) this.n - 1u32 else ix
+    val y = if (iy >= this.n) this.n - 1u32 else iy
+    this.h[y.toU64() * this.n.toU64() + x.toU64()]
+  }
+
+  /// Courant number c·dt/dx of the last step (0 before the first one).
+  fun courant(&this): F32 =
+    if (this.clock.len < 2u64 || this.spacing <= 0.0f32) 0.0f32 else this.speed * this.clock[1u64] / this.spacing
+
+  /// Kinetic plus potential energy per unit mass and stiffness (m²/s² summed over cells).
+  fun energy(&this): F32 {
+    if (this.h.len == 0u64) { return 0.0f32 }
+    val k = this.speed / this.spacing
+    var e = 0.0f32
+    for (iy in 0u32 until this.n) {
+      for (ix in 0u32 until this.n) {
+        val i = iy.toU64() * this.n.toU64() + ix.toU64()
+        val dx = this.height(ix + 1u32, iy) - this.h[i]
+        val dy = this.height(ix, iy + 1u32) - this.h[i]
+        e = e + 0.5f32 * this.vel[i] * this.vel[i] + 0.5f32 * k * k * (dx * dx + dy * dy)
+      }
+    }
+    e
+  }
+
+  /// Largest |height| (m) over the pool.
+  fun peak(&this): F32 {
+    var m = 0.0f32
+    for (i in 0u64 until this.h.len) {
+      val a = if (this.h[i] < 0.0f32) 0.0f32 - this.h[i] else this.h[i]
+      if (a > m) { m = a }
+    }
+    m
+  }
+}
+
+impl Plugin for WaveSim {
+  fun info(&this): PluginInfo = waveInfo()
+}
+
+impl SimPlugin for WaveSim {
+  fun init(&mut this, sc: &mut Scene) {
+    this.h.clear(); this.vel.clear(); this.objs.clear(); this.clock.clear()
+    this.clock.push(0.0f32); this.clock.push(0.0f32)
+    val mid = (this.n.toF32() - 1.0f32) * 0.5f32
+    val sigma = if (this.n < 4u32) 1.0f32 else this.n.toF32() * 0.16f32
+    for (iy in 0u32 until this.n) {
+      for (ix in 0u32 until this.n) {
+        val gx = ix.toF32() - mid
+        val gy = iy.toF32() - mid
+        val bump = this.amp * (0.0f32 - (gx * gx + gy * gy) / (2.0f32 * sigma * sigma)).exp()
+        this.h.push(bump)
+        this.vel.push(0.0f32)
+        val ball = sc.sphere(Sphere(c = v3(gx * this.spacing, gy * this.spacing, this.z), r = this.radius, mat = this.mat))
+        this.objs.push(ball.id)
+      }
+    }
+  }
+
+  fun step(&mut this, dt: F32) {
+    if (this.h.len == 0u64) { return }
+    val k = this.speed / this.spacing
+    val n = this.n
+    // Semi-implicit Euler: velocities from the current heights, then heights from the new velocities.
+    for (iy in 0u32 until n) {
+      for (ix in 0u32 until n) {
+        val i = iy.toU64() * n.toU64() + ix.toU64()
+        val left = if (ix == 0u32) this.h[i] else this.h[i - 1u64]
+        val down = if (iy == 0u32) this.h[i] else this.h[i - n.toU64()]
+        val lap = left + this.height(ix + 1u32, iy) + down + this.height(ix, iy + 1u32) - 4.0f32 * this.h[i]
+        this.vel[i] = this.vel[i] + dt * (k * k * lap - this.damping * this.vel[i])
+      }
+    }
+    for (i in 0u64 until this.h.len) { this.h[i] = this.h[i] + dt * this.vel[i] }
+    this.clock[0u64] = this.clock[0u64] + dt
+    this.clock[1u64] = dt
+  }
+
+  fun syncAccel(&this, sc: &mut Scene) {
+    for (i in 0u64 until this.objs.len) {
+      sc.set(Obj(this.objs[i]), Pose(pos = v3(0.0f32, 0.0f32, this.h[i])))
+    }
+  }
+
+  fun substeps(&this): U32 = 4u32
+}
+
+private fun argU32(q: &String, index: U64): U32? {
+  val words = q.split(" ")
+  if (words.size() <= index) { return null }
+  val parsed = parseU64(words.at(index), 10u32)
+  when (parsed) {
+    is Ok -> { if (parsed.value > 65535u64) { return null }; return parsed.value.truncU32() }
+    is Err -> { return null }
+  }
+}
+
+impl OraclePlugin for WaveSim {
+  fun queries(&this, out: &mut OracleSink) {
+    out.query("wave.energy", "energy: kinetic + potential energy of the pool (m^2/s^2), time: solver time (s)")
+    out.query("wave.peak", "peak: largest |height| (m), cells: number of spheres")
+    out.query("wave.stability", "courant: c*dt/dx of the last step, limit: 0.7071, stable: courant <= limit")
+  }
+
+  fun ask(&this, q: &String, out: &mut OracleSink): Bool {
+    if (q == "wave.energy") {
+      out.num("energy", this.energy())
+      out.num("time", if (this.clock.len == 0u64) 0.0f32 else this.clock[0u64])
+      return true
+    }
+    if (q == "wave.peak") {
+      out.num("peak", this.peak())
+      out.num("cells", this.h.len.toF32())
+      return true
+    }
+    if (q == "wave.stability") {
+      out.num("courant", this.courant())
+      out.num("limit", WAVE_CFL_LIMIT)
+      out.flag("stable", this.courant() <= WAVE_CFL_LIMIT)
+      return true
+    }
+    // `wave.height IX IY`: the height of one cell, for a scene that bakes it with `askOracle`.
+    if (q.startsWith("wave.height ")) {
+      val ix = argU32(q, 1u64)
+      val iy = argU32(q, 2u64)
+      if (ix == null || iy == null || this.h.len == 0u64) { return false }
+      if (ix >= this.n || iy >= this.n) { return false }
+      out.num("height", this.height(ix, iy))
+      return true
+    }
+    false
+  }
+
+  fun lint(&this, out: &mut OracleSink) {
+    if (this.courant() > WAVE_CFL_LIMIT) {
+      out.error("wave-unstable", "Courant number above 0.7071: lower `speed`, raise `spacing`, or render at a higher fps.")
+    }
+    if (this.amp == 0.0f32) {
+      out.warn("wave-flat", "`amp` is 0, so the pool never moves. Give WaveSim an `amp`.")
+    }
+  }
+}

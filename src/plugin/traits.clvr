@@ -1,0 +1,270 @@
+package cleverfx
+import std.*
+import self.math.*
+import self.types.*
+import self.scene.*
+import self.geo.mesh.*
+
+// ============================================================================
+// cleverfx :: plugin :: traits
+// The five capability traits a CleverFX plugin package implements. A plugin is an
+// ordinary CleverLang package: it depends on `cleverfx`, declares a `[cleverfx.plugin]`
+// block in its `clever.toml`, and writes `impl SimPlugin for MySolver { .. }`.
+//
+// CleverLang traits are resolved statically (no trait objects, no stored functions), so a
+// scene hands a plugin *value* to a generic `Scene` hook (registry.clvr):
+//
+//   var sim = waveSim(WaveSim(n = 12u32))
+//   simulate(sim, 96u32, 24u32) { s, f, t -> camera(..) }
+//
+// No trait method receives a capability (`Fs`, `Net`, `Clock`, ..): a plugin sees the
+// `Scene` it is handed and nothing else. A scene that declares the dependency with
+// `caps = []` makes the compiler enforce that (capability budget).
+// ============================================================================
+
+/// Version of the trait signatures in this file. A manifest's `api` must equal it.
+const PLUGIN_API: U32 = 1u32
+
+// Plugin kinds: bits of `PluginManifest.kinds` and of a registry entry.
+const KIND_GEOMETRY: U32 = 1u32
+const KIND_SIM: U32 = 2u32
+const KIND_SHADER: U32 = 4u32
+const KIND_PASS: U32 = 8u32
+const KIND_ORACLE: U32 = 16u32
+
+// GPU capabilities a plugin may require (`gpu = ["compute", "ray_query", "f16"]`).
+const GPU_COMPUTE: U32 = 1u32
+const GPU_RAY_QUERY: U32 = 2u32
+const GPU_F16: U32 = 4u32
+
+/// Who a plugin is: `name` is the manifest's `name`, `version` its `version`.
+data PluginInfo(val name: String, val version: String, val doc: String = "")
+
+/// Every plugin trait extends `Plugin`, so one value can implement several kinds.
+trait Plugin {
+  fun info(&this): PluginInfo
+}
+
+// ── 1. GeometryPlugin ──────────────────────────────────────────────────────
+
+/// A procedural geometry or CAD builder. `build` returns a `TriMesh` in metres, Z-up,
+/// counter-clockwise outward faces; `Scene.addGeometry` registers it like `triMesh`.
+trait GeometryPlugin : Plugin {
+  fun build(&this): TriMesh
+}
+
+// ── 2. SimPlugin ───────────────────────────────────────────────────────────
+
+/// A physics solver stepped once per film frame.
+///   init       create the scene objects the solver drives (called once, before frame 0)
+///   step       advance the state by `dt` seconds (called `substeps()` times per frame)
+///   syncAccel  publish the state to the scene's acceleration structure: one
+///              `sc.set(obj, Pose(..))` per moved body (the renderer refits or rebuilds
+///              the TLAS from those poses)
+trait SimPlugin : Plugin {
+  fun init(&mut this, sc: &mut Scene)
+  fun step(&mut this, dt: F32)
+  fun syncAccel(&this, sc: &mut Scene)
+  fun substeps(&this): U32 = 1u32
+}
+
+// ── 3. ShaderPlugin ────────────────────────────────────────────────────────
+
+const SHADER_MATERIAL: U32 = 0u32
+const SHADER_VOLUME: U32 = 1u32
+
+/// First material-ID slot handed to plugin shaders. Slots 0..15 belong to the
+/// `take(..., materials = [...])` table (CLEVERFX_V3_CONTRACT §1A).
+const SHADER_SLOT_BASE: U32 = 16u32
+const SHADER_SLOT_LIMIT: U32 = 256u32
+
+/// A surface point handed to an `@material` kernel. Directions are unit length and
+/// point away from the surface; `p0..p3` are the plugin's parameters.
+data ShadeIn(val pos: Vec3, val n: Vec3, val wo: Vec3, val u: F32 = 0.0f32, val v: F32 = 0.0f32,
+             val time: F32 = 0.0f32, val p0: F32 = 0.0f32, val p1: F32 = 0.0f32,
+             val p2: F32 = 0.0f32, val p3: F32 = 0.0f32)
+
+/// What an `@material` kernel returns: the inputs of the renderer's layered BSDF.
+data ShadeOut(val base: Vec3, val emission: Vec3, val rough: F32 = 0.5f32, val metallic: F32 = 0.0f32,
+              val ior: F32 = 1.5f32, val transmission: F32 = 0.0f32)
+
+/// What an `@volume` kernel returns at a point: extinction `density` in 1/m (the
+/// CFXV0001 convention), single-scattering `albedo` and emitted radiance.
+data VolumeSample(val density: F32, val albedo: Vec3, val emission: Vec3)
+
+/// Up to four scalar parameters of a shader instance, copied into `ShadeIn.p0..p3`.
+data ShaderParams(val p0: F32 = 0.0f32, val p1: F32 = 0.0f32, val p2: F32 = 0.0f32, val p3: F32 = 0.0f32)
+
+/// A custom `@material` or `@volume` kernel.
+///   shaderKind    SHADER_MATERIAL or SHADER_VOLUME
+///   kernel        name of the plugin package's `kernel fun` the GPU shading stage calls
+///   params        this instance's parameters
+///   fallback      the built-in material a renderer without plugin kernels shows instead
+///   evalMaterial  the kernel's meaning for a surface point (a material plugin overrides it)
+///   evalVolume    the kernel's meaning for a point in a volume (a volume plugin overrides it)
+/// `Scene.useMaterialShader` gives the instance a material-ID slot from SHADER_SLOT_BASE up.
+trait ShaderPlugin : Plugin {
+  fun shaderKind(&this): U32
+  fun kernel(&this): String
+  fun params(&this): ShaderParams = ShaderParams()
+  fun fallback(&this, sc: &mut Scene): Mat
+  fun evalMaterial(&this, x: ShadeIn): ShadeOut =
+    ShadeOut(Vec3(0.5f32, 0.5f32, 0.5f32), Vec3(0.0f32, 0.0f32, 0.0f32))
+  fun evalVolume(&this, pos: Vec3, time: F32): VolumeSample =
+    VolumeSample(0.0f32, Vec3(1.0f32, 1.0f32, 1.0f32), Vec3(0.0f32, 0.0f32, 0.0f32))
+}
+
+// ── 4. PassPlugin ──────────────────────────────────────────────────────────
+
+const STAGE_BEFORE_TONEMAP: U32 = 0u32
+const STAGE_AFTER_TONEMAP: U32 = 1u32
+
+/// One full-frame pass: `kernel` names a `kernel fun` of the plugin package that maps the
+/// `reads` image to the `writes` image ("color" is the frame; other names are scratch
+/// targets the frame graph allocates). `p0..p3` are the pass's parameters.
+data PassNode(val name: String, val kernel: String, val stage: U32, val reads: String, val writes: String,
+              val p0: F32, val p1: F32, val p2: F32, val p3: F32)
+
+/// The passes a plugin adds to a frame. Hooks append with `fg.pass(..)`; the stage is the
+/// hook's own (`beforeTonemap` passes see scene-linear HDR, `afterTonemap` display colour).
+data FrameGraph(val passes: Buf<PassNode>, val stage: Buf<U32>)
+
+fun newFrameGraph(): FrameGraph {
+  var st = Buf<U32>()
+  st.push(STAGE_BEFORE_TONEMAP)
+  FrameGraph(Buf<PassNode>(), st)
+}
+
+impl FrameGraph {
+  fun pass(&mut this, name: String, kernel: String, reads: String = "color", writes: String = "color",
+           p0: F32 = 0.0f32, p1: F32 = 0.0f32, p2: F32 = 0.0f32, p3: F32 = 0.0f32) {
+    this.passes.push(PassNode(name, kernel, this.stage[0u64], reads, writes, p0, p1, p2, p3))
+  }
+}
+
+/// What `onFrameReady` knows about the frame being finished.
+data FrameInfo(val frame: U32, val time: F32)
+
+/// A post-FX or 2D pass.
+///   beforeTonemap  append passes that run on scene-linear HDR, before the tonemapper
+///   afterTonemap   append passes that run on display-referred colour, after it
+///   onFrameReady   draw 2D items over the finished frame (`ov.label`, `ov.badge`, `ov.bar`,
+///                  `ov.panel`), composited before the frame is encoded
+trait PassPlugin : Plugin {
+  fun beforeTonemap(&this, fg: &mut FrameGraph) {}
+  fun afterTonemap(&this, fg: &mut FrameGraph) {}
+  fun onFrameReady(&this, frame: FrameInfo, ov: &mut Overlay) {}
+}
+
+// ── 5. OraclePlugin ────────────────────────────────────────────────────────
+
+/// Where an oracle writes: answers to an `ask` query and `lint` findings. Text is JSON
+/// escaped by the sink; a plugin never writes raw bytes.
+data OracleSink(val out: Buf<U8>, val names: StringList, val docs: StringList, val lints: Buf<U8>,
+                val meta: Buf<U32>)
+
+fun newOracleSink(): OracleSink {
+  var meta = Buf<U32>()
+  meta.push(0u32); meta.push(0u32); meta.push(0u32)
+  OracleSink(Buf<U8>(), stringList(), stringList(), Buf<U8>(), meta)
+}
+
+private fun sinkText(b: &mut Buf<U8>, s: &String) {
+  b.push(34u8)
+  val bs = s.utf8
+  for (i in 0u64 until bs.len) {
+    val ch = bs[i]
+    if (ch == 10u8) { b.push(92u8); b.push(110u8) }
+    else if (ch < 32u8) { b.push(32u8) }
+    else {
+      if (ch == 34u8 || ch == 92u8) { b.push(92u8) }
+      b.push(ch)
+    }
+  }
+  b.push(34u8)
+}
+
+private fun sinkNum(b: &mut Buf<U8>, x: F32) {
+  // NaN and infinities are not JSON; an oracle that divides by zero reports null.
+  if (x != x || x > 3.0e38f32 || x < -3.0e38f32) {
+    b.push(110u8); b.push(117u8); b.push(108u8); b.push(108u8)
+  } else {
+    val s = x.toFixed(5u32)
+    val bs = s.utf8
+    for (i in 0u64 until bs.len) { b.push(bs[i]) }
+  }
+}
+
+// meta[0] = fields written in the open answer, [1] = lint errors, [2] = lint warnings
+private fun sinkKey(sink: &mut OracleSink, k: &String) {
+  if (sink.meta[0u64] != 0u32) { sink.out.push(44u8) }
+  sink.meta[0u64] = sink.meta[0u64] + 1u32
+  sinkText(sink.out, k)
+  sink.out.push(58u8)
+}
+
+private fun sinkPut(b: &mut Buf<U8>, s: &Bytes) {
+  for (i in 0u64 until s.len) { b.push(s[i]) }
+}
+
+private fun sinkFinding(sink: &mut OracleSink, level: &String, code: &String, fix: &String) {
+  if (sink.lints.len != 0u64) { sink.lints.push(44u8) }
+  sinkPut(sink.lints, b"{\"level\":"); sinkText(sink.lints, level)
+  sinkPut(sink.lints, b",\"code\":"); sinkText(sink.lints, code)
+  sinkPut(sink.lints, b",\"fix\":"); sinkText(sink.lints, fix)
+  sink.lints.push(125u8)
+}
+
+impl OracleSink {
+  /// Declare a query this oracle answers (called from `queries`).
+  fun query(&mut this, name: String, doc: String = "") {
+    this.names.add(name)
+    this.docs.add(doc)
+  }
+
+  /// A numeric field of the answer.
+  fun num(&mut this, k: String, v: F32) { sinkKey(this, k); sinkNum(this.out, v) }
+
+  /// A vector field of the answer.
+  fun vec(&mut this, k: String, v: Vec3) {
+    sinkKey(this, k)
+    this.out.push(91u8)
+    sinkNum(this.out, v.x); this.out.push(44u8); sinkNum(this.out, v.y); this.out.push(44u8); sinkNum(this.out, v.z)
+    this.out.push(93u8)
+  }
+
+  /// A text field of the answer.
+  fun text(&mut this, k: String, v: String) { sinkKey(this, k); sinkText(this.out, v) }
+
+  /// A yes/no field of the answer.
+  fun flag(&mut this, k: String, v: Bool) {
+    sinkKey(this, k)
+    if (v) { this.out.push(116u8); this.out.push(114u8); this.out.push(117u8); this.out.push(101u8) }
+    else { this.out.push(102u8); this.out.push(97u8); this.out.push(108u8); this.out.push(115u8); this.out.push(101u8) }
+  }
+
+  /// A lint finding that `./cleverfx lint --strict` fails on.
+  fun error(&mut this, code: String, fix: String) {
+    this.meta[1u64] = this.meta[1u64] + 1u32
+    sinkFinding(this, "error", code, fix)
+  }
+
+  /// A lint finding that is reported and does not fail a strict lint.
+  fun warn(&mut this, code: String, fix: String) {
+    this.meta[2u64] = this.meta[2u64] + 1u32
+    sinkFinding(this, "warn", code, fix)
+  }
+}
+
+/// Custom `ask` queries and `lint` checks, answered while the scene is evaluated.
+///   queries  declare each query with `out.query("wave.energy", "what it returns")`
+///   ask      answer `q` (a declared name, optionally followed by space-separated
+///            arguments) with `out.num/vec/text/flag`; return false for an unknown query
+///   lint     report findings with `out.error(code, fix)` / `out.warn(code, fix)`
+/// `Scene.oracle(p)` bakes every declared query and the lint findings into the scene, where
+/// `./cleverfx ask SCENE "plugin NAME"`, `./cleverfx lint` and the MCP `ask` tool read them.
+trait OraclePlugin : Plugin {
+  fun queries(&this, out: &mut OracleSink)
+  fun ask(&this, q: &String, out: &mut OracleSink): Bool
+  fun lint(&this, out: &mut OracleSink) {}
+}

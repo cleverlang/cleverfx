@@ -1,0 +1,489 @@
+package cleverfx
+import std.*
+
+// ============================================================================
+// cleverfx :: plugin :: manifest
+// Parser and validator for the `[cleverfx.plugin]` block of a plugin's `clever.toml`,
+// and SHA-256 for its pinned assets.
+//
+//   [cleverfx.plugin]
+//   name    = "cfx-example-wave"          # [a-z][a-z0-9-]*, at most 64 bytes
+//   version = "0.1.0"                     # MAJOR.MINOR.PATCH
+//   api     = 1                           # PLUGIN_API of the traits it was written for
+//   kind    = ["sim", "oracle"]           # geometry | sim | shader | pass | oracle
+//   gpu     = ["compute"]                 # compute | ray_query | f16 (required of the device)
+//   caps    = []                          # Fs | Net | Clock | Rng | In | Out it needs granted
+//   doc     = "one line for agents"
+//
+//   [[cleverfx.plugin.ask]]               # a query its OraclePlugin answers
+//   query = "wave.energy"
+//   doc   = "what the answer holds"
+//
+//   [[cleverfx.plugin.assets]]            # a pinned download (weights, textures, tables)
+//   path   = "assets/weights.bin"         # relative, inside the package
+//   url    = "https://host/weights.bin"   # https://, http:// or file://
+//   sha256 = "<64 lowercase hex digits>"
+//   size   = 1048576                      # bytes; optional
+//
+// The CleverLang compiler this repository pins rejects `clever.toml` sections it does not
+// know. Until it lets tool tables through, write each line of the block behind `#:`
+// (`#: [cleverfx.plugin]`, `#: name = ".."`); both spellings parse here. The block stays in
+// `clever.toml`, so the package's content hash covers the manifest and its pins.
+//
+// The grammar is the TOML subset the block needs: `key = "string"`, `key = 123`,
+// `key = ["a", "b"]` on one line, `#` comments. tools/plugin_discover.py validates the same
+// rules with Python's TOML parser; tools/test_plugin_sdk.py holds the two to one answer.
+// ============================================================================
+
+/// A pinned download. `size` is 0 when the manifest does not give one.
+data AssetPin(val path: String, val url: String, val sha256: String, val size: U64)
+
+/// A query the plugin's `OraclePlugin` declares.
+data AskDecl(val query: String, val doc: String)
+
+/// A validated `[cleverfx.plugin]` block. `kinds` holds KIND_* bits and `gpu` GPU_* bits.
+data PluginManifest(val name: String, val version: String, val api: U32, val kinds: U32, val gpu: U32,
+                    val doc: String, val caps: StringList, val assets: Buf<AssetPin>, val asks: Buf<AskDecl>)
+
+// ── Text helpers ───────────────────────────────────────────────────────────
+
+private fun textOf(b: &Buf<U8>): String = fromUtf8Lossy(b)
+
+private fun isSpaceByte(c: U8): Bool = c == 32u8 || c == 9u8 || c == 13u8
+
+private fun isDigit(c: U8): Bool = c >= 48u8 && c <= 57u8
+
+private fun isLower(c: U8): Bool = c >= 97u8 && c <= 122u8
+
+// One manifest line: the text after an optional `#:`, without its comment, trimmed.
+// Returns false for a line that is blank or only a comment.
+private fun cleanLine(line: &String, out: &mut Buf<U8>): Bool {
+  out.clear()
+  val b = line.utf8
+  var i = 0u64
+  while (i < b.len && isSpaceByte(b[i])) decreases (b.len - i) { i = i + 1u64 }
+  if (i + 1u64 < b.len && b[i] == 35u8 && b[i + 1u64] == 58u8) {
+    i = i + 2u64
+    while (i < b.len && isSpaceByte(b[i])) decreases (b.len - i) { i = i + 1u64 }
+  }
+  var quoted = false
+  var escaped = false
+  while (i < b.len) decreases (b.len - i) {
+    val c = b[i]
+    if (quoted) {
+      if (escaped) { escaped = false }
+      else if (c == 92u8) { escaped = true }
+      else if (c == 34u8) { quoted = false }
+    } else {
+      if (c == 35u8) { break }
+      if (c == 34u8) { quoted = true }
+    }
+    out.push(c)
+    i = i + 1u64
+  }
+  while (out.len > 0u64 && isSpaceByte(out[out.len - 1u64])) decreases (out.len) { out.pop() }
+  out.len > 0u64
+}
+
+// Reads the string literal that starts at `b[at]` (a `"`). Returns the index after the
+// closing quote, or 0 when the literal is malformed.
+private fun readString(b: &Buf<U8>, at: U64, out: &mut Buf<U8>): U64 {
+  out.clear()
+  if (at >= b.len || b[at] != 34u8) { return 0u64 }
+  var i = at + 1u64
+  while (i < b.len) decreases (b.len - i) {
+    val c = b[i]
+    if (c == 34u8) { return i + 1u64 }
+    if (c == 92u8) {
+      if (i + 1u64 >= b.len) { return 0u64 }
+      val e = b[i + 1u64]
+      if (e == 110u8) { out.push(10u8) }
+      else if (e == 116u8) { out.push(9u8) }
+      else if (e == 34u8 || e == 92u8) { out.push(e) }
+      else { return 0u64 }
+      i = i + 2u64
+    } else {
+      out.push(c)
+      i = i + 1u64
+    }
+  }
+  0u64
+}
+
+private fun skipSpaces(b: &Buf<U8>, at: U64): U64 {
+  var i = at
+  while (i < b.len && isSpaceByte(b[i])) decreases (b.len - i) { i = i + 1u64 }
+  i
+}
+
+private fun addError(errors: &mut StringList, a: &String, b: &String) {
+  var sb = stringBuilder()
+  sb.add(a); sb.add(b)
+  errors.add(sb.build())
+}
+
+private fun addIndexed(errors: &mut StringList, table: &String, index: U64, rest: &String) {
+  var sb = stringBuilder()
+  sb.add(table); sb.add("["); sb.addU64(index); sb.add("]."); sb.add(rest)
+  errors.add(sb.build())
+}
+
+// ── Field rules ────────────────────────────────────────────────────────────
+
+/// `[a-z][a-z0-9-]*`, at most 64 bytes.
+fun isPluginName(s: &String): Bool {
+  val b = s.utf8
+  if (b.len == 0u64 || b.len > 64u64 || !isLower(b[0u64])) { return false }
+  for (i in 0u64 until b.len) {
+    if (!(isLower(b[i]) || isDigit(b[i]) || b[i] == 45u8)) { return false }
+  }
+  true
+}
+
+/// `MAJOR.MINOR.PATCH`, each a decimal number of at most 9 digits.
+fun isPluginVersion(s: &String): Bool {
+  val b = s.utf8
+  var parts = 1u32
+  var digits = 0u32
+  for (i in 0u64 until b.len) {
+    if (b[i] == 46u8) {
+      if (digits == 0u32) { return false }
+      parts = parts + 1u32
+      digits = 0u32
+    } else if (isDigit(b[i])) {
+      digits = digits + 1u32
+      if (digits > 9u32) { return false }
+    } else { return false }
+  }
+  parts == 3u32 && digits != 0u32
+}
+
+/// 64 lowercase hexadecimal digits.
+fun isSha256Hex(s: &String): Bool {
+  val b = s.utf8
+  if (b.len != 64u64) { return false }
+  for (i in 0u64 until b.len) {
+    if (!(isDigit(b[i]) || (b[i] >= 97u8 && b[i] <= 102u8))) { return false }
+  }
+  true
+}
+
+/// A relative path that stays inside the package: no empty, `.` or `..` component, no
+/// backslash, no leading `/`.
+fun isPackagePath(s: &String): Bool {
+  val b = s.utf8
+  if (b.len == 0u64 || b[0u64] == 47u8) { return false }
+  var start = 0u64
+  for (i in 0u64 until b.len + 1u64) {
+    if (i == b.len || b[i] == 47u8) {
+      val n = i - start
+      if (n == 0u64) { return false }
+      if (n == 1u64 && b[start] == 46u8) { return false }
+      if (n == 2u64 && b[start] == 46u8 && b[start + 1u64] == 46u8) { return false }
+      start = i + 1u64
+    } else if (b[i] == 92u8 || b[i] < 32u8) { return false }
+  }
+  true
+}
+
+/// `https://`, `http://` or `file://` followed by something.
+fun isAssetUrl(s: &String): Bool =
+  (s.startsWith("https://") && s.utf8.len > 8u64) || (s.startsWith("http://") && s.utf8.len > 7u64) ||
+  (s.startsWith("file://") && s.utf8.len > 7u64)
+
+/// KIND_* bit of a manifest kind word; 0 when unknown.
+fun pluginKindBit(s: &String): U32 =
+  if (s == "geometry") 1u32 else if (s == "sim") 2u32 else if (s == "shader") 4u32
+  else if (s == "pass") 8u32 else if (s == "oracle") 16u32 else 0u32
+
+/// GPU_* bit of a manifest gpu word; 0 when unknown.
+fun gpuCapBit(s: &String): U32 =
+  if (s == "compute") 1u32 else if (s == "ray_query") 2u32 else if (s == "f16") 4u32 else 0u32
+
+/// Whether `s` names a CleverLang capability class a dependency budget can grant.
+fun isCapName(s: &String): Bool =
+  s == "Fs" || s == "Net" || s == "Clock" || s == "Rng" || s == "In" || s == "Out"
+
+// ── Parser ─────────────────────────────────────────────────────────────────
+
+private const SEC_OTHER: U32 = 0u32
+private const SEC_PLUGIN: U32 = 1u32
+private const SEC_ASSET: U32 = 2u32
+private const SEC_ASK: U32 = 3u32
+
+// A value is a string, an integer, or a one-line array of strings.
+private const VAL_BAD: U32 = 0u32
+private const VAL_STRING: U32 = 1u32
+private const VAL_INT: U32 = 2u32
+private const VAL_ARRAY: U32 = 3u32
+
+private data Value(val kind: U32, val text: String, val int: U64, val items: StringList)
+
+private fun parseValue(b: &Buf<U8>, at: U64): Value {
+  var scratch = Buf<U8>()
+  var items = stringList()
+  val i = skipSpaces(b, at)
+  if (i >= b.len) { return Value(VAL_BAD, "", 0u64, items) }
+  if (b[i] == 34u8) {
+    val end = readString(b, i, scratch)
+    if (end == 0u64 || skipSpaces(b, end) != b.len) { return Value(VAL_BAD, "", 0u64, items) }
+    return Value(VAL_STRING, textOf(scratch), 0u64, items)
+  }
+  if (b[i] == 91u8) {
+    var j = skipSpaces(b, i + 1u64)
+    while (j < b.len && b[j] != 93u8) decreases (b.len - j) {
+      val end = readString(b, j, scratch)
+      if (end == 0u64) { return Value(VAL_BAD, "", 0u64, stringList()) }
+      items.add(textOf(scratch))
+      j = skipSpaces(b, end)
+      if (j < b.len && b[j] == 44u8) { j = skipSpaces(b, j + 1u64) }
+      else if (j >= b.len || b[j] != 93u8) { return Value(VAL_BAD, "", 0u64, stringList()) }
+    }
+    if (j >= b.len || skipSpaces(b, j + 1u64) != b.len) { return Value(VAL_BAD, "", 0u64, stringList()) }
+    return Value(VAL_ARRAY, "", 0u64, items)
+  }
+  var n = 0u64
+  var j = i
+  while (j < b.len && isDigit(b[j])) decreases (b.len - j) {
+    if (j - i >= 18u64) { return Value(VAL_BAD, "", 0u64, items) }
+    n = n * 10u64 + (b[j] - 48u8).toU64()
+    j = j + 1u64
+  }
+  if (j == i || j != b.len) { return Value(VAL_BAD, "", 0u64, items) }
+  Value(VAL_INT, "", n, items)
+}
+
+private fun sameBytes(b: &Buf<U8>, s: &String): Bool {
+  val t = s.utf8
+  if (b.len != t.len) { return false }
+  for (i in 0u64 until b.len) {
+    if (b[i] != t[i]) { return false }
+  }
+  true
+}
+
+private fun flushAsset(assets: &mut Buf<AssetPin>, errors: &mut StringList, path: &String, url: &String,
+                       sha: &String, size: U64) {
+  val i = assets.len
+  if (!isPackagePath(path)) { addIndexed(errors, "assets", i, "path: expected a relative path inside the package") }
+  if (!isAssetUrl(url)) { addIndexed(errors, "assets", i, "url: expected https://, http:// or file://") }
+  if (!isSha256Hex(sha)) { addIndexed(errors, "assets", i, "sha256: expected 64 lowercase hex digits") }
+  assets.push(AssetPin(path.share(), url.share(), sha.share(), size))
+}
+
+private fun flushAsk(asks: &mut Buf<AskDecl>, errors: &mut StringList, query: &String, doc: &String) {
+  val i = asks.len
+  if (query.utf8.len == 0u64 || query.contains(" ")) { addIndexed(errors, "ask", i, "query: expected a name without spaces") }
+  asks.push(AskDecl(query.share(), doc.share()))
+}
+
+/// Parse and validate the `[cleverfx.plugin]` block of `toml` (a whole `clever.toml`).
+/// Returns null when the file has no such block. Every rule the block breaks adds one
+/// line to `errors`; a manifest is valid when the result is non-null and `errors` is empty.
+fun parsePluginManifest(toml: &String, errors: &mut StringList): PluginManifest? {
+  val lines = toml.lines()
+  var line = Buf<U8>()
+  var key = Buf<U8>()
+  var section = SEC_OTHER
+  var found = false
+  var name = ""
+  var version = ""
+  var doc = ""
+  var api = 0u32
+  var kinds = 0u32
+  var gpu = 0u32
+  var hasKind = false
+  var hasApi = false
+  var caps = stringList()
+  var assets = Buf<AssetPin>()
+  var asks = Buf<AskDecl>()
+  // the open [[..assets]] / [[..ask]] entry
+  var aPath = ""
+  var aUrl = ""
+  var aSha = ""
+  var aSize = 0u64
+  var qName = ""
+  var qDoc = ""
+
+  for (ln in 0u64 until lines.size()) {
+    if (!cleanLine(lines.at(ln), line)) {
+      // blank or comment
+    } else if (line[0u64] == 91u8) {
+      if (section == SEC_ASSET) { flushAsset(assets, errors, aPath, aUrl, aSha, aSize) }
+      if (section == SEC_ASK) { flushAsk(asks, errors, qName, qDoc) }
+      aPath = ""; aUrl = ""; aSha = ""; aSize = 0u64; qName = ""; qDoc = ""
+      if (sameBytes(line, "[cleverfx.plugin]")) {
+        if (found) { errors.add("[cleverfx.plugin]: declared twice") }
+        found = true
+        section = SEC_PLUGIN
+      } else if (sameBytes(line, "[[cleverfx.plugin.assets]]")) { section = SEC_ASSET }
+      else if (sameBytes(line, "[[cleverfx.plugin.ask]]")) { section = SEC_ASK }
+      else {
+        val head = textOf(line)
+        if (head.startsWith("[cleverfx.") || head.startsWith("[[cleverfx.")) { addError(errors, "unknown table ", head) }
+        section = SEC_OTHER
+      }
+    } else if (section != SEC_OTHER) {
+    // key = value
+    var eq = 0u64
+    while (eq < line.len && line[eq] != 61u8) decreases (line.len - eq) { eq = eq + 1u64 }
+    key.clear()
+    for (i in 0u64 until eq) {
+      if (!isSpaceByte(line[i])) { key.push(line[i]) }
+    }
+    val k = textOf(key)
+    if (eq >= line.len || key.len == 0u64) {
+      var sb = stringBuilder()
+      sb.add("line "); sb.addU64(ln + 1u64); sb.add(": expected key = value")
+      errors.add(sb.build())
+    } else {
+    val v = parseValue(line, eq + 1u64)
+    if (v.kind == VAL_BAD) {
+      addError(errors, k, ": expected a string, an integer or a one-line array of strings")
+    } else if (section == SEC_PLUGIN) {
+      if (k == "name" && v.kind == VAL_STRING) { name = v.text.share() }
+      else if (k == "version" && v.kind == VAL_STRING) { version = v.text.share() }
+      else if (k == "doc" && v.kind == VAL_STRING) { doc = v.text.share() }
+      else if (k == "api" && v.kind == VAL_INT) { api = if (v.int > 65535u64) 65535u32 else v.int.truncU32(); hasApi = true }
+      else if (k == "kind" && v.kind != VAL_INT) {
+        hasKind = true
+        var words = stringList()
+        if (v.kind == VAL_STRING) { words.add(v.text) }
+        else { for (i in 0u64 until v.items.size()) { words.add(v.items.at(i)) } }
+        for (i in 0u64 until words.size()) {
+          val bit = pluginKindBit(words.at(i))
+          if (bit == 0u32) { addError(errors, "kind: unknown kind ", words.at(i)) }
+          kinds = kinds | bit
+        }
+      }
+      else if (k == "gpu" && v.kind == VAL_ARRAY) {
+        for (i in 0u64 until v.items.size()) {
+          val bit = gpuCapBit(v.items.at(i))
+          if (bit == 0u32) { addError(errors, "gpu: unknown capability ", v.items.at(i)) }
+          gpu = gpu | bit
+        }
+      }
+      else if (k == "caps" && v.kind == VAL_ARRAY) {
+        for (i in 0u64 until v.items.size()) {
+          if (!isCapName(v.items.at(i))) { addError(errors, "caps: unknown capability ", v.items.at(i)) }
+          caps.add(v.items.at(i))
+        }
+      }
+      else if (k == "name" || k == "version" || k == "doc" || k == "api" || k == "kind" || k == "gpu" || k == "caps") {
+        addError(errors, k, ": wrong type")
+      }
+      else { addError(errors, "unknown key ", k) }
+    } else if (section == SEC_ASSET) {
+      if (k == "path" && v.kind == VAL_STRING) { aPath = v.text.share() }
+      else if (k == "url" && v.kind == VAL_STRING) { aUrl = v.text.share() }
+      else if (k == "sha256" && v.kind == VAL_STRING) { aSha = v.text.share() }
+      else if (k == "size" && v.kind == VAL_INT) { aSize = v.int }
+      else if (k == "path" || k == "url" || k == "sha256" || k == "size") { addIndexed(errors, "assets", assets.len, "wrong type") }
+      else { addIndexed(errors, "assets", assets.len, "unknown key") }
+    } else {
+      if (k == "query" && v.kind == VAL_STRING) { qName = v.text.share() }
+      else if (k == "doc" && v.kind == VAL_STRING) { qDoc = v.text.share() }
+      else if (k == "query" || k == "doc") { addIndexed(errors, "ask", asks.len, "wrong type") }
+      else { addIndexed(errors, "ask", asks.len, "unknown key") }
+    }
+    }
+    }
+  }
+  if (section == SEC_ASSET) { flushAsset(assets, errors, aPath, aUrl, aSha, aSize) }
+  if (section == SEC_ASK) { flushAsk(asks, errors, qName, qDoc) }
+  if (!found) {
+    if (assets.len != 0u64 || asks.len != 0u64) { errors.add("[cleverfx.plugin]: missing") }
+    else { return null }
+  }
+
+  if (!isPluginName(name)) { errors.add("name: expected [a-z][a-z0-9-]*, at most 64 bytes") }
+  if (!isPluginVersion(version)) { errors.add("version: expected MAJOR.MINOR.PATCH") }
+  if (!hasApi) { errors.add("api: required") }
+  else if (api != 1u32) { errors.add("api: this CleverFX implements plugin API 1") }
+  if (!hasKind || kinds == 0u32) { errors.add("kind: expected one or more of geometry, sim, shader, pass, oracle") }
+  if (asks.len != 0u64 && (kinds & 16u32) == 0u32) { errors.add("ask: only an oracle plugin declares queries") }
+  PluginManifest(name, version, api, kinds, gpu, doc, caps, assets, asks)
+}
+
+// ── SHA-256 (FIPS 180-4) ───────────────────────────────────────────────────
+
+private const SHA_K: Array<U32, 64> = [
+  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+  0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+  0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+  0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+  0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+  0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+  0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+  0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2
+]
+
+private fun rotr32(x: U32, n: U32): U32 = (x >> n) | (x << (32u32 - n))
+
+private fun shaBlock(st: &mut Buf<U32>, w: &mut Buf<U32>) {
+  for (t in 16u64 until 64u64) {
+    val a = w[t - 15u64]
+    val b = w[t - 2u64]
+    val s0 = rotr32(a, 7u32) ^ rotr32(a, 18u32) ^ (a >> 3u32)
+    val s1 = rotr32(b, 17u32) ^ rotr32(b, 19u32) ^ (b >> 10u32)
+    w[t] = w[t - 16u64] +% s0 +% w[t - 7u64] +% s1
+  }
+  var a = st[0u64]; var b = st[1u64]; var c = st[2u64]; var d = st[3u64]
+  var e = st[4u64]; var f = st[5u64]; var g = st[6u64]; var h = st[7u64]
+  for (t in 0u64 until 64u64) {
+    val s1 = rotr32(e, 6u32) ^ rotr32(e, 11u32) ^ rotr32(e, 25u32)
+    val ch = (e & f) ^ (~e & g)
+    val t1 = h +% s1 +% ch +% SHA_K[t] +% w[t]
+    val s0 = rotr32(a, 2u32) ^ rotr32(a, 13u32) ^ rotr32(a, 22u32)
+    val maj = (a & b) ^ (a & c) ^ (b & c)
+    val t2 = s0 +% maj
+    h = g; g = f; f = e; e = d +% t1
+    d = c; c = b; b = a; a = t1 +% t2
+  }
+  st[0u64] = st[0u64] +% a; st[1u64] = st[1u64] +% b; st[2u64] = st[2u64] +% c; st[3u64] = st[3u64] +% d
+  st[4u64] = st[4u64] +% e; st[5u64] = st[5u64] +% f; st[6u64] = st[6u64] +% g; st[7u64] = st[7u64] +% h
+}
+
+// Byte `i` of the padded message: the data, 0x80, zeros, then the bit length big-endian.
+private fun shaByte(msg: &Bytes, total: U64, i: U64): U8 {
+  if (i < msg.len) { return msg[i] }
+  if (i == msg.len) { return 128u8 }
+  if (i < total - 8u64) { return 0u8 }
+  val shift = (total - 1u64 - i) * 8u64
+  ((msg.len * 8u64) >> shift).truncU8()
+}
+
+/// SHA-256 of `msg` as 64 lowercase hex digits.
+fun sha256Hex(msg: &Bytes): String {
+  var st = Buf<U32>()
+  st.push(0x6a09e667u32); st.push(0xbb67ae85u32); st.push(0x3c6ef372u32); st.push(0xa54ff53au32)
+  st.push(0x510e527fu32); st.push(0x9b05688cu32); st.push(0x1f83d9abu32); st.push(0x5be0cd19u32)
+  var w = Buf<U32>()
+  for (t in 0u64 until 64u64) { w.push(0u32) }
+  val total = ((msg.len + 8u64) / 64u64 + 1u64) * 64u64
+  for (blk in 0u64 until total / 64u64) {
+    for (t in 0u64 until 16u64) {
+      val o = blk * 64u64 + t * 4u64
+      w[t] = (shaByte(msg, total, o).toU32() << 24u32) | (shaByte(msg, total, o + 1u64).toU32() << 16u32) |
+             (shaByte(msg, total, o + 2u64).toU32() << 8u32) | shaByte(msg, total, o + 3u64).toU32()
+    }
+    shaBlock(st, w)
+  }
+  var hex = Buf<U8>()
+  for (i in 0u64 until 8u64) {
+    for (k in 0u32 until 8u32) {
+      val nib = ((st[i] >> (28u32 - k * 4u32)) & 15u32).truncU8()
+      hex.push(if (nib < 10u8) nib + 48u8 else nib + 87u8)
+    }
+  }
+  textOf(hex)
+}
+
+enum PinCheck { PinOk, PinSizeMismatch, PinHashMismatch }
+
+/// Check downloaded `bytes` against its pin: the size when the pin gives one, then the hash.
+fun verifyAssetPin(pin: &AssetPin, msg: &Bytes): PinCheck {
+  if (pin.size != 0u64 && pin.size != msg.len) { return PinCheck.PinSizeMismatch }
+  if (sha256Hex(msg) != pin.sha256) { return PinCheck.PinHashMismatch }
+  PinCheck.PinOk
+}

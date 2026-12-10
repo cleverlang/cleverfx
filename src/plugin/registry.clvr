@@ -1,0 +1,340 @@
+package cleverfx
+import std.*
+import self.math.*
+import self.types.*
+import self.scene.*
+import self.geo.mesh.*
+import self.modeling.*
+
+// ============================================================================
+// cleverfx :: plugin :: registry
+// The typed `PluginRegistry` and the `Scene` hooks a scene uses to consume plugins:
+//
+//   simulate(sim, frames, fps) { s, f, t -> .. }   SimPlugin
+//   addGeometry(builder, mat)                      GeometryPlugin
+//   useMaterialShader(shader) / useVolumeShader    ShaderPlugin
+//   addPostPass(pass)                              PassPlugin
+//   oracle(plugin) / askOracle(plugin, "q args")   OraclePlugin
+//
+// Every hook records what it did as one `#@cleverfx-plugin {json}` line of the scene IR.
+// IR readers skip `#` lines, so today's renderer is unaffected; `tools/plugin_discover.py`,
+// `./cleverfx ask|lint|spec` and the v3 frame graph read the records.
+// ============================================================================
+
+// ── Record writer ──────────────────────────────────────────────────────────
+
+private fun recBytes(b: &mut Buf<U8>, s: &Bytes) {
+  for (i in 0u64 until s.len) { b.push(s[i]) }
+}
+
+private fun recText(b: &mut Buf<U8>, s: &String) {
+  b.push(34u8)
+  val bs = s.utf8
+  for (i in 0u64 until bs.len) {
+    val ch = bs[i]
+    if (ch < 32u8) { b.push(32u8) }
+    else {
+      if (ch == 34u8 || ch == 92u8) { b.push(92u8) }
+      b.push(ch)
+    }
+  }
+  b.push(34u8)
+}
+
+private fun recU32(b: &mut Buf<U8>, x: U32) {
+  var d = Buf<U8>()
+  var v = x
+  for (k in 0u32 until 12u32) {
+    d.push((v % 10u32).truncU8() + 48u8)
+    v = v / 10u32
+    if (v == 0u32) { break }
+  }
+  for (k in 0u64 until d.len) { b.push(d[d.len - 1u64 - k]) }
+}
+
+private fun recF32(b: &mut Buf<U8>, x: F32) {
+  if (x != x || x > 3.0e38f32 || x < -3.0e38f32) { recBytes(b, b"null") }
+  else {
+    val s = x.toFixed(5u32)
+    val bs = s.utf8
+    for (i in 0u64 until bs.len) { b.push(bs[i]) }
+  }
+}
+
+private fun recOpen(b: &mut Buf<U8>, op: &Bytes, info: &PluginInfo) {
+  recBytes(b, b"#@cleverfx-plugin {\"v\":1,\"op\":\""); recBytes(b, op)
+  recBytes(b, b"\",\"plugin\":"); recText(b, info.name)
+  recBytes(b, b",\"version\":"); recText(b, info.version)
+}
+
+private fun recKeyText(b: &mut Buf<U8>, k: &Bytes, v: &String) {
+  recBytes(b, b",\""); recBytes(b, k); recBytes(b, b"\":"); recText(b, v)
+}
+
+private fun recKeyU32(b: &mut Buf<U8>, k: &Bytes, v: U32) {
+  recBytes(b, b",\""); recBytes(b, k); recBytes(b, b"\":"); recU32(b, v)
+}
+
+private fun recKeyF32(b: &mut Buf<U8>, k: &Bytes, v: F32) {
+  recBytes(b, b",\""); recBytes(b, k); recBytes(b, b"\":"); recF32(b, v)
+}
+
+private fun recClose(b: &mut Buf<U8>) { b.push(125u8); b.push(10u8) }
+
+private fun recParams(b: &mut Buf<U8>, p0: F32, p1: F32, p2: F32, p3: F32) {
+  recBytes(b, b",\"params\":[")
+  recF32(b, p0); b.push(44u8); recF32(b, p1); b.push(44u8); recF32(b, p2); b.push(44u8); recF32(b, p3)
+  b.push(93u8)
+}
+
+// ── PluginRegistry ─────────────────────────────────────────────────────────
+
+/// One registered plugin: its identity, the kinds it was used as (KIND_* bits) and the
+/// material-ID slots it holds (`slotCount` slots from `slotBase`; 0 when it has none).
+data PluginEntry(val name: String, val version: String, val kinds: U32, val slotBase: U32, val slotCount: U32)
+
+/// The plugins of a scene, by name. `Scene` hooks record registrations in the scene IR;
+/// a host or a test that wants them as values builds a `PluginRegistry` with the same rules:
+/// one entry per name, one version per name, material slots handed out from
+/// SHADER_SLOT_BASE without overlap.
+data PluginRegistry(val entries: Buf<PluginEntry>, val nextSlot: Buf<U32>)
+
+fun newPluginRegistry(): PluginRegistry {
+  var next = Buf<U32>()
+  next.push(SHADER_SLOT_BASE)
+  PluginRegistry(Buf<PluginEntry>(), next)
+}
+
+enum RegistryError { VersionClash, SlotsExhausted, EmptyName }
+
+impl PluginRegistry {
+  fun size(&this): U64 = this.entries.len
+
+  /// Index of the plugin named `name`.
+  fun find(&this, name: &String): U64? {
+    for (i in 0u64 until this.entries.len) {
+      if (this.entries[i].name == name) { return i }
+    }
+    null
+  }
+
+  /// Kinds (KIND_* bits) the plugin named `name` is registered as; 0 when absent.
+  fun kindsOf(&this, name: &String): U32 {
+    val i = this.find(name)
+    if (i != null) { this.entries[i].kinds } else { 0u32 }
+  }
+
+  /// Register `info` as `kind` (one KIND_* bit or several). Registering a name again
+  /// adds the kind; a different version under the same name is an error.
+  fun register(&mut this, info: &PluginInfo, kind: U32): Result<U64, RegistryError> {
+    if (info.name.utf8.len == 0u64) { return Err(RegistryError.EmptyName) }
+    val at = this.find(info.name)
+    if (at != null) {
+      val old = this.entries[at].share()
+      if (old.version != info.version) { return Err(RegistryError.VersionClash) }
+      this.entries[at] = PluginEntry(old.name.share(), old.version.share(), old.kinds | kind, old.slotBase, old.slotCount)
+      return Ok(at)
+    }
+    this.entries.push(PluginEntry(info.name.share(), info.version.share(), kind, 0u32, 0u32))
+    Ok(this.entries.len - 1u64)
+  }
+
+  /// Give the shader plugin `info` one more material-ID slot and return it.
+  fun allocSlot(&mut this, info: &PluginInfo): Result<U32, RegistryError> {
+    val slot = this.nextSlot[0u64]
+    if (slot >= SHADER_SLOT_LIMIT) { return Err(RegistryError.SlotsExhausted) }
+    val at = this.register(info, KIND_SHADER)?
+    val old = this.entries[at].share()
+    val base = if (old.slotCount == 0u32) slot else old.slotBase
+    this.entries[at] = PluginEntry(old.name.share(), old.version.share(), old.kinds, base, old.slotCount + 1u32)
+    this.nextSlot[0u64] = slot + 1u32
+    Ok(slot)
+  }
+}
+
+// ── Scene hooks ────────────────────────────────────────────────────────────
+
+// Plugin counters live past the scene builder's own six `meta` words.
+private const META_SHADER_SLOT: U64 = 6u64
+private const META_PASSES: U64 = 7u64
+
+private fun pluginMeta(sc: &mut Scene) {
+  if (sc.meta.len <= META_PASSES) {
+    while (sc.meta.len < META_SHADER_SLOT) decreases (META_SHADER_SLOT - sc.meta.len) { sc.meta.push(0u32) }
+    sc.meta.push(SHADER_SLOT_BASE)
+    sc.meta.push(0u32)
+  }
+}
+
+private fun inFrame(sc: &Scene): Bool = sc.meta[4u64] == 1u32
+
+private fun recUse(sc: &mut Scene, info: &PluginInfo, kind: &Bytes) {
+  recOpen(sc.ir, b"use", info)
+  recBytes(sc.ir, b",\"kind\":\""); recBytes(sc.ir, kind); sc.ir.push(34u8)
+  if (info.doc.utf8.len != 0u64) { recKeyText(sc.ir, b"doc", info.doc) }
+  recClose(sc.ir)
+}
+
+private fun recAnswer(sc: &mut Scene, info: &PluginInfo, q: &String, doc: &String, known: Bool, sink: &OracleSink) {
+  recOpen(sc.ir, b"fact", info)
+  recKeyText(sc.ir, b"query", q)
+  if (doc.utf8.len != 0u64) { recKeyText(sc.ir, b"doc", doc) }
+  if (known) {
+    recBytes(sc.ir, b",\"answer\":{")
+    for (i in 0u64 until sink.out.len) { sc.ir.push(sink.out[i]) }
+    sc.ir.push(125u8)
+  } else {
+    recBytes(sc.ir, b",\"unknown\":true")
+  }
+  recClose(sc.ir)
+}
+
+impl Scene {
+  /// Run the solver `sim` for `frames` film frames at `fps`: `init` once, then per frame
+  /// `substeps()` × `step(dt)`, then `body` with the stepped solver, the frame index and the time
+  /// in seconds (author the camera, exposure and overlays there, as in `animate`), then `syncAccel`.
+  fun <P: SimPlugin> simulate(&mut this, sim: &mut P, frames: U32, fps: U32 = 30u32,
+                              body: (&mut Scene).(&P, U32, F32) -> Unit) {
+    val info = sim.info()
+    recOpen(this.ir, b"use", info)
+    recBytes(this.ir, b",\"kind\":\"sim\"")
+    if (info.doc.utf8.len != 0u64) { recKeyText(this.ir, b"doc", info.doc) }
+    recKeyU32(this.ir, b"frames", frames); recKeyU32(this.ir, b"fps", fps)
+    recKeyU32(this.ir, b"substeps", sim.substeps())
+    recClose(this.ir)
+    sim.init(this)
+    val n = if (sim.substeps() == 0u32) 1u32 else sim.substeps()
+    val dt = 1.0f32 / (fps.toF32() * n.toF32())
+    this.animate(frames, fps) { f, t ->
+      // Frame 0 shows the initial state; every later frame is one frame of solver time on.
+      if (f != 0u32) {
+        for (k in 0u32 until n) { sim.step(dt) }
+      }
+      // `body` first: a frame record takes its camera and exposure before its object poses.
+      body(this, sim, f, t)
+      sim.syncAccel(this)
+    }
+  }
+
+  /// Build the plugin's mesh and register it, like `triMesh(builder.build(), mat, ..)`.
+  fun <P: GeometryPlugin> addGeometry(&mut this, builder: &P, mat: Mat? = null, pos: Vec3? = null,
+                                      rot: Vec3? = null, scale: Vec3? = null): Obj {
+    val info = builder.info()
+    val mesh = builder.build()
+    recOpen(this.ir, b"use", info)
+    recBytes(this.ir, b",\"kind\":\"geometry\"")
+    if (info.doc.utf8.len != 0u64) { recKeyText(this.ir, b"doc", info.doc) }
+    recKeyU32(this.ir, b"vertices", mesh.vertexCount().truncU32())
+    recKeyU32(this.ir, b"triangles", mesh.triangleCount().truncU32())
+    recKeyU32(this.ir, b"prim", this.meta[1u64])
+    recClose(this.ir)
+    this.triMesh(mesh, mat, pos, rot, scale)
+  }
+
+  /// Bind a material plugin: it gets the next material-ID slot (from SHADER_SLOT_BASE) and
+  /// the returned `Mat` carries it. A renderer without plugin kernels shows `fallback`.
+  fun <P: ShaderPlugin> useMaterialShader(&mut this, shader: &P): Mat {
+    pluginMeta(this)
+    val info = shader.info()
+    val slot = this.meta[META_SHADER_SLOT]
+    this.meta[META_SHADER_SLOT] = slot + 1u32
+    val mat = shader.fallback(this)
+    val p = shader.params()
+    recOpen(this.ir, b"shader", info)
+    recBytes(this.ir, if (shader.shaderKind() == SHADER_VOLUME) b",\"kind\":\"volume\"" else b",\"kind\":\"material\"")
+    recKeyText(this.ir, b"kernel", shader.kernel())
+    recKeyU32(this.ir, b"slot", slot)
+    recBytes(this.ir, b",\"mat\":\"m"); recU32(this.ir, mat.id); this.ir.push(34u8)
+    recParams(this.ir, p.p0, p.p1, p.p2, p.p3)
+    if (slot >= SHADER_SLOT_LIMIT) { recBytes(this.ir, b",\"error\":\"material slots exhausted\"") }
+    recClose(this.ir)
+    mat
+  }
+
+  /// Bind a volume plugin to the world box `lo..hi` (metres); returns its slot.
+  fun <P: ShaderPlugin> useVolumeShader(&mut this, shader: &P, lo: Vec3, hi: Vec3): U32 {
+    pluginMeta(this)
+    val info = shader.info()
+    val slot = this.meta[META_SHADER_SLOT]
+    this.meta[META_SHADER_SLOT] = slot + 1u32
+    val p = shader.params()
+    val o = this.origin()
+    recOpen(this.ir, b"shader", info)
+    recBytes(this.ir, b",\"kind\":\"volume\"")
+    recKeyText(this.ir, b"kernel", shader.kernel())
+    recKeyU32(this.ir, b"slot", slot)
+    recBytes(this.ir, b",\"aabb\":[")
+    recF32(this.ir, o.x + lo.x); this.ir.push(44u8); recF32(this.ir, o.y + lo.y); this.ir.push(44u8)
+    recF32(this.ir, o.z + lo.z); this.ir.push(44u8); recF32(this.ir, o.x + hi.x); this.ir.push(44u8)
+    recF32(this.ir, o.y + hi.y); this.ir.push(44u8); recF32(this.ir, o.z + hi.z); this.ir.push(93u8)
+    recParams(this.ir, p.p0, p.p1, p.p2, p.p3)
+    if (slot >= SHADER_SLOT_LIMIT) { recBytes(this.ir, b",\"error\":\"material slots exhausted\"") }
+    recClose(this.ir)
+    slot
+  }
+
+  /// Add a post-FX / 2D pass. Outside `animate` (or `simulate`) it registers the plugin's
+  /// `beforeTonemap` and `afterTonemap` passes for the whole shot and draws `onFrameReady`
+  /// on every frame; inside, it draws `onFrameReady` for that frame (pass `frame` and `time`).
+  fun <P: PassPlugin> addPostPass(&mut this, pass: &P, frame: U32 = 0u32, time: F32 = 0.0f32) {
+    pluginMeta(this)
+    val info = pass.info()
+    if (!inFrame(this)) {
+      recUse(this, info, b"pass")
+      var fg = newFrameGraph()
+      pass.beforeTonemap(fg)
+      fg.stage[0u64] = STAGE_AFTER_TONEMAP
+      pass.afterTonemap(fg)
+      for (i in 0u64 until fg.passes.len) {
+        val node = fg.passes[i].share()
+        recOpen(this.ir, b"pass", info)
+        recBytes(this.ir, if (node.stage == STAGE_AFTER_TONEMAP) b",\"stage\":\"afterTonemap\"" else b",\"stage\":\"beforeTonemap\"")
+        recKeyU32(this.ir, b"order", this.meta[META_PASSES])
+        this.meta[META_PASSES] = this.meta[META_PASSES] + 1u32
+        recKeyText(this.ir, b"name", node.name)
+        recKeyText(this.ir, b"kernel", node.kernel)
+        recKeyText(this.ir, b"reads", node.reads)
+        recKeyText(this.ir, b"writes", node.writes)
+        recParams(this.ir, node.p0, node.p1, node.p2, node.p3)
+        recClose(this.ir)
+      }
+    }
+    this.overlay { pass.onFrameReady(FrameInfo(frame, time), this) }
+  }
+
+  /// Bake the oracle into the scene: every query it declares is answered now, and its lint
+  /// findings are recorded. Call it after the state it reports on exists (after `simulate`
+  /// for an end-of-shot report). Returns the number of lint errors.
+  fun <P: OraclePlugin> oracle(&mut this, plugin: &P): U32 {
+    val info = plugin.info()
+    recUse(this, info, b"oracle")
+    var decl = newOracleSink()
+    plugin.queries(decl)
+    for (i in 0u64 until decl.names.size()) {
+      val q = decl.names.at(i)
+      var sink = newOracleSink()
+      val known = plugin.ask(q, sink)
+      recAnswer(this, info, q, decl.docs.at(i), known, sink)
+    }
+    var lints = newOracleSink()
+    plugin.lint(lints)
+    if (lints.lints.len != 0u64) {
+      recOpen(this.ir, b"lint", info)
+      recBytes(this.ir, b",\"findings\":[")
+      for (i in 0u64 until lints.lints.len) { this.ir.push(lints.lints[i]) }
+      this.ir.push(93u8)
+      recClose(this.ir)
+    }
+    lints.meta[1u64]
+  }
+
+  /// Bake the answer to one query with arguments (`askOracle(sim, "wave.height 0.5 0.2")`).
+  /// Returns false when the oracle does not know the query.
+  fun <P: OraclePlugin> askOracle(&mut this, plugin: &P, query: String): Bool {
+    val info = plugin.info()
+    var sink = newOracleSink()
+    val known = plugin.ask(query, sink)
+    recAnswer(this, info, query, "", known, sink)
+    known
+  }
+}

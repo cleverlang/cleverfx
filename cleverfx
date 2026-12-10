@@ -3,7 +3,7 @@
 #
 #   ./cleverfx build                          build out/cleverfx_core, Metal libraries, out/cleverfx-rt
 #   ./cleverfx check                          type-check the DSL, the engine and every example
-#   ./cleverfx spec                           print the compact DSL and CLI reference
+#   ./cleverfx spec [scene]                   print the DSL and CLI reference, plus the plugins a scene depends on
 #   ./cleverfx inspect <scene> [--json]       report scene stats and lint warnings, without GPU
 #   ./cleverfx lint <scene> [--strict]        check geometry and all camera frames
 #   ./cleverfx render <scene> [renderer opts] render a scene package dir, a .clvr file, or a .cfx scene
@@ -11,6 +11,9 @@
 #   ./cleverfx session                        warm GPU daemon: JSON render/pick/ask lines on stdin
 #   ./cleverfx ask <scene> "<query>"...       bounds | screen | ray | contact | auto_frame | objects
 #   ./cleverfx mcp                            serve seven agent tools over stdio
+#   ./cleverfx plugin init <name> --kind K    scaffold a plugin: geometry | sim | shader | pass | oracle
+#   ./cleverfx plugin list [scene]            plugins a scene depends on: manifest, asset pins, sandbox
+#   ./cleverfx plugin validate|fetch <dir>    check one plugin package / download its pinned assets
 #
 # render --profile fast|final|path picks 1-spp previs, 4-8 spp + high OIDN, or the full path
 # tracer (--atrous N and --bounce-cap D,G opt into the experimental hybrid stages). Add --strict to render or preview for a JSON verdict and nonzero exit on issues.
@@ -22,7 +25,7 @@ export CLEVER_BIN="$CLEVER"
 die() { echo "cleverfx: $*" >&2; exit 1; }
 
 usage() {
-  sed -n '2,17p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+  sed -n '2,20p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
 }
 
 abspath() { # resolve against the caller's working directory
@@ -40,7 +43,8 @@ cmd_check() {
   [[ -x "$CLEVER" ]] || die "CleverLang compiler not found at $CLEVER (set CLEVER_BIN)"
   local fail=0 f
   cd "$ROOT"
-  for f in src/cleverfx.clvr engine/src/main.clvr examples/*/src/main.clvr; do
+  for f in src/cleverfx.clvr engine/src/main.clvr examples/*/src/main.clvr tools/plugin_manifest/src/main.clvr \
+           plugins/*/src/*.clvr plugins/*/example/src/main.clvr; do
     [[ -f "$f" ]] || continue
     printf '%-40s ' "$f"
     if out=$("$CLEVER" check "$f" 2>&1); then
@@ -184,7 +188,10 @@ scene_work=""
 case "$sub" in
   build)   exec "$ROOT/tools/build.sh" "$@" ;;
   check)   cmd_check ;;
-  spec)    exec cat "$ROOT/SPEC.md" ;;
+  spec)
+    [[ $# -ge 1 ]] || exec cat "$ROOT/SPEC.md"
+    exec python3 "$ROOT/tools/plugin_discover.py" spec "$@" ;;
+  plugin)  exec python3 "$ROOT/tools/plugin_discover.py" "$@" ;;
   inspect|lint) exec python3 "$ROOT/tools/lint.py" "$@" ;;
   mcp)     exec python3 "$ROOT/tools/cleverfx_mcp.py" "$@" ;;
   session) need_runtime; exec python3 "$ROOT/tools/session.py" "$@" ;;

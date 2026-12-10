@@ -307,3 +307,15 @@ private fun nedoSpecLine(b: &mut Buf<U8>, sim: &NedoSim) {
   for (i in 0u64 until sim.groups.len) { b.push(sim.groups[i]) }
   nedoBytes(b, b"]}\n")
 }
+
+// The native baker advances the solver and the renderer updates its BLAS at film time.
+// Generic simulate() schedules the same cache as an explicit nedoBake() and animate().
+impl Plugin for NedoSim {
+  fun info(&this): PluginInfo = PluginInfo("cfx-nedo", "1.0.0", "GPU-baked neural cloth and soft bodies")
+}
+
+impl SimPlugin for NedoSim {
+  fun init(&mut this, sc: &mut Scene) { sc.nedoBake(this) }
+  fun step(&mut this, dt: F32) {}
+  fun syncAccel(&this, sc: &mut Scene) {}
+}

@@ -1,0 +1,215 @@
+package cfx_plugin_manifest
+import std.*
+import cleverfx.*
+
+// The CleverLang side of the plugin manifest checks, as a filter over standard input:
+//
+//   cfx_plugin_manifest manifest < clever.toml    the parsed block and its errors, as JSON
+//   cfx_plugin_manifest sha256   < file           the file's SHA-256, 64 hex digits
+//   cfx_plugin_manifest registry                  PluginRegistry rules, one result per line
+//   cfx_plugin_manifest hooks                     the scene IR of the shader, volume and pass hooks
+//
+// tools/test_plugin_sdk.py runs it against tools/plugin_discover.py and hashlib.
+
+fun put(b: &mut Buf<U8>, s: &Bytes) {
+  for (i in 0u64 until s.len) { b.push(s[i]) }
+}
+
+fun putText(b: &mut Buf<U8>, s: &String) {
+  b.push(34u8)
+  val bs = s.utf8
+  for (i in 0u64 until bs.len) {
+    val ch = bs[i]
+    if (ch == 10u8) { b.push(92u8); b.push(110u8) }
+    else if (ch == 9u8) { b.push(92u8); b.push(116u8) }
+    else if (ch < 32u8) { b.push(32u8) }
+    else {
+      if (ch == 34u8 || ch == 92u8) { b.push(92u8) }
+      b.push(ch)
+    }
+  }
+  b.push(34u8)
+}
+
+fun putNum(b: &mut Buf<U8>, v: U64) {
+  var sb = stringBuilder()
+  sb.addU64(v)
+  val s = sb.build()
+  put(b, s.utf8)
+}
+
+fun putList(b: &mut Buf<U8>, xs: &StringList) {
+  b.push(91u8)
+  for (i in 0u64 until xs.size()) {
+    if (i != 0u64) { b.push(44u8) }
+    putText(b, xs.at(i))
+  }
+  b.push(93u8)
+}
+
+fun putBits(b: &mut Buf<U8>, bits: U32, names: &StringList) {
+  var on = stringList()
+  for (i in 0u64 until names.size()) {
+    if ((bits >> i.truncU32()) & 1u32 == 1u32) { on.add(names.at(i)) }
+  }
+  putList(b, on)
+}
+
+fun manifestJson(text: &String): Buf<U8> {
+  var errors = stringList()
+  var b = Buf<U8>()
+  val m = parsePluginManifest(text, errors)
+  if (m == null) {
+    put(b, b"{\"found\":false,\"errors\":"); putList(b, errors); put(b, b"}\n")
+    return b
+  }
+  var kinds = stringList()
+  kinds.add("geometry"); kinds.add("sim"); kinds.add("shader"); kinds.add("pass"); kinds.add("oracle")
+  var gpu = stringList()
+  gpu.add("compute"); gpu.add("ray_query"); gpu.add("f16")
+  put(b, b"{\"found\":true,\"name\":"); putText(b, m.name)
+  put(b, b",\"version\":"); putText(b, m.version)
+  put(b, b",\"api\":"); putNum(b, m.api.toU64())
+  put(b, b",\"kind\":"); putBits(b, m.kinds, kinds)
+  put(b, b",\"gpu\":"); putBits(b, m.gpu, gpu)
+  put(b, b",\"caps\":"); putList(b, m.caps)
+  put(b, b",\"doc\":"); putText(b, m.doc)
+  put(b, b",\"assets\":[")
+  for (i in 0u64 until m.assets.len) {
+    if (i != 0u64) { b.push(44u8) }
+    put(b, b"{\"path\":"); putText(b, m.assets[i].path)
+    put(b, b",\"url\":"); putText(b, m.assets[i].url)
+    put(b, b",\"sha256\":"); putText(b, m.assets[i].sha256)
+    put(b, b",\"size\":"); putNum(b, m.assets[i].size)
+    b.push(125u8)
+  }
+  put(b, b"],\"ask\":[")
+  for (i in 0u64 until m.asks.len) {
+    if (i != 0u64) { b.push(44u8) }
+    put(b, b"{\"query\":"); putText(b, m.asks[i].query)
+    put(b, b",\"doc\":"); putText(b, m.asks[i].doc)
+    b.push(125u8)
+  }
+  put(b, b"],\"errors\":"); putList(b, errors); put(b, b"}\n")
+  b
+}
+
+fun line(b: &mut Buf<U8>, label: &Bytes, ok: Bool) {
+  put(b, label); put(b, if (ok) b" ok\n" else b" FAIL\n")
+}
+
+fun registryReport(): Buf<U8> {
+  var b = Buf<U8>()
+  var reg = newPluginRegistry()
+  val wave = PluginInfo("wave", "0.1.0")
+  val toon = PluginInfo("toon", "1.2.0")
+  line(b, b"register", reg.register(wave, KIND_SIM) == Ok(0u64))
+  line(b, b"second-kind", reg.register(wave, KIND_ORACLE) == Ok(0u64) && reg.size() == 1u64)
+  line(b, b"kinds", reg.kindsOf("wave") == (KIND_SIM | KIND_ORACLE) && reg.kindsOf("absent") == 0u32)
+  line(b, b"version-clash", reg.register(PluginInfo("wave", "0.2.0"), KIND_SIM) == Err(RegistryError.VersionClash))
+  line(b, b"empty-name", reg.register(PluginInfo("", "0.1.0"), KIND_SIM) == Err(RegistryError.EmptyName))
+  line(b, b"slot-base", reg.allocSlot(toon) == Ok(SHADER_SLOT_BASE))
+  line(b, b"slot-next", reg.allocSlot(wave) == Ok(SHADER_SLOT_BASE + 1u32))
+  line(b, b"slot-kind", reg.kindsOf("wave") == (KIND_SIM | KIND_ORACLE | KIND_SHADER))
+  var last: Result<U32, RegistryError> = Ok(0u32)
+  for (i in 0u32 until 300u32) { last = reg.allocSlot(toon) }
+  line(b, b"slots-exhausted", last == Err(RegistryError.SlotsExhausted))
+  val pin = AssetPin("a.bin", "https://h/a.bin", sha256Hex(b"abc"), 3u64)
+  line(b, b"pin-ok", verifyAssetPin(pin, b"abc") == PinCheck.PinOk)
+  line(b, b"pin-size", verifyAssetPin(pin, b"abcd") == PinCheck.PinSizeMismatch)
+  line(b, b"pin-hash", verifyAssetPin(pin, b"abd") == PinCheck.PinHashMismatch)
+  b
+}
+
+// A volume shader, a material shader and a pass, to run the hooks no shipped plugin uses yet.
+data Fog(val density: F32)
+impl Plugin for Fog {
+  fun info(&this): PluginInfo = PluginInfo("fog", "0.3.0")
+}
+impl ShaderPlugin for Fog {
+  fun shaderKind(&this): U32 = SHADER_VOLUME
+  fun kernel(&this): String = "fogDensity"
+  fun params(&this): ShaderParams = ShaderParams(p0 = this.density)
+  fun fallback(&this, sc: &mut Scene): Mat = sc.clay(Clay())
+  fun evalVolume(&this, pos: Vec3, time: F32): VolumeSample =
+    VolumeSample(this.density * (0.0f32 - pos.z).exp(), v3(0.9f32, 0.9f32, 0.9f32), v3(0.0f32, 0.0f32, 0.0f32))
+}
+
+data Tint(val gain: F32)
+impl Plugin for Tint {
+  fun info(&this): PluginInfo = PluginInfo("tint", "1.0.0")
+}
+impl ShaderPlugin for Tint {
+  fun shaderKind(&this): U32 = SHADER_MATERIAL
+  fun kernel(&this): String = "tintShade"
+  fun fallback(&this, sc: &mut Scene): Mat = sc.clay(Clay())
+}
+impl PassPlugin for Tint {
+  fun beforeTonemap(&this, fg: &mut FrameGraph) { fg.pass("bloom", "tintBloom", writes = "bloom", p0 = this.gain) }
+  fun afterTonemap(&this, fg: &mut FrameGraph) { fg.pass("grain", "tintGrain", p1 = 0.5f32) }
+  fun onFrameReady(&this, frame: FrameInfo, ov: &mut Overlay) {
+    ov.bar(progress = frame.time)
+  }
+}
+
+fun hooksReport(): Buf<U8> {
+  var sc = newScene()
+  val fog = Fog(0.4f32)
+  val tint = Tint(1.5f32)
+  val a = sc.useMaterialShader(tint)
+  val b = sc.useMaterialShader(tint)
+  sc.at(v3(1.0f32, 2.0f32, 3.0f32)) {
+    val slot = this.useVolumeShader(fog, v3(-1.0f32, -1.0f32, 0.0f32), v3(1.0f32, 1.0f32, 2.0f32))
+  }
+  sc.addPostPass(tint)
+  sc.animate(2u32, 2u32) { f, t -> this.addPostPass(tint, f, t) }
+  var b2 = Buf<U8>()
+  for (i in 0u64 until sc.ir.len) { b2.push(sc.ir[i]) }
+  put(b2, b"===STREAM===\n")
+  for (i in 0u64 until sc.stream.len) { b2.push(sc.stream[i]) }
+  // The CPU meaning of the kernels: the default material (50% grey) and the volume at z = 0.
+  val grey = tint.evalMaterial(ShadeIn(v3(0.0f32, 0.0f32, 0.0f32), v3(0.0f32, 0.0f32, 1.0f32), v3(0.0f32, 0.0f32, 1.0f32)))
+  val fogAt = fog.evalVolume(v3(0.0f32, 0.0f32, 0.0f32), 0.0f32)
+  line(b2, b"default-material", grey.base.x == 0.5f32 && grey.rough == 0.5f32)
+  line(b2, b"volume-density", fogAt.density == 0.4f32 && fogAt.albedo.x == 0.9f32)
+  line(b2, b"default-volume", tint.evalVolume(v3(0.0f32, 0.0f32, 0.0f32), 0.0f32).density == 0.0f32)
+  line(b2, b"mat-handles", a.id != b.id)
+  b2
+}
+
+fun main(io: Io): U8 {
+  val (sout, _, sin, _, _, _, _, args) = io
+  var out = sout
+  var inp = sin
+  // The mode is the last argument, whether or not the host counts the program name.
+  val mode = if (args.len() > 0u64) fromUtf8Lossy(args.bytes(args.len() - 1u64)) else "manifest"
+  if (mode == "registry") {
+    out.write(registryReport())
+    return 0u8
+  }
+  if (mode == "hooks") {
+    out.write(hooksReport())
+    return 0u8
+  }
+  if (!(mode == "manifest" || mode == "sha256")) { return 2u8 }
+  var msg = Buf<U8>()
+  var chunk = Bytes.zeros(65536u64)
+  // At most 64 MiB: a manifest is a few kilobytes, a pinned asset rarely more.
+  for (round in 0u32 until 1024u32) {
+    val n = inp.read(chunk)
+    if (n == 0u64) { break }
+    for (i in 0u64 until n) { msg.push(chunk[i]) }
+  }
+  if (mode == "sha256") {
+    var b = Buf<U8>()
+    val hex = sha256Hex(msg)
+    put(b, hex.utf8); b.push(10u8)
+    out.write(b)
+    return 0u8
+  }
+  if (mode == "manifest") {
+    out.write(manifestJson(fromUtf8Lossy(msg)))
+    return 0u8
+  }
+  2u8
+}

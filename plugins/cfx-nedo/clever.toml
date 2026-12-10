@@ -3,3 +3,13 @@ name = "cfx_nedo"
 
 [deps]
 cleverfx = { path = "../.." }
+
+# Scene SDK metadata. The native bake command and weight pin live in cleverfx-plugin.toml.
+#: [cleverfx.plugin]
+#: name = "cfx-nedo"
+#: version = "1.0.0"
+#: api = 1
+#: kind = ["sim"]
+#: gpu = ["compute", "f16"]
+#: caps = []
+#: doc = "GPU-baked NeDO cloth and soft bodies with animated deform-cache playback."

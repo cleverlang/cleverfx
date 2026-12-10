@@ -1,0 +1,21 @@
+package wave_pool
+import std.*
+import cleverfx.*
+import cfx_example_wave.*
+
+fun main(io: Io): U8 {
+  val (sout, _, _, _, _, _, _, _) = io
+  var out = sout
+  runScene(out) {
+    sunSky(SunSky(clouds = 0.25f32))
+    darkStudioFloor()
+    val steel = metal(Metal(col = rgb(0.80f32, 0.86f32, 0.95f32), rough = 0.18f32))
+    var sim = WaveSim(n = 10u32, mat = steel)
+    simulate(sim, 72u32, 24u32) { s, f, t ->
+      val a = 0.6f32 + t * 0.25f32
+      camera(Cam(pos = v3(a.cos() * 7.5f32, a.sin() * 7.5f32, 3.6f32), target = v3(0.0f32, 0.0f32, 0.6f32), lens = 40.0f32))
+    }
+    oracle(sim)
+    askOracle(sim, "wave.height 5 5")
+  }
+}

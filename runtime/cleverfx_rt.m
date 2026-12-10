@@ -1721,7 +1721,7 @@ int main(int argc, char **argv) {
       "  setup: %.0f ms (hwrt_build: %.1f ms, tris=%llu) | enc_wait: %.0f ms | finalize: %.0f ms\n"
       "  RENDER: %.2f s (%.1f ms/frame, %.1f FPS) | TOTAL WALL: %.2f s (%.1f ms/frame)\n",
       inW, inH, outW, outH, useWavefront ? "wavefront HW-RT" : (useHwRt ? "HW-RT" : "SW-BVH"), denoiserName, modeOidn ? ":" : "", modeOidn ? oidnQName : "",
-      useGrade ? "film" : "none", profile_name(profile),
+      useAgx || useGrade ? gradeName : "none", profile_name(profile),
       spp, avgSpp, useAdaptive ? adaptiveThresh : 0.0f, risM, frames, codecName,
       (tSetupEnd - tStart) * 1000.0, hwrtBuildMs, (unsigned long long)hwrt.totalTris, encWaitS * 1000.0, (tAllEnd - tRenderEnd) * 1000.0,
       renderWallS, (renderWallS * 1000.0) / (double)frames, (double)frames / renderWallS,

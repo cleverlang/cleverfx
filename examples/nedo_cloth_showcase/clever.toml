@@ -3,4 +3,4 @@ name = "nedo_cloth_showcase"
 
 [deps]
 cleverfx = { path = "../.." }
-cfx_nedo = { path = "../../plugins/cfx-nedo" }
+cfx_nedo = { path = "../../plugins/cfx-nedo", caps = [] }

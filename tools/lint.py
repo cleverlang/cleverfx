@@ -12,6 +12,7 @@ import subprocess
 import sys
 
 from mesh_assets import split_assets
+from plugin_discover import plugin_records, record_summary
 from scene_input import asset_directory, read_scene
 
 
@@ -596,6 +597,7 @@ def assembly(instances, pairs, warn):
 
 
 def inspect(ir, stream=None, frame_count=None, asset_root=Path(".")):
+    plugins = record_summary(plugin_records(ir))
     ir, assets = split_assets(ir)
     scene = parse_scene(ir, assets, asset_root)
     instances = [Instance(p) for p in scene.primitives]
@@ -662,10 +664,24 @@ def inspect(ir, stream=None, frame_count=None, asset_root=Path(".")):
     if dark_frames:
         warn("dark", f"{dark_frames}/{frames} frames have no light. Add a sky, softbox or emissive object.")
 
-    return {"primitives": count, "meshes": sum(p.kind == "mesh" for p in scene.primitives),
-            "materials": materials, "lights": lights, "gpu_words_est": words,
-            "headroom": SCENE_WORDS - words, "frames": frames, "camera_unsafe": bad_frames,
-            "contacts": contacts, "overlaps": overlaps, "issues": list(issues.values())}
+    # OraclePlugin lint: errors are issues (they fail --strict), warnings are notes.
+    notes = []
+    for finding in plugins["findings"]:
+        code = f"plugin:{finding.get('code', 'finding')}"
+        if finding.get("level") == "error":
+            warn(code, f"[{finding['plugin']}] {finding.get('fix', '')}")
+        else:
+            notes.append({"code": code, "fix": f"[{finding['plugin']}] {finding.get('fix', '')}"})
+
+    result = {"primitives": count, "meshes": sum(p.kind == "mesh" for p in scene.primitives),
+              "materials": materials, "lights": lights, "gpu_words_est": words,
+              "headroom": SCENE_WORDS - words, "frames": frames, "camera_unsafe": bad_frames,
+              "contacts": contacts, "overlaps": overlaps, "issues": list(issues.values())}
+    if plugins["plugins"]:
+        result["plugins"] = plugins["plugins"]
+    if notes:
+        result["notes"] = notes
+    return result
 
 
 def main():
@@ -700,6 +716,10 @@ def main():
               f"{result['camera_unsafe']} unsafe camera frames, {result['contacts']} contacts, {result['overlaps']} overlaps")
         for item in result["issues"]:
             print(f"{item['code']} ({item['count']}): {item['fix']}")
+        for item in result.get("notes", []):
+            print(f"note {item['code']}: {item['fix']}")
+        for item in result.get("plugins", []):
+            print(f"plugin {item['name']} {item['version']}: {', '.join(item['kinds'])}")
     return int(args.strict and bool(result["issues"]))
 
 
