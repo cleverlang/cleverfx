@@ -98,8 +98,10 @@ Field reference:
   - Lighting comes from the sun, the HDRI and the sky. `pointLight`/`spotLight`/area lights do not
     scatter in volumes (they still light surfaces behind and inside them).
   - **Not exercised by the verification scene:** 2-channel files, the `fallback` path, an explicit
-    `upAxis` override, and HDRI-lit volumes (the test scene uses the analytic sky). The code paths
-    exist and parse; treat them as unverified until a scene uses them.
+    `upAxis` override, and HDRI-lit volumes (the test scene uses the analytic sky). The take
+    material table is exercised with ids 0 to 3 only: a fifth entry (cairn stones, id 4), an
+    out-of-range `material_id` and maps on `Metal` have not been rendered. The code paths exist and
+    parse; treat them as unverified until a scene uses them.
 - **`DustPuffs` / `DustPuff`.** `DustPuffs` fields: `density = 1, albedo, g = 0.6,
   multiScatter = 0.6, res = 128, noiseFreq = 1.1, table`. `DustPuff` fields: `pos, time = 0,
   radius = 1.2, density = 1, rise = 0.5, drift, growth = 1.6, life = 3.5`.
@@ -148,17 +150,20 @@ The film has three shots (1080p PNGs in `out/volume_dust_test/final/`, each insp
   maps twice. The near half is UV-mapped, and the heightfield's footprint UVs smear into vertical
   streaks down the 80° face. The far half is triplanar and keeps crisp, isotropic rock detail. The
   seam between them runs vertically through the middle of the frame.
-- **Shot C (frame 112)** is sun-lit, looking back over the settled boulders. One take shows light
-  granite, green mossy rock, wood-grain fence timber and grey cast-concrete barriers with formwork
-  lines. Impact dust drifts across the frame.
+- **Shot C (frame 112)** looks down over the settled boulders through the drifting plume and impact
+  dust, so the frame is hazy and warm. One take shows pale granite, lichen-green mossy rock,
+  wood-grain fence timber and cast-concrete barriers with formwork joints, which read beige through
+  the dust.
 - **Wavefront** (`--wavefront`, take-free variant: takes are megakernel-only): the same plume, puffs
   and triplanar cliff. At 960×540, 32 spp (adaptive, OIDN), frame 40, it matches the megakernel at
   **PSNR 68.1 dB, SSIM 0.99992**.
 - **Order independence.** With several volumes, each segment tracks every volume, keeps the nearest
   collision and multiplies the transmittances, so the result does not depend on statement order.
   (An earlier version composited volumes in declaration order; swapping `volume` and `dustPuffs`
-  changed the image by 30.9 dB and darkened the plume in shot C. After the fix the two orders agree
-  at 43 dB / SSIM 0.974, which is sampling noise.)
+  changed the image by 30.9 dB and darkened the plume in shot C. On the final binary, at shot C,
+  960×540, 64 spp, the two orders agree at 50.7 dB / SSIM 0.992. The difference is structureless
+  grain inside the region where both volumes are tracked, because the random numbers are consumed
+  in a different order.)
 
 Gate:
 
@@ -204,10 +209,16 @@ Scenes without the new statements take the old code paths:
 > per-round paired differences. `gpu_frame_ms` (first GPU start to last GPU end of the trace command
 > buffers, opt-in with `CFX_GPU_TIMER=1`) tracked wall time within 1% in every run, because the
 > renders are GPU-bound.
+>
+> Determinism: two renders with `--denoiser none --adaptive 0` of `volume_dust_test` (megakernel,
+> frame 112) and of its wavefront variant (frame 40) are bit-identical, so the textured, triplanar
+> and volume paths in the beauty kernels are reproducible.
 
 Conditions: 1920×1080, 16 spp, `--adaptive 0 --denoiser none`, 60 frames (t = 0 to 2 s, both
 volumes live, the plume covering roughly a quarter of the frame). Final binary, 4 rounds, lightest
-load of the sessions:
+load of the sessions. Round 4 was disturbed: its megakernel volumes-off run (473.0 ms) was slower
+than its volumes-on run (409.9 ms), which is also the volumes-on minimum. Without round 4 the
+megakernel overhead is +186 ms/frame by both statistics.
 
 | Backend / scene | Volumes off (min / median) | Volumes on (min / median) | Overhead (min-based / paired median) |
 |---|---|---|---|
