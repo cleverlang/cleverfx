@@ -45,9 +45,10 @@ Limits:
   (0.00000 in the scene IR) for geometry authored to five decimals; otherwise it can be one
   float step off. In the showcase, `./cleverfx ask ... contact` reports gap 0.0 for brass
   on plinth and crystal on plinth.
-- Not explained: the same query between the open ground sheet and the plinth reports
-  25 mm "penetration", although the plinth's lowest z is 0.0 and the ground there is 0.0
-  by construction. I did not find out why.
+- The same query between the ground and the plinth reports 25 mm "penetration". That is
+  an artefact of the query, not of the scene: `tools/ask.py` decides inside/outside of a
+  mesh by ray parity, which is only valid for closed meshes, and the ground is an open
+  sheet. The plinth's lowest z is 0.0 and the ground under it is 0.0 by construction.
 - `avoidOverlap` moves boxes in XY only and keeps the first one fixed.
 - `frame` fill is exact for the target's bounding box (tested at 0.25, 0.6, 0.9). The
   showcase shifts the framed camera sideways afterwards to make room for the card, so its
@@ -64,14 +65,17 @@ Verified:
 - Per-frame animation through the renderer: the showcase shades 60 frames, 123 items each.
 
 Not verified / not done:
-- **Vulkan: the WGSL is emitted by `clever wgsl` on every build but was never validated or
-  run.** No WGSL validator or Vulkan host was available on this machine, and nothing in the
-  renderer consumes it. "Compiles to Metal and Vulkan" is true for Metal and unproven for
-  Vulkan.
+- **Vulkan itself was never run.** The WGSL that `clever wgsl` emits on every build was
+  checked once by hand in Chrome's WebGPU (`tools/canvas2d_webgpu/index.html`): it compiles
+  with two "unreachable code" warnings and no errors, and on the 93-item demo canvas 4 of
+  8,294,400 layer bytes differ from the CPU result, each by 1/255. But that adapter was
+  Apple Metal, so this proves the WGSL is valid and correct, not that it runs on a Vulkan
+  driver. That check is manual, not part of `tools/test_canvas2d.py`, and nothing in the
+  renderer consumes the WGSL.
 - The CoreText overlay is still there. canvas2d runs beside it; nothing was removed.
 - Video layers: the kernel and `image()` sample a BGRA layer and that is tested on the CPU,
-  but the renderer never loads images or video frames into the layer block. Not usable from
-  a scene yet.
+  but the renderer never loads images or video frames into the layer block, so it drops
+  `image` items. Not usable from a scene yet.
 - Font: one built-in face, capitals, digits and ten symbols. No TTF loading.
 - The session daemon and the viewport do not draw canvas2d (only `render`/`preview` do).
 - The blend step reuses the Metal overlay pipeline; a Vulkan host would need its own.
@@ -95,7 +99,9 @@ not guessed. Camera write-back changes `pos` and `target` only.
 `showcase_frame54.png` is the 1080p frame I inspected: bevelled brass with two countersunk
 holes and an angled slot, an exploded 9-shard crystal, 416 pebbles, the canvas card, chart
 and gauge. The numbers on the card are computed in the scene (shard volumes, triangle
-count, pebble count, share of solids passing the closed-mesh check).
+count, pebble count, share of solids passing the closed-mesh check, contact gap).
+`out/showcase_frame09.png` (not committed) was also inspected for the mid-animation state.
 
 Pebbles are sunk 6% into the ground at their scatter point, not solved with `restOn`.
-The panel covers the near-left corner of the plinth.
+The panel covers the near-left corner of the plinth. The two counters show "0" at full
+opacity before their labels fade in.

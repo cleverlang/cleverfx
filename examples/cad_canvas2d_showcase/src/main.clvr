@@ -133,6 +133,12 @@ fun main(io: Io): U8 {
       if (shards.part(p).validate(weldPositions = true).watertight) { solid += 1u32 }
     }
     val closedShare = solid.toF32() / (shards.partCount() + 1u64).toF32()
+    // Largest gap between a resting part and the plinth top, in tenths of a millimetre.
+    val brassGap = (brassMesh.bounds().min.z - plinth.max.z).abs()
+    val crystalGap = (crystalMesh.bounds().min.z - plinth.max.z).abs()
+    val gapTenths = (geoHigh(brassGap, crystalGap) * 10000.0f32 + 0.5f32).truncU32()
+    val gapWhole = gapTenths / 10u32
+    val gapFrac = gapTenths % 10u32
     val brassTris = brassMesh.triangleCount().truncU32()
     val shardCount = shards.partCount().truncU32()
 
@@ -161,7 +167,7 @@ fun main(io: Io): U8 {
         donut(1716.0f32, 226.0f32, 104.0f32, 24.0f32, fill * closedShare, ice)
         counter(100.0f32 * closedShare, fill, 1716.0f32, 204.0f32, 62.0f32, null, "%", ALIGN_MIDDLE, 0.5f32)
         text("WATERTIGHT", 1716.0f32, 72.0f32, 26.0f32, null, 0.92f32, ALIGN_MIDDLE, 2.2f32, 0.6f32)
-        text("$shardCount SHARDS + 0.0 MM CONTACT GAP", 1856.0f32, 1010.0f32, 22.0f32, null, 0.8f32 * clampf((t - 1.3f32) * 3.0f32, 0.0f32, 1.0f32), ALIGN_RIGHT, 1.5f32, 0.6f32)
+        text("$shardCount SHARDS + $gapWhole.$gapFrac MM CONTACT GAP", 1856.0f32, 1010.0f32, 22.0f32, null, 0.8f32 * clampf((t - 1.3f32) * 3.0f32, 0.0f32, 1.0f32), ALIGN_RIGHT, 1.5f32, 0.6f32)
       }
     }
   }

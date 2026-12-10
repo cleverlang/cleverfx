@@ -128,6 +128,9 @@ static BOOL canvas_prepare(Canvas2DLayer *c, id<MTLDevice> dev, int k, NSArray *
   w[6] = (uint32_t)words;
   w[7] = 0;
   memcpy(w + 8, all.bytes, (size_t)count * 64);
+  // Image items sample a layer block that this host does not load yet: drop them.
+  for (uint32_t i = 0; i < count; ++i)
+    if (w[8 + i * 16] == 6u) w[8 + i * 16] = 0u;
   memcpy(w + 8 + count * 16, atlas + 4, texels * 4);
   c->words[k] = words;
   c->itemsShaded += count;
