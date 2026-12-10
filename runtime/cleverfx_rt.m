@@ -894,10 +894,20 @@ int main(int argc, char **argv) {
     {
       BOOL wantLT = !strcmp(causticsName, "lt"), autoLT = !strcmp(causticsName, "auto");
       if (!wantLT && !autoLT && strcmp(causticsName, "path")) die("--caustics must be auto, lt or path");
-      if ((wantLT || autoLT) && useHwRt && caustic_setup(&caustic.params, sceneWords, &hwrt)) {
-        if (useWavefront || motionBlur || optics.shutter > 0 || optics.endShutter > 0) {
-          if (wantLT) die("--caustics lt renders in the optical megakernel without motion blur");
-        } else {
+      uint32_t found = (wantLT || autoLT) && useHwRt ? caustic_setup(&caustic.params, sceneWords, &hwrt) : 0;
+      if (found) {
+        const char *why = useWavefront || motionBlur || optics.shutter > 0 || optics.endShutter > 0
+                              ? "renders in the optical megakernel without motion blur"
+                          : (optics.defaults.flags & OPT_HAZE) ? "does not trace haze"
+                          : found > CAUSTIC_MAX_LIGHTS ? "covers at most 8 `caustics` lights"
+                                                       : NULL;
+        if (why && wantLT) {
+          char msg[160];
+          snprintf(msg, sizeof(msg), "--caustics lt %s", why);
+          die(msg);
+        }
+        if (why) fprintf(stderr, "  caustics: path traced (light tracing %s)\n", why);
+        if (!why) {
           causticOn = YES;
           if (getenv("CFX_CAUSTIC_TEST")) caustic.params.mode = 1u;
           caustic.photonsPerSample = causticPhotons ? causticPhotons : inW * inH;
@@ -1427,9 +1437,11 @@ int main(int argc, char **argv) {
           done += m;
         }
       }
-      if (causticOn)
+      if (causticOn) {
+        if (dynamicTlas) caustic_setup(&caustic.params, frameScene, traceHw); // glass may have moved
         encode_caustics(cb1, &caustic, traceHw, opt, slot, bufScene[slot], bufAcc, inW, inH, spp, step + 1u,
                         &causticPasses);
+      }
 
       if (modeOidn || modeMfx) {
         id<MTLComputeCommandEncoder> enc = [cb1 computeCommandEncoder];

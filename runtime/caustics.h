@@ -27,14 +27,18 @@ static float caustic_scale(MTLPackedFloat4x3 m) {
 }
 
 // Lights flagged `caustics` (by power) and bounding spheres of the glass they can reach (by the solid
-// angle they subtend from those lights). Returns NO when the scene has no caustic light.
-static BOOL caustic_setup(CausticParams *cp, const uint32_t *sc, const HwRtAccel *hw) {
+// angle they subtend from those lights). Returns how many caustic lights the scene has; the photons
+// cover them only when that is 1..CAUSTIC_MAX_LIGHTS (the camera paths drop paths into all of them).
+static uint32_t caustic_setup(CausticParams *cp, const uint32_t *sc, const HwRtAccel *hw) {
+  uint32_t mode = cp->mode, found = 0;
   memset(cp, 0, sizeof(*cp));
+  cp->mode = mode;
   float power[CAUSTIC_MAX_LIGHTS] = {0}, total = 0.0f;
   simd_float3 centers[CAUSTIC_MAX_LIGHTS];
   for (uint32_t pi = 0; pi < sc[0]; ++pi) {
     uint32_t pb = 64u + pi * 20u, light = sc[pb + 3u];
-    if (!(sc[pb + 2u] & 32u) || light >= sc[1] || cp->nLights == CAUSTIC_MAX_LIGHTS) continue;
+    if (!(sc[pb + 2u] & 32u) || light >= sc[1]) continue;
+    if (++found > CAUSTIC_MAX_LIGHTS) continue;
     uint32_t lb = sc[4] + light * 20u;
     float area = sc[lb] == 0u ? 4.0f * (float)M_PI * bits_f32(sc[lb + 8u]) * bits_f32(sc[lb + 8u])
                               : 1.0f / fmaxf(bits_f32(sc[lb + 18u]), 1e-12f);
@@ -45,7 +49,7 @@ static BOOL caustic_setup(CausticParams *cp, const uint32_t *sc, const HwRtAccel
     power[cp->nLights++] = p;
     total += p;
   }
-  if (!cp->nLights) return NO;
+  if (!cp->nLights || found > CAUSTIC_MAX_LIGHTS) return found;
   for (uint32_t k = 0; k < cp->nLights; ++k) {
     cp->lightCdf[k] = (k ? cp->lightCdf[k - 1] : 0.0f) + power[k] / total;
   }
@@ -115,7 +119,7 @@ static BOOL caustic_setup(CausticParams *cp, const uint32_t *sc, const HwRtAccel
     cp->targetCdf[k] = (k ? cp->targetCdf[k - 1] : 0.0f) + (sum > 0.0f ? weight[k] / sum : 1.0f / cp->nTargets);
   if (cp->nTargets) cp->targetCdf[cp->nTargets - 1] = 1.0f;
   cp->fallback = 0.1f;
-  return YES;
+  return found;
 }
 
 // One frame's photons (photonsPerSample x spp, in dispatches of at most 4M) and the resolve into acc,

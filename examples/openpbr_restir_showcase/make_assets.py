@@ -7,6 +7,10 @@ bench_*.cfx     the benchmark scenes BENCH_RESTIR_OPENPBR.md measures:
   bench_ceiling_N.cfx         slate floor, brass sphere, white box under ceiling_N (one bounce)
   bench_ceiling_N_direct.cfx  the same, direct light only (what ReSTIR DI resamples)
   bench_brass_ceiling.cfx     an isotropic brass sphere alone under ceiling_4096 (glossy reflections)
+  caustic_*.cfx               the caustic light-tracing checks
+bench/ holds the measuring scripts (Blender's Python, for OpenImageIO): cmp.py (mean, PSNR, relRMSE),
+tiles.py (per-tile mean error), dpsnr.py (display-space PSNR), crops.py (the hero's caustic crops) and
+bench.py (min and median ms/frame over repeated runs).
 """
 import math
 import os
@@ -75,6 +79,33 @@ material glow emit emit 1.6 1.4 1.1
 sphere c 0 0 0.7 r 0.7 mat brass
 mesh path "ceiling_4096.obj" mat glow nosmooth
 """)
+    # Caustic light-tracing checks (BENCH_RESTIR_OPENPBR.md section 3). caustic_norm: plain direct light,
+    # for CFX_CAUSTIC_TEST=1 against NEE; caustic_ball(_disp): a glass sphere's caustic against
+    # high-spp --caustics path.
+    norm = """camera pos 0 -5 2.2 target 0 0 0.4 lens 35
+sky zenith 0 0 0 nadir 0 0 0
+bounces diffuse 0 glossy 0 transmission 0 total 0 clamp 0
+material floor plastic col 0.5 0.45 0.4 rough 0.5
+material white clay col 0.8 0.8 0.8 rough 0.9
+material glow emit emit 6 5.5 5
+box lo -6 -6 -0.1 hi 6 6 0 mat floor
+box lo -0.5 -0.5 0 hi 0.5 0.5 0.8 mat white
+rect c -1.2 -0.6 2.0 u 0 0.3 0 v 0.4 0 0 mat glow light rad 6 5.5 5 nocam oneside caustics
+"""
+    write("caustic_norm.cfx", norm)
+    write("caustic_norm_dof.cfx", norm.replace("lens 35", "lens 35 fstop 2.8 focus 0 0 0.4"))
+    ball = """camera pos 0 -4.2 2.4 target 0 0.2 0.3 lens 35
+sky zenith 0 0 0 nadir 0 0 0
+bounces diffuse 2 glossy 4 transmission 8 total 10 clamp 0
+material floor plastic col 0.6 0.58 0.55 rough 0.6
+material glass glass col 1 1 1 ior 1.5
+material glow emit emit 40 38 35
+box lo -6 -6 -0.1 hi 6 6 0 mat floor
+sphere c 0 0.3 0.5 r 0.5 mat glass
+rect c -0.8 1.4 2.6 u 0 0.15 0 v 0.15 0 0 mat glow light rad 40 38 35 nocam oneside caustics
+"""
+    write("caustic_ball.cfx", ball)
+    write("caustic_ball_disp.cfx", ball.replace("ior 1.5", "ior 1.6 abbe 25"))
     print("wrote", OUT)
 
 
