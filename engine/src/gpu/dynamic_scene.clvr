@@ -1,0 +1,256 @@
+package cleverfx_gpu
+// Dynamic scene kernels: replaces runtime/cfxtake.metal and runtime/skinning.metal.
+//
+// takeInstances: one thread per .cfxtake body. Samples BodyPose48 at the frame time and at the
+// shutter-open time (lerp positions, nlerp quaternions), then writes the user-ID instance
+// descriptor, the shading transform, the per-instance material lookup (CFXT body material_id),
+// and, with CFX_TAKE_MOTION, the two-key motion descriptor and its keys. No CPU work per body.
+//
+// skinDeform: one thread per vertex. Morph targets, 4-influence linear-blend skinning,
+// cofactor-transformed normals and Gram-Schmidt tangents, written in place for the BLAS refit.
+
+@gpu data Mat3(val c0: Float3, val c1: Float3, val c2: Float3)
+@gpu data Xform(val c0: Float3, val c1: Float3, val c2: Float3, val p: Float3)
+// A sampled pose in CleverFX Z-up: position, unit quaternion, uniform scale, flags.
+@gpu data PoseZ(val p: Float3, val v: Float3, val q: Float4, val scale: F32, val flags: U32)
+
+@gpu fun mat3MulV(m: Mat3, v: Float3): Float3 { m.c0 * v.x + m.c1 * v.y + m.c2 * v.z }
+// Y-up -> Z-up change of basis applied on the left: (x, y, z) -> (x, -z, y).
+@gpu fun yUpToZUp(v: Float3): Float3 { Float3(v.x, -v.z, v.y) }
+
+// cfxtake.metal rotation(): normalized quaternion to a column-major rotation (identity when degenerate).
+@gpu fun quatToMat3(q0: Float4): Mat3 {
+  val n = dot(q0, q0)
+  var q = Float4(0.0, 0.0, 0.0, 1.0)
+  if (n > 1.0e-20) { q = q0 * (1.0 / sqrt(n)) }
+  val x = q.x
+  val y = q.y
+  val z = q.z
+  val w = q.w
+  Mat3(Float3(1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y + z * w), 2.0 * (x * z - y * w)),
+       Float3(2.0 * (x * y - z * w), 1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z + x * w)),
+       Float3(2.0 * (x * z + y * w), 2.0 * (y * z - x * w), 1.0 - 2.0 * (x * x + y * y)))
+}
+
+// cfxtake.metal sample_pose(): lerp/nlerp between two take frames along the shortest arc.
+@gpu fun samplePose(p0: BodyPose48, p1: BodyPose48, alpha: F32, yUp: Bool): PoseZ {
+  val q0 = Float4(p0.qx, p0.qy, p0.qz, p0.qw)
+  val q1raw = Float4(p1.qx, p1.qy, p1.qz, p1.qw)
+  var q1 = q1raw
+  if (dot(q0, q1raw) < 0.0) { q1 = q1raw * -1.0 }
+  var p = Float3(p0.px, p0.py, p0.pz)
+  var v = Float3(p0.vx, p0.vy, p0.vz)
+  var q = q0
+  var s = p0.scale
+  var flags = p0.flags
+  if (alpha > 0.0) {
+    p = mix(p, Float3(p1.px, p1.py, p1.pz), alpha)
+    v = mix(v, Float3(p1.vx, p1.vy, p1.vz), alpha)
+    q = mix(q0, q1, alpha)
+    s = mix(p0.scale, p1.scale, alpha)
+    if (alpha >= 0.5) { flags = p1.flags }
+  }
+  var pz = p
+  var vz = v
+  if (yUp) {
+    pz = yUpToZUp(p)
+    vz = yUpToZUp(v)
+  }
+  PoseZ(pz, vz, q, s, flags)
+}
+
+// Rotation in CleverFX axes: R, or Y_UP_TO_Z_UP * R for +Y-up takes.
+@gpu fun poseRotation(q: Float4, yUp: Bool): Mat3 {
+  val r = quatToMat3(q)
+  var m = r
+  if (yUp) { m = Mat3(yUpToZUp(r.c0), yUpToZUp(r.c1), yUpToZUp(r.c2)) }
+  m
+}
+
+// Object scale times pose scale, with each component kept away from zero (cfxtake.metal).
+@gpu fun safeScale(s: Float3): Float3 {
+  Float3(selF(abs(s.x) < 1.0e-12, 1.0e-12, s.x), selF(abs(s.y) < 1.0e-12, 1.0e-12, s.y),
+         selF(abs(s.z) < 1.0e-12, 1.0e-12, s.z))
+}
+
+@gpu fun composeXform(r: Mat3, s: Float3, p: Float3): Xform { Xform(r.c0 * s.x, r.c1 * s.y, r.c2 * s.z, p) }
+
+@gpu fun sameXform(a: Xform, b: Xform): Bool {
+  val d = abs(a.c0 - b.c0) + abs(a.c1 - b.c1) + abs(a.c2 - b.c2) + abs(a.p - b.p)
+  d.x == 0.0 && d.y == 0.0 && d.z == 0.0
+}
+
+@gpu fun userInstance(x: Xform, mask: U32, blas: U32, userID: U32): CfxUserIDInstance {
+  // options 4 = MTLAccelerationStructureInstanceOptionOpaque
+  CfxUserIDInstance(x.c0.x, x.c0.y, x.c0.z, x.c1.x, x.c1.y, x.c1.z, x.c2.x, x.c2.y, x.c2.z,
+                    x.p.x, x.p.y, x.p.z, 4u32, mask, 0u32, blas, userID)
+}
+
+// Shading transform: inverse (transpose of the normal matrix with translation), normal matrix,
+// shutter-open transform, and moved flags (bit 0 dynamic, bit 1 moved within the shutter).
+@gpu fun shadingInstance(r: Mat3, s: Float3, p: Float3, previous: Xform, moved: Bool): HwRtInstance {
+  val n0 = r.c0 * (1.0 / s.x)
+  val n1 = r.c1 * (1.0 / s.y)
+  val n2 = r.c2 * (1.0 / s.z)
+  val inv0 = Float3(n0.x, n1.x, n2.x)
+  val inv1 = Float3(n0.y, n1.y, n2.y)
+  val inv2 = Float3(n0.z, n1.z, n2.z)
+  val inv3 = Float3(-dot(n0, p), -dot(n1, p), -dot(n2, p))
+  HwRtInstance(inv0, inv1, inv2, inv3, n0, n1, n2, previous.c0, previous.c1, previous.c2, previous.p,
+               Float3(0.0), 1u32 | (bitU(moved) << 1u32))
+}
+
+// Normalized linear interpolation of rotations for the sub-frame shutter instant.
+@gpu fun nlerpQuat(a: Float4, b0: Float4, t: F32): Float4 {
+  var b = b0
+  if (dot(a, b0) < 0.0) { b = b0 * -1.0 }
+  val q = mix(a, b, t)
+  q * (1.0 / sqrt(max(dot(q, q), 1.0e-20)))
+}
+
+@compute @workgroup_size(64)
+fun takeInstances(@builtin(global_invocation_id) gid: UInt3,
+    @binding(0) cur0: &Array<BodyPose48, 16384>, @binding(1) cur1: &Array<BodyPose48, 16384>,
+    @binding(2) prev0: &Array<BodyPose48, 16384>, @binding(3) prev1: &Array<BodyPose48, 16384>,
+    @binding(4) bodies: &Array<CfxTakeBody, 16384>, @binding(5) meta: &Array<CfxtBody, 16384>,
+    @binding(6) frame: &CfxTakeFrame, @binding(7) shutter: &TakeShutter,
+    @binding(8) instances: &mut Array<CfxUserIDInstance, 65536>,
+    @binding(9) shading: &mut Array<HwRtInstance, 65536>,
+    @binding(10) motion: &mut Array<CfxMotionInstance, 65536>,
+    @binding(11) motionKeys: &mut Array<F32, 1572864>,
+    @binding(12) shade: &mut Array<InstanceShade, 65536>,
+    @binding(13) parts: &Array<CgeoPart, 4096>) {
+  val i = gid.x
+  if (i < frame.bodyCount) {
+    val body = bodies[i]
+    val info = meta[i]
+    val yUp = (frame.flags & 2u32) != 0u32
+    val bodyScale = Float3(body.sx, body.sy, body.sz)
+    val cur = samplePose(cur0[i], cur1[i], frame.curAlpha, yUp)
+    val s = safeScale(bodyScale * cur.scale)
+    val r = poseRotation(cur.q, yUp)
+    val world = composeXform(r, s, cur.p)
+
+    // Shutter-open pose: the exact take sample one film frame earlier unless it is absent,
+    // hidden or a teleport; then extrapolate backwards along the body's linear velocity.
+    var prevP = cur.p - cur.v * frame.dt
+    var prevQ = cur.q
+    var prevS = s
+    if (frame.hasPrev != 0u32) {
+      val prev = samplePose(prev0[i], prev1[i], frame.prevAlpha, yUp)
+      val jump = len3(prev.p - cur.p)
+      if ((prev.flags & 1u32) != 0u32 && jump <= frame.teleport + 4.0 * len3(cur.v) * frame.dt) {
+        prevP = prev.p
+        prevQ = prev.q
+        prevS = safeScale(bodyScale * prev.scale)
+      }
+    }
+    val previous = composeXform(poseRotation(prevQ, yUp), prevS, prevP)
+    val moved = !sameXform(previous, world)
+
+    // Sub-frame instant: time 1 is the frame pose (bit-identical to the legacy kernel).
+    val tau = clamp(shutter.time, 0.0, 1.0)
+    var nowR = r
+    var nowS = s
+    var nowP = cur.p
+    if (tau < 1.0) {
+      nowR = poseRotation(nlerpQuat(prevQ, cur.q, tau), yUp)
+      nowS = mix(prevS, s, tau)
+      nowP = mix(prevP, cur.p, tau)
+    }
+    val now = composeXform(nowR, nowS, nowP)
+
+    val index = frame.instanceBase +% i
+    var mask = 0u32
+    if ((cur.flags & 1u32) != 0u32) { mask = frame.mask }
+    instances[index] = userInstance(now, mask, body.blas, frame.userID)
+    shading[index] = shadingInstance(nowR, nowS, nowP, previous, moved)
+
+    // Per-body material_id: index into the take's materials table (falls back to entry 0).
+    val part = parts[minU(info.meshId, maxU(shutter.partCount, 1u32) -% 1u32)]
+    val material = shutter.materialBase +% minU(info.materialId, maxU(shutter.materialCount, 1u32) -% 1u32)
+    shade[index] = InstanceShade(shutter.triBase +% part.triOffset, shutter.vertexBase +% part.vertOffset,
+                                 material, 1u32 | ((shutter.flags & 4u32) >> 1u32), info.colorRgba,
+                                 frame.userID, 0x00ffffffu32, bitU(moved))
+
+    if ((frame.flags & 1u32) != 0u32) {
+      val m = frame.motionBase +% i
+      // Clamp border modes (0); keys at t = 0 (shutter open) and t = 1 (frame).
+      motion[m] = CfxMotionInstance(4u32, mask, 0u32, body.blas, frame.userID, m *% 2u32, 2u32,
+                                    0u32, 0u32, 0.0, 1.0)
+      val k = m *% 24u32
+      motionKeys[k] = previous.c0.x
+      motionKeys[k +% 1u32] = previous.c0.y
+      motionKeys[k +% 2u32] = previous.c0.z
+      motionKeys[k +% 3u32] = previous.c1.x
+      motionKeys[k +% 4u32] = previous.c1.y
+      motionKeys[k +% 5u32] = previous.c1.z
+      motionKeys[k +% 6u32] = previous.c2.x
+      motionKeys[k +% 7u32] = previous.c2.y
+      motionKeys[k +% 8u32] = previous.c2.z
+      motionKeys[k +% 9u32] = previous.p.x
+      motionKeys[k +% 10u32] = previous.p.y
+      motionKeys[k +% 11u32] = previous.p.z
+      motionKeys[k +% 12u32] = world.c0.x
+      motionKeys[k +% 13u32] = world.c0.y
+      motionKeys[k +% 14u32] = world.c0.z
+      motionKeys[k +% 15u32] = world.c1.x
+      motionKeys[k +% 16u32] = world.c1.y
+      motionKeys[k +% 17u32] = world.c1.z
+      motionKeys[k +% 18u32] = world.c2.x
+      motionKeys[k +% 19u32] = world.c2.y
+      motionKeys[k +% 20u32] = world.c2.z
+      motionKeys[k +% 21u32] = world.p.x
+      motionKeys[k +% 22u32] = world.p.y
+      motionKeys[k +% 23u32] = world.p.z
+    }
+  }
+}
+
+// ------------------------------------------------------------------ skinning (skinning.metal)
+
+@gpu fun paletteMul(m: SkinPalette, w: F32): SkinPalette { SkinPalette(m.c0 * w, m.c1 * w, m.c2 * w, m.c3 * w) }
+@gpu fun paletteAdd(a: SkinPalette, b: SkinPalette): SkinPalette {
+  SkinPalette(a.c0 + b.c0, a.c1 + b.c1, a.c2 + b.c2, a.c3 + b.c3)
+}
+
+@compute @workgroup_size(64)
+fun skinDeform(@builtin(global_invocation_id) gid: UInt3,
+    @binding(0) vin: &Array<SkinVertexIn, 1048576>, @binding(1) deltas: &Array<SkinMorphDelta, 4194304>,
+    @binding(2) palette: &Array<SkinPalette, 1024>, @binding(3) weights: &Array<F32, 1024>,
+    @binding(4) out: &mut Array<MeshVert, 4194304>, @binding(5) params: &SkinParams) {
+  val i = gid.x
+  if (i < params.count) {
+    val v = vin[i]
+    var p = v.pos.xyz
+    var n = v.nrm.xyz
+    for (k in 0u32 until v.morphCount) {
+      val d = deltas[v.morphStart +% k]
+      val slot = U32(d.dp.w)
+      var w = 0.0
+      if (slot < params.weightCount) { w = weights[slot] }
+      p = p + d.dp.xyz * w
+      n = n + d.dn.xyz * w
+    }
+    var m = paletteMul(palette[v.joints.x], v.weights.x)
+    if (v.weights.y != 0.0) { m = paletteAdd(m, paletteMul(palette[v.joints.y], v.weights.y)) }
+    if (v.weights.z != 0.0) { m = paletteAdd(m, paletteMul(palette[v.joints.z], v.weights.z)) }
+    if (v.weights.w != 0.0) { m = paletteAdd(m, paletteMul(palette[v.joints.w], v.weights.w)) }
+    val pos = (m.c0 * p.x + m.c1 * p.y + m.c2 * p.z + m.c3).xyz
+    val l0 = m.c0.xyz
+    val l1 = m.c1.xyz
+    val l2 = m.c2.xyz
+    // Cofactor = det * inverse-transpose: correct for non-uniform bone scale without an inverse.
+    val cofN = cross3(l1, l2) * n.x + cross3(l2, l0) * n.y + cross3(l0, l1) * n.z
+    val nn = unitOr(cofN, Float3(0.0, 0.0, 1.0))
+    val o = params.vertOffset +% i
+    val old = out[o]
+    var tangent = Float4(old.tx, old.ty, old.tz, old.tw)
+    if (v.tan.w != 0.0) {
+      val t0 = unitOr(l0 * v.tan.x + l1 * v.tan.y + l2 * v.tan.z, Float3(1.0, 0.0, 0.0))
+      val tt = unitOr(t0 - nn * dot(nn, t0), t0)
+      tangent = Float4(tt, v.tan.w)
+    }
+    out[o] = MeshVert(pos.x, pos.y, pos.z, nn.x, nn.y, nn.z, old.u, old.v, tangent.x, tangent.y, tangent.z, tangent.w)
+  }
+}

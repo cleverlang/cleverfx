@@ -1,0 +1,282 @@
+package cleverfx_gpu
+// CleverFX v3 GPU ABI. Every record here is a little-endian wire or buffer layout shared by the
+// host (cfx_hal / cleverfx_rt.m), the Vulkan backend and these kernels. Wire records use only
+// 4-byte scalar fields, so each offset is the field index times four. Float3 fields occupy a
+// 16-byte slot and appear only in HwRtInstance, which mirrors Metal's simd_float3 columns.
+// tools/gpu_abi_check.py compares the compiler's reflection manifest with these sizes and offsets.
+
+// ------------------------------------------------------------------ CGEO0001 (.cgeo)
+// clever-world SPEC.md section 1. char[8] magic is split into two U32 words.
+@gpu data CgeoHeader(val magic0: U32, val magic1: U32, val version: U32, val flags: U32,
+    val vertexCount: U32, val triCount: U32, val meshletCount: U32, val partCount: U32,
+    val bondCount: U32, val reserved0: U32,
+    val aabbMinX: F32, val aabbMinY: F32, val aabbMinZ: F32,
+    val aabbMaxX: F32, val aabbMaxY: F32, val aabbMaxZ: F32)                        // 64 B
+@gpu data CgeoVertex(val px: F32, val py: F32, val pz: F32, val nx: F32, val ny: F32, val nz: F32,
+    val u: F32, val v: F32)                                                           // 32 B
+@gpu data CgeoTriangle(val i0: U32, val i1: U32, val i2: U32)                       // 12 B
+// cone is i8 cone_axis[3] and i8 cone_cutoff packed little-endian into one word.
+@gpu data CgeoMeshlet(val vertOffset: U32, val vertCount: U32, val triOffset: U32, val triCount: U32,
+    val boundCx: F32, val boundCy: F32, val boundCz: F32, val boundR: F32,
+    val cone: U32, val partId: U32, val lodLevel: U32, val reserved: U32)            // 48 B
+@gpu data CgeoPart(val vertOffset: U32, val vertCount: U32, val triOffset: U32, val triCount: U32,
+    val comX: F32, val comY: F32, val comZ: F32, val mass: F32,
+    val inertiaX: F32, val inertiaY: F32, val inertiaZ: F32, val volume: F32,
+    val aabbMinX: F32, val aabbMinY: F32, val aabbMinZ: F32, val materialId: U32)    // 64 B
+@gpu data CgeoBond(val partA: U32, val partB: U32, val anchorX: F32, val anchorY: F32, val anchorZ: F32,
+    val area: F32, val impulseThreshold: F32, val flagsF: F32)                       // 32 B
+
+// ------------------------------------------------------------------ CFXT0001 (.cfxtake)
+// The u64 frame_index_offset is split into lo/hi words; reserved u8[16] is four words.
+@gpu data CfxtHeader(val magic0: U32, val magic1: U32, val version: U32, val flags: U32,
+    val bodyCount: U32, val frameCount: U32, val fpsNum: U32, val fpsDen: U32,
+    val poseStride: U32, val meshTableOffset: U32, val frameIndexLo: U32, val frameIndexHi: U32,
+    val reserved0: U32, val reserved1: U32, val reserved2: U32, val reserved3: U32)  // 64 B
+// Per-body metadata at offset 64. material_id 0..15 indexes take(..., materials = [...]);
+// Alpine Rockfall: 0 granite, 1 mossy rock, 2 fence timber, 3 concrete barrier, 4 cairn slate.
+@gpu data CfxtBody(val bodyId: U32, val meshId: U32, val materialId: U32, val flags: U32,
+    val halfX: F32, val halfY: F32, val halfZ: F32, val colorRgba: U32)               // 32 B
+// Exact 48-byte pose. flags bit 0 visible, bit 1 sleeping, bit 2 fractured-detached.
+@gpu data BodyPose48(val px: F32, val py: F32, val pz: F32,
+    val qx: F32, val qy: F32, val qz: F32, val qw: F32,
+    val vx: F32, val vy: F32, val vz: F32, val scale: F32, val flags: U32)            // 48 B
+
+// ------------------------------------------------------------------ CFXV0001 (.cfxvol)
+// flags bit 0 f16 density, bit 1 f16 temperature channel, bit 2 Z-up AABB.
+// Payload frame f at 64 + f * nx * ny * nz * voxelBytes; idx = x + nx * (y + ny * z).
+@gpu data VolumeHeader(val magic0: U32, val magic1: U32, val version: U32, val flags: U32,
+    val nx: U32, val ny: U32, val nz: U32, val frameCount: U32, val fpsNum: U32, val fpsDen: U32,
+    val aabbMinX: F32, val aabbMinY: F32, val aabbMinZ: F32,
+    val aabbMaxX: F32, val aabbMaxY: F32, val aabbMaxZ: F32)                        // 64 B
+
+// ------------------------------------------------------------------ dynamic TLAS (Metal layouts)
+// MTLAccelerationStructureUserIDInstanceDescriptor: packed column-major 4x3 transform.
+// Vulkan's VkAccelerationStructureInstanceKHR is row-major 3x4 with packed 24/8-bit fields; the
+// HAL converts. These kernels emit the Metal layout.
+@gpu data CfxUserIDInstance(val m0: F32, val m1: F32, val m2: F32, val m3: F32, val m4: F32, val m5: F32,
+    val m6: F32, val m7: F32, val m8: F32, val m9: F32, val m10: F32, val m11: F32,
+    val options: U32, val mask: U32, val functionTableOffset: U32, val structureIndex: U32,
+    val userID: U32)                                                                  // 68 B
+// MTLAccelerationStructureMotionInstanceDescriptor.
+@gpu data CfxMotionInstance(val options: U32, val mask: U32, val functionTableOffset: U32,
+    val structureIndex: U32, val userID: U32, val motionStart: U32, val motionCount: U32,
+    val startBorder: U32, val endBorder: U32, val startTime: F32, val endTime: F32)  // 44 B
+// Shading transform per TLAS instance (hwrt_accel.h HwRtInstance, 16-byte SIMD columns).
+@gpu data HwRtInstance(val inv0: Float3, val inv1: Float3, val inv2: Float3, val inv3: Float3,
+    val nrm0: Float3, val nrm1: Float3, val nrm2: Float3,
+    val prev0: Float3, val prev1: Float3, val prev2: Float3, val prev3: Float3,
+    val origin: Float3, val moved: U32)                                               // 208 B
+// Per-body constants uploaded once at load time (cfxtake_shared.h).
+@gpu data CfxTakeBody(val blas: U32, val sx: F32, val sy: F32, val sz: F32)          // 16 B
+// Per-frame take parameters (cfxtake_shared.h). The v3 kernel reads pose blocks through four
+// bindings that the host offsets to cur0/cur1/prev0/prev1; the byte offsets stay for the host.
+@gpu data CfxTakeFrame(val bodyCount: U32, val instanceBase: U32, val userID: U32, val mask: U32,
+    val stride: U32, val cur0: U32, val cur1: U32, val prev0: U32,
+    val prev1: U32, val hasPrev: U32, val flags: U32, val motionBase: U32,
+    val curAlpha: F32, val prevAlpha: F32, val dt: F32, val teleport: F32)            // 64 B
+// v3 sub-frame shutter: the instance transform is written at `time` in [0, 1] of the
+// prev -> current interval (1 = frame pose). Stratifying it across passes integrates object
+// motion blur without hardware motion traversal. materialBase + material_id (clamped below
+// materialCount) selects the MaterialGpu entry; vertexBase/triBase locate the .cgeo sections
+// in the shared mesh buffers. flags: 4 smooth normals.
+@gpu data TakeShutter(val time: F32, val materialBase: U32, val materialCount: U32, val flags: U32,
+    val vertexBase: U32, val triBase: U32, val partCount: U32, val pad: U32)          // 32 B
+// Per TLAS instance shading lookup: mesh ranges, material (per-body material_id for takes),
+// packed 0xRRGGBBAA tint (alpha 0 = none), flags (1 instance, MESH_SMOOTH 2, MESH_ROUGH_RED 4,
+// TERRAIN 8), the LightGpu entry of an emitter (0x00FFFFFF none) for MIS, and moved (bit 0).
+@gpu data InstanceShade(val triOffset: U32, val vertOffset: U32, val materialId: U32, val flags: U32,
+    val tintRgba: U32, val userID: U32, val lightIndex: U32, val moved: U32)          // 32 B
+
+// ------------------------------------------------------------------ meshes and skinning
+// Mesh triangle: three vertex indices and (surface | leafKey << 16) (hwrt_mesh.metal uint4).
+@gpu data MeshTri(val i0: U32, val i1: U32, val i2: U32, val surface: U32)          // 16 B
+// Shared skinned/static vertex (hwrt_mesh.metal MeshVert: packed_float3 pos, nrm; float2 uv; float4 tangent).
+@gpu data MeshVert(val px: F32, val py: F32, val pz: F32, val nx: F32, val ny: F32, val nz: F32,
+    val u: F32, val v: F32, val tx: F32, val ty: F32, val tz: F32, val tw: F32)       // 48 B
+@gpu data SkinVertexIn(val pos: Float4, val nrm: Float4, val tan: Float4, val joints: UInt4,
+    val weights: Float4, val morphStart: U32, val morphCount: U32, val pad0: U32, val pad1: U32) // 96 B
+@gpu data SkinMorphDelta(val dp: Float4, val dn: Float4)                             // 32 B
+@gpu data SkinPalette(val c0: Float4, val c1: Float4, val c2: Float4, val c3: Float4) // 64 B (column-major)
+@gpu data SkinParams(val count: U32, val vertOffset: U32, val weightCount: U32, val pad: U32) // 16 B
+
+// ------------------------------------------------------------------ materials and lights
+// One table entry per material_id. Kinds (rt.clvr): 0 lambert, 1 metal, 2 glass/water, 3 plastic,
+// 4 emit, 5 brand, 6 clay, 7 mesh PBR, 8 leaf, 9 triplanar terrain.
+// The albedo, normal and ORM (occlusion, roughness, metal) atlases share one layout, so a layer
+// is one UV rectangle in all three. Terrain blends layer A (cliff rock) on slopes and layer B
+// (scree/ground) on flats between slopeLo and slopeHi (cosine of the normal to +Z).
+@gpu data MaterialGpu(val kind: U32, val flags: U32, val pattern: U32, val texMode: U32,
+    val colR: F32, val colG: F32, val colB: F32, val rough: F32,
+    val auxR: F32, val auxG: F32, val auxB: F32, val ior: F32,
+    val strength: F32, val coatRough: F32, val bumpAmp: F32, val bumpScale: F32,
+    val metallic: F32, val abbe: F32, val filmNm: F32, val filmIor: F32,
+    val filmVar: F32, val waveAmp: F32, val waveScale: F32, val flowSpeed: F32,
+    val rectAx: F32, val rectAy: F32, val rectAw: F32, val rectAh: F32,
+    val rectBx: F32, val rectBy: F32, val rectBw: F32, val rectBh: F32,
+    val texScale: F32, val triSharpness: F32, val normalScale: F32, val slopeLo: F32,
+    val slopeHi: F32, val heightBlend: F32, val emitScale: F32, val reserved: F32)   // 160 B
+// kind 0 sphere, 1 rect (two-sided), 2 one-sided rect. power drives light selection.
+@gpu data LightGpu(val kind: U32, val flags: U32, val primitive: U32, val pad: U32,
+    val radR: F32, val radG: F32, val radB: F32, val power: F32,
+    val cx: F32, val cy: F32, val cz: F32, val radius: F32,
+    val ux: F32, val uy: F32, val uz: F32, val invArea: F32,
+    val vx: F32, val vy: F32, val vz: F32, val boundR: F32,
+    val nx: F32, val ny: F32, val nz: F32, val pad1: F32)                            // 96 B
+
+// ------------------------------------------------------------------ frame uniforms
+// Render parameters plus the current and shutter-open camera. Lens: tanX/tanY half-angle
+// tangents, lens radius, focus distance; shift and aperture aspect. shutter in [0, 1].
+@gpu data FrameUniforms(val width: U32, val height: U32, val samples: U32, val first: U32,
+    val seed: U32, val firstTile: U32, val tilesPerWave: U32, val tilesX: U32,
+    val maxDepth: U32, val rrDepth: U32, val lightCount: U32, val flags: U32,
+    val maxDiffuse: U32, val maxGlossy: U32, val maxTransmit: U32, val risCandidates: U32,
+    val posX: F32, val posY: F32, val posZ: F32, val lensRadius: F32,
+    val rightX: F32, val rightY: F32, val rightZ: F32, val focus: F32,
+    val upX: F32, val upY: F32, val upZ: F32, val tanX: F32,
+    val fwdX: F32, val fwdY: F32, val fwdZ: F32, val tanY: F32,
+    val shiftX: F32, val shiftY: F32, val aspect: F32, val shutter: F32,
+    val pPosX: F32, val pPosY: F32, val pPosZ: F32, val pLensRadius: F32,
+    val pRightX: F32, val pRightY: F32, val pRightZ: F32, val pFocus: F32,
+    val pUpX: F32, val pUpY: F32, val pUpZ: F32, val pTanX: F32,
+    val pFwdX: F32, val pFwdY: F32, val pFwdZ: F32, val pTanY: F32,
+    val pShiftX: F32, val pShiftY: F32, val pAspect: F32, val clampLimit: F32,
+    val animTime: F32, val rayOffset: F32, val exposure: F32, val stride: U32)        // 240 B
+// Environment: physical sun-sky, optional equirect HDRI (texture binding), height haze.
+@gpu data SkyUniforms(val flags: U32, val hdriWidth: U32, val hdriHeight: U32, val pad0: U32,
+    val sunX: F32, val sunY: F32, val sunZ: F32, val sunCos: F32,
+    val solarR: F32, val solarG: F32, val solarB: F32, val solarExposure: F32,
+    val turbidity: F32, val clouds: F32, val hdriRot: F32, val hdriStrength: F32,
+    val hazeR: F32, val hazeG: F32, val hazeB: F32, val hazeDensity: F32,
+    val hazeFalloff: F32, val sunScatter: F32, val hazeTintOn: F32, val hazeLimit: F32,
+    val zenithR: F32, val zenithG: F32, val zenithB: F32, val pad1: F32,
+    val nadirR: F32, val nadirG: F32, val nadirB: F32, val pad2: F32,
+    val envR: F32, val envG: F32, val envB: F32, val pad3: F32)                       // 144 B
+
+// ------------------------------------------------------------------ wavefront queues
+// One path per (pixel, sample) slot. pixel packs x | y << 16; lambda 0 is an RGB path.
+@gpu data PathState(val ox: F32, val oy: F32, val oz: F32, val time: F32,
+    val dx: F32, val dy: F32, val dz: F32, val lambda: F32,
+    val tr: F32, val tg: F32, val tb: F32, val prevPdf: F32,
+    val lr: F32, val lg: F32, val lb: F32, val lightSum: F32,
+    val ppx: F32, val ppy: F32, val ppz: F32, val pnx: F32,
+    val pny: F32, val pnz: F32, val flags: U32, val pixel: U32, val sample: U32, val alive: U32) // 104 B
+// Closest hit of the current bounce. key is the material-ID sort bucket (15 = miss/sky, 16 = dead).
+@gpu data HitGpu(val t: F32, val instance: U32, val prim: U32, val u: F32, val v: F32, val key: U32) // 24 B
+// Deferred NEE visibility test; tmax 0 is an empty slot.
+@gpu data ShadowGpu(val ox: F32, val oy: F32, val oz: F32, val tmax: F32,
+    val dx: F32, val dy: F32, val dz: F32, val path: U32,
+    val cr: F32, val cg: F32, val cb: F32, val limit: F32)                            // 48 B
+// Linear radiance accumulator (packed_float3).
+@gpu data AccumRgb(val r: F32, val g: F32, val b: F32)                                // 12 B
+// Metal indirect dispatch arguments followed by the item count.
+@gpu data DispatchArgs(val x: U32, val y: U32, val z: U32, val count: U32)            // 16 B
+
+// ------------------------------------------------------------------ post (fx bridge)
+@gpu data PackParams(val w: U32, val h: U32, val invSpp: F32, val nearPlane: F32,
+    val exposure: F32, val tiled: U32, val xyz: U32, val pad: U32)                    // 32 B
+@gpu data AdaptParams(val w: U32, val h: U32, val nextN: U32, val nextIsEven: U32,
+    val tpg: U32, val threshold: F32, val exposure: F32, val tilesX: U32)             // 32 B
+@gpu data GradeParams(val w: U32, val h: U32, val w4: U32, val h4: U32, val exposure: F32,
+    val radius: U32, val horizontal: U32, val seed: U32,
+    val tonemap: U32, val bloom: F32, val streak: F32, val vignette: F32,
+    val saturation: F32, val grain: F32, val pad0: F32, val pad1: F32)                // 64 B
+// G-buffer: 16 floats a pixel (rt.clvr renderPrimaryGbuf): diffuse albedo, specular albedo,
+// normal, roughness, view depth, motion xy, spare, reactive mask, hit flag.
+@gpu data GBufferTexel(val dr: F32, val dg: F32, val db: F32, val sr: F32, val sg: F32, val sb: F32,
+    val nx: F32, val ny: F32, val nz: F32, val rough: F32, val depth: F32, val mvx: F32, val mvy: F32,
+    val spare: F32, val reactive: F32, val hit: F32)                                  // 64 B
+// Packed 8-bit output, byte order B, G, R, A in memory (one little-endian word).
+@gpu data Bgra8(val bits: U32)                                                       // 4 B
+
+// ------------------------------------------------------------------ constants
+// Shader profiles have no global constants; these zero-cost helpers inline to literals.
+@gpu fun kMiss(): U32 { 0xffffffffu32 }
+@gpu fun kKeySky(): U32 { 15u32 }
+@gpu fun kKeyDead(): U32 { 16u32 }
+@gpu fun kBuckets(): U32 { 16u32 }
+// Wavefront path flags: four five-bit bounce counters (total, diffuse, glossy, transmit) and markers.
+@gpu fun fDepth(): U32 { 1u32 }
+@gpu fun fDiffuse(): U32 { 32u32 }
+@gpu fun fGlossy(): U32 { 1024u32 }
+@gpu fun fTransmit(): U32 { 32768u32 }
+@gpu fun fStraight(): U32 { 1048576u32 }
+@gpu fun fSpecular(): U32 { 2097152u32 }
+@gpu fun fLast(): U32 { 4194304u32 }
+@gpu fun fRough(): U32 { 8388608u32 }
+@gpu fun fGlassAfterRough(): U32 { 16777216u32 }
+@gpu fun fSpectral(): U32 { 2147483648u32 }
+@gpu fun pathDepth(flags: U32): U32 { flags & 31u32 }
+// Material kinds.
+@gpu fun mLambert(): U32 { 0u32 }
+@gpu fun mMetal(): U32 { 1u32 }
+@gpu fun mGlass(): U32 { 2u32 }
+@gpu fun mPlastic(): U32 { 3u32 }
+@gpu fun mEmit(): U32 { 4u32 }
+@gpu fun mBrand(): U32 { 5u32 }
+@gpu fun mClay(): U32 { 6u32 }
+@gpu fun mMeshPbr(): U32 { 7u32 }
+@gpu fun mLeaf(): U32 { 8u32 }
+@gpu fun mTerrain(): U32 { 9u32 }
+// Sky flags (optics_shared.h OPT_*).
+@gpu fun skySun(): U32 { 1u32 }
+@gpu fun skyHdri(): U32 { 2u32 }
+@gpu fun skyHaze(): U32 { 4u32 }
+// Instance flags.
+@gpu fun meshSmooth(): U32 { 2u32 }
+@gpu fun meshRoughRed(): U32 { 4u32 }
+@gpu fun meshTerrain(): U32 { 8u32 }
+
+// ------------------------------------------------------------------ ABI probe
+// Binds every wire and buffer record so one compile reflects all layouts (gpu_abi_check.py).
+@compute @workgroup_size(1)
+fun abiLayout(@binding(0) cgeoHeader: &mut Array<CgeoHeader, 1>, @binding(1) cgeoVertex: &mut Array<CgeoVertex, 1>,
+    @binding(2) cgeoTriangle: &mut Array<CgeoTriangle, 1>, @binding(3) cgeoMeshlet: &mut Array<CgeoMeshlet, 1>,
+    @binding(4) cgeoPart: &mut Array<CgeoPart, 1>, @binding(5) cgeoBond: &mut Array<CgeoBond, 1>,
+    @binding(6) cfxtHeader: &mut Array<CfxtHeader, 1>, @binding(7) cfxtBody: &mut Array<CfxtBody, 1>,
+    @binding(8) pose: &mut Array<BodyPose48, 1>, @binding(9) volume: &mut Array<VolumeHeader, 1>,
+    @binding(10) userInst: &mut Array<CfxUserIDInstance, 1>, @binding(11) motionInst: &mut Array<CfxMotionInstance, 1>,
+    @binding(12) shadeXform: &mut Array<HwRtInstance, 1>, @binding(13) takeBody: &mut Array<CfxTakeBody, 1>,
+    @binding(14) takeFrame: &mut Array<CfxTakeFrame, 1>, @binding(15) shutter: &mut Array<TakeShutter, 1>,
+    @binding(16) inst: &mut Array<InstanceShade, 1>, @binding(17) tri: &mut Array<MeshTri, 1>,
+    @binding(18) vert: &mut Array<MeshVert, 1>, @binding(19) skinIn: &mut Array<SkinVertexIn, 1>,
+    @binding(20) morph: &mut Array<SkinMorphDelta, 1>, @binding(21) palette: &mut Array<SkinPalette, 1>,
+    @binding(22) material: &mut Array<MaterialGpu, 1>, @binding(23) light: &mut Array<LightGpu, 1>,
+    @binding(24) frame: &mut Array<FrameUniforms, 1>, @binding(25) sky: &mut Array<SkyUniforms, 1>,
+    @binding(26) path: &mut Array<PathState, 1>, @binding(27) hit: &mut Array<HitGpu, 1>,
+    @binding(28) shadow: &mut Array<ShadowGpu, 1>, @binding(29) gbuf: &mut Array<GBufferTexel, 1>,
+    @binding(30) post: &mut Array<GradeParams, 1>) {
+  cgeoHeader[0u32] = cgeoHeader[0u32]
+  cgeoVertex[0u32] = cgeoVertex[0u32]
+  cgeoTriangle[0u32] = cgeoTriangle[0u32]
+  cgeoMeshlet[0u32] = cgeoMeshlet[0u32]
+  cgeoPart[0u32] = cgeoPart[0u32]
+  cgeoBond[0u32] = cgeoBond[0u32]
+  cfxtHeader[0u32] = cfxtHeader[0u32]
+  cfxtBody[0u32] = cfxtBody[0u32]
+  pose[0u32] = pose[0u32]
+  volume[0u32] = volume[0u32]
+  userInst[0u32] = userInst[0u32]
+  motionInst[0u32] = motionInst[0u32]
+  shadeXform[0u32] = shadeXform[0u32]
+  takeBody[0u32] = takeBody[0u32]
+  takeFrame[0u32] = takeFrame[0u32]
+  shutter[0u32] = shutter[0u32]
+  inst[0u32] = inst[0u32]
+  tri[0u32] = tri[0u32]
+  vert[0u32] = vert[0u32]
+  skinIn[0u32] = skinIn[0u32]
+  morph[0u32] = morph[0u32]
+  palette[0u32] = palette[0u32]
+  material[0u32] = material[0u32]
+  light[0u32] = light[0u32]
+  frame[0u32] = frame[0u32]
+  sky[0u32] = sky[0u32]
+  path[0u32] = path[0u32]
+  hit[0u32] = hit[0u32]
+  shadow[0u32] = shadow[0u32]
+  gbuf[0u32] = gbuf[0u32]
+  post[0u32] = post[0u32]
+}
+
+// The remaining small records (Bgra8, AccumRgb, DispatchArgs, SkinParams, PackParams, AdaptParams)
+// are reflected by the post and wavefront modules that bind them.
