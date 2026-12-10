@@ -1021,6 +1021,8 @@ int main(int argc, char **argv) {
       BOOL movingInstances = dynamicTlas && shutter > 0.0f;
       if (movingInstances && !motion.tlas) motion = make_optics_motion(dev, &hwrt);
       if (useWavefront) {
+        if (optics.defaults.flags & OPT_OPENPBR)
+          die("aniso, sheen and subsurface materials render in the optical megakernel: drop --wavefront");
         Wavefront *active = useOptics ? &opticsWavefront : &wavefront;
         if (!active->begin) load_wavefront_pipelines(active, dev, wavefront_library(hasMeshes, useOptics));
       } else if (useOptics && !psoOptics) {

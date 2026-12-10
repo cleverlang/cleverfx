@@ -2,6 +2,9 @@
 #define CLEVERFX_WAVEFRONT_SHARED_H
 
 // Each nonempty output queue requires a single reservation per threadgroup.
+// The CleverLang Mat ABI in words (engine/src/rt/rt.clvr `data Mat`): 14 v2 words + 7 OpenPBR words.
+enum { MAT_WORDS = 21 };
+
 enum { WF_SIMD = 32, WF_GROUP = 128, WF_CAPACITY = 512 * 1024, WF_BRANCHES = 1 + 4 * 3 };
 
 enum WfDispatch {

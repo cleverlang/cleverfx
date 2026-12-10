@@ -29,7 +29,8 @@ change("fun lerpFast(", """const M_MESH_PBR: U32 = 7u32
 
 fun meshMat(m: &Mat, hit: &Hit): Mat {
   if (hit.meshRough < 0.0) {
-    return Mat(m.ty, m.col, m.rough, m.a, m.aux, m.ior, m.strength, m.coatA, m.bumpAmp, m.bumpScale)
+    return Mat(m.ty, m.col, m.rough, m.a, m.aux, m.ior, m.strength, m.coatA, m.bumpAmp, m.bumpScale,
+      m.aniso, m.sheen, m.sheenRough, m.sheenCol, m.sss)
   }
   val r = clamp01(m.rough * hit.meshRough)
   val canMix = hit.meshMetal >= 0.0 && (m.ty == M_PLASTIC || m.ty == M_METAL || m.ty == M_LAMBERT)
@@ -40,7 +41,8 @@ fun meshMat(m: &Mat, hit: &Hit): Mat {
   // Clay's subsurface tint (aux) follows the glTF base colour too, so one clay material can
   // shade a whole character (skin, cloth, hair) from its per-primitive colours.
   leafVary(Mat(ty, mul(m.col, hit.tint), r, fmax(r * r, if (ty == M_GLASS) 0.000001 else 0.001),
-    if (ty == M_CLAY) mul(m.aux, hit.tint) else m.aux, m.ior, m.strength, m.coatA, m.bumpAmp, if (ty == M_MESH_PBR) hit.meshMetal else m.bumpScale), hit.leaf)
+    if (ty == M_CLAY) mul(m.aux, hit.tint) else m.aux, m.ior, m.strength, m.coatA, m.bumpAmp, if (ty == M_MESH_PBR) hit.meshMetal else m.bumpScale,
+    m.aniso, m.sheen, m.sheenRough, m.sheenCol, m.sss), hit.leaf)
 }
 
 fun meshFace(hit: &Hit, geom: V3, ray: V3): V3 {
@@ -81,7 +83,8 @@ change("if (m.ty == M_METAL) {\n              diffAlb", """if (m.ty == M_MESH_PB
 change("fun bsdfEval(m:", "fun baseBsdfEval(m:")
 change("fun bsdfSampleDir(m:", "fun baseBsdfSampleDir(m:")
 change("fun brandColor(", """fun pbrLobe(m: &Mat, ty: U32): Mat {
-  Mat(ty, m.col, m.rough, m.a, m.aux, m.ior, m.strength, m.coatA, m.bumpAmp, m.bumpScale)
+  Mat(ty, m.col, m.rough, m.a, m.aux, m.ior, m.strength, m.coatA, m.bumpAmp, m.bumpScale,
+    m.aniso, m.sheen, m.sheenRough, m.sheenCol, m.sss)
 }
 
 fun bsdfEval(m: &Mat, wi: V3, wo: V3): (V3, FastF32) {
@@ -95,7 +98,7 @@ fun bsdfEval(m: &Mat, wi: V3, wo: V3): (V3, FastF32) {
 fun bsdfSampleDir(m: &Mat, wi: V3, u0: FastF32, u1: FastF32, u2: FastF32): V3 {
   if (m.ty != M_MESH_PBR) { return baseBsdfSampleDir(m, wi, u0, u1, u2) }
   val metal = m.bumpScale
-  if (u0 < metal) { return ggxSample(m.a, wi, u1, u2) }
+  if (u0 < metal) { return specSample(m, wi, u1, u2) }
   baseBsdfSampleDir(pbrLobe(m, M_PLASTIC), wi, (u0 - metal) / (1.0 - metal), u1, u2)
 }
 

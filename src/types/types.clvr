@@ -55,6 +55,11 @@ const PAT_WOOD: U32 = 3u32
 const PAT_CHECKER: U32 = 4u32
 const PAT_STRIPE: U32 = 5u32
 
+// Brushing of anisotropic metal and plastic (OpenPBR specular_roughness_anisotropy): straight along
+// anisoAxis, or circular around it through the primitive's centre (spun discs, turned bars).
+const ANISO_LINEAR: U32 = 0u32
+const ANISO_CIRCULAR: U32 = 1u32
+
 data Bounces(
   val diffuse: U32 = 3u32,
   val glossy: U32 = 4u32,
@@ -78,7 +83,22 @@ data Plastic(
   val wetness: F32 = 0.0f32,
   val filmNm: F32 = 0.0f32,
   val filmIor: F32 = 1.38f32,
-  val filmVar: F32 = 0.0f32
+  val filmVar: F32 = 0.0f32,
+  // OpenPBR 1.1 lookdev (optical renderer): specular_roughness_anisotropy in [0, 1) and its tangent
+  val aniso: F32 = 0.0f32,
+  val anisoRot: F32 = 0.0f32,       // radians about the normal
+  val anisoAxis: Vec3? = null,      // groove (brush stroke) direction, default world Z
+  val anisoMode: U32 = 0u32,
+  // fuzz (velvet, felt, peach skin): Charlie sheen over the base
+  val sheen: F32 = 0.0f32,
+  val sheenCol: Vec3? = null,
+  val sheenRough: F32 = 0.5f32,
+  // random-walk subsurface (jade, marble, wax, skin): col is the multiple-scattering albedo, and
+  // sssRadius * sssScale the mean free path per channel in metres
+  val subsurface: F32 = 0.0f32,
+  val sssRadius: Vec3? = null,
+  val sssScale: F32 = 0.05f32,
+  val sssAniso: F32 = 0.0f32
 )
 
 data Metal(
@@ -90,7 +110,12 @@ data Metal(
   val wetness: F32 = 0.0f32,
   val filmNm: F32 = 0.0f32,
   val filmIor: F32 = 1.38f32,
-  val filmVar: F32 = 0.0f32
+  val filmVar: F32 = 0.0f32,
+  // OpenPBR 1.1 lookdev (optical renderer): specular_roughness_anisotropy in [0, 1) and its tangent
+  val aniso: F32 = 0.0f32,
+  val anisoRot: F32 = 0.0f32,       // radians about the normal
+  val anisoAxis: Vec3? = null,      // groove (brush stroke) direction, default world Z
+  val anisoMode: U32 = 0u32
 )
 
 data Glass(

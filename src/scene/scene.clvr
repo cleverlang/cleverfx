@@ -104,6 +104,31 @@ private fun putOpticsMaterial(b: &mut Buf<U8>, pattern: U32, scale: F32, color: 
   if (wetness != 0.0f32) { putBytes(b, b" wetness "); putF32(b, wetness) }
 }
 
+private fun putAniso(b: &mut Buf<U8>, aniso: F32, rot: F32, axis: Vec3?, mode: U32) {
+  if (aniso != 0.0f32) {
+    putBytes(b, b" aniso "); putF32(b, aniso)
+    if (rot != 0.0f32) { putBytes(b, b" anisorot "); putF32(b, rot) }
+    if (axis != null) { putBytes(b, b" anisoaxis "); putVec3Ir(b, axis) }
+    if (mode == 1u32) { putBytes(b, b" anisomode circular") }
+  }
+}
+
+private fun putFuzzSubsurface(b: &mut Buf<U8>, p: Plastic) {
+  if (p.sheen != 0.0f32) {
+    putBytes(b, b" sheen "); putF32(b, p.sheen)
+    putBytes(b, b" sheenrough "); putF32(b, p.sheenRough)
+    val tint = p.sheenCol
+    if (tint != null) { putBytes(b, b" sheencol "); putVec3Ir(b, tint) }
+  }
+  if (p.subsurface != 0.0f32) {
+    putBytes(b, b" subsurface "); putF32(b, p.subsurface)
+    putBytes(b, b" sssscale "); putF32(b, p.sssScale)
+    val radius = p.sssRadius
+    if (radius != null) { putBytes(b, b" sssradius "); putVec3Ir(b, radius) }
+    if (p.sssAniso != 0.0f32) { putBytes(b, b" sssaniso "); putF32(b, p.sssAniso) }
+  }
+}
+
 // ── Scene Builder ──────────────────────────────────────────────────────────
 
 data Scene(
@@ -286,6 +311,8 @@ impl Scene {
     putBytes(this.ir, b" coatrough "); putF32(this.ir, p.coatRough)
     putOpticsMaterial(this.ir, p.pattern, p.patScale, p.patCol2, p.wetness, p.filmNm)
     putFilm(this.ir, p.filmNm, p.filmIor, p.filmVar)
+    putAniso(this.ir, p.aniso, p.anisoRot, p.anisoAxis, p.anisoMode)
+    putFuzzSubsurface(this.ir, p)
     this.ir.push(10u8)
     m
   }
@@ -313,6 +340,7 @@ impl Scene {
     putBytes(this.ir, b" rough "); putF32(this.ir, p.rough)
     putOpticsMaterial(this.ir, p.pattern, p.patScale, p.patCol2, p.wetness, p.filmNm)
     putFilm(this.ir, p.filmNm, p.filmIor, p.filmVar)
+    putAniso(this.ir, p.aniso, p.anisoRot, p.anisoAxis, p.anisoMode)
     this.ir.push(10u8)
     m
   }

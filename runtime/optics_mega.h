@@ -24,7 +24,7 @@ static float3 trace_optics(constant OpticsUniforms& optics, constant uint* sc,
         }
         uint pb = primitive_base(prim), mb = material_base(sc, pb), type = sc[mb];
         float3 point = fma(d, t, o);
-        uint mat[14];
+        uint mat[MAT_WORDS];
         load_material(mat, sc, mb);
         if (type == EMIT || type == BRAND) {
             uint light = sc[pb + 3];
@@ -76,15 +76,40 @@ static float3 trace_optics(constant OpticsUniforms& optics, constant uint* sc,
 #else
             optics_surface(optics, surfaces, sc, prim, point, geom, d, rt, mat);
 #endif
+            optics_openpbr(optics, surfaces, prim, mat);
             hwrt_write3(pBits, point);
             hwrt_write3(gBits, shading);
             clv_shadingNormal(nBits, mat, gBits, pBits, dBits, &trap);
             float3 n = hwrt_read3(nBits);
-            float s = n.z < 0.0f ? -1.0f : 1.0f;
-            float a = -1.0f / (s + n.z), b = n.x * n.y * a;
-            float3 tb = float3(1.0f + s * n.x * n.x * a, s * b, -s * n.x);
-            float3 bb = float3(b, s + n.y * n.y * a, -n.y);
+            ShadingFrame frame = optics_aniso_frame(optics, surfaces, prim, mat, point, n);
+            float3 tb = frame.t, bb = frame.b;
             uint wi[3] = {bits(-dot3(d, tb)), bits(-dot3(d, bb)), bits(-dot3(d, n))};
+            if ((optics.flags & OPT_OPENPBR) && as_type<float>(mat[20]) > 0.0f) {
+                // Subsurface: one-sample choice between the walk (its share of the diffuse base)
+                // and the surface lobes, each divided by its probability.
+                float entry = openpbr_sss_entry(mat, saturate(-dot3(d, n)));
+                float q = min(entry, 0.75f);
+                float pick = float(clv_hash32(clv_hash2(rng.x ^ (rng.y << 16), rng.sample * 64u + depth) ^ rng.seed) >> 8) * 0x1p-24f;
+                if (pick < q) {
+                    WalkExit exit;
+                    float3 walked = throughput * (entry / q);
+                    if (!optics_subsurface(surfaces, sc, prim, mat, point, geom, rng, depth, rt, walked, exit)) break;
+                    throughput = walked;
+                    prim = exit.prim;
+                    point = exit.point;
+                    geom = shading = n = exit.normal;
+                    openpbr_exit_material(mat);
+                    hwrt_write3(pBits, point);
+                    hwrt_write3(nBits, n);
+                    frame = shading_frame(n);
+                    tb = frame.t;
+                    bb = frame.b;
+                    wi[0] = wi[1] = 0u;
+                    wi[2] = bits(1.0f);
+                } else {
+                    throughput /= 1.0f - q;
+                }
+            }
 
             float weights[16];
             bool leaf = mat[0] == LEAF;

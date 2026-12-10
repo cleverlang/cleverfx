@@ -2,6 +2,8 @@
 
 enum {
   OPT_SUN = 1u, OPT_HDRI = 2u, OPT_HAZE = 4u, OPT_SURFACE = 8u, OPT_MOTION = 16u, OPT_GLASSFX = 32u,
+  OPT_OPENPBR = 64u,            // anisotropy, fuzz (sheen) or random-walk subsurface on some material
+  OPT_ANISO_LINEAR = 0u, OPT_ANISO_CIRCULAR = 1u,
   OPT_UNIFORMS_SLOT = 14, OPT_SURFACE_SLOT = 15, OPT_CDF_SLOT = 16, OPT_MOTION_SLOT = 17,
   OPT_HDRI_TEXTURE = 4
 };
@@ -27,4 +29,12 @@ typedef struct {
   float filmIor;                // thin-film index (Airy interference), 0 = the 1.38 default
   float filmVar;                // relative film thickness variation, 0..1
   unsigned glassFx;             // glass entry uses dispersion or a thin film
+  // OpenPBR 1.1 lookdev extensions (OPT_OPENPBR), written into Mat words 14..20 per hit.
+  float aniso, anisoRot;        // specular_roughness_anisotropy; tangent rotation about the normal (radians)
+  unsigned anisoMode;           // OPT_ANISO_LINEAR: grooves along anisoAxis; OPT_ANISO_CIRCULAR: around it
+  float sheen;                  // fuzz_weight
+  float anisoAxis[3], sheenRough;
+  float anisoCenter[3], sss;    // primitive origin (circular brushing); subsurface_weight
+  float sheenCol[3], sssScale;  // fuzz_color; subsurface_scale (metres)
+  float sssRadius[3], sssAniso; // subsurface_radius (mean free path per channel, x scale); phase anisotropy g
 } OpticsSurface;
