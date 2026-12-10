@@ -98,13 +98,12 @@ static float restir_target(constant uint* sc, LightTree t, thread const RestirSu
 
 // The primary vertex, as trace_optics shades it at depth 0. Eligible: an opaque, non-emitting,
 // non-leaf surface without subsurface scattering; anything else keeps ordinary NEE.
-static RestirSurface restir_primary(constant OpticsUniforms& optics, constant uint* sc,
-                                    device const OpticsSurface* surfaces, Sampler rng,
-                                    uint w, uint h, thread const OpticalRay& rt) {
+// From a camera ray (o, d); the caustic light tracer rebuilds the same vertex from its lens sample.
+static RestirSurface optics_primary_surface(constant OpticsUniforms& optics, constant uint* sc,
+                                            device const OpticsSurface* surfaces, float3 o, float3 d,
+                                            thread const OpticalRay& rt, thread OpticalHit& hit) {
     RestirSurface s = {};
-    float3 o, d;
-    optics_camera(optics, sc, rng, w, h, rt.time, o, d);
-    OpticalHit hit = optics_hit(sc, o, d, true, rt);
+    hit = optics_hit(sc, o, d, true, rt);
     uint prim = hit.primitive;
     if (prim == MISS) return s;
     uint pb = primitive_base(prim), mb = material_base(sc, pb), type = sc[mb];
@@ -150,6 +149,15 @@ static RestirSurface restir_primary(constant OpticsUniforms& optics, constant ui
     for (uint k = 0; k < MAT_WORDS; ++k) s.mat[k] = mat[k];
     s.valid = 1u;
     return s;
+}
+
+static RestirSurface restir_primary(constant OpticsUniforms& optics, constant uint* sc,
+                                    device const OpticsSurface* surfaces, Sampler rng,
+                                    uint w, uint h, thread const OpticalRay& rt) {
+    float3 o, d;
+    optics_camera(optics, sc, rng, w, h, rt.time, o, d);
+    OpticalHit hit;
+    return optics_primary_surface(optics, sc, surfaces, o, d, rt, hit);
 }
 
 static bool restir_similar(thread const RestirSurface& a, thread const RestirSurface& b) {

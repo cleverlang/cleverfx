@@ -1,0 +1,120 @@
+package openpbr_restir_showcase
+
+import std.*
+import cleverfx.*
+
+// Lane 4 showcase, "The Lamp Hall": one frame that needs all of the v3 transport.
+//
+// * 320 small emissive lamps (640 triangles) hang under the ceiling: the light tree samples them
+//   in O(log N) and ReSTIR DI resamples them per pixel, so 8 spp is enough (--restir di).
+// * OpenPBR 1.1 lookdev on the plinths: random-walk subsurface jade and marble, Charlie-sheen
+//   velvet, and brass brushed along its axis (anisotropic GGX) beside a spun-brass disc.
+// * A collimated strip light sends a white beam through a dense flint prism; the dispersed fan
+//   paints the slate and a matte card. Its caustics come from light tracing (--caustics auto),
+//   so they converge with the rest of the frame instead of needing thousands of samples.
+//
+// Render (see BENCH_RESTIR_OPENPBR.md):
+//   ./cleverfx render examples/openpbr_restir_showcase --w 1920 --h 1080 --frames 1 --spp 8 \
+//     --restir di --grade agx --denoiser oidn --dump-frame 0 out/lamp_hall.png
+
+// A ceiling of `nx` x `ny` square lamps of half-size `h` over [x0, x1] x [y0, y1] at height z,
+// gently waved so no two lamps see the floor the same way. Each lamp faces down.
+fun lampGrid(nx: U32, ny: U32, x0: F32, x1: F32, y0: F32, y1: F32, z: F32, h: F32): TriMesh {
+  var m = TriMesh()
+  for (j in 0u32 until ny) {
+    for (i in 0u32 until nx) {
+      val x = x0 + (x1 - x0) * (i.toF32() + 0.5f32) / nx.toF32()
+      val y = y0 + (y1 - y0) * (j.toF32() + 0.5f32) / ny.toF32()
+      val zz = z + 0.25f32 * (0.8f32 * x).sin() * (0.6f32 * y).cos()
+      val a = m.addVertex(Vec3(x - h, y - h, zz))
+      val b = m.addVertex(Vec3(x + h, y - h, zz))
+      val c = m.addVertex(Vec3(x + h, y + h, zz))
+      val d = m.addVertex(Vec3(x - h, y + h, zz))
+      // Clockwise seen from below: the face normal points down.
+      m.addTriangle(a, c, b)
+      m.addTriangle(a, d, c)
+    }
+  }
+  m.recomputeFlatNormals()
+  m
+}
+
+// An upright equilateral prism: side `side`, height `h`, rotated `deg` about z.
+fun prismMesh(side: F32, h: F32, deg: F32): TriMesh {
+  var tri = Buf<Vec2>()
+  val r = side / 3.0f32.sqrt()
+  for (k in 0u32 until 3u32) {
+    val a = (90.0f32 + 120.0f32 * k.toF32() + deg) * 0.017453292f32
+    tri.push(Vec2(r * a.cos(), r * a.sin()))
+  }
+  extrude(tri, h, bevel = 0.003f32, bevelSegs = 2u32)
+}
+
+// A thin upright card: centre (cx, cy), facing angle `deg`, width w, height h.
+fun cardMesh(cx: F32, cy: F32, deg: F32, w: F32, h: F32): TriMesh {
+  val a = deg * 0.017453292f32
+  val nx = a.cos()
+  val ny = a.sin()
+  val tx = -ny * w * 0.5f32
+  val ty = nx * w * 0.5f32
+  val t = 0.012f32
+  var quad = Buf<Vec2>()
+  quad.push(Vec2(cx - tx - nx * t, cy - ty - ny * t))
+  quad.push(Vec2(cx + tx - nx * t, cy + ty - ny * t))
+  quad.push(Vec2(cx + tx + nx * t, cy + ty + ny * t))
+  quad.push(Vec2(cx - tx + nx * t, cy - ty + ny * t))
+  extrude(quad, h, bevel = 0.004f32, bevelSegs = 2u32)
+}
+
+fun main(io: Io): U8 {
+  val (stdout, _, _, _, _, _, _, _) = io
+  var out = stdout
+  runScene(out) {
+    camera(Cam(pos = v3(0.15f32, -5.6f32, 1.75f32), target = v3(-0.05f32, 0.55f32, 0.42f32), lens = 30.0f32,
+      fstop = 8.0f32, focus = v3(-0.4f32, 0.4f32, 0.4f32)))
+    sky(Sky(zenith = rgb(0.0f32, 0.0f32, 0.0f32), nadir = rgb(0.0f32, 0.0f32, 0.0f32)))
+    bounces(Bounces(diffuse = 3u32, glossy = 6u32, trans = 12u32, total = 14u32, clamp = 100000.0f32))
+
+    val slate = plastic(Plastic(col = rgb(0.055f32, 0.060f32, 0.068f32), rough = 0.42f32, coat = 0.25f32,
+      coatRough = 0.18f32, pattern = PAT_CONCRETE, patScale = 1.6f32, patCol2 = rgb(0.030f32, 0.033f32, 0.040f32)))
+    val wall = clay(Clay(col = rgb(0.16f32, 0.15f32, 0.14f32), rough = 0.95f32, sss = 0.0f32, bump = 0.0f32))
+    val plinth = plastic(Plastic(col = rgb(0.09f32, 0.09f32, 0.10f32), rough = 0.55f32))
+    floor(z = 0.0f32, half = 12.0f32, mat = slate)
+    box(Box(c = v3(0.0f32, 3.6f32, 1.8f32), half = v3(6.0f32, 0.1f32, 1.8f32), mat = wall))
+
+    // 320 lamps: a warm 16 x 16 field and two rows of coloured accents along the back.
+    val warm = emit(Emit(rad = rgb(16.0f32, 13.5f32, 10.5f32)))
+    val teal = emit(Emit(rad = rgb(0.8f32, 4.6f32, 4.2f32)))
+    val rose = emit(Emit(rad = rgb(5.0f32, 1.0f32, 2.2f32)))
+    triMesh(lampGrid(16u32, 16u32, -4.2f32, 4.2f32, -2.6f32, 3.2f32, 2.55f32, 0.035f32), warm, smooth = false)
+    triMesh(lampGrid(32u32, 1u32, -4.4f32, 4.4f32, 3.30f32, 3.40f32, 2.35f32, 0.03f32), teal, smooth = false)
+    triMesh(lampGrid(32u32, 1u32, -4.4f32, 4.4f32, 3.42f32, 3.52f32, 1.55f32, 0.03f32), rose, smooth = false)
+
+    // Lookdev row on low plinths.
+    val jade = plastic(Plastic(col = rgb(0.22f32, 0.62f32, 0.38f32), rough = 0.12f32,
+      subsurface = 1.0f32, sssRadius = rgb(0.35f32, 1.0f32, 0.55f32), sssScale = 0.12f32))
+    val marble = plastic(Plastic(col = rgb(0.90f32, 0.88f32, 0.84f32), rough = 0.18f32,
+      subsurface = 1.0f32, sssRadius = rgb(1.0f32, 0.85f32, 0.7f32), sssScale = 0.06f32))
+    val velvet = plastic(Plastic(col = rgb(0.22f32, 0.015f32, 0.05f32), rough = 0.85f32,
+      sheen = 1.0f32, sheenCol = rgb(0.95f32, 0.35f32, 0.45f32), sheenRough = 0.35f32))
+    val brushed = metal(Metal(col = rgb(0.95f32, 0.74f32, 0.42f32), rough = 0.32f32, aniso = 0.9f32,
+      anisoAxis = v3(0.0f32, 0.0f32, 1.0f32)))
+    val spun = metal(Metal(col = rgb(0.95f32, 0.74f32, 0.42f32), rough = 0.30f32, aniso = 0.9f32,
+      anisoAxis = v3(0.0f32, 0.0f32, 1.0f32), anisoMode = ANISO_CIRCULAR))
+    cyl(Cyl(a = v3(-2.75f32, 0.9f32, 0.0f32), b = v3(-2.75f32, 0.9f32, 0.12f32), r = 0.5f32, mat = plinth))
+    sphere(Sphere(c = v3(-2.75f32, 0.9f32, 0.55f32), r = 0.43f32, mat = jade))
+    cyl(Cyl(a = v3(-1.7f32, 0.45f32, 0.0f32), b = v3(-1.7f32, 0.45f32, 0.12f32), r = 0.5f32, mat = plinth))
+    sphere(Sphere(c = v3(-1.7f32, 0.45f32, 0.55f32), r = 0.43f32, mat = marble))
+    sphere(Sphere(c = v3(-0.85f32, -0.35f32, 0.36f32), r = 0.36f32, mat = velvet))
+    cyl(Cyl(a = v3(-0.55f32, 1.15f32, 0.0f32), b = v3(-0.55f32, 1.15f32, 1.35f32), r = 0.26f32, mat = brushed))
+    cyl(Cyl(a = v3(-2.05f32, -0.75f32, 0.0f32), b = v3(-2.05f32, -0.75f32, 0.05f32), r = 0.42f32, mat = spun))
+
+    // The spectral set: beam -> flint prism -> fan on the slate and a card.
+    val flint = glass(Glass(col = rgb(0.995f32, 0.995f32, 0.995f32), ior = 1.72f32, abbe = 20.0f32))
+    val card = clay(Clay(col = rgb(0.80f32, 0.80f32, 0.79f32), rough = 0.95f32, sss = 0.0f32, bump = 0.0f32))
+    stripLight(StripLight(pos = v3(-0.30f32, 0.18f32, 0.012f32), aim = v3(1.4f32, 0.18f32, 0.012f32),
+      width = 0.03f32, height = 0.30f32, length = 0.75f32, rad = rgb(3600.0f32, 3540.0f32, 3440.0f32)))
+    triMesh(prismMesh(0.5f32, 0.36f32, -28.0f32), flint, pos = v3(1.45f32, 0.2f32, 0.0f32), smooth = false)
+    triMesh(cardMesh(2.2f32, 1.56f32, 241.0f32, 0.95f32, 0.62f32), card, smooth = false)
+  }
+}

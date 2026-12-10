@@ -6,6 +6,7 @@ enum {
   OPT_LIGHTTREE = 128u,         // direct light comes from the many-light tree (light_tree.h)
   OPT_RESTIR = 256u,            // the primary vertex takes its direct light from ReSTIR DI reservoirs
   OPT_NO_NEE = 512u,            // brute force: emitters only by BSDF sampling (the reference baseline)
+  OPT_CAUSTIC_LT = 1024u,       // caustics from `caustics` lights come from light tracing (optics_caustics.h)
   OPT_ANISO_LINEAR = 0u, OPT_ANISO_CIRCULAR = 1u,
   OPT_UNIFORMS_SLOT = 14, OPT_SURFACE_SLOT = 15, OPT_CDF_SLOT = 16, OPT_MOTION_SLOT = 17,
   OPT_HDRI_TEXTURE = 4

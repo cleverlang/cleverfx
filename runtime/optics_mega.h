@@ -14,6 +14,9 @@ static float3 trace_optics(constant OpticsUniforms& optics, constant uint* sc,
     bool useTree = optics.flags & OPT_LIGHTTREE;
     bool noNee = optics.flags & OPT_NO_NEE;
     bool restirDirect = false; // the primary vertex's direct light came from its reservoir
+    // The path so far is one rough vertex seen directly by the camera, then glass only: caustic
+    // light tracing (optics_caustics.h) covers its end at a `caustics` light.
+    bool ltCover = false;
 
     for (uint depth = 0; depth < 32; ++depth) {
         bool cam = depth == 0 || ((flags & STRAIGHT) && (sc[60] & 1));
@@ -33,6 +36,7 @@ static float3 trace_optics(constant OpticsUniforms& optics, constant uint* sc,
         if (type == EMIT || type == BRAND) {
             uint light = sc[pb + 3];
             if (((flags & GLASS_AFTER_ROUGH) && light != NO_LIGHT && !(sc[pb + 2] & CAUSTIC)) ||
+                (ltCover && (flags & GLASS_AFTER_ROUGH) && light != NO_LIGHT) ||
                 optics_emitter_backface(sc, prim, light, d, rt)) break;
             float weight = 1.0f;
             if (noNee) {
@@ -101,7 +105,8 @@ static float3 trace_optics(constant OpticsUniforms& optics, constant uint* sc,
             ShadingFrame frame = optics_aniso_frame(optics, surfaces, prim, mat, point, n);
             float3 tb = frame.t, bb = frame.b;
             uint wi[3] = {bits(-dot3(d, tb)), bits(-dot3(d, bb)), bits(-dot3(d, n))};
-            if ((optics.flags & OPT_OPENPBR) && as_type<float>(mat[20]) > 0.0f) {
+            bool subsurfaceVertex = (optics.flags & OPT_OPENPBR) && as_type<float>(mat[20]) > 0.0f;
+            if (subsurfaceVertex) {
                 // Subsurface: one-sample choice between the walk (its share of the diffuse base)
                 // and the surface lobes, each divided by its probability.
                 float entry = openpbr_sss_entry(mat, saturate(-dot3(d, n)));
@@ -211,6 +216,7 @@ static float3 trace_optics(constant OpticsUniforms& optics, constant uint* sc,
             o = fma(geom, transmitted ? -RAY_OFFSET : RAY_OFFSET, point);
             flags = (flags & ~(STRAIGHT | SPECULAR)) | ROUGH;
             flags += mat[0] == METAL || (mat[0] == PLASTIC && as_type<float>(mat[5]) < 0.5f) ? GLOSSY : DIFFUSE;
+            ltCover = depth == 0 && (optics.flags & OPT_CAUSTIC_LT) && !leaf && !subsurfaceVertex;
             prevPoint = point;
             prevNormal = n;
             prevPdf = pdf;

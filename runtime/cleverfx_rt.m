@@ -331,6 +331,7 @@ static id<MTLComputePipelineState> load_pso(id<MTLDevice> dev, NSString *libPath
 #include "profile.h"
 #include "agx.h"
 #include "light_tree.h"
+#include "caustics.h"
 
 static void encode_trace_pass(id<MTLCommandBuffer> cb, id<MTLComputePipelineState> pso,
                               const Wavefront *wf, const HwRtAccel *hw, const OpticsFrame *optics, int slot,
@@ -558,6 +559,10 @@ static void usage(void) {
     "                      sample (frames, default), the last sample's at every sample (on: correlates\n"
     "                      a frame's samples), or none (off)\n"
     "  --nee on|off        off: brute-force path tracing, emitters reached only by BSDF sampling\n"
+    "  --caustics auto|lt|path  caustics of `caustics` lights by light tracing (lt: photons through the\n"
+    "                      glass splat to the camera) or by camera paths alone (path); auto: lt when\n"
+    "                      the scene has a caustic light\n"
+    "  --caustic-photons N light-traced photons per sample (default: one per pixel)\n"
     "  --glass-split on|off on: the first 32 samples trace both Fresnel branches of smooth glass (less\n"
     "                      noise); off: one coin flip per hit, as a plain path tracer (default on)\n"
     "  --codec hevc|h264   VideoToolbox hardware codec (default hevc)\n"
@@ -601,6 +606,8 @@ int main(int argc, char **argv) {
     uint32_t restirCandidates = 4u, restirSpatial = 4u;
     float restirRadius = 0.0f, restirMaxM = 20.0f;
     const char *restirTemporal = "frames";
+    const char *causticsName = "auto";
+    uint32_t causticPhotons = 0; // per sample; 0: one per pixel
     int glassSplit = 1;
     uint32_t outW = 1920, outH = 1080;
     uint32_t inW = 0, inH = 0;
@@ -659,6 +666,8 @@ int main(int argc, char **argv) {
       else if (!strcmp(argv[i], "--restir-radius") && i + 1 < argc) restirRadius = (float)atof(argv[++i]);
       else if (!strcmp(argv[i], "--restir-mcap") && i + 1 < argc) restirMaxM = (float)atof(argv[++i]);
       else if (!strcmp(argv[i], "--restir-temporal") && i + 1 < argc) restirTemporal = argv[++i];
+      else if (!strcmp(argv[i], "--caustics") && i + 1 < argc) causticsName = argv[++i];
+      else if (!strcmp(argv[i], "--caustic-photons") && i + 1 < argc) causticPhotons = (uint32_t)atoi(argv[++i]);
       else if (!strcmp(argv[i], "--nee") && i + 1 < argc) neeName = argv[++i];
       else if (!strcmp(argv[i], "--glass-split") && i + 1 < argc) glassSplit = strcmp(argv[++i], "off") != 0;
       else if (!strcmp(argv[i], "--hwrt")) useHwRt = 1;
@@ -878,6 +887,35 @@ int main(int argc, char **argv) {
     } else if (useHwRt) {
       restir.final = [dev newBufferWithLength:sizeof(RestirReservoir) options:MTLResourceStorageModeShared];
     }
+    // Caustic light tracing (caustics.h, optics_caustics.h).
+    CausticLT caustic = {0};
+    BOOL causticOn = NO;
+    uint64_t causticPasses = 0;
+    {
+      BOOL wantLT = !strcmp(causticsName, "lt"), autoLT = !strcmp(causticsName, "auto");
+      if (!wantLT && !autoLT && strcmp(causticsName, "path")) die("--caustics must be auto, lt or path");
+      if ((wantLT || autoLT) && useHwRt && caustic_setup(&caustic.params, sceneWords, &hwrt)) {
+        if (useWavefront || motionBlur || optics.shutter > 0 || optics.endShutter > 0) {
+          if (wantLT) die("--caustics lt renders in the optical megakernel without motion blur");
+        } else {
+          causticOn = YES;
+          if (getenv("CFX_CAUSTIC_TEST")) caustic.params.mode = 1u;
+          caustic.photonsPerSample = causticPhotons ? causticPhotons : inW * inH;
+          caustic.splat = [dev newBufferWithLength:(size_t)inW * inH * 3 * sizeof(float) options:MTLResourceStorageModeShared];
+          if (!caustic.splat) die("could not allocate the caustic splat buffer");
+          memset(caustic.splat.contents, 0, caustic.splat.length);
+          optics.defaults.flags |= OPT_CAUSTIC_LT;
+          if (useAdaptive) {
+            useAdaptive = 0;
+            fprintf(stderr, "cleverfx-rt: caustic light tracing splats over the whole frame: adaptive sampling off\n");
+          }
+          fprintf(stderr, "  caustics: light tracing from %u light(s) through %u glass target(s), %u photons/sample\n",
+                  caustic.params.nLights, caustic.params.nTargets, caustic.photonsPerSample);
+        }
+      } else if (wantLT) {
+        die("--caustics lt needs HW-RT and a light flagged `caustics`");
+      }
+    }
     int useAtrous = profile == PROFILE_FINAL && atrousLevels > 0 && useHwRt && !modeMfx;
     HybridFx hybrid = {0};
     if (useAtrous) hybrid = hybrid_make(dev, inW, inH, atrousLevels);
@@ -893,6 +931,11 @@ int main(int argc, char **argv) {
     if (optics.defaults.flags) {
       if (useWavefront) load_wavefront_pipelines(&opticsWavefront, dev, opticsLibrary);
       else psoOptics = load_pso(dev, opticsLibrary, @"cfx_optics_trace");
+    }
+    if (causticOn) {
+      if (!psoOptics) psoOptics = load_pso(dev, opticsLibrary, @"cfx_optics_trace");
+      caustic.photons = load_pso(dev, opticsLibrary, @"cfx_caustic_photons");
+      caustic.resolve = load_pso(dev, opticsLibrary, @"cfx_caustic_resolve");
     }
     if (restirOn) {
       restir.candidates = load_pso(dev, opticsLibrary, @"cfx_restir_candidates");
@@ -1370,6 +1413,10 @@ int main(int argc, char **argv) {
           fprintf(stderr, "  restir stats: %zu valid, mean W %.4g, max W %.4g, W > 50x mean: %zu, mean M %.1f\n",
                   valid, meanW, maxW, big, valid ? sumM / valid : 0.0);
         }
+      } else if (causticOn && caustic.params.mode == 1u) {
+        id<MTLBlitCommandEncoder> blit = [cb1 blitCommandEncoder]; // normalisation test: the splats alone
+        [blit fillBuffer:bufAcc range:NSMakeRange(0, bufAcc.length) value:0];
+        [blit endEncoding];
       } else {
         uint32_t done = 0;
         while (done < spp) {
@@ -1380,6 +1427,9 @@ int main(int argc, char **argv) {
           done += m;
         }
       }
+      if (causticOn)
+        encode_caustics(cb1, &caustic, traceHw, opt, slot, bufScene[slot], bufAcc, inW, inH, spp, step + 1u,
+                        &causticPasses);
 
       if (modeOidn || modeMfx) {
         id<MTLComputeCommandEncoder> enc = [cb1 computeCommandEncoder];

@@ -1042,5 +1042,7 @@ kernel void wf_resolve(device const Paths& paths [[buffer(0)]],
 #include "restir_shared.h"
 #include "optics_lighttree.h"
 #include "optics_restir.h"
+#include "caustics_shared.h"
+#include "optics_caustics.h"
 #include "optics_mega.h"
 #endif
