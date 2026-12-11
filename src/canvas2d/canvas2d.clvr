@@ -1,6 +1,7 @@
 package cleverfx
 import std.*
 import self.canvas2d.gpu.*
+import self.font.*
 import self.math.*
 import self.scene.*
 
@@ -203,65 +204,83 @@ impl Canvas2D {
   // ── Typography ────────────────────────────────────────────────────────────
 
   // Width of `text` set at `size` (the em size; capitals are 0.72 of it).
-  fun textWidth(&this, text: &String, size: F32, tracking: F32 = 0.0f32): F32 = textWidth(text, size, tracking)
+  fun textWidth(&this, text: &String, size: F32, tracking: F32 = 0.0f32, face: U8 = 1u8): F32 =
+    textWidth(text, size, tracking, face)
 
   // One glyph with its left edge at x and baseline at y; returns the advance.
-  fun glyph(&mut this, c: U8, x: F32, y: F32, size: F32, colour: Vec3, alpha: F32 = 1.0f32, soft: F32 = 0.0f32): F32 {
+  fun glyph(&mut this, c: U8, x: F32, y: F32, size: F32, colour: Vec3, alpha: F32 = 1.0f32, soft: F32 = 0.0f32,
+      face: U8 = 1u8): F32 {
+    val blob = faceData(face)
+    this.glyphIn(face, blob, c, x, y, size, colour, alpha, soft)
+  }
+
+  fun glyphIn(&mut this, face: U8, blob: &Bytes, c: U8, x: F32, y: F32, size: F32, colour: Vec3,
+      alpha: F32 = 1.0f32, soft: F32 = 0.0f32): F32 {
     val unit = size * 0.72f32 / FONT_CAP_UNITS
-    if (fontHasGlyph(c) && size > 0.0f32) {
+    if (fontHasGlyphIn(face, blob, c) && size > 0.0f32) {
       val perTexel = unit / FONT_TEXELS_PER_UNIT
-      val (column, row) = fontCell(c)
+      val (column, row) = fontCellIn(face, c)
       val ox = x + this.state[1u64] - FONT_PAD * perTexel
-      val oy = y + this.state[2u64] - FONT_PAD * perTexel
+      val oy = y + this.state[2u64] - FONT_BASE * perTexel
       val side = FONT_CELL.toF32() * perTexel
       this.item(CV_GLYPH, ox, oy, ox + side, oy + side, ox, oy, perTexel, 0.0f32,
         (column * FONT_CELL).toF32(), (row * FONT_CELL).toF32(), FONT_CELL.toF32(), FONT_CELL.toF32(), colour, alpha, soft)
     }
-    fontAdvance(c) * unit
+    fontAdvanceIn(face, blob, c) * unit
   }
 
   // A line of text with its baseline at y. `shadow` > 0 adds a soft drop shadow of that strength.
+  // `face` is one of the FACE_* constants: FACE_SANS (Sora SemiBold) unless given.
   fun text(&mut this, text: String, x: F32, y: F32, size: F32, colour: Vec3? = null, alpha: F32 = 1.0f32,
-      align: U8 = 0u8, tracking: F32 = 0.0f32, shadow: F32 = 0.0f32) {
+      align: U8 = 0u8, tracking: F32 = 0.0f32, shadow: F32 = 0.0f32, face: U8 = 1u8) {
     val bytes = text.utf8
+    val blob = faceData(face)
+    val unit = size * 0.72f32 / FONT_CAP_UNITS
     val ink = colour ?: Vec3(1.0f32, 1.0f32, 1.0f32)
-    val width = textWidth(text, size, tracking)
+    val width = textWidth(text, size, tracking, face)
     val start = if (align == ALIGN_MIDDLE) { x - width * 0.5f32 } else if (align == ALIGN_RIGHT) { x - width } else { x }
     if (shadow > 0.0f32) {
       var sx = start
       for (i in 0u64 until bytes.len) {
-        sx += this.glyph(bytes[i], sx, y - size * 0.045f32, size, Vec3(), shadow * alpha, size * 0.05f32) + tracking
+        val kern = if (i + 1u64 < bytes.len) { fontKernIn(face, blob, bytes[i], bytes[i + 1u64]) * unit } else { 0.0f32 }
+        sx += this.glyphIn(face, blob, bytes[i], sx, y - size * 0.045f32, size, Vec3(), shadow * alpha, size * 0.05f32) + kern + tracking
       }
     }
     var pen = start
-    for (i in 0u64 until bytes.len) { pen += this.glyph(bytes[i], pen, y, size, ink, alpha) + tracking }
+    for (i in 0u64 until bytes.len) {
+      val kern = if (i + 1u64 < bytes.len) { fontKernIn(face, blob, bytes[i], bytes[i + 1u64]) * unit } else { 0.0f32 }
+      pen += this.glyphIn(face, blob, bytes[i], pen, y, size, ink, alpha) + kern + tracking
+    }
   }
 
   // Kinetic type: each glyph springs up into place `stagger` seconds after the one before,
   // starting at `start`. Returns the time at which the last glyph begins.
   fun kineticText(&mut this, text: String, x: F32, y: F32, size: F32, t: F32, colour: Vec3? = null,
       start: F32 = 0.0f32, stagger: F32 = 0.045f32, rise: F32 = 0.6f32, align: U8 = 0u8,
-      tracking: F32 = 0.0f32, shadow: F32 = 0.5f32): F32 {
+      tracking: F32 = 0.0f32, shadow: F32 = 0.5f32, face: U8 = 1u8): F32 {
     val bytes = text.utf8
+    val blob = faceData(face)
+    val unit = size * 0.72f32 / FONT_CAP_UNITS
     val ink = colour ?: Vec3(1.0f32, 1.0f32, 1.0f32)
-    val width = textWidth(text, size, tracking)
+    val width = textWidth(text, size, tracking, face)
     var pen = if (align == ALIGN_MIDDLE) { x - width * 0.5f32 } else if (align == ALIGN_RIGHT) { x - width } else { x }
     for (i in 0u64 until bytes.len) {
       val local = t - start - i.toF32() * stagger
       val settle = spring(local, 190.0f32, 15.0f32)
       val opacity = clampf(local / 0.1f32, 0.0f32, 1.0f32)
       val lift = (settle - 1.0f32) * size * rise
-      if (shadow > 0.0f32) { this.glyph(bytes[i], pen, y + lift - size * 0.045f32, size, Vec3(), shadow * opacity, size * 0.05f32) }
-      pen += this.glyph(bytes[i], pen, y + lift, size, ink, opacity) + tracking
+      val kern = if (i + 1u64 < bytes.len) { fontKernIn(face, blob, bytes[i], bytes[i + 1u64]) * unit } else { 0.0f32 }
+      if (shadow > 0.0f32) { this.glyphIn(face, blob, bytes[i], pen, y + lift - size * 0.045f32, size, Vec3(), shadow * opacity, size * 0.05f32) }
+      pen += this.glyphIn(face, blob, bytes[i], pen, y + lift, size, ink, opacity) + kern + tracking
     }
     start + (if (bytes.len > 0u64) { (bytes.len - 1u64).toF32() * stagger } else { 0.0f32 })
   }
 
   // A whole number that counts up to `value` as `progress` goes 0 to 1, with an optional suffix.
   fun counter(&mut this, value: F32, progress: F32, x: F32, y: F32, size: F32, colour: Vec3? = null,
-      suffix: String = "", align: U8 = 0u8, shadow: F32 = 0.0f32) {
+      suffix: String = "", align: U8 = 0u8, shadow: F32 = 0.0f32, face: U8 = 1u8) {
     val shown = (value * clampf(progress, 0.0f32, 1.0f32) + 0.5f32).truncU32()
-    this.text("$shown$suffix", x, y, size, colour, 1.0f32, align, 0.0f32, shadow)
+    this.text("$shown$suffix", x, y, size, colour, 1.0f32, align, 0.0f32, shadow, face)
   }
 
   // ── Charts ────────────────────────────────────────────────────────────────
@@ -360,13 +379,18 @@ private fun fun3max(a: F32, b: F32, c: F32): F32 {
   if (m > c) { m } else { c }
 }
 
-fun textWidth(text: &String, size: F32, tracking: F32 = 0.0f32): F32 {
+fun textWidth(text: &String, size: F32, tracking: F32 = 0.0f32, face: U8 = 1u8): F32 {
   val bytes = text.utf8
+  val blob = faceData(face)
   val unit = size * 0.72f32 / FONT_CAP_UNITS
   var width = 0.0f32
-  for (i in 0u64 until bytes.len) { width += fontAdvance(bytes[i]) * unit + tracking }
-  // The last glyph's side bearing and tracking do not count.
-  if (bytes.len > 0u64) { width - 2.0f32 * unit - tracking } else { 0.0f32 }
+  for (i in 0u64 until bytes.len) {
+    width += fontAdvanceIn(face, blob, bytes[i]) * unit + tracking
+    if (i + 1u64 < bytes.len) { width += fontKernIn(face, blob, bytes[i], bytes[i + 1u64]) * unit }
+  }
+  if (bytes.len == 0u64) { return 0.0f32 }
+  // The last glyph's tracking does not count, nor the geometric face's 2-unit side bearing.
+  if (face == FACE_GEO) { width - 2.0f32 * unit - tracking } else { width - tracking }
 }
 
 // ── Scene integration ───────────────────────────────────────────────────────
