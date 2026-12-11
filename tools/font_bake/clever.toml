@@ -1,0 +1,5 @@
+[package]
+name = "font_bake"
+
+[deps]
+cleverfx = { path = "../.." }
