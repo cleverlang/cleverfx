@@ -1,0 +1,17 @@
+package gulmohar_export
+import std.*
+import cleverfx.*
+import cleverfx.modeling.botany.*
+
+@limits(heap = 512 MiB)
+partial fun main(io:Io):U8 {
+  val (out,_,inp,_,_,_,_,_) = io
+  var reader = bufReader(0u64)
+  var lod = Bytes()
+  if(reader.readAll(inp,lod)<1u64 || lod[0u64]>2u8){return 1u8}
+  val seed = botanySeed(lod) ?: return 1u8
+  val tree = gulmohar(seed,lod[0u64].toU32())
+  val buf = botanyMesh(tree.bark,tree.blades,tree.bloom)
+  if(writeAll(out,0u64,buf)!=buf.len){return 2u8}
+  0u8
+}

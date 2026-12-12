@@ -135,6 +135,16 @@ fun neem(seed:U32 = 73u32, level:U32 = 0u32):Neem {
           neemCrown(bark,blades,fork,bend,end,centre,key)
         }else{
           neemLobe(blades,centre,1.28f32,1.16f32,key,4u32)
+          if(level==3u32){
+            val origin = bend.lerp(end,0.67f32)
+            neemStem(bark,origin,origin.lerp(centre,0.45f32)+nz(0.13f32),centre,0.039f32,0.009f32,3u32,key)
+            for(f in 0u32 until 6u32){
+              val angle = az+2.399963f32*f.toF32()
+              val h = -0.69f32+0.29f32*f.toF32()
+              val normal = radial(angle).scale((1f32-h*h).sqrt())+nz(h)
+              leafFan(blades,centre+normal.scale(0.86f32),normal,0.86f32,0.48f32,key +% f,5u32)
+            }
+          }
         }
       }
     }
@@ -214,5 +224,18 @@ fun neemCrown(bark:&mut TriMesh,blades:&mut TriMesh,fork:Vec3,bend:Vec3,end:Vec3
         neemFrond(bark,blades,p,a+2.399963f32*f.toF32(),k +% f*173u32)
       }
     }
+  }
+}
+
+// A low-poly cluster facing the outside of the crown, with a loose rim.
+fun leafFan(m:&mut TriMesh,p:Vec3,normal:Vec3,w:F32,h:F32,key:U32,n:U32){
+  val side = normal.cross(if(normal.z.abs()>0.92f32){v3(1f32,0f32,0f32)}else{nz(1f32)}).norm()
+  val cross = normal.cross(side)
+  val start = m.addVertex(p+normal.scale(h))
+  for(i in 0u32 until n){
+    val a = TAU*i.toF32()/n.toF32()+neemNoise(key)*PI
+    val t = side.scale(a.cos())+cross.scale(a.sin())
+    m.addVertex(p+t.scale(w*(0.84f32+0.25f32*neemNoise(key +% i +% 1u32))))
+    m.addTriangle(start,start+1u32+i,start+1u32+(i+1u32)%n)
   }
 }

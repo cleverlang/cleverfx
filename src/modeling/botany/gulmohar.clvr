@@ -1,0 +1,207 @@
+package cleverfx
+import std.*
+import self.math.*
+import self.geo.mesh.*
+
+data Gulmohar(val bark:TriMesh,val blades:TriMesh,val bloom:TriMesh)
+
+// The sample point follows the actual sweep at the chosen detail level.
+// A branch can always start inside its parent, even on a strongly bent limb.
+fun branchPoint(a:Vec3,b:Vec3,c:Vec3,t:F32,sides:U32):Vec3 {
+  if(sides>=9u32){neemArc(a,b,c,t)}
+  else if(t<0.5f32){a.lerp(b,t*2f32)}
+  else{b.lerp(c,t*2f32-1f32)}
+}
+
+// At courtyard distance, six arching fronds replace the individual
+// leaflets. A shared midrib with separate pairs of fins leaves open sky
+// between neighbouring sprays. The flower discs grow at the same tips.
+fun gulmoharPlate(blades:&mut TriMesh,bloom:&mut TriMesh,mid:Vec3,p:Vec3,az:F32,key:U32,flower:Bool){
+  for(i in 0u32 until 6u32){
+    val k = key *% 31u32 +% 439u32*i
+    val a = az+2.399963f32*i.toF32()+neemNoise(k)*0.36f32
+    val dir = radial(a)
+    val root = mid.lerp(p,0.43f32+i.toF32()*0.11f32)
+    val tip = p+dir.scale(1.39f32+0.29f32*neemNoise(k +% 1u32))+nz(0.12f32+0.63f32*neemNoise(k +% 2u32))
+    val side = (radial(a+1.5707963f32)+nz(0.65f32*neemNoise(k +% 8u32))).norm()
+    var anchor = root
+    for(j in 0u32 until 6u32){
+      val t = (j.toF32()+1f32)/6f32
+      val shoulder = root.lerp(tip,t)+nz(0.115f32*(PI*t).sin())
+      // Split consecutive pairs at their point contact for manifold components.
+      val base = blades.addVertex(anchor)
+      blades.addVertex(shoulder)
+      anchor = shoulder
+      for(v in 0u32 until 2u32){
+        val sign = if(v==0u32){1f32}else{-1f32}
+        val width = sign*(0.24f32+0.18f32*(j.toF32()*0.66f32).sin()+0.10f32*neemNoise(k +% j*5u32 +% v))
+        val edge = blades.addVertex(shoulder+side.scale(width)+dir.scale(0.19f32)-nz(0.081f32*neemNoise(k +% j +% v)))
+        if(v==0u32){
+          blades.addTriangle(base,base+1u32,edge)
+        }else{
+          blades.addTriangle(base,edge,base+1u32)
+        }
+      }
+    }
+    if(flower && neemNoise(k +% 27u32)> -0.58f32){
+      leafFan(bloom,tip-dir.scale(0.29f32)+nz(0.11f32),(dir+nz(0.71f32)).norm(),0.23f32,0.16f32,k,5u32)
+    }
+  }
+}
+
+// Branch tiers originate on a leaning trunk and divide into open lateral
+// scaffolds. Reach, lean, and flowering can be varied without changing seed.
+fun gulmohar(seed:U32=73u32,level:U32=0u32,spread:F32=1f32,flowering:F32=0.68f32):Gulmohar{
+  var bark = TriMesh()
+  var blades = TriMesh()
+  var bloom = TriMesh()
+  val hero = level==0u32
+  val near = level==1u32
+  val root = nz(-0.13f32)
+  val lean = radial(neemNoise(seed)*PI)
+  val base = nz(0.44f32)+lean.scale(0.08f32)
+  val crotch = nz(2.14f32)+lean.scale(0.39f32)
+  val leader = nz(4.73f32)+lean.scale(0.19f32)+radial(1.11f32).scale(0.31f32)
+  val sides = if(hero){68u32}else if(near){8u32}else{18u32}
+  neemStem(bark,root,nz(0.28f32),base+nz(0.24f32),0.62f32,0.30f32,sides,seed)
+  neemStem(bark,base,crotch,leader,0.348f32,0.10f32,sides,seed)
+  for(r in 0u32 until 9u32){
+    val k = seed +% r*97u32
+    val a = TAU*r.toF32()/9f32+0.24f32*neemNoise(k)
+    val end = radial(a).scale(1.25f32+0.37f32*neemNoise(k +% 1u32))-nz(0.09f32)
+    val hill = base+radial(a+0.22f32).scale(0.42f32)-nz(0.33f32)
+    neemStem(bark,base+nz(0.04f32),hill,end,0.226f32,0.037f32,if(near){4u32}else{11u32},k)
+  }
+  val limb = if(hero){22u32}else if(near){6u32}else{12u32}
+  val branch = if(near){4u32}else{9u32}
+  for(i in 0u32 until 6u32){
+    val k = seed *% 1097u32 +% i*2017u32
+    val tier = i.toF32()/5f32
+    val az = 2.399963f32*i.toF32()+0.26f32*neemNoise(k)
+    val start = branchPoint(base,crotch,leader,0.43f32+0.57f32*tier,sides)
+    val reach = spread*(3.34f32+0.44f32*neemNoise(k +% 3u32)-2.42f32*tier*tier)
+    val tip = radial(az).scale(reach)+nz(4.74f32+tier*2.46f32+0.43f32*neemNoise(k +% 4u32))
+    val bend = start.lerp(tip,0.49f32)+radial(az+1.34f32).scale(0.52f32*neemNoise(k +% 5u32))+nz(0.23f32+0.21f32*neemNoise(k +% 6u32))
+    neemStem(bark,start,bend,tip,0.171f32-0.066f32*tier,0.043f32,limb,k)
+    for(j in 0u32 until 4u32){
+      val s = k +% j*431u32
+      val angle = az+2.399963f32*j.toF32()+0.39f32*neemNoise(s +% 11u32)
+      val origin = branchPoint(start,bend,tip,0.54f32+0.15f32*j.toF32(),limb)
+      val canopy = tip+radial(angle).scale(spread*(1.51f32+0.37f32*neemNoise(s +% 9u32)))+nz(0.24f32+0.67f32*neemNoise(s +% 8u32))
+      val elbow = origin.lerp(canopy,0.49f32)+radial(angle+1.61f32).scale(0.31f32*neemNoise(s +% 7u32))-nz(0.20f32)
+      neemStem(bark,origin,elbow,canopy,0.062f32,0.019f32,branch,s)
+      for(w in 0u32 until 4u32){
+        val key = s +% w*83u32
+        val a = angle+w.toF32()*2.399963f32
+        val p = branchPoint(origin,elbow,canopy,0.48f32+w.toF32()*0.17f32,branch)
+        val q = canopy+radial(a).scale(0.90f32+0.31f32*neemNoise(key +% 41u32))+nz(0.15f32+0.59f32*neemNoise(key +% 42u32))
+        val mid = p.lerp(q,0.48f32)-nz(0.16f32)+radial(a+1.49f32).scale(0.25f32*neemNoise(key +% 47u32))
+        neemStem(bark,p,mid,q,0.029f32,0.008f32,if(near){3u32}else{6u32},key)
+        val flower = neemNoise(key +% 77u32)<2f32*flowering-1f32
+        if(near){
+          gulmoharPlate(blades,bloom,mid,q,a,key,flower)
+        }else{
+          gulmoharShoot(bark,blades,bloom,mid,q,a,key,flower,hero)
+        }
+      }
+    }
+  }
+  bark.recomputeSmoothNormals()
+  blades.recomputeSmoothNormals()
+  bloom.recomputeSmoothNormals()
+  Gulmohar(bark,blades,bloom)
+}
+
+// A thin lanceolate leaflet or narrow secondary axis. The offset shoulder
+// breaks the straight edge on each side of the crease.
+fun pinna(m:&mut TriMesh,root:Vec3,axis:Vec3,side:Vec3){
+  val n = m.addVertex(root,0.5f32,0f32)
+  m.addVertex(root+axis.scale(0.39f32)+side,1f32,0.39f32)
+  m.addVertex(root+axis.scale(0.63f32)-side,0f32,0.63f32)
+  m.addVertex(root+axis,0.5f32,1f32)
+  m.addTriangle(n,n+2u32,n+1u32)
+  m.addTriangle(n+1u32,n+2u32,n+3u32)
+}
+
+fun gulmoharLeaf(m:&mut TriMesh,p:Vec3,a:F32,k:U32,hero:Bool){
+  val scale = 1f32+0.24f32*neemNoise(k +% 1u32)
+  val v = radial(a+PI*0.5f32)
+  val u = radial(a)
+  val lift = 0.43f32*neemNoise(k +% 2u32)
+  val roll = 0.48f32*neemNoise(k +% 3u32)
+  val side = (v+nz(roll)).norm()
+  val end = p+(u+nz(lift-0.19f32)).scale(0.55f32*scale)
+  val knee = p.lerp(end,0.51f32)+nz(0.069f32*scale)
+  pinna(m,p,knee-p,side.scale(0.004f32*scale))
+  pinna(m,knee,end-knee,side.scale(0.003f32*scale))
+  for(i in 0u32 until 8u32){
+    val sign = if(i%2u32==0u32){1f32}else{-1f32}
+    val t = 0.14f32+i.toF32()*0.11f32
+    val start = if(t<0.5f32){p.lerp(knee,2f32*t)}else{knee.lerp(end,2f32*t-1f32)}
+    val axis = (side.scale(sign)+u.scale(0.23f32+0.33f32*t)+nz(0.19f32-0.38f32*t))
+      .scale((0.196f32+neemNoise(k +% i +% 8u32)*0.039f32)*scale)
+    val transverse = nz(1f32).cross(axis).norm()
+    if(hero){
+      pinna(m,start,axis,transverse.scale(0.0021f32*scale))
+      for(j in 0u32 until 10u32){
+        val f = j.toF32()*0.091f32+0.083f32
+        val wing = if(j%2u32==0u32){1f32}else{-1f32}
+        val d = transverse.scale(wing)+axis.norm().scale(0.58f32)+nz(0.23f32*neemNoise(k +% i*53u32 +% j))
+        pinna(m,start+axis.scale(f),d.scale(scale*(0.068f32-0.018f32*f)),nz(1f32).cross(d).norm().scale(0.0205f32*scale))
+      }
+    }else{
+      pinna(m,start,axis,transverse.scale(0.059f32*scale))
+    }
+  }
+}
+
+// Five broad, recurved scarlet petals around a cupped throat.
+fun flameBlossom(m:&mut TriMesh,p:Vec3,a:F32,h:F32,key:U32,hero:Bool){
+  val n = (nz(0.81f32)+radial(a)).norm()
+  if(!hero){
+    leafFan(m,p,n,h*1.49f32,h*0.91f32,key,5u32)
+    return
+  }
+  val u = radial(a+0.5f32*PI)
+  val v = n.cross(u)
+  for(i in 0u32 until 5u32){
+    val angle = a+TAU*i.toF32()/5f32
+    val d = u.scale(angle.cos())+v.scale(angle.sin())
+    val tangent = n.cross(d)
+    val centre = p+d.scale(h*0.68f32)+n.scale(h*(0.58f32+0.21f32*neemNoise(key +% i)))
+    val base = m.addVertex(p)
+    m.addVertex(centre-tangent.scale(h*0.42f32))
+    m.addVertex(centre+n.scale(0.14f32*h))
+    m.addVertex(centre+tangent.scale(h*0.42f32))
+    m.addVertex(centre+d.scale(0.51f32*h)-n.scale(0.17f32*h))
+    m.addTriangle(base,base+1u32,base+2u32)
+    m.addTriangle(base,base+2u32,base+3u32)
+    m.addTriangle(base+1u32,base+4u32,base+2u32)
+    m.addTriangle(base+2u32,base+4u32,base+3u32)
+  }
+}
+
+fun gulmoharShoot(bark:&mut TriMesh,blades:&mut TriMesh,bloom:&mut TriMesh,mid:Vec3,q:Vec3,a:F32,key:U32,flower:Bool,hero:Bool){
+  for(i in 0u32 until 6u32){
+    val k = key *% 31u32 +% 439u32*i
+    val az = a+2.399963f32*i.toF32()+neemNoise(k)*0.36f32
+    val start = mid.lerp(q,0.43f32+i.toF32()*0.11f32)
+    val tip = q+radial(az).scale(0.98f32+0.29f32*neemNoise(k +% 1u32))+nz(0.13f32+0.62f32*neemNoise(k +% 2u32))
+    val join = start.lerp(tip,0.53f32)+radial(az+1.45f32).scale(0.18f32*neemNoise(k +% 3u32))-nz(0.084f32)
+    neemStem(bark,start,join,tip,0.012f32,0.0027f32,if(hero){5u32}else{3u32},k)
+    for(j in 0u32 until 5u32){
+      val t = 0.22f32+j.toF32()*0.19f32
+      val origin = branchPoint(start,join,tip,t,3u32)
+      gulmoharLeaf(blades,origin,az+2.40f32*j.toF32(),k +% j*103u32,hero)
+    }
+    if(flower && neemNoise(k +% 27u32)> -0.58f32){
+      val count = if(hero){14u32}else{4u32}
+      for(b in 0u32 until count){
+        val angle = az+b.toF32()*2.399963f32
+        val p = tip+radial(angle).scale(0.071f32+0.098f32*neemNoise(k +% b +% 81u32))+nz(0.106f32+0.086f32*neemNoise(k +% b +% 142u32))
+        if(hero){pinna(bark,tip,p-tip,radial(angle+1.57f32).scale(0.002f32))}
+        flameBlossom(bloom,p,angle,0.071f32+0.029f32*neemNoise(k +% 41u32 +% b),k +% b,hero)
+      }
+    }
+  }
+}

@@ -1,0 +1,53 @@
+package gulmohar_test
+import std.*
+import cleverfx.*
+import cleverfx.modeling.botany.*
+
+// Check the same packed mesh the runtime receives, including petal tags,
+// Y-up placement, normals and the index offsets of all three submeshes.
+fun verifyLayer(b:&Bytes,m:&TriMesh,base:U64,index:U64,kind:F32):Bool {
+  if(!m.validate().valid){return false}
+  for(i in 0u64 until m.vertexCount()){
+    val p = m.position(i)
+    val n = m.normal(i)
+    val row = [p.x,p.z,-p.y,n.x,n.z,-n.y]
+    val offset = 8u64+40u64*(base+i)
+    for(j in 0u64 until 6u64){
+      if(b.loadLe32(offset+4u64*j)!=row[j].toBits()){return false}
+    }
+    if(b.loadLe32(offset+36u64)!=kind.toBits()){return false}
+  }
+  for(i in 0u64 until m.triangleCount()){
+    val refs = [m.ia[i],m.ib[i],m.ic[i]]
+    for(j in 0u64 until 3u64){
+      if(b.loadLe32(index+12u64*i+4u64*j)!=refs[j]+base.truncU32()){return false}
+    }
+  }
+  true
+}
+
+@limits(heap = 1024 MiB)
+partial fun main(io:Io):U8 {
+  val (_,_,inp,_,_,_,_,_) = io
+  var reader = bufReader(0u64)
+  var b = Bytes()
+  val size = reader.readAll(inp,b)
+  if(size<8u64){return 1u8}
+  val nv = b.loadLe32(0u64).toU64()
+  val ni = b.loadLe32(4u64).toU64()
+  val index = 8u64+40u64*nv
+  if(size!=index+ni*4u64){return 2u8}
+  val level = if(ni==10395u64*3u64){1u32}else if(ni==83348u64*3u64){2u32}else{0u32}
+  val tree = gulmohar(73u32,level)
+  if(tree.bark.vertexCount()+tree.blades.vertexCount()+tree.bloom.vertexCount()!=nv){return 3u8}
+  if((tree.bark.triangleCount()+tree.blades.triangleCount()+tree.bloom.triangleCount())*3u64!=ni){return 4u8}
+  if(level==0u32 && ni!=650996u64*3u64){return 5u8}
+  if(!verifyLayer(b,tree.bark,0u64,index,10f32)){return 6u8}
+  if(!verifyLayer(b,tree.blades,tree.bark.vertexCount(),index+12u64*tree.bark.triangleCount(),9f32)){return 7u8}
+  if(!verifyLayer(b,tree.bloom,nv-tree.bloom.vertexCount(),size-12u64*tree.bloom.triangleCount(),9.25f32)){return 8u8}
+  val winter = gulmohar(74u32,1u32,0.86f32,0f32)
+  if(winter.bloom.vertexCount()!=0u64 || !winter.blades.validate().valid){return 9u8}
+  val neemCourt = neem(21478u32,3u32)
+  if(!neemCourt.bark.validate().valid || !neemCourt.blades.validate().valid){return 10u8}
+  0u8
+}

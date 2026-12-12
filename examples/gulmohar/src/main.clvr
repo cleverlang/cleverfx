@@ -1,0 +1,77 @@
+package gulmohar
+import std.*
+import cleverfx.*
+import cleverfx.modeling.botany.*
+
+// A simple enclosed garden for evaluating the canopy silhouette, sun flecks
+// and low branches. The Atlas exporter only emits the tree itself.
+fun courtyard(scene:&mut Scene,petal:Mat){
+  val stone = scene.clay(Clay(col=rgb(0.49f32,0.406f32,0.283f32),rough=0.81f32,bump=0.082f32,sss=0f32))
+  val soil = scene.clay(Clay(col=rgb(0.058f32,0.036f32,0.019f32),rough=0.91f32,bump=0.43f32,sss=0f32))
+  val bronze = scene.metal(Metal(col=rgb(0.24f32,0.141f32,0.069f32),rough=0.39f32))
+  val slate = scene.plastic(Plastic(col=rgb(0.036f32,0.072f32,0.071f32),rough=0.183f32))
+  val walls = scene.clay(Clay(col=rgb(0.64f32,0.56f32,0.424f32),rough=0.89f32,bump=0.055f32,sss=0f32))
+  scene.box(Box(c=nz(-0.305f32),half=v3(36f32,36f32,0.14f32),mat=soil))
+  scene.box(Box(c=nz(-0.0765f32),half=v3(1.56f32,1.56f32,0.0885f32),mat=soil))
+  for(i in 0u32 until 16u32){
+    for(j in 0u32 until 12u32){
+      val x = i.toF32()*1.56f32-11.7f32
+      val y = j.toF32()*1.56f32-8.58f32
+      if(x.abs()>1f32 || y.abs()>1f32){
+        scene.box(Box(c=v3(x,y,-0.084f32),half=v3(0.778f32,0.778f32,0.081f32),mat=stone))
+      }
+    }
+  }
+  scene.box(Box(c=v3(0f32,11.9f32,2.0775f32),half=v3(26f32,0.27f32,2.2425f32),mat=slate))
+  scene.box(Box(c=v3(0f32,9.8f32,4.56f32),half=v3(26f32,2.41f32,0.16f32),mat=walls))
+  scene.box(Box(c=v3(0f32,9.8f32,4.36f32),half=v3(26f32,2.26f32,0.04f32),mat=bronze))
+  for(i in 0u32 until 17u32){
+    val x = i.toF32()*2.65f32-21.2f32
+    scene.box(Box(c=v3(x,8.10f32,2.1585f32),half=v3(0.155f32,0.61f32,2.1615f32),mat=walls))
+    for(k in 0u32 until 7u32){
+      scene.box(Box(c=v3(x+0.113f32*k.toF32(),10.15f32,2.0775f32),half=v3(0.032f32,0.12f32,2.2425f32),mat=bronze))
+    }
+  }
+  for(i in 0u32 until 4u32){
+    val x = -9f32+6f32*i.toF32()
+    scene.box(Box(c=v3(x,5.98f32,0.39f32),half=v3(2.41f32,0.46f32,0.088f32),mat=stone))
+    for(j in 0u32 until 2u32){
+      scene.box(Box(c=v3(x-1.67f32+3.34f32*j.toF32(),5.98f32,0.1495f32),half=v3(0.093f32,0.41f32,0.1525f32),mat=bronze))
+    }
+  }
+  var fallen = TriMesh()
+  for(i in 0u32 until 1170u32){
+    val a = PI*neemNoise(i*31u32)
+    val r = 3.83f32+2.89f32*neemNoise(i*31u32+1u32)
+    val d = radial(a+neemNoise(i*31u32+2u32)*2.56f32)
+    val p = radial(a).scale(r)
+    val z = if(p.x.abs()<1.56f32 && p.y.abs()<1.56f32){0.015f32}else{0.001f32}
+    pinna(fallen,p+nz(z),d.scale(0.061f32)+nz(0.012f32),nz(1f32).cross(d).scale(0.023f32))
+  }
+  fallen.recomputeSmoothNormals()
+  scene.triMesh(fallen,petal)
+}
+
+fun renderGulmohar(out:&mut Out,level:U32):U8{
+  runScene(out){
+    sunSky(SunSky(sunDir=v3(-0.59f32,-0.38f32,0.71f32).norm(),sunColor=rgb(1f32,0.87f32,0.72f32),
+      sunRadius=0.009f32,turbidity=3.2f32,clouds=0f32,exposure=1.08f32))
+    camera(Cam(pos=v3(-4.71f32,-18.3f32,2.14f32),target=v3(0f32,0f32,4.55f32),lens=38f32,fstop=2.8f32,focus=nz(4.3f32)))
+    bounces(Bounces(diffuse=3u32,glossy=2u32,trans=7u32,total=9u32,clamp=11f32))
+    val wood = clay(Clay(col=rgb(0.085f32,0.063f32,0.041f32),rough=0.87f32,sss=0f32,bump=0.46f32))
+    val leaf = foliage(Foliage(col=rgb(0.049f32,0.135f32,0.021f32),rough=0.39f32,ior=1.46f32,
+      translucency=0.83f32,transTint=rgb(0.96f32,1f32,0.48f32),leafVar=0.79f32))
+    val flower = foliage(Foliage(col=rgb(0.76f32,0.038f32,0.005f32),rough=0.43f32,ior=1.43f32,
+      translucency=0.39f32,transTint=rgb(1f32,0.54f32,0.18f32),leafVar=0.64f32))
+    softbox(Softbox(pos=v3(3f32,-5f32,7f32),aim=nz(4f32),size=6f32,rad=rgb(1.3f32,1.6f32,1.8f32)))
+    val model = gulmohar(level=level)
+    triMesh(model.bark,wood)
+    triMesh(model.blades,leaf)
+    triMesh(model.bloom,flower)
+    courtyard(this,flower)
+  }
+  0u8
+}
+
+@limits(heap = 1536 MiB)
+fun main(io:Io):U8 = renderGulmohar(io.out,0u32)

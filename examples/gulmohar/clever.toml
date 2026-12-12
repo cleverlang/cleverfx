@@ -1,0 +1,4 @@
+[package]
+name = "gulmohar"
+[deps]
+cleverfx = { path = "../.." }

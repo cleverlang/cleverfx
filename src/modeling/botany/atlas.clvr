@@ -1,0 +1,47 @@
+package cleverfx
+import std.*
+import self.math.*
+import self.geo.mesh.*
+
+fun botanyPart(b:&mut Bytes, m:&TriMesh, part:U32, start:U64, index:U64) {
+  for(i in 0u64 until m.vertexCount()){
+    val p = m.position(i)
+    val n = m.normal(i)
+    val shade = 0.93f32+0.12f32*neemNoise(i.truncU32())+0.17f32*n.z
+    val c = if(part==0u32){rgb(0.115f32,0.069f32,0.042f32)}
+      else if(part==1u32){rgb(0.055f32,0.116f32,0.037f32)}
+      else{rgb(0.76f32,0.048f32+0.029f32*neemNoise((i/4u64).truncU32()),0.009f32)}
+    val row = [p.x,p.z,-p.y,n.x,n.z,-n.y,c.x*shade,c.y*shade,c.z*shade,if(part==0u32){10f32}else if(part==1u32){9f32}else{9.25f32}]
+    for(k in 0u64 until 10u64){b.storeLe32(8u64+(start+i)*40u64+k*4u64,row[k].toBits())}
+  }
+  for(i in 0u64 until m.triangleCount()){
+    val ix = [m.ia[i],m.ib[i],m.ic[i]]
+    for(k in 0u64 until 3u64){b.storeLe32(index+i*12u64+k*4u64,ix[k]+start.truncU32())}
+  }
+}
+
+// Z-up authoring space to Y-up Atlas metres, preserving winding.
+fun botanyMesh(bark:&TriMesh, blades:&TriMesh, bloom:&TriMesh):Bytes {
+  val nv = bark.vertexCount()+blades.vertexCount()+bloom.vertexCount()
+  val nt = bark.triangleCount()+blades.triangleCount()+bloom.triangleCount()
+  val index = 8u64+40u64*nv
+  var buf = Bytes.zeros(index+nt*12u64)
+  buf.storeLe32(0u64,nv.truncU32())
+  buf.storeLe32(4u64,nt.truncU32()*3u32)
+  botanyPart(buf,bark,0u32,0u64,index)
+  botanyPart(buf,blades,1u32,bark.vertexCount(),index+12u64*bark.triangleCount())
+  botanyPart(buf,bloom,2u32,nv-bloom.vertexCount(),index+12u64*(nt-bloom.triangleCount()))
+  buf
+}
+
+// Wire request: one detail byte followed by optional decimal u32 seed.
+fun botanySeed(request:&Bytes):U32? {
+  if(request.len==1u64){return 73u32}
+  var seed = 0u64
+  for(i in 1u64 until request.len){
+    if(request[i]<48u8 || request[i]>57u8){return null}
+    seed = seed*10u64+(request[i]-48u8).toU64()
+    if(seed>4294967295u64){return null}
+  }
+  seed.truncU32()
+}

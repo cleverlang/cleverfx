@@ -1,0 +1,6 @@
+package gulmohar_near
+import std.*
+import gulmohar.{renderGulmohar}
+
+@limits(heap = 512 MiB)
+fun main(io:Io):U8 = renderGulmohar(io.out,1u32)

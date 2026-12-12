@@ -33,7 +33,7 @@ examples/neem/export.sh "$PWD/examples/neem/out/neem-mid.bin" mid
 examples/neem/export.sh "$PWD/examples/neem/out/neem-hero.bin" hero
 ```
 
-The exporter uses seed 73. Near and mid share scaffold growth with the hero model and simplify individual leaf colonies into ring meshes. The default is near. Heights are measured above the ground origin. Scale each level independently to the target canopy radius and height.
+The exporter defaults to seed 73. Optionally append a decimal u32 seed after the detail name. Near and mid share scaffold growth with the hero model and simplify individual leaf colonies into ring meshes. The default is near. Heights are measured above the ground origin. Scale each level independently to the target canopy radius and height.
 
 | Level | Argument | Vertices | Triangles | Height, m | Radius, m |
 | --- | --- | ---: | ---: | ---: | ---: |
@@ -42,3 +42,5 @@ The exporter uses seed 73. Near and mid share scaffold growth with the hero mode
 | 2 | mid | 226 | 328 | 9.157 | 5.171 |
 
 The little-endian district format starts with u32 vertex and index counts. Each vertex stores ten f32 values for position XYZ, normal XYZ, linear RGB and material kind (9 foliage or 10 bark). Positions and normals rotate from CleverFX to the Y-up runtime as (x, z, −y). The final u32 triangle indices retain their winding. Runtime colors approximate the film materials. The binary omits the scene, lights, grass and distant instances.
+
+Use `examples/neem/export.sh "$PWD/examples/neem/out/court.bin" court 128` for a more detailed street tree. Level 3 keeps the near scaffold and adds secondary twigs and six fans around every leaf cluster for 3,188 triangles.
