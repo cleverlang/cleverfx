@@ -1,0 +1,38 @@
+package neem_export
+import std.*
+import cleverfx.*
+import cleverfx.modeling.botany.*
+
+fun appendPart(b:&mut Bytes, m:&TriMesh, bark:Bool, start:U64, index:U64) {
+  for(i in 0u64 until m.vertexCount()){
+    val p = m.position(i)
+    val n = m.normal(i)
+    val shade = 0.93f32+0.12f32*neemNoise(i.truncU32())+0.17f32*n.z
+    val c = if(bark){rgb(0.115f32,0.069f32,0.042f32)}else{rgb(0.055f32,0.116f32,0.037f32)}
+    val row = [p.x,p.z,-p.y,n.x,n.z,-n.y,c.x*shade,c.y*shade,c.z*shade,if(bark){10f32}else{9f32}]
+    for(k in 0u64 until 10u64){b.storeLe32(8u64+(start+i)*40u64+k*4u64,row[k].toBits())}
+  }
+  for(i in 0u64 until m.triangleCount()){
+    val ix = [m.ia[i],m.ib[i],m.ic[i]]
+    for(k in 0u64 until 3u64){b.storeLe32(index+i*12u64+k*4u64,ix[k]+start.truncU32())}
+  }
+}
+
+@limits(heap = 512 MiB)
+partial fun main(io:Io):U8 {
+  val (out,_,inp,_,_,_,_,_) = io
+  var reader = bufReader(0u64)
+  var lod = Bytes()
+  if(reader.readAll(inp,lod)!=1u64 || lod[0u64]>2u8){return 1u8}
+  val tree = neem(73u32,lod[0u64].toU32())
+  val nv = tree.bark.vertexCount()+tree.blades.vertexCount()
+  val nt = tree.bark.triangleCount()+tree.blades.triangleCount()
+  val index = 8u64+40u64*nv
+  var buf = Bytes.zeros(index+nt*12u64)
+  buf.storeLe32(0u64,nv.truncU32())
+  buf.storeLe32(4u64,nt.truncU32()*3u32)
+  appendPart(buf,tree.bark,true,0u64,index)
+  appendPart(buf,tree.blades,false,tree.bark.vertexCount(),index+12u64*tree.bark.triangleCount())
+  if(writeAll(out,0u64,buf)!=buf.len){return 2u8}
+  0u8
+}

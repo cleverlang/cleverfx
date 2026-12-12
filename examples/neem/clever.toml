@@ -1,0 +1,4 @@
+[package]
+name = "neem"
+[deps]
+cleverfx = { path = "../.." }

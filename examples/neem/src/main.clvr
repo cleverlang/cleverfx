@@ -1,0 +1,27 @@
+package neem
+import std.*
+import cleverfx.*
+import cleverfx.modeling.botany.*
+
+@limits(heap = 1024 MiB)
+fun main(io:Io):U8 {
+  val (sout,_,_,_,_,_,_,_) = io
+  var out = sout
+  runScene(out){
+    sunSky(SunSky(sunDir=v3(-0.75f32,-0.47f32,0.56f32).norm(),sunColor=rgb(1f32,0.85f32,0.66f32),
+      sunRadius=0.012f32,turbidity=3.1f32,clouds=0f32,exposure=1.15f32))
+    camera(Cam(pos=v3(-4.6f32,-16.3f32,1.92f32),target=v3(0f32,0f32,4.35f32),lens=48f32,fstop=1.2f32,focus=v3(0f32,0f32,4f32)))
+    bounces(Bounces(diffuse=3u32,glossy=2u32,trans=6u32,total=8u32,clamp=9f32))
+    val wood = clay(Clay(col=rgb(0.135f32,0.088f32,0.049f32),rough=0.84f32,sss=0f32,bump=0.37f32))
+    val leaf = foliage(Foliage(col=rgb(0.068f32,0.153f32,0.031f32),rough=0.35f32,ior=1.46f32,
+      translucency=0.87f32,transTint=rgb(0.96f32,1f32,0.46f32),leafVar=0.85f32))
+    val earth = clay(Clay(col=rgb(0.144f32,0.145f32,0.057f32),rough=0.88f32,sss=0f32,bump=0.06f32))
+    softbox(Softbox(pos=v3(5f32,-5f32,9f32),aim=v3(0f32,0f32,4.4f32),size=6f32,rad=rgb(1.4f32,1.65f32,1.75f32)))
+    val tree = neem()
+    val stem = triMesh(tree.bark,wood)
+    val crown = triMesh(tree.blades,leaf)
+    meadow(this,stem,crown,wood,leaf)
+    box(Box(c=v3(0f32,0f32,-0.5f32),half=v3(100f32,100f32,0.5f32),mat=earth))
+  }
+  0u8
+}

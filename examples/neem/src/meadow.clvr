@@ -1,0 +1,81 @@
+package neem
+import std.*
+import cleverfx.*
+import cleverfx.modeling.botany.*
+
+fun ridge(scene:&mut Scene, y:F32, z:F32, col:Vec3, k:U32){
+  var wall = TriMesh()
+  for(i in 0u32 until 1201u32){
+    val x = i.toF32()*0.3f32-180f32
+    val h = z+1.42f32*(x*0.079f32+y).sin()+0.73f32*(x*0.214f32+y).sin()+0.18f32*neemNoise(i+k)
+    wall.addVertex(v3(x,y,-1f32))
+    wall.addVertex(v3(x,y,h))
+    if(i>0u32){
+      val a = 2u32*i
+      wall.addTriangle(a-2u32,a,a+1u32)
+      wall.addTriangle(a-2u32,a+1u32,a-1u32)
+    }
+  }
+  wall.recomputeSmoothNormals()
+  val m = scene.plastic(Plastic(col=col,rough=0.96f32))
+  scene.triMesh(wall,m)
+}
+
+// Scene.triMesh publishes each embedded mesh by its primitive index.
+fun treeAsset(handle:Obj):String {
+  var path = Bytes()
+  path.append(b"@cleverfx-obj/")
+  val id = handle.id.toU64().toStringRadix(10u32)
+  path.append(id.utf8)
+  path.append(b".obj")
+  String(path)
+}
+
+fun meadow(scene:&mut Scene,stem:Obj,crown:Obj,wood:Mat,leaf:Mat) {
+  ridge(scene,168f32,10f32,rgb(0.35f32,0.45f32,0.63f32),138u32)
+  ridge(scene,97f32,4.9f32,rgb(0.20f32,0.29f32,0.43f32),419u32)
+  ridge(scene,63f32,2.3f32,rgb(0.11f32,0.17f32,0.26f32),893u32)
+  // Reuse the full tree BLASes along the field boundary. Rotation, uneven
+  // spacing and scale variation break up the silhouette on the horizon.
+  for(i in 0u32 until 38u32) {
+    val k = 327u32+i*79u32
+    val x = -14f32+1.66f32*i.toF32()+0.77f32*neemNoise(k+1u32)
+    val y = 48f32+11f32*neemNoise(k+2u32)
+    val h = 0.36f32+0.13f32*neemNoise(k+3u32)+0.11f32*(x*0.37f32).sin()
+    val p = v3(x,y,-0.32f32)
+    val turn = nz(6.28f32*neemNoise(k+4u32))
+    val scale = v3(1.29f32*h,h,h)
+    scene.mesh(Mesh(path=treeAsset(stem),mat=wood,pos=p,rot=turn,scale=scale))
+    scene.mesh(Mesh(path=treeAsset(crown),mat=leaf,pos=p,rot=turn,scale=scale))
+  }
+  // Patches of ochre seed heads and sage shoots, shorter under the tree.
+  for(layer in 0u32 until 2u32) {
+    var grass = TriMesh()
+    for(i in 0u32 until 24000u32){
+      val key = i*99u32+layer*500007u32
+      val t = 0.5f32+0.5f32*neemNoise(key+2u32)
+      val y = -9f32+53f32*t*t
+      val x = y*0.30f32+(10f32+0.46f32*y)*neemNoise(key+1u32)
+      val patch = (1.46f32*x+0.7f32*y).sin()+(1.03f32*y-0.33f32*x).cos()
+      val dry = patch+1.8f32*neemNoise(key+3u32)>0.52f32
+      if(dry==(layer==1u32) && x*x+y*y>0.25f32){
+        val h = (if(dry){0.22f32}else{0.123f32})*(1f32+0.44f32*neemNoise(key+4u32))
+        val l = h*(1f32+2.41f32*t*t)*clampf(0.22f32*(x*x+y*y),0.31f32,1f32)
+        for(j in 0u32 until 7u32){
+          val a = PI*neemNoise(key+5u32+j)
+          val p = v3(x,y,-0.009f32*(1f32+5f32*t*t))+radial(a).scale(0.089f32)
+          val q = p+radial(a).scale(0.49f32*l)+v3((0.08f32+0.23f32*patch)*l,0f32,l*(0.83f32+0.31f32*a.cos()))
+          val d = radial(a+0.5f32*PI).scale(0.009f32*(1f32+5f32*t*t))
+          val base = grass.addVertex(p-d)
+          grass.addVertex(p+d)
+          grass.addVertex(q)
+          grass.addTriangle(base,base+1u32,base+2u32)
+        }
+      }
+    }
+    grass.recomputeSmoothNormals()
+    val color = if(layer==1u32){rgb(0.36f32,0.27f32,0.11f32)}else{rgb(0.105f32,0.182f32,0.050f32)}
+    val m = scene.foliage(Foliage(col=color,rough=0.52f32,translucency=0.58f32,leafVar=0.94f32))
+    scene.triMesh(grass,m)
+  }
+}

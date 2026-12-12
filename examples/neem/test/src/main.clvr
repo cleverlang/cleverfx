@@ -1,0 +1,51 @@
+package neem_test
+import std.*
+import cleverfx.*
+import cleverfx.modeling.botany.*
+
+// Validate the generated surfaces and compare the entire exported stream to
+// the authoring coordinates. Z-up to Y-up is a rotation, so winding stays put.
+fun checkPart(b:&Bytes, m:&TriMesh, vertex:U64, indices:U64, kind:F32):Bool {
+  val report = m.validate()
+  if(!report.valid){return false}
+  for(i in 0u64 until m.vertexCount()){
+    val p = m.position(i)
+    val n = m.normal(i)
+    val row = [p.x,p.z,-p.y,n.x,n.z,-n.y]
+    val start = 8u64+40u64*(vertex+i)
+    for(j in 0u64 until 6u64){
+      if(b.loadLe32(start+j*4u64)!=row[j].toBits()){return false}
+    }
+    if(b.loadLe32(start+36u64)!=kind.toBits()){return false}
+  }
+  for(i in 0u64 until m.triangleCount()){
+    val refs = [m.ia[i],m.ib[i],m.ic[i]]
+    for(j in 0u64 until 3u64){
+      if(b.loadLe32(indices+12u64*i+j*4u64)!=refs[j]+vertex.truncU32()){return false}
+    }
+  }
+  true
+}
+
+@limits(heap = 768 MiB)
+partial fun main(io:Io):U8 {
+  val (_,_,inp,_,_,_,_,_) = io
+  var reader = bufReader(0u64)
+  var b = Bytes()
+  val size = reader.readAll(inp,b)
+  if(size<8u64){return 1u8}
+  val nv = b.loadLe32(0u64).toU64()
+  val ni = b.loadLe32(4u64).toU64()
+  val index = 8u64+40u64*nv
+  if(size!=index+ni*4u64){return 2u8}
+  val level = if(ni==328u64*3u64){2u32}else if(ni==1088u64*3u64){1u32}else{0u32}
+  val tree = neem(73u32,level)
+  if(tree.bark.vertexCount()+tree.blades.vertexCount()!=nv){return 3u8}
+  if((tree.bark.triangleCount()+tree.blades.triangleCount())*3u64!=ni){return 4u8}
+  if(level==0u32 && tree.blades.triangleCount()!=56250u64*4u64){return 5u8}
+  if(!checkPart(b,tree.bark,0u64,index,10f32)){return 6u8}
+  if(!checkPart(b,tree.blades,tree.bark.vertexCount(),index+12u64*tree.bark.triangleCount(),9f32)){return 7u8}
+  val other = neem(74u32,level)
+  if((other.blades.position(0u64)-tree.blades.position(0u64)).len()<0.001f32){return 8u8}
+  0u8
+}

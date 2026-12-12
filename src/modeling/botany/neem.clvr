@@ -1,0 +1,218 @@
+package cleverfx
+import std.*
+import self.math.*
+import self.geo.mesh.*
+
+// A single seed addresses each fork independently. Removing twigs for a
+// cheaper representation never shifts the random sequence of the next limb.
+data Neem(val bark: TriMesh, val blades: TriMesh)
+fun neemNoise(key: U32): F32 {
+  var n = key *% 0x9e3779b9u32
+  n = (n ^ (n >> 16u32)) *% 0x7feb352du32
+  n = (n ^ (n >> 15u32)) *% 0x846ca68bu32
+  ((n ^ (n >> 16u32)) >> 8u32).toF32()*0.00000011920929f32-1f32
+}
+fun nz(h:F32):Vec3 = v3(0f32,0f32,h)
+fun radial(a:F32):Vec3 = v3(a.cos(),a.sin(),0f32)
+
+fun neemArc(p:Vec3,q:Vec3,end:Vec3,t:F32):Vec3 {
+  p.lerp(end,t)+(q-p.lerp(end,0.5f32)).scale(4f32*t*(1f32-t))
+}
+
+// A transported, tapered sweep. Shared ring indices allow bark shading to
+// run continuously from each branch collar through its bend.
+fun neemStem(m:&mut TriMesh, p:Vec3, q:Vec3, end:Vec3, r:F32, tip:F32, sides:U32, seed:U32) {
+  val start = m.vertexCount().truncU32()
+  val axis = (end-p).norm()
+  var right = axis.cross(if(axis.z.abs()<0.86f32){nz(1f32)}else{v3(1f32,0f32,0f32)}).norm()
+  // Fillet the heavier limbs around each knot and keep the fork anchors
+  // fixed. Lightweight sweeps keep just three rings.
+  val detailed = sides>=9u32
+  val steps = if(sides>=48u32){36u32}else if(detailed){12u32}else{2u32}
+  for(i in 0u32 until steps+1u32) {
+    val t = i.toF32()/steps.toF32()
+    val curve = q-p.lerp(end,0.5f32)
+    val tangent = end-p+curve.scale(4f32-8f32*t)
+    val tan = if(detailed){tangent.norm()}else if(i==0u32){(q-p).norm()}else if(i==1u32){axis}else{(end-q).norm()}
+    right = (right-tan.scale(tan.dot(right))).norm()
+    val side = tan.cross(right)
+    val radius = if(detailed){r+(tip-r)*t}else if(i==0u32){r}else if(i==1u32){r*0.52f32+tip*0.48f32}else{tip}
+    val origin = if(detailed){neemArc(p,q,end,t)}else if(i==0u32){p}else if(i==1u32){q}else{end}
+    for(j in 0u32 until sides){
+      val a = TAU*j.toF32()/sides.toF32()
+      // Fine longitudinal furrows travel with the bark and meander with
+      // height. Broad buttresses dominate the first half metre.
+      val ridge = neemNoise(seed +% j)
+      val relief = if(sides>=24u32){
+        val phase = a+0.04f32*(5f32*t+3f32*a).sin()
+        val swollen = (phase*5f32+1.4f32*t).sin()
+        val furrow = (phase*23f32+3.1f32*t).sin()
+        0.047f32*ridge+0.044f32*swollen+0.023f32*furrow
+      }else{0.12f32*ridge}
+      val normal = right.scale(a.cos())+side.scale(a.sin())
+      m.addVertex(origin+normal.scale(radius*(1f32+relief)),j.toF32()/sides.toF32(),t)
+      if(i>0u32){
+        val f = start+(i-1u32)*sides+j
+        val g = start+(i-1u32)*sides+(j+1u32)%sides
+        m.addTriangle(f,g,g+sides)
+        m.addTriangle(f,g+sides,f+sides)
+      }
+    }
+  }
+}
+
+// The two low-detail forms keep the scaffold and replace each terminal
+// colony by a staggered pair of leaf rings with a broken perimeter.
+fun neemLobe(m:&mut TriMesh, p:Vec3, width:F32, depth:F32, seed:U32, sides:U32) {
+  val start = m.vertexCount().truncU32()
+  m.addVertex(p+nz(depth))
+  m.addVertex(p-nz(depth*0.80f32))
+  for(j in 0u32 until sides){
+    val a = (j.toF32()+neemNoise(seed))*TAU/sides.toF32()
+    val h = neemNoise(seed +% j +% 23u32)
+    val w = neemNoise(seed +% j +% 26u32)
+    m.addVertex(p+radial(a).scale(width*(0.91f32+0.19f32*h))+nz(depth*(0.42f32+0.21f32*w)))
+    m.addVertex(p+radial(a+PI/sides.toF32()).scale(width*(0.92f32-0.16f32*w))-nz(depth*(0.36f32-0.17f32*h)))
+    val f = start+2u32+j*2u32
+    val g = start+2u32+((j+1u32)%sides)*2u32
+    m.addTriangle(start,f,g)
+    m.addTriangle(g,f,f+1u32)
+    m.addTriangle(g,f+1u32,g+1u32)
+    m.addTriangle(start+1u32,g+1u32,f+1u32)
+  }
+}
+
+// Z-up, in metres. Level 0 is the botanical model. Levels 1 and 2 are the
+// near and middle-distance runtime proxies, using identical scaffold growth.
+fun neem(seed:U32 = 73u32, level:U32 = 0u32):Neem {
+  var bark = TriMesh()
+  var blades = TriMesh()
+  val hero = level==0u32
+  val mid = level==2u32
+  val sway = radial(2f32*neemNoise(seed))
+  val heel = nz(-0.095f32)
+  val base = nz(0.65f32)+sway.scale(0.05f32)
+  val joint = nz(2.18f32)+sway.scale(0.27f32)
+  val elbow = nz(3.76f32)-sway.scale(0.12f32)
+  val leader = nz(5.74f32)+sway.scale(0.38f32)
+  val sides = if(hero){80u32}else if(mid){4u32}else{7u32}
+  val collar = if(hero){base+nz(0.15f32)}else{base}
+  val foot = if(hero){nz(0.29f32)}else{nz(0.14f32)}
+  neemStem(bark,heel,foot,collar,0.485f32,0.276f32,sides,seed)
+  neemStem(bark,base,joint,elbow,0.283f32,0.139f32,sides,seed)
+  val shoulder = elbow.lerp(leader,0.41f32)+sway.scale(0.21f32)
+  neemStem(bark,elbow,shoulder,leader,0.14f32,0.066f32,sides,seed)
+  if(!mid){
+    for(i in 0u32 until 7u32){
+      val key = seed +% i*13u32
+      val a = TAU*i.toF32()/7f32+0.15f32*neemNoise(key)
+      val reach = 0.97f32+0.29f32*neemNoise(key +% 3u32)
+      neemStem(bark,base-nz(0.20f32),radial(a).scale(0.39f32)+nz(0.11f32),
+        radial(a+0.22f32).scale(reach)-nz(0.074f32),0.164f32,0.033f32,if(hero){9u32}else{3u32},key)
+    }
+  }
+  for(i in 0u32 until 10u32){
+    val k = seed *% 191u32 +% i*173u32
+    val a = i.toF32()*2.399963f32+0.29f32*neemNoise(k)
+    val u = i.toF32()/9f32
+    val fork = if(hero && i<5u32){neemArc(base,joint,elbow,0.5f32+0.10f32*i.toF32())}
+      else if(hero){neemArc(elbow,shoulder,leader,(i-5u32).toF32()/4f32)}
+      else if(i<5u32){joint.lerp(elbow,i.toF32()/5f32)}else{elbow.lerp(leader,(i-5u32).toF32()/4f32)}
+    val along = radial(a)
+    val reach = 2.65f32-2.25f32*u*u+0.32f32*neemNoise(k +% 1u32)
+    val end = along.scale(reach)+nz(4.18f32+2.48f32*u+0.39f32*neemNoise(k +% 2u32))
+    val bend = fork.lerp(end,0.48f32)+radial(a+1.45f32).scale(0.37f32*neemNoise(k +% 3u32))-nz(0.18f32)
+    neemStem(bark,fork,bend,end,0.124f32-0.064f32*u,0.029f32,if(hero){26u32}else{3u32},k)
+    if(mid){
+      neemLobe(blades,end+nz(0.39f32),2.26f32,1.87f32,k,4u32)
+    }else{
+      for(j in 0u32 until 5u32){
+        val key = k +% j*23u32
+        val az = a+2.4f32*j.toF32()+0.37f32*neemNoise(key +% 7u32)
+        val height = j.toF32()*0.31f32+0.17f32*neemNoise(key +% 8u32)
+        val centre = end+radial(az).scale(1.07f32-0.13f32*height)+nz(height)
+        if(hero){
+          neemCrown(bark,blades,fork,bend,end,centre,key)
+        }else{
+          neemLobe(blades,centre,1.28f32,1.16f32,key,4u32)
+        }
+      }
+    }
+  }
+  bark.recomputeSmoothNormals()
+  blades.recomputeSmoothNormals()
+  Neem(bark,blades)
+}
+
+// Tapered asymmetric lanceolate lamina. The two halves turn up from the
+// midrib, then follow a drooping tip. Pointed ends avoid degenerate quads.
+fun neemBlade(m:&mut TriMesh, p:Vec3, dir:Vec3, up:Vec3, len:F32, seed:U32){
+  val side = up.cross(dir).norm()
+  val normal = dir.cross(side).norm()
+  val width = len*(0.167f32+0.038f32*neemNoise(seed))
+  val rib = p+dir.scale(len*0.42f32)+normal.scale(width*0.25f32)
+  val tip = p+dir.scale(len)+side.scale(width*0.37f32*neemNoise(seed +% 1u32)) - nz(len*(0.16f32+0.11f32*neemNoise(seed +% 2u32)))
+  val edge = rib+normal.scale(width*0.34f32)
+  val base = m.addVertex(p,0.5f32,0f32)
+  m.addVertex(rib,0.5f32,0.42f32)
+  m.addVertex(edge+side.scale(width)+dir.scale(width*0.43f32),1f32,0.49f32)
+  m.addVertex(edge-side.scale(width*0.94f32),0f32,0.42f32)
+  m.addVertex(tip,0.5f32,1f32)
+  m.addTriangle(base,base+1u32,base+2u32)
+  m.addTriangle(base,base+3u32,base+1u32)
+  m.addTriangle(base+1u32,base+4u32,base+2u32)
+  m.addTriangle(base+1u32,base+3u32,base+4u32)
+}
+
+// Odd-pinnate compound leaf. Four offset pairs and a single terminal blade
+// share a bent rachis. A small roll turns each pair towards available light.
+fun neemFrond(wood:&mut TriMesh, leaves:&mut TriMesh, root:Vec3, a:F32, seed:U32){
+  val axis = radial(a)
+  val side = radial(a+PI*0.5f32)
+  val slope = 0.22f32+neemNoise(seed)*0.71f32
+  val size = 1f32+neemNoise(seed +% 2u32)*0.27f32
+  val span = 0.33f32*size
+  val mid = root+(axis+nz(slope)).scale(0.5f32*span)
+  val tip = mid+(axis+nz(slope-0.64f32)).scale(0.5f32*span)
+  neemStem(wood,root,mid,tip,0.0021f32,0.00072f32,3u32,seed)
+  val roll = neemNoise(seed +% 8u32)*0.71f32
+  val up = (nz(1f32)-side.scale(roll)).norm()
+  for(j in 0u32 until 8u32){
+    val sign = if(j%2u32==0u32){1f32}else{-1f32}
+    val key = seed +% j*7u32
+    val t = 0.17f32+j.toF32()*0.101f32
+    val p = if(t<0.5f32){root.lerp(mid,2f32*t)}else{mid.lerp(tip,2f32*t-1f32)}
+    val d = (side+nz(roll)).scale(sign)+axis.scale(0.39f32+t*0.47f32) + nz(0.67f32*slope-0.42f32*t+0.23f32*neemNoise(key))
+    neemBlade(leaves,p,d.norm(),up,size*(0.142f32+0.024f32*neemNoise(key +% 1u32)),key)
+  }
+  neemBlade(leaves,tip,(tip-mid).norm(),up,0.137f32*size,seed +% 112u32)
+}
+
+// Colony positions are shared by the full tree and the runtime proxy.
+// Growth is outward and upward on average, with drift at each fork.
+fun neemCrown(bark:&mut TriMesh,blades:&mut TriMesh,fork:Vec3,bend:Vec3,end:Vec3,centre:Vec3,key:U32) {
+  val origin = neemArc(fork,bend,end,0.84f32+0.155f32*neemNoise(key))
+  val knot = origin.lerp(centre,0.49f32)+nz(0.18f32*neemNoise(key +% 1u32))
+  neemStem(bark,origin,knot,centre,0.039f32,0.012f32,6u32,key)
+  for(i in 0u32 until 5u32){
+    val s = key *% 701u32 +% i*239u32
+    val az = 2.399963f32*i.toF32()+PI*neemNoise(key +% 3u32)
+    val from = knot.lerp(centre,0.57f32+0.42f32*neemNoise(s))
+    val head = centre+radial(az).scale(0.66f32+0.23f32*neemNoise(s +% 1u32)) + nz(-0.44f32+0.22f32*i.toF32()+0.31f32*neemNoise(s +% 2u32))
+    val elbow = from.lerp(head,0.46f32)+radial(az+1.51f32).scale(0.17f32*neemNoise(s +% 3u32))
+    neemStem(bark,from,elbow,head,0.017f32,0.005f32,5u32,s)
+    for(j in 0u32 until 5u32){
+      val k = s *% 337u32 +% j*131u32
+      val a = az+j.toF32()*2.399963f32+0.47f32*neemNoise(k)
+      val start = elbow.lerp(head,0.21f32+j.toF32()*0.19f32)
+      val shoot = start+radial(a).scale(0.32f32+0.10f32*neemNoise(k +% 1u32)) + nz(0.11f32+0.39f32*neemNoise(k +% 2u32))
+      val joint = start.lerp(shoot,0.5f32)-nz(0.051f32)
+      neemStem(bark,start,joint,shoot,0.006f32,0.0025f32,3u32,k)
+      for(f in 0u32 until 5u32){
+        val t = 0.25f32*f.toF32()
+        val p = if(t<0.5f32){start.lerp(joint,2f32*t)}else{joint.lerp(shoot,2f32*t-1f32)}
+        neemFrond(bark,blades,p,a+2.399963f32*f.toF32(),k +% f*173u32)
+      }
+    }
+  }
+}
