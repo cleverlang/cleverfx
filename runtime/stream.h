@@ -34,7 +34,7 @@ enum { PEN_SCENE_WORDS = 65568, PEN_PRIM_WORDS = 20, PEN_MAT_WORDS = 12 };
 // scene data larger than the pipe buffer can drain.
 static NSData *export_scene(const char *path, uint32_t w, uint32_t h, uint32_t ris, BOOL raw) {
   NSTask *task = [NSTask new];
-  task.executableURL = [NSURL fileURLWithPath:@"out/cleverfx_core"];
+  task.executableURL = [NSURL fileURLWithPath:cfx_core_path()];
   NSURL *sceneURL = [NSURL fileURLWithPath:@(path)];
   task.currentDirectoryURL = sceneURL.URLByDeletingLastPathComponent;
   task.arguments = @[@"--scene", sceneURL.lastPathComponent, @"--w", @(w).stringValue, @"--h", @(h).stringValue,
@@ -80,7 +80,9 @@ static NSData *stream_primitive_order(const char *path, const uint32_t *scene,
     [marked appendFormat:@"%@\n", [tokens componentsJoinedByString:@" "]];
   }
   if (count != scene[0]) die("stream primitive count differs from the scene export");
-  char temp[] = "out/cleverfx-order.XXXXXX";
+  NSString *tmpPat = [NSTemporaryDirectory() stringByAppendingPathComponent:@"cleverfx-order.XXXXXX"];
+  char temp[PATH_MAX];
+  strlcpy(temp, tmpPat.fileSystemRepresentation, sizeof(temp));
   int fd = mkstemp(temp);
   if (fd < 0) die("could not create temporary scene for primitive mapping");
   NSFileHandle *file = [[NSFileHandle alloc] initWithFileDescriptor:fd closeOnDealloc:YES];

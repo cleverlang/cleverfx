@@ -134,20 +134,25 @@ static void die(const char *msg) {
   exit(1);
 }
 
-static void oidn_load(void) {
+#include "cfx_paths.h"
+
+static BOOL oidn_try_load(void) {
+  static BOOL loaded = NO;
+  if (loaded) return YES;
   const char *lib = getenv("OIDN_LIB");
-  static const char *fallbacks[] = {
-    "/Applications/Blender.app/Contents/Resources/lib/libOpenImageDenoise.dylib",
-    "/opt/homebrew/lib/libOpenImageDenoise.dylib",
-  };
+  NSString *exe = cfx_exe_dir();
+  NSMutableArray<NSString *> *candidates = [NSMutableArray array];
+  if (lib && *lib) [candidates addObject:@(lib)];
+  [candidates addObject:[exe stringByAppendingPathComponent:@"../lib/libOpenImageDenoise.dylib"].stringByStandardizingPath];
+  [candidates addObject:[exe stringByAppendingPathComponent:@"lib/libOpenImageDenoise.dylib"].stringByStandardizingPath];
+  [candidates addObject:@"/opt/homebrew/lib/libOpenImageDenoise.dylib"];
+  [candidates addObject:@"/Applications/Blender.app/Contents/Resources/lib/libOpenImageDenoise.dylib"];
   void *h = NULL;
-  if (lib) {
-    h = dlopen(lib, RTLD_NOW | RTLD_LOCAL);
-  } else {
-    for (size_t i = 0; i < sizeof(fallbacks) / sizeof(fallbacks[0]) && !h; i++)
-      h = dlopen(fallbacks[i], RTLD_NOW | RTLD_LOCAL);
+  for (NSString *c in candidates) {
+    h = dlopen(c.fileSystemRepresentation, RTLD_NOW | RTLD_LOCAL);
+    if (h) break;
   }
-  if (!h) die(dlerror());
+  if (!h) return NO;
 #define SYM(v, n) if (!(*(void **)&v = dlsym(h, n))) die("OIDN missing " n)
   SYM(pOidnNewMetalDevice, "oidnNewMetalDevice");
   SYM(pOidnCommitDevice, "oidnCommitDevice");
@@ -164,6 +169,14 @@ static void oidn_load(void) {
   SYM(pOidnReleaseFilter, "oidnReleaseFilter");
   SYM(pOidnReleaseDevice, "oidnReleaseDevice");
 #undef SYM
+  loaded = YES;
+  return YES;
+}
+
+static void oidn_load(void) {
+  if (!oidn_try_load()) {
+    die("libOpenImageDenoise.dylib not found (bundle lib/, set OIDN_LIB, or pass --denoiser metalfx)");
+  }
 }
 
 static void oidn_check(OIDNH dev) {
@@ -302,6 +315,7 @@ static id<MTLTexture> make_tex(id<MTLDevice> dev, MTLPixelFormat fmt, uint32_t w
 }
 
 static id<MTLComputePipelineState> load_pso(id<MTLDevice> dev, NSString *libPath, NSString *fnName) {
+  libPath = cfx_metallib_path(libPath);
   NSError *err = nil;
   id<MTLLibrary> lib = [dev newLibraryWithURL:[NSURL fileURLWithPath:libPath] error:&err];
   if (!lib) {
@@ -592,6 +606,8 @@ int main(int argc, char **argv) {
   @autoreleasepool {
     const char *scenePath = "benchmarks/door7_shot.cfx";
     const char *assetDir = NULL;
+    const char *sandboxWork = NULL;
+    BOOL sandboxMode = NO;
     const char *streamPath = NULL;
     const char *outPath = "out/cleverfx.mp4";
     NSMutableDictionary<NSNumber *, NSMutableArray<NSString *> *> *frameDumps = nil;
@@ -639,6 +655,9 @@ int main(int argc, char **argv) {
       else if (!strcmp(argv[i], "--asset-dir") && i + 1 < argc) assetDir = argv[++i];
       else if (!strcmp(argv[i], "--stream") && i + 1 < argc) streamPath = argv[++i];
       else if (!strcmp(argv[i], "--asset-root") && i + 1 < argc) assetDir = argv[++i];
+      else if (!strcmp(argv[i], "--sandbox")) sandboxMode = YES;
+      else if (!strcmp(argv[i], "--no-sandbox")) sandboxMode = NO;
+      else if (!strcmp(argv[i], "--sandbox-work") && i + 1 < argc) sandboxWork = argv[++i];
       else if (!strcmp(argv[i], "--motion-blur")) motionBlur = YES;
       else if (!strcmp(argv[i], "--out") && i + 1 < argc) outPath = argv[++i];
       else if (!strcmp(argv[i], "--denoiser") && i + 1 < argc) denoiserName = argv[++i];
@@ -748,14 +767,14 @@ int main(int argc, char **argv) {
     size_t pathOffset = sizeof(sceneWords) + sizeof(cam0) + sizeof(cam1);
     BOOL hasMeshes = exported.length > pathOffset;
     if (hasMeshes && !useHwRt) die("mesh scenes require hardware ray tracing");
-    NSArray *meshAssets = hasMeshes ? mesh_paths(exported, pathOffset, assetDir ? @(assetDir) :
-                                                 [NSURL fileURLWithPath:@(scenePath)].URLByDeletingLastPathComponent.path) : nil;
+    NSString *assetBase = assetDir ? @(assetDir) : [NSURL fileURLWithPath:@(scenePath)].URLByDeletingLastPathComponent.path;
+    cfx_sandbox_configure(sandboxMode, assetBase, sandboxWork ? @(sandboxWork) : nil);
+    NSArray *meshAssets = hasMeshes ? mesh_paths(exported, pathOffset, assetBase) : nil;
     if (!glassSplit) sceneWords[60] |= 2u; // R_NO_GLASS_SPLIT
     profile_cap_bounces(sceneWords, bounceCap);
 
     id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
     if (!dev) die("no Metal device");
-    NSString *assetBase = assetDir ? @(assetDir) : [NSURL fileURLWithPath:@(scenePath)].URLByDeletingLastPathComponent.path;
     CfxTakeSet takes = cfx_parse_takes(scenePath, assetBase);
     material_maps_parse(scenePath, assetBase);
     if (takes.count) {

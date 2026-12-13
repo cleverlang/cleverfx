@@ -271,7 +271,7 @@ static void overlay_prepare(Overlay2D *o, id<MTLDevice> dev) {
     o->dirty[k] = CGRectNull;
   }
   NSError *error = nil;
-  id<MTLLibrary> lib = [dev newLibraryWithURL:[NSURL fileURLWithPath:@"out/build/cleverfx_fx_bridge.metallib"] error:&error];
+  id<MTLLibrary> lib = [dev newLibraryWithURL:[NSURL fileURLWithPath:cfx_metallib_path(@"cleverfx_fx_bridge.metallib")] error:&error];
   if (!lib) die(error.localizedDescription.UTF8String ?: "could not load the overlay shaders");
   MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
   pd.vertexFunction = [lib newFunctionWithName:@"cleverfx_overlay_vertex"];

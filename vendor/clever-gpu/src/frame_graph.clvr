@@ -1,0 +1,178 @@
+package clevergpu
+
+// Resources are immutable versions with one producer. Pass IDs are stable bit positions.
+// Imported resources have initial contents. Exported resources survive the end of the frame.
+data Pass(val effect: Bool)
+data Resource(val bytes: U64, val alignment: U64, val imported: Bool, val exported: Bool,
+  val producer: U64, val readers: U64)
+data FrameGraph(val passes: Buf<Pass>, val resources: Buf<Resource>, val invalid: Bool)
+data GraphPlan(val status: U32, val order: Buf<U64>, val first: Buf<U64>, val last: Buf<U64>,
+  val offset: Buf<U64>, val heapBytes: U64, val unaliasedBytes: U64)
+const UNUSED: U64 = 0xffffffffffffffffu64
+fun frameGraph(): FrameGraph = FrameGraph(Buf<Pass>(), Buf<Resource>(), false)
+fun addPass(graph: &mut FrameGraph, effect: Bool): U64 {
+  val id = graph.passes.len
+  if (id >= 64u64) { graph = graph.copy(invalid = true)
+    return UNUSED }
+  graph.passes.push(Pass(effect))
+  id
+}
+fun createTransientTexture(graph: &mut FrameGraph, bytes: U64, alignment: U64): U64 {
+  val id = graph.resources.len
+  if (bytes == 0u64 || alignment == 0u64 || (alignment & (alignment - 1u64)) != 0u64) {
+    graph = graph.copy(invalid = true)
+  }
+  graph.resources.push(Resource(bytes, alignment, false, false, UNUSED, 0u64))
+  id
+}
+fun importResource(graph: &mut FrameGraph): U64 {
+  val id = graph.resources.len
+  graph.resources.push(Resource(0u64, 1u64, true, false, UNUSED, 0u64))
+  id
+}
+fun exportResource(graph: &mut FrameGraph, r: U64) {
+  if (r >= graph.resources.len) { graph = graph.copy(invalid = true)
+    return }
+  graph.resources[r] = graph.resources[r].copy(exported = true)
+}
+fun read(graph: &mut FrameGraph, p: U64, r: U64) {
+  if (p >= graph.passes.len || r >= graph.resources.len) { graph = graph.copy(invalid = true)
+    return }
+  val res = graph.resources[r]
+  graph.resources[r] = res.copy(readers = res.readers | (1u64 << p))
+}
+fun write(graph: &mut FrameGraph, p: U64, r: U64) {
+  if (p >= graph.passes.len || r >= graph.resources.len) { graph = graph.copy(invalid = true)
+    return }
+  val res = graph.resources[r]
+  if (res.producer != UNUSED) { graph = graph.copy(invalid = true)
+    return }
+  graph.resources[r] = res.copy(producer = p)
+}
+private fun failPlan(code: U32): GraphPlan =
+  GraphPlan(code, Buf<U64>(), Buf<U64>(), Buf<U64>(), Buf<U64>(), 0u64, 0u64)
+fun compile(graph: &FrameGraph): GraphPlan {
+  if (graph.invalid) { return failPlan(1u32) }
+  val n = graph.passes.len
+  var deps = Buf<U64>.zeros(n)
+  var live = 0u64
+  for (p in 0u64 until n) { if (graph.passes[p].effect) { live = live | (1u64 << p) } }
+  for (i in 0u64 until graph.resources.len) {
+    val r = graph.resources[i]
+    if (r.producer == UNUSED) {
+      if (!r.imported && (r.readers != 0u64 || r.exported)) { return failPlan(2u32) }
+    } else {
+      val bit = 1u64 << r.producer
+      if (r.exported) { live = live | bit }
+      for (p in 0u64 until n) { if ((r.readers & (1u64 << p)) != 0u64) { deps[p] = deps[p] | bit } }
+    }
+  }
+  var sorted = Buf<U64>()
+  var done = 0u64
+  for (k in 0u64 until n) {
+    var chosen = UNUSED
+    for (p in 0u64 until n) {
+      if ((done & (1u64 << p)) == 0u64 && (deps[p] & ~done) == 0u64) { chosen = p
+        break }
+    }
+    if (chosen == UNUSED) { return failPlan(3u32) }
+    sorted.push(chosen)
+    done = done | (1u64 << chosen)
+  }
+  for (k in 0u64 until n) {
+    val p = sorted[n - 1u64 - k]
+    if ((live & (1u64 << p)) != 0u64) { live = live | deps[p] }
+  }
+  var order = Buf<U64>()
+  var index = Buf<U64>.zeros(n)
+  for (k in 0u64 until n) {
+    val p = sorted[k]
+    if ((live & (1u64 << p)) != 0u64) { index[p] = order.len
+      order.push(p) }
+  }
+  var first = Buf<U64>()
+  var last = Buf<U64>()
+  var offset = Buf<U64>()
+  var allocate = Buf<U64>()
+  var baseline = 0u64
+  for (i in 0u64 until graph.resources.len) {
+    val r = graph.resources[i]
+    var start = UNUSED
+    var end = 0u64
+    if (r.producer != UNUSED && (live & (1u64 << r.producer)) != 0u64) {
+      start = index[r.producer]
+      end = start
+    }
+    for (k in 0u64 until order.len) {
+      if ((r.readers & (1u64 << order[k])) != 0u64) {
+        if (k < start) { start = k }
+        if (k > end) { end = k }
+      }
+    }
+    if (r.exported && start != UNUSED) { end = order.len }
+    first.push(start)
+    last.push(if (start == UNUSED) { UNUSED } else { end })
+    offset.push(UNUSED)
+    if (!r.imported && start != UNUSED) {
+      if (baseline > UNUSED - r.bytes) { return failPlan(4u32) }
+      baseline = baseline + r.bytes
+      // Largest-first placement limits external fragmentation. Equal sizes retain resource order.
+      allocate.push(i)
+      var j = allocate.len - 1u64
+      while (j > 0u64) decreases (j) {
+        if (graph.resources[allocate[j - 1u64]].bytes >= r.bytes) { break }
+        allocate.swap(j, j - 1u64)
+        j = j - 1u64
+      }
+    }
+  }
+  var peak = 0u64
+  for (k in 0u64 until allocate.len) {
+    val i = allocate[k]
+    val r = graph.resources[i]
+    var pos = 0u64
+    // Each collision advances beyond at least one previously placed block.
+    for (attempt in 0u64 until k + 1u64) {
+      val mask = r.alignment - 1u64
+      if (pos > UNUSED - mask) { return failPlan(4u32) }
+      pos = (pos + mask) & ~mask
+      if (pos > UNUSED - r.bytes) { return failPlan(4u32) }
+      var next = pos
+      for (h in 0u64 until k) {
+        val j = allocate[h]
+        if (last[j] >= first[i] && first[j] <= last[i]) {
+          val end = offset[j] + graph.resources[j].bytes
+          if (pos < end && pos + r.bytes > offset[j] && end > next) { next = end }
+        }
+      }
+      if (next == pos) { break }
+      pos = next
+    }
+    offset[i] = pos
+    if (pos + r.bytes > peak) { peak = pos + r.bytes }
+  }
+  GraphPlan(0u32, order, first, last, offset, peak, baseline)
+}
+
+// One active frame per input event, followed by a settling window. Invalidations
+// persist across hidden frames. Only acknowledge work actually rendered.
+data Governor(val lastInputMs: U64, val dirtyMask: U32, val hidden: Bool)
+const SKY_DIRTY: U32 = 1u32
+// Four cascades occupy bits 1 through 4. A sun edit invalidates every cascade.
+const SHADOW_DIRTY: U32 = 30u32
+fun cascadeDirty(index: U32): U32 requires index < 4u32 = 2u32 << index
+fun sunChanged(g: Governor, now: U64): Governor = invalidate(g, SKY_DIRTY | SHADOW_DIRTY, now)
+fun invalidate(g: Governor, mask: U32, now: U64): Governor =
+  Governor(now, g.dirtyMask | mask, g.hidden)
+fun acknowledge(g: Governor, rendered: U32): Governor = g.copy(dirtyMask = g.dirtyMask & ~rendered)
+fun frameRate(g: Governor, now: U64): U32 {
+  if (g.hidden) { return 0u32 }
+  val age = if (now >= g.lastInputMs) { now - g.lastInputMs } else { 0u64 }
+  if (g.dirtyMask != 0u32 || age < 200u64) { return 60u32 }
+  if (age < 1200u64) { return 30u32 }
+  0u32
+}
+
+// WebAssembly export used by the browser scheduler; its clock reports elapsed milliseconds.
+export fun governorHz(age: U32, dirty: U32, hidden: Bool): U32 =
+  frameRate(Governor(0u64, dirty, hidden), age.toU64())

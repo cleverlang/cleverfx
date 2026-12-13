@@ -1,4 +1,5 @@
 out/
+dist/
 .prompts/
 .v01_ready
 *.mp4

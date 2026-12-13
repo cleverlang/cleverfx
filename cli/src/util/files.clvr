@@ -13,8 +13,10 @@ data Paths(
   val fsRoot: String,
   // where relative paths of the command line resolve from
   val cwd: String,
-  // the CleverFX checkout (SPEC.md, out/)
-  val repo: String
+  // the CleverFX installation / checkout root (SPEC.md, out/, bin/)
+  val repo: String,
+  // the CleverFX DSL package directory containing clever.toml + src/
+  val pkgRoot: String
 )
 
 fun pathsOf(args: &Args): Paths {
@@ -24,7 +26,8 @@ fun pathsOf(args: &Args): Paths {
     if (pathIsAbsolute(root)) pathNormalize(root) else pathNormalize(pathJoin(cwd, root))
   }
   val repo = args.envString("CFX_ROOT") ?: cwd.share()
-  Paths(fsRoot, pathNormalize(cwd), pathNormalize(repo))
+  val pkg = args.envString("CFX_PKG_ROOT") ?: repo.share()
+  Paths(fsRoot, pathNormalize(cwd), pathNormalize(repo), pathNormalize(pkg))
 }
 
 // absolute, normalized form of a path given on the command line or in a request
@@ -151,4 +154,42 @@ partial fun readStdin(inp: &mut In): Bytes {
     buf.push(c.truncU8())
   }
   buf
+}
+
+// Whether normalized absolute path `target` lies inside (or equals) normalized directory `root`.
+fun isWithinDir(root: &String, target: &String): Bool {
+  val r = pathNormalize(root)
+  val t = pathNormalize(target)
+  if (r == "/") { return true }
+  if (t == r) { return true }
+  val rb = r.utf8
+  val tb = t.utf8
+  tb.len > rb.len && t.startsWith(r) && tb[rb.len] == 47u8
+}
+
+// Sorted direct entry names of directory `abs` (excluding `.` and `..`).
+partial fun listDir(fs: &mut Fs, p: &Paths, abs: &String): Buf<String> {
+  var out = Buf<String>()
+  val f = p.fs(abs) ?: return out
+  var name = Bytes.zeros(512u64)
+  var k = 0u64
+  while (true) {
+    val n = fs.entry(f, k, name)
+    if (n == fsFail || n > name.len) { break }
+    val s = strRange(name, 0u64, n)
+    if (s != "." && s != "..") { out.push(s) }
+    k = k + 1u64
+  }
+  // insertion sort for deterministic ordering
+  for (i in 1u64 until out.len) {
+    var j = i
+    while (j > 0u64 && out[j] < out[j - 1u64]) decreases (j) {
+      val tmp = out[j].share()
+      val prev = out[j - 1u64].share()
+      out[j] = prev
+      out[j - 1u64] = tmp
+      j = j - 1u64
+    }
+  }
+  out
 }

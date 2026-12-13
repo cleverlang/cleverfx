@@ -18,8 +18,8 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
-CLEVER=${CLEVER_BIN:-/Users/betterclever/projects/clever/worktrees/gpu-reg-lean/.lake/build/bin/clever}
-[[ -x "$CLEVER" ]] || { echo "build.sh: CleverLang compiler not found at $CLEVER (set CLEVER_BIN)" >&2; exit 1; }
+CLEVER=${CLEVER_BIN:-$(command -v clever || true)}
+[[ -n "$CLEVER" && -x "$CLEVER" ]] || { echo "build.sh: CleverLang compiler not found (set CLEVER_BIN or install clever on PATH)" >&2; exit 1; }
 
 B=out/build
 mkdir -p "$B"
@@ -106,6 +106,7 @@ metallib "$B/canvas2d.metal" cleverfx_canvas2d $MFLAGS -Wno-unused-function
 
 echo "[5/5] Linking out/cleverfx-rt (Metal 4 + MetalFX + VideoToolbox)..."
 clang -O2 -fobjc-arc -Wall -Wno-deprecated-declarations -Iruntime runtime/cleverfx_rt.m \
+  -Wl,-rpath,@executable_path/../lib -Wl,-rpath,@executable_path/lib \
   -framework Metal -framework MetalFX -framework CoreVideo -framework VideoToolbox \
   -framework AVFoundation -framework CoreMedia -framework Foundation -framework CoreGraphics -framework CoreText -framework ImageIO -lz \
   -o out/cleverfx-rt

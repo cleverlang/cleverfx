@@ -513,7 +513,7 @@ static HwRtAccel build_hwrt_accel(id<MTLDevice> dev, id<MTLCommandQueue> queue, 
     // Characters: the BLAS reads positions straight from the shared shading vertices (48-byte
     // MeshVert stride), which skin_deform rewrites in place; one write feeds shading and refit.
     NSError *error = nil;
-    id<MTLLibrary> lib = [dev newLibraryWithURL:[NSURL fileURLWithPath:@"out/build/cleverfx_skinning.metallib"] error:&error];
+    id<MTLLibrary> lib = [dev newLibraryWithURL:[NSURL fileURLWithPath:cfx_metallib_path(@"cleverfx_skinning.metallib")] error:&error];
     id<MTLFunction> fn = [lib newFunctionWithName:@"skin_deform"];
     out.skins.pso = fn ? [dev newComputePipelineStateWithFunction:fn error:&error] : nil;
     if (!out.skins.pso) die(error.localizedDescription.UTF8String ?: "could not load skin_deform");

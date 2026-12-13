@@ -1,0 +1,1314 @@
+package cleverfx_cli
+import std.*
+import cleverfx.*
+import self.util.*
+
+// Pure-CleverLang plugin discovery, validation, scaffolding, spec generation and pin verification
+// (replaces tools/plugin_discover.py).
+
+data StrPos(val text: String, val next: U64)
+data DepSpec(val name: String, val dir: String, val hasCaps: Bool, val caps: Buf<String>)
+data SigDecl(val sig: String, val doc: String)
+data TraitImpl(val typeName: String, val traits: Buf<String>)
+data PinStatus(val pin: AssetPin, val status: String)
+
+data LoadedPlugin(
+  val manifest: PluginManifest,
+  val pkgName: String,
+  val dir: String,
+  val depName: String,
+  val sandbox: String,
+  val errors: Buf<String>,
+  val warnings: Buf<String>,
+  val sigs: Buf<SigDecl>,
+  val impls: Buf<TraitImpl>,
+  val pins: Buf<PinStatus>
+)
+
+data PluginReport(
+  val scene: String,
+  val hasScene: Bool,
+  val plugins: Buf<LoadedPlugin>,
+  val errors: Buf<String>,
+  val warnings: Buf<String>
+)
+
+private fun kindList(bits: U32): Buf<String> {
+  var out = Buf<String>()
+  if ((bits & 1u32) != 0u32) { out.push("geometry") }
+  if ((bits & 2u32) != 0u32) { out.push("sim") }
+  if ((bits & 4u32) != 0u32) { out.push("shader") }
+  if ((bits & 8u32) != 0u32) { out.push("pass") }
+  if ((bits & 16u32) != 0u32) { out.push("oracle") }
+  out
+}
+
+private fun gpuList(bits: U32): Buf<String> {
+  var out = Buf<String>()
+  if ((bits & 1u32) != 0u32) { out.push("compute") }
+  if ((bits & 2u32) != 0u32) { out.push("ray_query") }
+  if ((bits & 4u32) != 0u32) { out.push("f16") }
+  out
+}
+
+private fun traitForKind(kind: &String): String =
+  if (kind == "geometry") "GeometryPlugin"
+  else if (kind == "sim") "SimPlugin"
+  else if (kind == "shader") "ShaderPlugin"
+  else if (kind == "pass") "PassPlugin"
+  else "OraclePlugin"
+
+private fun hookForKind(kind: &String): String =
+  if (kind == "geometry") "addGeometry(builder, mat)"
+  else if (kind == "sim") "simulate(sim, frames, fps) { s, f, t -> .. }"
+  else if (kind == "shader") "useMaterialShader(shader) / useVolumeShader(shader, lo, hi)"
+  else if (kind == "pass") "addPostPass(pass)"
+  else "oracle(plugin) / askOracle(plugin, \"query args\")"
+
+private fun joinBuf(items: &Buf<String>, sep: &String): String {
+  var o = Bytes()
+  for (i in 0u64 until items.len) {
+    if (i > 0u64) { o.append(sep.utf8) }
+    o.append(items[i].utf8)
+  }
+  str(o)
+}
+
+private fun joinComma(items: &Buf<String>): String = joinBuf(items, ", ")
+private fun joinSemi(items: &Buf<String>): String = joinBuf(items, "; ")
+private fun joinLines(items: &Buf<String>): String = joinBuf(items, "\n")
+
+private fun jsonStrArray(items: &Buf<String>): String {
+  var j = jsonWriter()
+  j.beginArr()
+  for (i in 0u64 until items.len) { j.str(items[i]) }
+  j.endArr()
+  j.text()
+}
+
+private fun containsStr(items: &Buf<String>, needle: &String): Bool {
+  for (i in 0u64 until items.len) { if (items[i] == needle) { return true } }
+  false
+}
+
+private fun hostGpuCaps(args: &Args): Buf<String> {
+  var out = Buf<String>()
+  val ov = args.envString("CLEVERFX_GPU_CAPS")
+  if (ov != null) {
+    val b = ov.utf8
+    var start = 0u64
+    for (i in 0u64 until b.len + 1u64) {
+      if (i == b.len || b[i] == 44u8) {
+        val word = strRange(b, start, i).trim()
+        if (word.utf8.len > 0u64) { out.push(word) }
+        start = i + 1u64
+      }
+    }
+    return out
+  }
+  out.push("compute")
+  out.push("ray_query")
+  out.push("f16")
+  out
+}
+
+private fun parseTomlString(b: &Bytes, at: U64): StrPos? {
+  if (at >= b.len || b[at] != 34u8) { return null }
+  var out = Bytes()
+  var i = at + 1u64
+  while (i < b.len) decreases (b.len - i) {
+    val c = b[i]
+    if (c == 34u8) { return StrPos(str(out), i + 1u64) }
+    if (c == 92u8) {
+      if (i + 1u64 >= b.len) { return null }
+      val n = b[i + 1u64]
+      if (n == 110u8) { out.push(10u8) }
+      else if (n == 116u8) { out.push(9u8) }
+      else { out.push(n) }
+      i = i + 2u64
+    } else {
+      out.push(c)
+      i = i + 1u64
+    }
+  }
+  null
+}
+
+private fun readPackageName(toml: &String): String {
+  val lines = splitLines(toml.utf8)
+  var section = ""
+  for (i in 0u64 until lines.len) {
+    val line = lines[i].trim()
+    if (line.utf8.len > 0u64 && !line.startsWith("#")) {
+      if (line.startsWith("[")) {
+        section = line.share()
+      } else if (section == "[package]" && line.startsWith("name")) {
+        val q = line.find("\"")
+        if (q != null) {
+          val parsed = parseTomlString(line.utf8, q)
+          if (parsed != null) { return parsed.text.share() }
+        }
+      }
+    }
+  }
+  ""
+}
+
+private fun parseOneDep(dir: &String, line: &String): DepSpec? {
+  val eq = line.find("=") ?: return null
+  val depName = strRange(line.utf8, 0u64, eq).trim()
+  val rhs = strRange(line.utf8, eq + 1u64, line.utf8.len).trim()
+  val pAt = rhs.find("path") ?: return null
+  val pEq = bytesFind(rhs.utf8, b"=", pAt) ?: return null
+  val pQ = bytesFind(rhs.utf8, b"\"", pEq) ?: return null
+  val pParsed = parseTomlString(rhs.utf8, pQ) ?: return null
+  val depDir = absFrom(dir, pParsed.text)
+  var hasCaps = false
+  var caps = Buf<String>()
+  val cAt = rhs.find("caps")
+  if (cAt != null) {
+    val lbr = bytesFind(rhs.utf8, b"[", cAt)
+    if (lbr != null) {
+      hasCaps = true
+      var pos = lbr + 1u64
+      val rb = rhs.utf8
+      while (pos < rb.len && rb[pos] != 93u8) decreases (rb.len - pos) {
+        if (rb[pos] == 34u8) {
+          val item = parseTomlString(rb, pos)
+          if (item == null) { break }
+          caps.push(item.text.share())
+          pos = item.next
+        } else {
+          pos = pos + 1u64
+        }
+      }
+    }
+  }
+  DepSpec(depName, depDir, hasCaps, caps)
+}
+
+private fun readDepsFromToml(dir: &String, toml: &String): Buf<DepSpec> {
+  var deps = Buf<DepSpec>()
+  val lines = splitLines(toml.utf8)
+  var inDeps = false
+  for (i in 0u64 until lines.len) {
+    val line = lines[i].trim()
+    if (line.utf8.len > 0u64 && !line.startsWith("#")) {
+      if (line.startsWith("[")) {
+        inDeps = line == "[deps]"
+      } else if (inDeps) {
+        val dep = parseOneDep(dir, line)
+        if (dep != null) { deps.push(dep) }
+      }
+    }
+  }
+  deps
+}
+
+partial fun collectClvrFiles(fs: &mut Fs, paths: &Paths, rootPkg: &String, dir: &String, out: &mut Buf<String>) {
+  val entries = listDir(fs, paths, dir)
+  for (i in 0u64 until entries.len) {
+    val name = entries[i].share()
+    val full = pathJoin(dir, name)
+    if (isDir(fs, paths, full)) {
+      if (!(full != rootPkg && isFile(fs, paths, pathJoin(full, "clever.toml")))) {
+        collectClvrFiles(fs, paths, rootPkg, full, out)
+      }
+    } else if (name.endsWith(".clvr")) {
+      out.push(full)
+    }
+  }
+}
+
+private fun stripLineComment(s: &String): String {
+  val idx = s.find("//")
+  if (idx == null) s.trim() else strRange(s.utf8, 0u64, idx).trim()
+}
+
+private fun collapseSpaces(s: &String): String {
+  val b = s.utf8
+  var o = Bytes()
+  var prevSpace = false
+  for (i in 0u64 until b.len) {
+    val c = b[i]
+    val ws = c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8
+    if (ws) {
+      if (!prevSpace && o.len > 0u64) { o.push(32u8) }
+      prevSpace = true
+    } else {
+      o.push(c)
+      prevSpace = false
+    }
+  }
+  if (o.len > 0u64 && o[o.len - 1u64] == 32u8) { o.pop() }
+  str(o)
+}
+
+private fun isDeclLine(stripped: &String): Bool {
+  var s = stripped.share()
+  var more = true
+  while (more) decreases (s.utf8.len) {
+    if (s.startsWith("inline ")) { s = strRange(s.utf8, 7u64, s.utf8.len).trim() }
+    else if (s.startsWith("transparent ")) { s = strRange(s.utf8, 12u64, s.utf8.len).trim() }
+    else if (s.startsWith("kernel ")) { s = strRange(s.utf8, 7u64, s.utf8.len).trim() }
+    else if (s.startsWith("partial ")) { s = strRange(s.utf8, 8u64, s.utf8.len).trim() }
+    else if (s.startsWith("export ")) { s = strRange(s.utf8, 7u64, s.utf8.len).trim() }
+    else if (s.startsWith("operator ")) { s = strRange(s.utf8, 9u64, s.utf8.len).trim() }
+    else { more = false }
+  }
+  s.startsWith("fun ") || s.startsWith("data ") || s.startsWith("const ") ||
+    s.startsWith("enum ") || s.startsWith("trait ") || s.startsWith("value class ")
+}
+
+private fun extractSignature(lines: &Buf<String>, start: U64): String {
+  var parts = Bytes()
+  var depth = 0i64
+  val limit = if (start + 40u64 < lines.len) start + 40u64 else lines.len
+  for (idx in start until limit) {
+    val code = stripLineComment(lines[idx])
+    val b = code.utf8
+    var cut = b.len
+    var broke = false
+    for (k in 0u64 until b.len) {
+      val c = b[k]
+      if (c == 40u8 || c == 91u8) { depth = depth + 1i64 }
+      else if (c == 41u8 || c == 93u8) { depth = depth - 1i64 }
+      else if (depth == 0i64 && c == 123u8) {
+        cut = k; broke = true; break
+      } else if (depth == 0i64 && c == 61u8) {
+        val isEqEq = (k + 1u64 < b.len && b[k + 1u64] == 61u8)
+        if (!isEqEq && !code.startsWith("const ")) {
+          cut = k; broke = true; break
+        }
+      }
+    }
+    val piece = strRange(b, 0u64, cut).trim()
+    if (piece.utf8.len > 0u64) {
+      if (parts.len > 0u64) { parts.push(32u8) }
+      parts.append(piece.utf8)
+    }
+    if (broke || depth <= 0i64) { break }
+  }
+  collapseSpaces(str(parts))
+}
+
+private fun addImpl(impls: &mut Buf<TraitImpl>, typeName: &String, traitName: &String) {
+  for (i in 0u64 until impls.len) {
+    if (impls[i].typeName == typeName) {
+      var ti = impls[i].share()
+      if (!containsStr(ti.traits, traitName)) {
+        ti.traits.push(traitName.share())
+        impls[i] = ti
+      }
+      return
+    }
+  }
+  var ts = Buf<String>()
+  ts.push(traitName.share())
+  impls.push(TraitImpl(typeName.share(), ts))
+}
+
+private fun scanOneSource(content: &Bytes, sigs: &mut Buf<SigDecl>, impls: &mut Buf<TraitImpl>) {
+  val lines = splitLines(content)
+  var owner = ""
+  for (idx in 0u64 until lines.len) {
+    val line = lines[idx].share()
+    val stripped = line.trim()
+    val lb = line.utf8
+    val top = lb.len > 0u64 && lb[0u64] != 32u8 && lb[0u64] != 9u8
+    if (top) { owner = "" }
+    if (top && stripped.startsWith("impl ")) {
+      val after = strRange(stripped.utf8, 5u64, stripped.utf8.len)
+      val forIdx = after.find(" for ")
+      val braceIdx = after.find("{")
+      if (forIdx != null && braceIdx != null && forIdx < braceIdx) {
+        val tr = strRange(after.utf8, 0u64, forIdx).trim()
+        val ty = strRange(after.utf8, forIdx + 5u64, braceIdx).trim()
+        addImpl(impls, ty, tr)
+      } else if (braceIdx != null) {
+        owner = strRange(after.utf8, 0u64, braceIdx).trim()
+      }
+    } else {
+      val method = owner.utf8.len > 0u64 && line.startsWith("  ") && !line.startsWith("   ")
+      val skip = !(top || method) ||
+        stripped.startsWith("private ") || stripped.startsWith("internal ") || stripped.startsWith("//") ||
+        stripped.startsWith("}") || stripped.startsWith("package ") || stripped.startsWith("import ") ||
+        stripped.startsWith("public import ") || !isDeclLine(stripped)
+      if (!skip) {
+        var docLines = Buf<String>()
+        var back = idx
+        while (back > 0u64) decreases (back) {
+          val prev = lines[back - 1u64].trim()
+          if (prev.startsWith("///")) {
+            docLines.push(strRange(prev.utf8, 3u64, prev.utf8.len).trim())
+            back = back - 1u64
+          } else {
+            break
+          }
+        }
+        var doc = Bytes()
+        var di = docLines.len
+        while (di > 0u64) decreases (di) {
+          di = di - 1u64
+          if (doc.len > 0u64) { doc.push(32u8) }
+          doc.append(docLines[di].utf8)
+        }
+        var sig = extractSignature(lines, idx)
+        if (method && sig.startsWith("fun ")) {
+          sig = "fun ${owner}.${strRange(sig.utf8, 4u64, sig.utf8.len)}"
+        }
+        sigs.push(SigDecl(sig, str(doc)))
+      }
+    }
+  }
+}
+
+partial fun scanPluginSources(fs: &mut Fs, paths: &Paths, dir: &String): (Buf<SigDecl>, Buf<TraitImpl>) {
+  var sigs = Buf<SigDecl>()
+  var impls = Buf<TraitImpl>()
+  val srcDir = pathJoin(dir, "src")
+  val base = if (isDir(fs, paths, srcDir)) srcDir else dir.share()
+  var files = Buf<String>()
+  collectClvrFiles(fs, paths, dir, base, files)
+  for (fi in 0u64 until files.len) {
+    val r = readFile(fs, paths, files[fi])
+    when (r) {
+      is Ok -> scanOneSource(r.value, sigs, impls)
+      is Err -> {}
+    }
+  }
+  (sigs, impls)
+}
+
+private fun checkPinOnDisk(fs: &mut Fs, paths: &Paths, dir: &String, pin: &AssetPin): String {
+  if (!isPackagePath(pin.path)) { return "'${pin.path}' is not a path inside the package" }
+  val target = absFrom(dir, pin.path)
+  if (!isWithinDir(dir, target)) { return "'${pin.path}' resolves outside the package" }
+  if (!isFile(fs, paths, target)) { return "missing" }
+  val r = readFile(fs, paths, target)
+  val rawBytes = when (r) {
+    is Ok -> r.value.share()
+    is Err -> return r.error.share()
+  }
+  if (pin.size != 0u64 && rawBytes.len != pin.size) {
+    return "size mismatch: pinned ${pin.size} bytes, file has ${rawBytes.len}"
+  }
+  if (!isSha256Hex(pin.sha256)) { return "no valid sha256 pin" }
+  val actual = sha256Hex(rawBytes)
+  if (actual == pin.sha256) "verified" else "sha256 mismatch: pinned ${pin.sha256}, file is ${actual}"
+}
+
+partial fun loadPluginPkg(
+  fs: &mut Fs,
+  paths: &Paths,
+  args: &Args,
+  dir: &String,
+  verify: Bool
+): Result<LoadedPlugin?, String> {
+  val absDir = paths.abs(dir)
+  val tomlPath = pathJoin(absDir, "clever.toml")
+  val r = readFile(fs, paths, tomlPath)
+  val text = when (r) {
+    is Ok -> str(r.value)
+    is Err -> return Err("${tomlPath}: ${r.error}")
+  }
+  var errs = stringList()
+  val mOpt = parsePluginManifest(text, errs)
+  if (mOpt == null) {
+    if (errs.size() > 0u64) {
+      var list = Buf<String>()
+      for (i in 0u64 until errs.size()) { list.push(errs.at(i)) }
+      return Err("${tomlPath}: ${joinSemi(list)}")
+    }
+    return Ok(null)
+  }
+  val manifest = mOpt
+  val pkgName = readPackageName(text)
+  val (sigs, impls) = scanPluginSources(fs, paths, absDir)
+  var errors = Buf<String>()
+  for (i in 0u64 until errs.size()) { errors.push(errs.at(i)) }
+  var warnings = Buf<String>()
+
+  val kinds = kindList(manifest.kinds)
+  for (ki in 0u64 until kinds.len) {
+    val k = kinds[ki].share()
+    val tr = traitForKind(k)
+    var hasTrait = false
+    for (ti in 0u64 until impls.len) {
+      if (containsStr(impls[ti].traits, tr)) { hasTrait = true }
+    }
+    if (!hasTrait) {
+      errors.push("kind ${k}: no `impl ${tr} for ..` in the package's sources")
+    }
+  }
+  val hostGpu = hostGpuCaps(args)
+  val needGpu = gpuList(manifest.gpu)
+  var missingGpu = Buf<String>()
+  for (gi in 0u64 until needGpu.len) {
+    if (!containsStr(hostGpu, needGpu[gi])) { missingGpu.push(needGpu[gi].share()) }
+  }
+  if (missingGpu.len > 0u64) {
+    errors.push("gpu: this device lacks ${joinComma(missingGpu)}")
+  }
+  var pins = Buf<PinStatus>()
+  for (pi in 0u64 until manifest.assets.len) {
+    val pin = manifest.assets[pi].share()
+    val st = if (verify) checkPinOnDisk(fs, paths, absDir, pin) else "unchecked"
+    if (st == "missing") {
+      warnings.push("asset ${pin.path} is not downloaded: run cleverfx plugin fetch ${absDir}")
+    } else if (st != "verified" && st != "unchecked") {
+      errors.push("asset ${pin.path}: ${st}")
+    }
+    pins.push(PinStatus(pin, st))
+  }
+  val lp = LoadedPlugin(manifest, pkgName, absDir, "", "not a scene dependency", errors, warnings, sigs, impls, pins)
+  Ok(lp)
+}
+
+private fun scenePkgDir(fs: &mut Fs, paths: &Paths, scene: &String): String? {
+  val abs = paths.abs(scene)
+  if (isDir(fs, paths, abs)) {
+    return if (isFile(fs, paths, pathJoin(abs, "clever.toml"))) abs else null
+  }
+  if (abs.endsWith(".clvr")) {
+    val parent = pathParent(abs) ?: return null
+    if ((pathFileName(parent) ?: "") == "src") {
+      val grand = pathParent(parent) ?: return null
+      if (isFile(fs, paths, pathJoin(grand, "clever.toml"))) { return grand }
+    }
+  }
+  null
+}
+
+partial fun discoverPlugins(
+  fs: &mut Fs,
+  paths: &Paths,
+  args: &Args,
+  sceneOpt: &String,
+  hasSceneArg: Bool,
+  verify: Bool
+): Result<PluginReport, String> {
+  var plugins = Buf<LoadedPlugin>()
+  var errors = Buf<String>()
+  var warnings = Buf<String>()
+  var sceneStr = ""
+  var hasScene = false
+
+  if (!hasSceneArg) {
+    val pDir = pathJoin(paths.repo, "plugins")
+    if (isDir(fs, paths, pDir)) {
+      val entries = listDir(fs, paths, pDir)
+      for (i in 0u64 until entries.len) {
+        val sub = pathJoin(pDir, entries[i])
+        if (isFile(fs, paths, pathJoin(sub, "clever.toml"))) {
+          val lp = loadPluginPkg(fs, paths, args, sub, verify)?
+          if (lp != null) { plugins.push(lp) }
+        }
+      }
+    }
+  } else {
+    val pkg = scenePkgDir(fs, paths, sceneOpt)
+    if (pkg == null) {
+      return Ok(PluginReport("", false, plugins, errors, warnings))
+    }
+    sceneStr = pkg.share()
+    hasScene = true
+    var seen = Buf<String>()
+    seen.push(pkg.share())
+    seen.push(paths.repo.share())
+    seen.push(paths.pkgRoot.share())
+
+    val rootToml = str(readFile(fs, paths, pathJoin(pkg, "clever.toml"))?)
+    val rootDeps = readDepsFromToml(pkg, rootToml)
+    var qDeps = Buf<DepSpec>()
+    var qVia = Buf<String>()
+    for (i in 0u64 until rootDeps.len) {
+      qDeps.push(rootDeps[i].share())
+      qVia.push("")
+    }
+    var head = 0u64
+    while (head < qDeps.len) {
+      val dep = qDeps[head].share()
+      val via = qVia[head].share()
+      head = head + 1u64
+      if (!containsStr(seen, dep.dir)) {
+        seen.push(dep.dir.share())
+        val depTomlPath = pathJoin(dep.dir, "clever.toml")
+        if (!isFile(fs, paths, depTomlPath)) {
+          errors.push("dependency ${dep.name}: no clever.toml at ${dep.dir}")
+        } else {
+          val lpOpt = loadPluginPkg(fs, paths, args, dep.dir, verify)?
+          val depToml = str(readFile(fs, paths, depTomlPath)?)
+          val innerDeps = readDepsFromToml(dep.dir, depToml)
+          for (ii in 0u64 until innerDeps.len) {
+            qDeps.push(innerDeps[ii].share())
+            qVia.push(if (via.utf8.len > 0u64) via.share() else dep.name.share())
+          }
+          if (lpOpt != null) {
+            val lp = lpOpt
+            var pErrs = Buf<String>()
+            for (ei in 0u64 until lp.errors.len) { pErrs.push(lp.errors[ei].share()) }
+            var pWarns = Buf<String>()
+            for (wi in 0u64 until lp.warnings.len) { pWarns.push(lp.warnings[wi].share()) }
+            var mCaps = Buf<String>()
+            var mCapsList = stringList()
+            for (ci in 0u64 until lp.manifest.caps.size()) {
+              val cStr = lp.manifest.caps.at(ci)
+              mCaps.push(cStr.share())
+              mCapsList.add(cStr)
+            }
+            var sbx = ""
+            if (via.utf8.len > 0u64) {
+              sbx = "inherits the budget of dependency ${via}"
+            } else if (!dep.hasCaps) {
+              sbx = "none"
+              pWarns.push("dependency ${dep.name} has no capability budget: write `caps = ${jsonStrArray(mCaps)}` in the scene's clever.toml to sandbox it")
+            } else {
+              sbx = "caps = ${jsonStrArray(dep.caps)}"
+              var extra = Buf<String>()
+              var lacking = Buf<String>()
+              for (ci in 0u64 until dep.caps.len) {
+                if (!containsStr(mCaps, dep.caps[ci])) { extra.push(dep.caps[ci].share()) }
+              }
+              for (ci in 0u64 until mCaps.len) {
+                if (!containsStr(dep.caps, mCaps[ci])) { lacking.push(mCaps[ci].share()) }
+              }
+              if (extra.len > 0u64) {
+                pWarns.push("dependency ${dep.name} is granted ${joinComma(extra)}, which its manifest does not ask for")
+              }
+              if (lacking.len > 0u64) {
+                pErrs.push("dependency ${dep.name} needs ${joinComma(lacking)} in its `caps`")
+              }
+            }
+            val lp2 = LoadedPlugin(
+              PluginManifest(lp.manifest.name.share(), lp.manifest.version.share(), lp.manifest.api, lp.manifest.kinds, lp.manifest.gpu, lp.manifest.doc.share(), mCapsList, lp.manifest.assets.share(), lp.manifest.asks.share()),
+              lp.pkgName.share(), lp.dir.share(), dep.name.share(), sbx, pErrs, pWarns, lp.sigs.share(), lp.impls.share(), lp.pins.share()
+            )
+            plugins.push(lp2)
+          }
+        }
+      }
+    }
+  }
+  for (i in 0u64 until plugins.len) {
+    for (j in i + 1u64 until plugins.len) {
+      if (plugins[i].manifest.name == plugins[j].manifest.name) {
+        errors.push("plugin name ${plugins[i].manifest.name} is declared by ${plugins[i].dir} and ${plugins[j].dir}")
+      }
+    }
+  }
+  Ok(PluginReport(sceneStr, hasScene, plugins, errors, warnings))
+}
+
+private fun reportOk(rep: &PluginReport): Bool {
+  if (rep.errors.len > 0u64) { return false }
+  for (i in 0u64 until rep.plugins.len) {
+    if (rep.plugins[i].errors.len > 0u64) { return false }
+  }
+  true
+}
+
+private fun reportWarned(rep: &PluginReport): Bool {
+  if (rep.warnings.len > 0u64) { return true }
+  for (i in 0u64 until rep.plugins.len) {
+    if (rep.plugins[i].warnings.len > 0u64) { return true }
+  }
+  false
+}
+
+private fun writePluginJson(j: &mut Json, p: &LoadedPlugin) {
+  j.beginObj()
+  j.kStr("name", p.manifest.name)
+  j.kStr("version", p.manifest.version)
+  j.kUint("api", p.manifest.api.toU64())
+  j.key("kind")
+  j.beginArr()
+  val kinds = kindList(p.manifest.kinds)
+  for (i in 0u64 until kinds.len) { j.str(kinds[i]) }
+  j.endArr()
+  j.key("gpu")
+  j.beginArr()
+  val gpus = gpuList(p.manifest.gpu)
+  for (i in 0u64 until gpus.len) { j.str(gpus[i]) }
+  j.endArr()
+  j.key("caps")
+  j.beginArr()
+  for (i in 0u64 until p.manifest.caps.size()) { j.str(p.manifest.caps.at(i)) }
+  j.endArr()
+  j.kStr("doc", p.manifest.doc)
+  j.kStr("package", p.pkgName)
+  j.kStr("dir", p.dir)
+  j.kStr("sandbox", p.sandbox)
+  j.key("assets")
+  j.beginArr()
+  for (i in 0u64 until p.pins.len) {
+    val ps = p.pins[i].share()
+    j.beginObj()
+    j.kStr("path", ps.pin.path)
+    j.kStr("url", ps.pin.url)
+    j.kStr("sha256", ps.pin.sha256)
+    j.kUint("size", ps.pin.size)
+    j.kStr("status", ps.status)
+    j.endObj()
+  }
+  j.endArr()
+  j.key("ask")
+  j.beginArr()
+  for (i in 0u64 until p.manifest.asks.len) {
+    val a = p.manifest.asks[i].share()
+    j.beginObj()
+    j.kStr("query", a.query)
+    j.kStr("doc", a.doc)
+    j.endObj()
+  }
+  j.endArr()
+  j.key("errors")
+  j.beginArr()
+  for (i in 0u64 until p.errors.len) { j.str(p.errors[i]) }
+  j.endArr()
+  j.key("warnings")
+  j.beginArr()
+  for (i in 0u64 until p.warnings.len) { j.str(p.warnings[i]) }
+  j.endArr()
+  j.endObj()
+}
+
+private fun printReport(out: &mut Out, rep: &PluginReport, asJson: Bool) {
+  if (asJson) {
+    var j = jsonWriter()
+    j.beginObj()
+    j.kBool("ok", reportOk(rep))
+    j.key("scene")
+    if (rep.hasScene) { j.str(rep.scene) } else { j.nil() }
+    j.key("plugins")
+    j.beginArr()
+    for (i in 0u64 until rep.plugins.len) { writePluginJson(j, rep.plugins[i]) }
+    j.endArr()
+    j.key("errors")
+    j.beginArr()
+    for (i in 0u64 until rep.errors.len) { j.str(rep.errors[i]) }
+    j.endArr()
+    j.key("warnings")
+    j.beginArr()
+    for (i in 0u64 until rep.warnings.len) { j.str(rep.warnings[i]) }
+    j.endArr()
+    j.endObj()
+    puts(out, j.text())
+    return
+  }
+  if (rep.plugins.len == 0u64) { puts(out, "no plugins") }
+  for (i in 0u64 until rep.plugins.len) {
+    val p = rep.plugins[i].share()
+    val kinds = kindList(p.manifest.kinds)
+    puts(out, "${p.manifest.name} ${p.manifest.version}  kind ${joinComma(kinds)}  package ${p.pkgName}  sandbox ${p.sandbox}")
+    val gpus = gpuList(p.manifest.gpu)
+    if (gpus.len > 0u64) { puts(out, "  gpu ${joinComma(gpus)}") }
+    for (pi in 0u64 until p.pins.len) {
+      puts(out, "  asset ${p.pins[pi].pin.path}: ${p.pins[pi].status}")
+    }
+    for (ai in 0u64 until p.manifest.asks.len) {
+      puts(out, "  ask ${p.manifest.asks[ai].query}")
+    }
+    for (ei in 0u64 until p.errors.len) { puts(out, "  error: ${p.errors[ei]}") }
+    for (wi in 0u64 until p.warnings.len) { puts(out, "  warning: ${p.warnings[wi]}") }
+  }
+  for (ei in 0u64 until rep.errors.len) { puts(out, "error: ${rep.errors[ei]}") }
+}
+
+private fun buildSpecSection(rep: &PluginReport): String {
+  if (rep.plugins.len == 0u64 && rep.errors.len == 0u64) { return "" }
+  var lines = Buf<String>()
+  lines.push("")
+  lines.push("## Plugins of this scene")
+  lines.push("")
+  lines.push("Discovered from the scene's `clever.toml`. Import a plugin's package, build its value, and hand it to the hook for its kind.")
+  for (i in 0u64 until rep.plugins.len) {
+    val p = rep.plugins[i].share()
+    val kinds = kindList(p.manifest.kinds)
+    lines.push("")
+    lines.push("### ${p.manifest.name} ${p.manifest.version} (${joinComma(kinds)})")
+    lines.push("")
+    if (p.manifest.doc.utf8.len > 0u64) { lines.push(p.manifest.doc.share()) }
+    var hooks = Buf<String>()
+    for (ki in 0u64 until kinds.len) { hooks.push("`${hookForKind(kinds[ki])}`") }
+    lines.push("`import ${p.pkgName}.*`. Hooks: ${joinSemi(hooks)}.")
+    var facts = Buf<String>()
+    facts.push("sandbox ${p.sandbox}")
+    val gpus = gpuList(p.manifest.gpu)
+    if (gpus.len > 0u64) { facts.push("needs GPU ${joinComma(gpus)}") }
+    if (p.pins.len > 0u64) {
+      var pf = Buf<String>()
+      for (pi in 0u64 until p.pins.len) {
+        val st = p.pins[pi].status.share()
+        val colon = st.find(":")
+        val shortSt = if (colon == null) st else strRange(st.utf8, 0u64, colon)
+        pf.push("${p.pins[pi].pin.path} (${shortSt})")
+      }
+      facts.push("assets ${joinComma(pf)}")
+    }
+    lines.push("Checks: ${joinSemi(facts)}.")
+    for (ei in 0u64 until p.errors.len) { lines.push("ERROR: ${p.errors[ei]}") }
+    for (wi in 0u64 until p.warnings.len) { lines.push("WARNING: ${p.warnings[wi]}") }
+    if (p.sigs.len > 0u64 || p.impls.len > 0u64) {
+      lines.push("")
+      lines.push("```clvr")
+      for (ii in 0u64 until p.impls.len) {
+        var shown = Buf<String>()
+        for (ti in 0u64 until p.impls[ii].traits.len) {
+          val tr = p.impls[ii].traits[ti].share()
+          if (tr != "Plugin") { shown.push(tr) }
+        }
+        if (shown.len > 0u64) { lines.push("impl ${joinComma(shown)} for ${p.impls[ii].typeName}") }
+      }
+      for (si in 0u64 until p.sigs.len) {
+        if (p.sigs[si].doc.utf8.len > 0u64) { lines.push("// ${p.sigs[si].doc}") }
+        lines.push(p.sigs[si].sig.share())
+      }
+      lines.push("```")
+    }
+    if (p.manifest.asks.len > 0u64) {
+      lines.push("")
+      lines.push("Ask (`cleverfx ask SCENE \"plugin QUERY\"`, MCP `ask` with `{\"op\":\"plugin\",\"name\":QUERY}`):")
+      lines.push("")
+      for (ai in 0u64 until p.manifest.asks.len) {
+        val a = p.manifest.asks[ai].share()
+        if (a.doc.utf8.len > 0u64) { lines.push("- `${a.query}`: ${a.doc}") }
+        else { lines.push("- `${a.query}`") }
+      }
+    }
+  }
+  for (ei in 0u64 until rep.errors.len) { lines.push("ERROR: ${rep.errors[ei]}") }
+  "${joinLines(lines)}\n"
+}
+
+private fun specText(fs: &mut Fs, paths: &Paths): Result<String, String> {
+  val p1 = pathJoin(paths.repo, "SPEC.md")
+  if (isFile(fs, paths, p1)) { return Ok(str(readFile(fs, paths, p1)?)) }
+  val p2 = pathJoin(paths.pkgRoot, "SPEC.md")
+  if (isFile(fs, paths, p2)) { return Ok(str(readFile(fs, paths, p2)?)) }
+  Err("SPEC.md not found in ${paths.repo}")
+}
+
+partial fun specMain(out: &mut Out, eout: &mut Out, fs: &mut Fs, paths: &Paths, args: &Args, rest: &Buf<String>): U8 {
+  var scene = ""
+  var asJson = false
+  for (i in 0u64 until rest.len) {
+    val a = rest[i].share()
+    if (a == "--json") { asJson = true }
+    else if (scene == "") { scene = a }
+  }
+  val baseRes = specText(fs, paths)
+  val base = when (baseRes) {
+    is Ok -> baseRes.value.share()
+    is Err -> {
+      if (asJson) {
+        var j = jsonWriter()
+        j.beginObj(); j.kStr("error", baseRes.error); j.endObj()
+        puts(out, j.text())
+      } else {
+        puts(eout, "cleverfx: ${baseRes.error}")
+      }
+      return 1u8
+    }
+  }
+  var full = base.share()
+  if (scene.utf8.len > 0u64) {
+    val repRes = discoverPlugins(fs, paths, args, scene, true, true)
+    when (repRes) {
+      is Ok -> { full = "${base}${buildSpecSection(repRes.value)}" }
+      is Err -> {
+        if (asJson) {
+          var j = jsonWriter()
+          j.beginObj(); j.kStr("error", repRes.error); j.endObj()
+          puts(out, j.text())
+        } else {
+          puts(eout, "cleverfx: ${repRes.error}")
+        }
+        return 1u8
+      }
+    }
+  }
+  if (asJson) {
+    var j = jsonWriter()
+    j.beginObj(); j.kStr("text", full); j.endObj()
+    puts(out, j.text())
+  } else {
+    out.write(full.utf8)
+  }
+  0u8
+}
+
+// ── Plugin scaffold (`plugin init`) ─────────────────────────────────────────
+
+private fun pascalFromHyphen(name: &String): String {
+  val b = name.utf8
+  var o = Bytes()
+  var cap = true
+  for (i in 0u64 until b.len) {
+    val c = b[i]
+    if (c == 45u8) {
+      cap = true
+    } else if (cap && c >= 97u8 && c <= 122u8) {
+      o.push(c - 32u8)
+      cap = false
+    } else {
+      o.push(c)
+      cap = false
+    }
+  }
+  str(o)
+}
+
+private fun lowerFirst(s: &String): String {
+  val b = s.utf8
+  if (b.len == 0u64) { return "" }
+  var o = Bytes()
+  val c0 = b[0u64]
+  o.push(if (c0 >= 65u8 && c0 <= 90u8) c0 + 32u8 else c0)
+  for (i in 1u64 until b.len) { o.push(b[i]) }
+  str(o)
+}
+
+private fun hyphensToUnderscores(s: &String): String {
+  val b = s.utf8
+  var o = Bytes()
+  for (i in 0u64 until b.len) { o.push(if (b[i] == 45u8) 95u8 else b[i]) }
+  str(o)
+}
+
+private fun ln(b: &mut Buf<U8>, s: &String) {
+  b.append(s.utf8)
+  b.push(10u8)
+}
+
+private fun appendPluginBody(b: &mut Buf<U8>, kind: &String, ty: &String, lower: &String, name: &String, doc: &String) {
+  if (kind == "geometry") {
+    ln(b, "/// A four-sided pyramid, `size` metres across its base and `height` metres tall.")
+    ln(b, "data ${ty}(val size: F32 = 1.0f32, val height: F32 = 1.2f32)")
+    ln(b, "")
+    ln(b, "impl Plugin for ${ty} {")
+    ln(b, "  fun info(&this): PluginInfo = PluginInfo(\"${name}\", \"0.1.0\", \"${doc}\")")
+    ln(b, "}")
+    ln(b, "")
+    ln(b, "impl GeometryPlugin for ${ty} {")
+    ln(b, "  fun build(&this): TriMesh {")
+    ln(b, "    var m = TriMesh()")
+    ln(b, "    val h = this.size * 0.5f32")
+    ln(b, "    val a = m.addVertex(v3(0.0f32 - h, 0.0f32 - h, 0.0f32))")
+    ln(b, "    val b = m.addVertex(v3(h, 0.0f32 - h, 0.0f32))")
+    ln(b, "    val c = m.addVertex(v3(h, h, 0.0f32))")
+    ln(b, "    val d = m.addVertex(v3(0.0f32 - h, h, 0.0f32))")
+    ln(b, "    val top = m.addVertex(v3(0.0f32, 0.0f32, this.height))")
+    ln(b, "    m.addTriangle(a, c, b); m.addTriangle(a, d, c)")
+    ln(b, "    m.addTriangle(a, b, top); m.addTriangle(b, c, top); m.addTriangle(c, d, top); m.addTriangle(d, a, top)")
+    ln(b, "    m.recomputeFlatNormals()")
+    ln(b, "    m")
+    ln(b, "  }")
+    ln(b, "}")
+  } else if (kind == "sim") {
+    ln(b, "/// A ball dropped from `height` metres that bounces on the floor.")
+    ln(b, "data ${ty}(")
+    ln(b, "  val height: F32 = 2.5f32, val radius: F32 = 0.3f32, val bounce: F32 = 0.8f32,")
+    ln(b, "  val mat: Mat? = null, val state: Buf<F32> = Buf<F32>(), val body: Buf<U32> = Buf<U32>()")
+    ln(b, ")")
+    ln(b, "")
+    ln(b, "impl Plugin for ${ty} {")
+    ln(b, "  fun info(&this): PluginInfo = PluginInfo(\"${name}\", \"0.1.0\", \"${doc}\")")
+    ln(b, "}")
+    ln(b, "")
+    ln(b, "impl SimPlugin for ${ty} {")
+    ln(b, "  fun init(&mut this, sc: &mut Scene) {")
+    ln(b, "    this.state.clear(); this.body.clear()")
+    ln(b, "    this.state.push(this.height); this.state.push(0.0f32)")
+    ln(b, "    val ball = sc.sphere(Sphere(c = v3(0.0f32, 0.0f32, this.height), r = this.radius, mat = this.mat))")
+    ln(b, "    this.body.push(ball.id)")
+    ln(b, "  }")
+    ln(b, "  fun step(&mut this, dt: F32) {")
+    ln(b, "    var v = this.state[1u64] - 9.81f32 * dt")
+    ln(b, "    var z = this.state[0u64] + v * dt")
+    ln(b, "    if (z < this.radius) { z = this.radius; v = 0.0f32 - v * this.bounce }")
+    ln(b, "    this.state[0u64] = z; this.state[1u64] = v")
+    ln(b, "  }")
+    ln(b, "  fun syncAccel(&this, sc: &mut Scene) {")
+    ln(b, "    sc.set(Obj(this.body[0u64]), Pose(pos = v3(0.0f32, 0.0f32, this.state[0u64] - this.height)))")
+    ln(b, "  }")
+    ln(b, "  fun substeps(&this): U32 = 8u32")
+    ln(b, "}")
+  } else if (kind == "shader") {
+    ln(b, "/// Diagonal stripe mask in [0, 1].")
+    ln(b, "kernel fun ${lower}Mask(u: F32, v: F32, scale: F32): F32 {")
+    ln(b, "  val x = (u + v) * scale")
+    ln(b, "  val f = x - x.floor()")
+    ln(b, "  if (f < 0.5f32) 1.0f32 else 0.0f32")
+    ln(b, "}")
+    ln(b, "")
+    ln(b, "/// Diagonal stripes of `a` and `b`, `scale` stripes per UV unit.")
+    ln(b, "data ${ty}(val a: Vec3, val b: Vec3, val scale: F32 = 8.0f32, val rough: F32 = 0.35f32)")
+    ln(b, "")
+    ln(b, "impl Plugin for ${ty} {")
+    ln(b, "  fun info(&this): PluginInfo = PluginInfo(\"${name}\", \"0.1.0\", \"${doc}\")")
+    ln(b, "}")
+    ln(b, "")
+    ln(b, "impl ShaderPlugin for ${ty} {")
+    ln(b, "  fun shaderKind(&this): U32 = SHADER_MATERIAL")
+    ln(b, "  fun kernel(&this): String = \"${lower}Mask\"")
+    ln(b, "  fun params(&this): ShaderParams = ShaderParams(p0 = this.scale, p1 = this.rough)")
+    ln(b, "  fun fallback(&this, sc: &mut Scene): Mat =")
+    ln(b, "    sc.plastic(Plastic(col = this.a, rough = this.rough, pattern = PAT_STRIPE, patScale = this.scale, patCol2 = this.b))")
+    ln(b, "  fun evalMaterial(&this, x: ShadeIn): ShadeOut {")
+    ln(b, "    val m = ${lower}Mask(x.u, x.v, x.p0)")
+    ln(b, "    ShadeOut(this.b.lerp(this.a, m), v3(0.0f32, 0.0f32, 0.0f32), rough = x.p1)")
+    ln(b, "  }")
+    ln(b, "}")
+  } else if (kind == "pass") {
+    ln(b, "/// Vignette gain in [0, 1].")
+    ln(b, "kernel fun ${lower}Gain(u: F32, v: F32, strength: F32): F32 {")
+    ln(b, "  val dx = u - 0.5f32")
+    ln(b, "  val dy = v - 0.5f32")
+    ln(b, "  val g = 1.0f32 - strength * (dx * dx + dy * dy) * 2.0f32")
+    ln(b, "  if (g < 0.0f32) 0.0f32 else g")
+    ln(b, "}")
+    ln(b, "")
+    ln(b, "/// A vignette on scene-linear colour and a caption over the finished frame.")
+    ln(b, "data ${ty}(val strength: F32 = 0.6f32, val caption: String = \"\")")
+    ln(b, "")
+    ln(b, "impl Plugin for ${ty} {")
+    ln(b, "  fun info(&this): PluginInfo = PluginInfo(\"${name}\", \"0.1.0\", \"${doc}\")")
+    ln(b, "}")
+    ln(b, "")
+    ln(b, "impl PassPlugin for ${ty} {")
+    ln(b, "  fun beforeTonemap(&this, fg: &mut FrameGraph) {")
+    ln(b, "    fg.pass(\"vignette\", \"${lower}Gain\", p0 = this.strength)")
+    ln(b, "  }")
+    ln(b, "  fun onFrameReady(&this, frame: FrameInfo, ov: &mut Overlay) {")
+    ln(b, "    if (this.caption.utf8.len != 0u64) {")
+    ln(b, "      ov.label(this.caption.share(), x = 0.06f32, y = 0.08f32, size = 26.0f32)")
+    ln(b, "    }")
+    ln(b, "  }")
+    ln(b, "}")
+  } else {
+    ln(b, "/// A body budget: `bodies` rigid bodies planned against a `limit` the shot can afford.")
+    ln(b, "data ${ty}(val bodies: U32, val limit: U32 = 550u32)")
+    ln(b, "")
+    ln(b, "impl Plugin for ${ty} {")
+    ln(b, "  fun info(&this): PluginInfo = PluginInfo(\"${name}\", \"0.1.0\", \"${doc}\")")
+    ln(b, "}")
+    ln(b, "")
+    ln(b, "impl OraclePlugin for ${ty} {")
+    ln(b, "  fun queries(&this, out: &mut OracleSink) {")
+    ln(b, "    out.query(\"${name}.headroom\", \"bodies, limit, headroom = limit - bodies (negative when over)\")")
+    ln(b, "  }")
+    ln(b, "  fun ask(&this, q: &String, out: &mut OracleSink): Bool {")
+    ln(b, "    if (q == \"${name}.headroom\") {")
+    ln(b, "      out.num(\"bodies\", this.bodies.toF32())")
+    ln(b, "      out.num(\"limit\", this.limit.toF32())")
+    ln(b, "      out.num(\"headroom\", this.limit.toF32() - this.bodies.toF32())")
+    ln(b, "      return true")
+    ln(b, "    }")
+    ln(b, "    false")
+    ln(b, "  }")
+    ln(b, "  fun lint(&this, out: &mut OracleSink) {")
+    ln(b, "    if (this.bodies > this.limit) {")
+    ln(b, "      out.error(\"${name}-over-budget\", \"More bodies than the limit: lower `bodies` or raise `limit`.\")")
+    ln(b, "    }")
+    ln(b, "  }")
+    ln(b, "}")
+  }
+  ln(b, "")
+}
+
+private fun appendPluginUse(b: &mut Buf<U8>, kind: &String, ty: &String, name: &String) {
+  if (kind == "geometry") {
+    ln(b, "      val gold = metal(Metal(col = rgb(0.95f32, 0.78f32, 0.35f32), rough = 0.2f32))")
+    ln(b, "      addGeometry(${ty}(size = 1.6f32), gold)")
+  } else if (kind == "sim") {
+    ln(b, "      val red = plastic(Plastic(col = rgb(0.85f32, 0.12f32, 0.10f32), rough = 0.3f32))")
+    ln(b, "      var sim = ${ty}(mat = red)")
+    ln(b, "      simulate(sim, 48u32, 24u32) { s, f, t -> }")
+  } else if (kind == "shader") {
+    ln(b, "      val stripes = useMaterialShader(${ty}(rgb(0.95f32, 0.75f32, 0.10f32), rgb(0.05f32, 0.05f32, 0.06f32)))")
+    ln(b, "      sphere(Sphere(c = v3(0.0f32, 0.0f32, 1.0f32), r = 0.8f32, mat = stripes))")
+  } else if (kind == "pass") {
+    ln(b, "      val gold = metal(Metal(col = rgb(0.95f32, 0.78f32, 0.35f32), rough = 0.2f32))")
+    ln(b, "      sphere(Sphere(c = v3(0.0f32, 0.0f32, 1.0f32), r = 0.8f32, mat = gold))")
+    ln(b, "      addPostPass(${ty}(caption = \"${name}\"))")
+  } else {
+    ln(b, "      oracle(${ty}(bodies = 320u32))")
+  }
+}
+
+private fun pluginInit(out: &mut Out, eout: &mut Out, fs: &mut Fs, paths: &Paths, rest: &Buf<String>): U8 {
+  var name = ""
+  var kindArg = ""
+  var parentDir = ""
+  var i = 1u64
+  while (i < rest.len) decreases (rest.len - i) {
+    val a = rest[i].share()
+    if (a == "--kind" && i + 1u64 < rest.len) { kindArg = rest[i + 1u64].share(); i = i + 2u64 }
+    else if (a == "--dir" && i + 1u64 < rest.len) { parentDir = rest[i + 1u64].share(); i = i + 2u64 }
+    else if (name == "") { name = a; i = i + 1u64 }
+    else { puts(eout, "cleverfx plugin init: unexpected argument: ${a}"); return 2u8 }
+  }
+  if (!isPluginName(name)) {
+    puts(eout, "cleverfx: a plugin name is [a-z][a-z0-9-]*, at most 64 bytes")
+    return 2u8
+  }
+  var kindBits = 0u32
+  val kb = kindArg.utf8
+  var ks = 0u64
+  for (ki in 0u64 until kb.len + 1u64) {
+    if (ki == kb.len || kb[ki] == 44u8) {
+      val w = strRange(kb, ks, ki).trim()
+      if (w.utf8.len > 0u64) {
+        val bit = pluginKindBit(w)
+        if (bit == 0u32) {
+          puts(eout, "cleverfx: --kind is one or more of geometry, sim, shader, pass, oracle")
+          return 2u8
+        }
+        kindBits = kindBits | bit
+      }
+      ks = ki + 1u64
+    }
+  }
+  if (kindBits == 0u32) {
+    puts(eout, "cleverfx: --kind is one or more of geometry, sim, shader, pass, oracle")
+    return 2u8
+  }
+  val kinds = kindList(kindBits)
+  val baseDir = if (parentDir != "") paths.abs(parentDir) else paths.cwd.share()
+  val target = pathJoin(baseDir, name)
+  if (isDir(fs, paths, target) || isFile(fs, paths, target)) {
+    puts(eout, "cleverfx: ${target} already exists")
+    return 2u8
+  }
+  val pkg = hyphensToUnderscores(name)
+  val baseTy = pascalFromHyphen(name)
+  val doc = "${name}: describe what this plugin does in one line."
+  var pkgJ = jsonWriter(); pkgJ.str(paths.pkgRoot)
+  var docJ = jsonWriter(); docJ.str(doc)
+  val gpuJson = if ((kindBits & 12u32) != 0u32) "[\"compute\"]" else "[]"
+
+  var toml = Bytes()
+  ln(toml, "[package]")
+  ln(toml, "name = \"${pkg}\"")
+  ln(toml, "")
+  ln(toml, "[deps]")
+  ln(toml, "cleverfx = { path = ${pkgJ.text()} }")
+  ln(toml, "")
+  ln(toml, "# CleverFX plugin manifest. Written behind `#:` so CleverLang passes it through.")
+  ln(toml, "#: [cleverfx.plugin]")
+  ln(toml, "#: name = \"${name}\"")
+  ln(toml, "#: version = \"0.1.0\"")
+  ln(toml, "#: api = 1")
+  ln(toml, "#: kind = ${jsonStrArray(kinds)}")
+  ln(toml, "#: doc = ${docJ.text()}")
+  ln(toml, "#: gpu = ${gpuJson}")
+  ln(toml, "#: caps = []")
+  if ((kindBits & 16u32) != 0u32) {
+    ln(toml, "#:")
+    ln(toml, "#: [[cleverfx.plugin.ask]]")
+    ln(toml, "#: query = \"${name}.headroom\"")
+    ln(toml, "#: doc = \"bodies, limit, headroom = limit - bodies (negative when over)\"")
+  }
+
+  var src = Bytes()
+  ln(src, "package ${pkg}")
+  ln(src, "import std.*")
+  ln(src, "import cleverfx.*")
+  ln(src, "")
+
+  var exMain = Bytes()
+  ln(exMain, "package ${pkg}_example")
+  ln(exMain, "import std.*")
+  ln(exMain, "import cleverfx.*")
+  ln(exMain, "import ${pkg}.*")
+  ln(exMain, "")
+  ln(exMain, "fun main(io: Io): U8 {")
+  ln(exMain, "  val (sout, _, _, _, _, _, _, _) = io")
+  ln(exMain, "  var out = sout")
+  ln(exMain, "  runScene(out) {")
+  ln(exMain, "    sunSky(SunSky(clouds = 0.3f32))")
+  ln(exMain, "    darkStudioFloor()")
+  ln(exMain, "    camera(Cam(pos = v3(0.0f32, -6.0f32, 2.2f32), target = v3(0.0f32, 0.0f32, 0.9f32)))")
+
+  for (idx in 0u64 until kinds.len) {
+    val k = kinds[idx].share()
+    val ty = if (kinds.len == 1u64) baseTy.share() else "${baseTy}${pascalFromHyphen(k)}"
+    val low = lowerFirst(ty)
+    appendPluginBody(src, k, ty, low, name, doc)
+    val off = (idx.toF64() - (kinds.len - 1u64).toF64() * 0.5f64) * 2.5f64
+    val offStr = pyRepr(pyRound(off, 2u32))
+    ln(exMain, "    at(v3(${offStr}f32, 0.0f32, 0.0f32)) {")
+    appendPluginUse(exMain, k, ty, name)
+    ln(exMain, "    }")
+  }
+  ln(exMain, "  }")
+  ln(exMain, "}")
+
+  var exToml = Bytes()
+  ln(exToml, "[package]")
+  ln(exToml, "name = \"${pkg}_example\"")
+  ln(exToml, "")
+  ln(exToml, "[deps]")
+  ln(exToml, "cleverfx = { path = ${pkgJ.text()} }")
+  ln(exToml, "# `caps = []`: the plugin gets no capability (no files, network, clock or randomness).")
+  ln(exToml, "${pkg} = { path = \"..\", caps = [] }")
+
+  val w1 = writeFile(fs, paths, pathJoin(target, "clever.toml"), toml)
+  when (w1) { is Err -> { puts(eout, "cleverfx: ${w1.error}"); return 2u8 }; is Ok -> {} }
+  val w2 = writeFile(fs, paths, pathJoin(target, "src/${pkg}.clvr"), src)
+  when (w2) { is Err -> { puts(eout, "cleverfx: ${w2.error}"); return 2u8 }; is Ok -> {} }
+  val w3 = writeFile(fs, paths, pathJoin(target, "example/clever.toml"), exToml)
+  when (w3) { is Err -> { puts(eout, "cleverfx: ${w3.error}"); return 2u8 }; is Ok -> {} }
+  val w4 = writeFile(fs, paths, pathJoin(target, "example/src/main.clvr"), exMain)
+  when (w4) { is Err -> { puts(eout, "cleverfx: ${w4.error}"); return 2u8 }; is Ok -> {} }
+
+  puts(out, "created ${target}")
+  puts(out, "  cleverfx plugin validate ${target}")
+  puts(out, "  cleverfx spec ${target}/example")
+  puts(out, "  cleverfx lint ${target}/example")
+  0u8
+}
+
+partial fun pluginMain(out: &mut Out, eout: &mut Out, fs: &mut Fs, paths: &Paths, args: &Args, rest: &Buf<String>): U8 {
+  if (rest.len == 0u64) {
+    puts(eout, "usage: cleverfx plugin list|validate|init|fetch|verify-pin ...")
+    return 2u8
+  }
+  val sub = rest[0u64].share()
+  if (sub == "init") { return pluginInit(out, eout, fs, paths, rest) }
+
+  if (sub == "verify-pin") {
+    if (rest.len < 3u64) {
+      puts(eout, "usage: cleverfx-cli plugin verify-pin <file> <sha256> [size]")
+      return 2u8
+    }
+    val abs = paths.abs(rest[1u64])
+    val wantSha = rest[2u64].share()
+    val wantSize = if (rest.len >= 4u64) (toUint(rest[3u64]) ?: 0u64) else 0u64
+    val r = readFile(fs, paths, abs)
+    val rawBytes = when (r) {
+      is Ok -> r.value.share()
+      is Err -> { puts(eout, "cleverfx: ${r.error}"); return 1u8 }
+    }
+    if (wantSize != 0u64 && rawBytes.len != wantSize) {
+      puts(eout, "cleverfx: size mismatch: pinned ${wantSize} bytes, downloaded ${rawBytes.len}")
+      return 1u8
+    }
+    val got = sha256Hex(rawBytes)
+    if (got != wantSha) {
+      puts(eout, "cleverfx: sha256 mismatch: pinned ${wantSha}, downloaded ${got}")
+      return 1u8
+    }
+    return 0u8
+  }
+
+  if (sub == "validate") {
+    var dir = ""
+    var asJson = false
+    for (i in 1u64 until rest.len) {
+      val a = rest[i].share()
+      if (a == "--json") { asJson = true }
+      else if (dir == "") { dir = a }
+    }
+    if (dir == "") { puts(eout, "usage: cleverfx plugin validate <dir> [--json]"); return 2u8 }
+    val lpRes = loadPluginPkg(fs, paths, args, dir, true)
+    val lp = when (lpRes) {
+      is Ok -> lpRes.value.share()
+      is Err -> { puts(eout, "cleverfx: ${lpRes.error}"); return 2u8 }
+    }
+    if (lp == null) {
+      puts(eout, "cleverfx: ${dir}/clever.toml has no [cleverfx.plugin] block")
+      return 2u8
+    }
+    var ps = Buf<LoadedPlugin>()
+    ps.push(lp)
+    val rep = PluginReport("", false, ps, Buf<String>(), Buf<String>())
+    printReport(out, rep, asJson)
+    return if (reportOk(rep)) 0u8 else 1u8
+  }
+
+  if (sub == "list") {
+    var scene = ""
+    var hasScene = false
+    var asJson = false
+    var strict = false
+    for (i in 1u64 until rest.len) {
+      val a = rest[i].share()
+      if (a == "--json") { asJson = true }
+      else if (a == "--strict") { strict = true }
+      else if (a == "--no-budget") { }
+      else if (!hasScene) { scene = a; hasScene = true }
+    }
+    if (hasScene) {
+      val abs = paths.abs(scene)
+      if (!isDir(fs, paths, abs) && !isFile(fs, paths, abs)) {
+        puts(eout, "cleverfx: no such scene: ${scene}")
+        return 2u8
+      }
+    }
+    val repRes = discoverPlugins(fs, paths, args, scene, hasScene, true)
+    val rep = when (repRes) {
+      is Ok -> repRes.value.share()
+      is Err -> { puts(eout, "cleverfx: ${repRes.error}"); return 2u8 }
+    }
+    printReport(out, rep, asJson)
+    val bad = !reportOk(rep) || (strict && reportWarned(rep))
+    return if (bad) 1u8 else 0u8
+  }
+
+  if (sub == "fetch-plan") {
+    var target = ""
+    var force = false
+    for (i in 1u64 until rest.len) {
+      val a = rest[i].share()
+      if (a == "--force") { force = true }
+      else if (target == "") { target = a }
+    }
+    if (target == "") { puts(eout, "usage: cleverfx plugin fetch <dir|scene> [--force]"); return 2u8 }
+    var plugins = Buf<LoadedPlugin>()
+    val absT = paths.abs(target)
+    if (isDir(fs, paths, absT) && isFile(fs, paths, pathJoin(absT, "clever.toml"))) {
+      val lpRes = loadPluginPkg(fs, paths, args, absT, true)
+      when (lpRes) {
+        is Ok -> {
+          val v = lpRes.value.share()
+          if (v != null) { plugins.push(v) }
+        }
+        is Err -> { puts(eout, "cleverfx: ${lpRes.error}"); return 2u8 }
+      }
+    }
+    if (plugins.len == 0u64) {
+      val repRes = discoverPlugins(fs, paths, args, target, true, true)
+      when (repRes) {
+        is Ok -> {
+          for (i in 0u64 until repRes.value.plugins.len) { plugins.push(repRes.value.plugins[i].share()) }
+        }
+        is Err -> { puts(eout, "cleverfx: ${repRes.error}"); return 2u8 }
+      }
+    }
+    if (plugins.len == 0u64) {
+      puts(eout, "cleverfx: ${target} is not a plugin and depends on none")
+      return 2u8
+    }
+    for (pi in 0u64 until plugins.len) {
+      val p = plugins[pi].share()
+      for (ai in 0u64 until p.pins.len) {
+        val ps = p.pins[ai].share()
+        val dest = absFrom(p.dir, ps.pin.path)
+        val action = if (ps.status == "verified" && !force) "verified" else "fetch"
+        puts(out, "${action}\t${p.manifest.name}\t${ps.pin.path}\t${dest}\t${ps.pin.url}\t${ps.pin.sha256}\t${ps.pin.size}")
+      }
+    }
+    return 0u8
+  }
+
+  if (sub == "spec") {
+    var subRest = Buf<String>()
+    for (i in 1u64 until rest.len) { subRest.push(rest[i].share()) }
+    return specMain(out, eout, fs, paths, args, subRest)
+  }
+
+  puts(eout, "cleverfx plugin: unknown command '${sub}'")
+  2u8
+}

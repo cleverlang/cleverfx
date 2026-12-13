@@ -1,0 +1,383 @@
+package cleverfx_cli
+import std.*
+import cleverfx.host.loaders.*
+import self.util.*
+
+// Pure-CleverLang image/video numerical oracle (replaces tools/oracle.py).
+// Evaluates nine numerical invariants over binary P6 PPM streams (file or stdin `-`)
+// or PNG images (decoded natively via cleverfx.host.loaders.pngDecode).
+
+const ORACLE_BLACK_MAX: F64 = 95.0f64
+const ORACLE_CLIP_MAX: F64 = 95.0f64
+const ORACLE_RANGE_MIN: F64 = 0.08f64
+const ORACLE_MEAN_MIN: F64 = 0.04f64
+const ORACLE_MEAN_MAX: F64 = 0.85f64
+const ORACLE_EDGE_MIN: F64 = 0.008f64
+const ORACLE_CHANNEL_MAX: F64 = 70.0f64
+const ORACLE_JUMP_MAX: F64 = 0.20f64
+const ORACLE_SAMPLE_W: U64 = 160u64
+const ORACLE_SAMPLE_H: U64 = 90u64
+
+data FrameMetrics(
+  val luma: F64,
+  val p05: F64,
+  val p95: F64,
+  val blackPct: F64,
+  val clipPct: F64,
+  val edge: F64,
+  val channelPct: F64
+)
+
+private fun isWs(c: U8): Bool = c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 || c == 11u8 || c == 12u8
+
+private fun ppmToken(b: &Bytes, pos: &mut U64): String {
+  while (pos < b.len) decreases (b.len - pos) {
+    val c = b[pos]
+    if (c == 35u8) {
+      while (pos < b.len && b[pos] != 10u8) decreases (b.len - pos) { pos = pos + 1u64 }
+      if (pos < b.len) { pos = pos + 1u64 }
+    } else if (isWs(c)) {
+      pos = pos + 1u64
+    } else {
+      break
+    }
+  }
+  val start = pos
+  while (pos < b.len && !isWs(b[pos])) decreases (b.len - pos) { pos = pos + 1u64 }
+  val tok = strRange(b, start, pos)
+  if (pos < b.len && isWs(b[pos])) { pos = pos + 1u64 }
+  tok
+}
+
+private fun ceilDiv(a: U64, b: U64): U64 = if (a == 0u64) 0u64 else (a + b - 1u64) / b
+
+private fun edgeEnergy(luma: &Buf<F64>, w: U64, h: U64): F64 {
+  if (w < 3u64 || h < 3u64) { return 0.0f64 }
+  var total = 0.0f64
+  for (y in 1u64 until h - 1u64) {
+    val top = (y - 1u64) * w
+    val mid = y * w
+    val bot = (y + 1u64) * w
+    for (x in 1u64 until w - 1u64) {
+      val a = luma[top + x - 1u64]
+      val b = luma[top + x]
+      val c = luma[top + x + 1u64]
+      val d = luma[mid + x - 1u64]
+      val f = luma[mid + x + 1u64]
+      val g = luma[bot + x - 1u64]
+      val hh = luma[bot + x]
+      val ii = luma[bot + x + 1u64]
+      val gx = c + 2.0f64 * f + ii - a - 2.0f64 * d - g
+      val gy = g + 2.0f64 * hh + ii - a - 2.0f64 * b - c
+      total = total + (gx * gx + gy * gy).sqrt()
+    }
+  }
+  total / ((w - 2u64).toF64() * (h - 2u64).toF64() * 4.0f64 * 255.0f64)
+}
+
+private fun evalRgbFrame(w: U64, h: U64, rgb: &Bytes): FrameMetrics {
+  val size = w * h
+  var lumaF = Buf<F64>()
+  var hist = Buf<U64>()
+  // 10001 bins: bin = floor(luma / 255), covering [0..2550000] at 0.0001 precision
+  for (i in 0u64 until 10001u64) { hist.push(0u64) }
+  var sumLuma = 0u64
+  var blackCount = 0u64
+  var clipCount = 0u64
+  var crushed = 0u64
+  for (i in 0u64 until size) {
+    val r = rgb[i * 3u64].toU64()
+    val g = rgb[i * 3u64 + 1u64].toU64()
+    val b = rgb[i * 3u64 + 2u64].toU64()
+    val l = 2126u64 * r + 7152u64 * g + 722u64 * b
+    sumLuma = sumLuma + l
+    lumaF.push(l.toF64() / 10000.0f64)
+    val bin = l / 255u64
+    hist[bin] = hist[bin] + 1u64
+    if (l < 25500u64) { blackCount = blackCount + 1u64 }
+    if (l > 2524500u64) { clipCount = clipCount + 1u64 }
+    val mx = if (r >= g && r >= b) r else if (g >= b) g else b
+    if (mx >= 253u64 && (r + g + b - mx) <= 26u64) { crushed = crushed + 1u64 }
+  }
+  val sizeF = size.toF64()
+  val scaleF = 2550000.0f64
+  val target05 = ((size - 1u64).toF64() * 0.05f64).truncU64()
+  val target95 = ((size - 1u64).toF64() * 0.95f64).truncU64()
+  var acc = 0u64
+  var p05 = 0.0f64
+  var p95 = 0.0f64
+  var got05 = false
+  var got95 = false
+  for (bin in 0u64 until 10001u64) {
+    val c = hist[bin]
+    if (c > 0u64) {
+      acc = acc + c
+      if (!got05 && acc > target05) {
+        p05 = bin.toF64() / 10000.0f64
+        got05 = true
+      }
+      if (!got95 && acc > target95) {
+        p95 = bin.toF64() / 10000.0f64
+        got95 = true
+      }
+    }
+  }
+  FrameMetrics(
+    sumLuma.toF64() / (sizeF * scaleF),
+    p05,
+    p95,
+    100.0f64 * blackCount.toF64() / sizeF,
+    100.0f64 * clipCount.toF64() / sizeF,
+    edgeEnergy(lumaF, w, h),
+    100.0f64 * crushed.toF64() / sizeF
+  )
+}
+
+private fun downsampleRgb(w: U64, h: U64, rgb: &Bytes, channels: U64): (U64, U64, Bytes) {
+  val sx = ceilDiv(w, ORACLE_SAMPLE_W)
+  val sy = ceilDiv(h, ORACLE_SAMPLE_H)
+  var step = if (sx > sy) sx else sy
+  if (step < 1u64) { step = 1u64 }
+  val dw = ceilDiv(w, step)
+  val dh = ceilDiv(h, step)
+  var out = Bytes()
+  var y = 0u64
+  while (y < h) decreases (h - y) {
+    var x = 0u64
+    while (x < w) decreases (w - x) {
+      val off = (y * w + x) * channels
+      if (channels == 1u64 || channels == 2u64) {
+        val v = rgb[off]
+        out.push(v); out.push(v); out.push(v)
+      } else {
+        out.push(rgb[off]); out.push(rgb[off + 1u64]); out.push(rgb[off + 2u64])
+      }
+      x = x + step
+    }
+    y = y + step
+  }
+  (dw, dh, out)
+}
+
+private fun addIssue(issues: &mut Buf<String>, name: &String) {
+  for (i in 0u64 until issues.len) {
+    if (issues[i] == name) { return }
+  }
+  issues.push(name.share())
+}
+
+private fun sortStrings(list: &mut Buf<String>) {
+  for (i in 1u64 until list.len) {
+    var j = i
+    while (j > 0u64 && list[j] < list[j - 1u64]) decreases (j) {
+      val tmp = list[j].share()
+      val prev = list[j - 1u64].share()
+      list[j] = prev
+      list[j - 1u64] = tmp
+      j = j - 1u64
+    }
+  }
+}
+
+private fun isPngMagic(b: &Bytes): Bool =
+  b.len >= 8u64 && b[0u64] == 137u8 && b[1u64] == 80u8 && b[2u64] == 78u8 && b[3u64] == 71u8 &&
+  b[4u64] == 13u8 && b[5u64] == 10u8 && b[6u64] == 26u8 && b[7u64] == 10u8
+
+private fun recordFrame(m: &FrameMetrics, issues: &mut Buf<String>, hasPrev: &mut Bool, prevLuma: &mut F64) {
+  if (m.blackPct >= ORACLE_BLACK_MAX) { addIssue(issues, "not_black") }
+  if (m.clipPct >= ORACLE_CLIP_MAX) { addIssue(issues, "not_blown_out") }
+  if (m.p95 - m.p05 < ORACLE_RANGE_MIN) { addIssue(issues, "dynamic_range") }
+  if (m.luma < ORACLE_MEAN_MIN || m.luma > ORACLE_MEAN_MAX) { addIssue(issues, "mean_luminance") }
+  if (m.edge < ORACLE_EDGE_MIN) { addIssue(issues, "edge_energy") }
+  if (m.channelPct >= ORACLE_CHANNEL_MAX) { addIssue(issues, "color_sanity") }
+  if (hasPrev) {
+    val diff = if (m.luma >= prevLuma) m.luma - prevLuma else prevLuma - m.luma
+    if (diff > ORACLE_JUMP_MAX) { addIssue(issues, "temporal_stability") }
+  }
+  hasPrev = true
+  prevLuma = m.luma
+}
+
+private fun evalBytes(raw: &Bytes, eout: &mut Out): (Bool, String) {
+  var issues = Buf<String>()
+  var count = 0u64
+  var totLuma = 0.0f64
+  var totP05 = 0.0f64
+  var totP95 = 0.0f64
+  var totBlack = 0.0f64
+  var totClip = 0.0f64
+  var totEdge = 0.0f64
+  var hasPrev = false
+  var prevLuma = 0.0f64
+
+  if (raw.len > 0u64) {
+    if (isPngMagic(raw)) {
+      val dec = pngDecode(raw)
+      when (dec) {
+        is Ok -> {
+          val img = dec.value.share()
+          val (dw, dh, ds) = downsampleRgb(img.w.toU64(), img.h.toU64(), img.px, img.channels.toU64())
+          val m = evalRgbFrame(dw, dh, ds)
+          count = 1u64
+          totLuma = m.luma; totP05 = m.p05; totP95 = m.p95
+          totBlack = m.blackPct; totClip = m.clipPct; totEdge = m.edge
+          recordFrame(m, issues, hasPrev, prevLuma)
+        }
+        is Err -> {
+          puts(eout, "cleverfx oracle: ${dec.error}")
+          addIssue(issues, "no_nan_inf")
+        }
+      }
+    } else {
+      // One or more concatenated binary P6 PPM frames.
+      var pos = 0u64
+      var bad = false
+      while (pos < raw.len && !bad) decreases (raw.len - pos) {
+        val magic = ppmToken(raw, pos)
+        if (magic.utf8.len == 0u64) { break }
+        if (magic != "P6") {
+          puts(eout, "cleverfx oracle: expected binary P6 pixels")
+          addIssue(issues, "no_nan_inf")
+          bad = true
+        } else {
+          val wOpt = toUint(ppmToken(raw, pos))
+          val hOpt = toUint(ppmToken(raw, pos))
+          val maxOpt = toUint(ppmToken(raw, pos))
+          if (wOpt == null || hOpt == null || maxOpt == null) {
+            puts(eout, "cleverfx oracle: bad PPM header")
+            addIssue(issues, "no_nan_inf")
+            bad = true
+          } else {
+            val w = wOpt
+            val h = hOpt
+            val mx = maxOpt
+            if (w == 0u64 || h == 0u64 || mx == 0u64 || mx > 65535u64) {
+              puts(eout, "cleverfx oracle: invalid PPM dimensions or sample range")
+              addIssue(issues, "no_nan_inf")
+              bad = true
+            } else {
+              val bpc = if (mx < 256u64) 1u64 else 2u64
+              if (w > 100000u64 || h > 100000u64 || w * h * 3u64 * bpc > 150000000u64) {
+                puts(eout, "cleverfx oracle: PPM frame is too large")
+                addIssue(issues, "no_nan_inf")
+                bad = true
+              } else {
+                val nbytes = w * h * 3u64 * bpc
+                if (pos + nbytes > raw.len) {
+                  puts(eout, "cleverfx oracle: truncated PPM pixels")
+                  addIssue(issues, "no_nan_inf")
+                  bad = true
+                } else {
+                  var rgb = Bytes()
+                  if (mx == 255u64) {
+                    rgb.append(raw.sub(pos, nbytes))
+                  } else if (bpc == 1u64) {
+                    for (i in 0u64 until nbytes) {
+                      val v = raw[pos + i].toU64()
+                      if (v > mx) { bad = true; break }
+                      rgb.push(((v * 255u64 + mx / 2u64) / mx).truncU8())
+                    }
+                    if (bad) {
+                      puts(eout, "cleverfx oracle: PPM sample exceeds the declared range")
+                      addIssue(issues, "no_nan_inf")
+                    }
+                  } else {
+                    val samples = w * h * 3u64
+                    for (i in 0u64 until samples) {
+                      val hi = raw[pos + i * 2u64].toU64()
+                      val lo = raw[pos + i * 2u64 + 1u64].toU64()
+                      val v = (hi << 8u64) | lo
+                      if (v > mx) { bad = true; break }
+                      rgb.push(((v * 255u64 + mx / 2u64) / mx).truncU8())
+                    }
+                    if (bad) {
+                      puts(eout, "cleverfx oracle: PPM sample exceeds the declared range")
+                      addIssue(issues, "no_nan_inf")
+                    }
+                  }
+                  pos = pos + nbytes
+                  if (!bad) {
+                    val (dw, dh, ds) = downsampleRgb(w, h, rgb, 3u64)
+                    val m = evalRgbFrame(dw, dh, ds)
+                    count = count + 1u64
+                    totLuma = totLuma + m.luma
+                    totP05 = totP05 + m.p05
+                    totP95 = totP95 + m.p95
+                    totBlack = totBlack + m.blackPct
+                    totClip = totClip + m.clipPct
+                    totEdge = totEdge + m.edge
+                    recordFrame(m, issues, hasPrev, prevLuma)
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  if (count == 0u64) { addIssue(issues, "non_empty") }
+  sortStrings(issues)
+  val ok = issues.len == 0u64
+  var j = jsonWriter()
+  j.beginObj()
+  j.kBool("ok", ok)
+  if (count > 0u64) {
+    val cf = count.toF64()
+    j.kRnd("luma", totLuma / cf, 3u32)
+    j.kRnd("p05", totP05 / cf, 3u32)
+    j.kRnd("p95", totP95 / cf, 3u32)
+    j.kRnd("black_pct", totBlack / cf, 3u32)
+    j.kRnd("clip_pct", totClip / cf, 3u32)
+    j.kRnd("edge", totEdge / cf, 3u32)
+  } else {
+    j.key("luma"); j.nil()
+    j.key("p05"); j.nil()
+    j.key("p95"); j.nil()
+    j.key("black_pct"); j.nil()
+    j.key("clip_pct"); j.nil()
+    j.key("edge"); j.nil()
+  }
+  j.key("issues")
+  j.beginArr()
+  for (i in 0u64 until issues.len) { j.str(issues[i]) }
+  j.endArr()
+  j.endObj()
+  (ok, j.text())
+}
+
+partial fun oracleMain(out: &mut Out, eout: &mut Out, inp: &mut In, fs: &mut Fs, paths: &Paths, rest: &Buf<String>): U8 {
+  var target = ""
+  var strict = false
+  for (i in 0u64 until rest.len) {
+    val a = rest[i].share()
+    if (a == "--strict") { strict = true }
+    else if (a == "--ppm") { }
+    else if (target == "") { target = a }
+    else {
+      puts(eout, "cleverfx oracle: unexpected argument: ${a}")
+      return 2u8
+    }
+  }
+  if (target == "") {
+    puts(eout, "usage: cleverfx-cli oracle <file.ppm | file.png | -> [--strict]")
+    return 2u8
+  }
+  var raw = Bytes()
+  if (target == "-") {
+    raw = readStdin(inp)
+  } else {
+    val abs = paths.abs(target)
+    val r = readFile(fs, paths, abs)
+    when (r) {
+      is Ok -> { raw = r.value.share() }
+      is Err -> {
+        puts(eout, "cleverfx oracle: ${r.error}")
+      }
+    }
+  }
+  val (ok, json) = evalBytes(raw, eout)
+  puts(out, json)
+  if (strict && !ok) 1u8 else 0u8
+}

@@ -168,7 +168,7 @@ private fun inlinePackage(source: &String, fs: &mut Fs, paths: &Paths): Result<S
   val entry = "${dir}/src/main.clvr"
   if (!isFile(fs, paths, entry)) {
     var j = jsonWriter()
-    j.str(paths.repo)
+    j.str(paths.pkgRoot)
     val toml = "[package]\nname = \"${name}\"\n\n[deps]\ncleverfx = { path = ${j.text()} }\n"
     writeFile(fs, paths, "${dir}/clever.toml", toml.utf8)?
     writeFile(fs, paths, entry, source.utf8)?
@@ -426,7 +426,8 @@ partial fun Mcp.callTool(&mut this, name: &String, args: &JsonValue, clock: &mut
         }
       }
     }
-    val specPath = "${paths.repo}/SPEC.md"
+    var specPath = "${paths.repo}/SPEC.md"
+    if (!isFile(fs, paths, specPath)) { specPath = "${paths.pkgRoot}/SPEC.md" }
     val spec = readFile(fs, paths, specPath)
     return when (spec) {
       is Ok -> textResult(str(spec.value), false)

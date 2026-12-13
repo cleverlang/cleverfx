@@ -65,6 +65,7 @@ static NSString *mesh_path(NSString *base, NSString *path) {
     NSString *file = hash.location == NSNotFound ? head : [head substringToIndex:hash.location];
     NSString *absolute = file.isAbsolutePath ? file : [base stringByAppendingPathComponent:file];
     absolute = absolute.stringByStandardizingPath.stringByResolvingSymlinksInPath;
+    absolute = cfx_jail_check(absolute, "mesh");
     return [[absolute stringByAppendingString:fragment] stringByAppendingString:suffix];
 }
 

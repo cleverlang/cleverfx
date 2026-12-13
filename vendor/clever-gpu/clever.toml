@@ -1,0 +1,6 @@
+[package]
+name = "clevergpu"
+
+[[bin]]
+name = "graph_tests"
+entry = "tests/graph_tests.clvr"

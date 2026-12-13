@@ -59,13 +59,14 @@ static Canvas2DLayer canvas_create(const char *scenePath, uint32_t width, uint32
 static void canvas_setup(Canvas2DLayer *c, id<MTLDevice> dev) {
   if (c->kernel) return;
   NSError *error = nil;
-  c->atlas = [NSData dataWithContentsOfFile:@"out/build/canvas2d_atlas.bin"];
-  if (c->atlas.length < 16) die("canvas2d: out/build/canvas2d_atlas.bin is missing (run ./cleverfx build)");
-  id<MTLLibrary> lib = [dev newLibraryWithURL:[NSURL fileURLWithPath:@"out/build/cleverfx_canvas2d.metallib"] error:&error];
+  NSString *atlasPath = cfx_data_path(@"canvas2d_atlas.bin") ?: @"out/build/canvas2d_atlas.bin";
+  c->atlas = [NSData dataWithContentsOfFile:atlasPath];
+  if (c->atlas.length < 16) die("canvas2d: canvas2d_atlas.bin is missing (run ./cleverfx build)");
+  id<MTLLibrary> lib = [dev newLibraryWithURL:[NSURL fileURLWithPath:cfx_metallib_path(@"cleverfx_canvas2d.metallib")] error:&error];
   if (!lib) die(error.localizedDescription.UTF8String ?: "canvas2d: could not load the kernel");
   c->kernel = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"clever_metal_canvasPass_k0"] error:&error];
   if (!c->kernel) die(error.localizedDescription.UTF8String ?: "canvas2d: could not build the kernel");
-  id<MTLLibrary> bridge = [dev newLibraryWithURL:[NSURL fileURLWithPath:@"out/build/cleverfx_fx_bridge.metallib"] error:&error];
+  id<MTLLibrary> bridge = [dev newLibraryWithURL:[NSURL fileURLWithPath:cfx_metallib_path(@"cleverfx_fx_bridge.metallib")] error:&error];
   if (!bridge) die(error.localizedDescription.UTF8String ?: "canvas2d: could not load the blend shaders");
   MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
   pd.vertexFunction = [bridge newFunctionWithName:@"cleverfx_overlay_vertex"];

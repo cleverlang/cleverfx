@@ -1,0 +1,65 @@
+package clevergpu
+
+// Driver supplies the platform size/alignment for each attachment in this fixed example.
+// Resource order: albedo, oct normal, depth, motion, AO, lighting, TAA, bright, blur X, blur Y.
+fun deferredGraph(sizes: &Slice<U64>, alignments: &Slice<U64>): FrameGraph
+  requires sizes.len == 10u64 && alignments.len == 10u64 {
+    var g = frameGraph()
+    for (i in 0u64 until 10u64) { createTransientTexture(g, sizes[i], alignments[i]) }
+    val history = importResource(g)
+    val drawable = importResource(g)
+    val gb = addPass(g, false)
+    val ao = addPass(g, false)
+    val lighting = addPass(g, false)
+    val taa = addPass(g, false)
+    val bright = addPass(g, false)
+    val horizontal = addPass(g, false)
+    val vertical = addPass(g, false)
+    val post = addPass(g, false)
+    for (i in 0u64 until 4u64) { write(g, gb, i) }
+    read(g, ao, 1u64)
+    read(g, ao, 2u64)
+    write(g, ao, 4u64)
+    for (i in 0u64 until 3u64) { read(g, lighting, i) }
+    read(g, lighting, 4u64)
+    write(g, lighting, 5u64)
+    read(g, taa, 5u64)
+    read(g, taa, 3u64)
+    read(g, taa, history)
+    write(g, taa, 6u64)
+    read(g, bright, 6u64)
+    write(g, bright, 7u64)
+    read(g, horizontal, 7u64)
+    write(g, horizontal, 8u64)
+    read(g, vertical, 8u64)
+    write(g, vertical, 9u64)
+    read(g, post, 6u64)
+    read(g, post, 9u64)
+    write(g, post, drawable)
+    exportResource(g, drawable)
+    g
+  }
+
+export fun placement(sizes: &Slice<U64>, alignments: &Slice<U64>, offsets: &mut Slice<U64>): U64
+  requires sizes.len == 10u64 && alignments.len == 10u64 && offsets.len >= 10u64 {
+    val g = deferredGraph(sizes, alignments)
+    val plan = compile(g)
+    if (plan.status != 0u32) { return 0u64 }
+    for (i in 0u64 until 10u64) { offsets[i] = plan.offset[i] }
+    plan.heapBytes
+  }
+
+// Deliberately register presentation first. Only its dependency can put exchange first.
+export fun showcaseOrder(out: &mut Slice<U32>): U64 requires out.len >= 2u64 {
+  var g = frameGraph()
+  val present = addPass(g, true)
+  val filter = addPass(g, false)
+  val src = importResource(g)
+  val filtered = createTransientTexture(g, 16384u64, 256u64)
+  read(g, filter, src)
+  write(g, filter, filtered)
+  read(g, present, filtered)
+  val plan = compile(g)
+  for (i in 0u64 until plan.order.len) { out[i] = plan.order[i].truncU32() }
+  plan.order.len
+}

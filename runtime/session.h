@@ -480,6 +480,10 @@ static int session_load(NSString *scene, NSString *assetDir, NSMutableDictionary
   PenCam cam0;
   memcpy(&cam0, (const char *)exported.bytes + sceneBytes, sizeof(cam0));
   BOOL hasMeshes = exported.length > sceneBytes + camBytes;
+  const char *sbEnv = getenv("CFX_SANDBOX");
+  if (sbEnv && strcmp(sbEnv, "0") != 0) {
+    cfx_sandbox_configure(YES, assetDir, scene.stringByDeletingLastPathComponent);
+  }
   NSArray *assets = hasMeshes ? mesh_paths(exported, sceneBytes + camBytes, assetDir) : @[];
   material_maps_parse(scene.fileSystemRepresentation, assetDir);
   // Take playback (.cfxtake bodies) is a film-renderer feature; a session would trace the template only.

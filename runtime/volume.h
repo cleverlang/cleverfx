@@ -361,7 +361,7 @@ static void vol_open_puffs(CfxVolume *v, id<MTLDevice> dev) {
 static void volume_load(VolumeSet *set, id<MTLDevice> dev, const char *scene) {
   if (!set->count) return;
   NSError *error = nil;
-  id<MTLLibrary> lib = [dev newLibraryWithURL:[NSURL fileURLWithPath:@"out/build/cleverfx_volume.metallib"] error:&error];
+  id<MTLLibrary> lib = [dev newLibraryWithURL:[NSURL fileURLWithPath:cfx_metallib_path(@"cleverfx_volume.metallib")] error:&error];
   id<MTLFunction> major = [lib newFunctionWithName:@"cfx_volume_majorant"];
   id<MTLFunction> bake = [lib newFunctionWithName:@"cfx_volume_bake_puffs"];
   set->majorantPso = major ? [dev newComputePipelineStateWithFunction:major error:&error] : nil;

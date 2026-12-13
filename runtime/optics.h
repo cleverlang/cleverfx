@@ -321,6 +321,7 @@ static Optics parse_optics(const char *path, const char *assetRoot, const uint32
       NSString *dir = assetRoot ? @(assetRoot) : [@(path) stringByDeletingLastPathComponent];
       hdriPath = [dir stringByAppendingPathComponent:hdriPath];
     }
+    hdriPath = cfx_jail_check(hdriPath, "hdri");
     if (g_hdri_cache) {
       NSDictionary *attrs = [NSFileManager.defaultManager attributesOfItemAtPath:hdriPath error:NULL];
       hdriKey = [NSString stringWithFormat:@"%@|%@|%@", hdriPath.stringByStandardizingPath, attrs[NSFileSize],

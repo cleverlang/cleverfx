@@ -1,0 +1,452 @@
+package cleverfx_cli
+import std.*
+import self.util.*
+import self.ir.*
+import self.ask.*
+import self.session.*
+
+// Pure-CleverLang HTTP/1.1 live viewport server on 127.0.0.1 (replaces viewport/server.py).
+// Backed by the warm Session + launcher helper bridge (ir + gpu).
+
+data HttpReq(val method: String, val target: String, val body: Bytes)
+
+data ViewportState(
+  val sceneAbs: String,
+  val sourcePath: String,
+  val hasSource: Bool,
+  val workDir: String,
+  val width: U64,
+  val height: U64,
+  val frameIds: Buf<U64>,
+  val frameFiles: Buf<String>
+)
+
+private partial fun httpSend(net: &mut Net, c: U64, status: &String, ctype: &String, body: &Bytes) {
+  var hdr = Bytes()
+  val h = "HTTP/1.1 ${status}\r\nContent-Type: ${ctype}\r\nContent-Length: ${body.len}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
+  hdr.append(h.utf8)
+  var sent = 0u64
+  while (sent < hdr.len) {
+    val n = net.send(c, hdr.sub(sent, hdr.len - sent))
+    if (n == 0u64 || n > hdr.len - sent) { return }
+    sent = sent + n
+  }
+  sent = 0u64
+  while (sent < body.len) {
+    val n = net.send(c, body.sub(sent, body.len - sent))
+    if (n == 0u64 || n > body.len - sent) { return }
+    sent = sent + n
+  }
+}
+
+private partial fun sendJson(net: &mut Net, c: U64, status: &String, text: &String) {
+  httpSend(net, c, status, "application/json", text.utf8)
+}
+
+private partial fun sendErrJson(net: &mut Net, c: U64, status: &String, msg: &String) {
+  var j = jsonWriter()
+  j.beginObj()
+  j.kBool("ok", false)
+  j.kStr("error", msg)
+  j.endObj()
+  sendJson(net, c, status, j.text())
+}
+
+partial fun readHttpRequest(net: &mut Net, c: U64): HttpReq? {
+  var raw = Bytes()
+  var chunk = Bytes.zeros(8192u64)
+  var headerEnd = 0u64
+  var foundHdr = false
+  while (!foundHdr && raw.len < 65536u64) {
+    val n = net.recvTimeout(c, chunk, 5000u64)
+    if (n == 0u64 || n == netAgain || n > chunk.len) { return null }
+    raw.append(chunk.sub(0u64, n))
+    val sep = bytesFind(raw, b"\r\n\r\n", 0u64)
+    if (sep != null) {
+      headerEnd = sep + 4u64
+      foundHdr = true
+    }
+  }
+  if (!foundHdr) { return null }
+  val hdrText = strRange(raw, 0u64, headerEnd - 4u64)
+  val hdrLines = splitLines(hdrText.utf8)
+  if (hdrLines.len == 0u64) { return null }
+  val reqLine = hdrLines[0u64].share()
+  val sp1 = reqLine.find(" ") ?: return null
+  val method = strRange(reqLine.utf8, 0u64, sp1)
+  val rest1 = strRange(reqLine.utf8, sp1 + 1u64, reqLine.utf8.len)
+  val sp2 = rest1.find(" ") ?: rest1.utf8.len
+  val target = strRange(rest1.utf8, 0u64, sp2)
+
+  var contentLen = 0u64
+  for (i in 1u64 until hdrLines.len) {
+    val low = hdrLines[i].toLowerAscii()
+    if (low.startsWith("content-length:")) {
+      val v = strRange(low.utf8, 15u64, low.utf8.len).trim()
+      contentLen = toUint(v) ?: 0u64
+    }
+  }
+  var body = Bytes()
+  if (raw.len > headerEnd) { body.append(raw.sub(headerEnd, raw.len - headerEnd)) }
+  while (body.len < contentLen && body.len < 4194304u64) {
+    val n = net.recvTimeout(c, chunk, 5000u64)
+    if (n == 0u64 || n == netAgain || n > chunk.len) { break }
+    body.append(chunk.sub(0u64, n))
+  }
+  if (body.len > contentLen && contentLen > 0u64) {
+    var trimmed = Bytes()
+    trimmed.append(body.sub(0u64, contentLen))
+    body = trimmed
+  }
+  HttpReq(method, target, body)
+}
+
+private fun formatF32Lit(x: F64): String {
+  val r = pyRound(x, 4u32)
+  val s = pyRepr(r)
+  if (s.contains(".")) "${s}f32" else "${s}.0f32"
+}
+
+private fun makeV3Lit(v: V3): String =
+  "v3(${formatF32Lit(v.x)}, ${formatF32Lit(v.y)}, ${formatF32Lit(v.z)})"
+
+private fun rewriteCameraSource(src: &String, pos: V3, target: V3): String? {
+  val camAt = src.find("camera(") ?: return null
+  val b = src.utf8
+  val posAt = bytesFind(b, b"pos", camAt) ?: return null
+  val posV3 = bytesFind(b, b"v3(", posAt) ?: return null
+  val posEnd = bytesFind(b, b")", posV3) ?: return null
+  val tgtAt = bytesFind(b, b"target", camAt) ?: return null
+  val tgtV3 = bytesFind(b, b"v3(", tgtAt) ?: return null
+  val tgtEnd = bytesFind(b, b")", tgtV3) ?: return null
+
+  var out = Bytes()
+  if (posV3 < tgtV3) {
+    out.append(b.sub(0u64, posV3))
+    out.append(makeV3Lit(pos).utf8)
+    out.append(b.sub(posEnd + 1u64, tgtV3 - (posEnd + 1u64)))
+    out.append(makeV3Lit(target).utf8)
+    out.append(b.sub(tgtEnd + 1u64, b.len - (tgtEnd + 1u64)))
+  } else {
+    out.append(b.sub(0u64, tgtV3))
+    out.append(makeV3Lit(target).utf8)
+    out.append(b.sub(tgtEnd + 1u64, posV3 - (tgtEnd + 1u64)))
+    out.append(makeV3Lit(pos).utf8)
+    out.append(b.sub(posEnd + 1u64, b.len - (posEnd + 1u64)))
+  }
+  str(out)
+}
+
+partial fun buildViewportStateJson(
+  vp: &ViewportState,
+  sess: &mut Session,
+  version: U64,
+  hasUndo: Bool,
+  compileErr: &String,
+  clock: &mut Clock,
+  net: &mut Net,
+  fs: &mut Fs,
+  paths: &Paths
+): Result<String, String> {
+  val res = sess.resolve(vp.sceneAbs, clock, net, fs, paths)?
+  val idx = res.index
+  val sc = sess.scenes[idx].share()
+  var j = jsonWriter()
+  j.beginObj()
+  j.kBool("ok", true)
+  j.kStr("scene", vp.sceneAbs)
+  j.key("source")
+  if (vp.hasSource) { j.str(vp.sourcePath) } else { j.nil() }
+  j.kUint("version", version)
+  j.key("size")
+  j.beginArr(); j.uint(vp.width); j.uint(vp.height); j.endArr()
+  j.key("camera")
+  j.beginObj()
+  j.kVec("pos", sc.camera.pos, 5u32)
+  j.kVec("target", sc.camera.target, 5u32)
+  j.kRnd("lens", sc.camera.lens, 3u32)
+  j.key("shift")
+  j.beginArr(); j.rnd(sc.camera.shiftX, 4u32); j.rnd(sc.camera.shiftY, 4u32); j.endArr()
+  j.kRnd("roll", sc.camera.roll, 4u32)
+  j.endObj()
+  j.key("timeline")
+  j.beginObj()
+  j.kUint("frames", 0u64)
+  j.kNum("fps", 24.0f64)
+  j.kBool("animates_camera", false)
+  j.endObj()
+  j.key("objects")
+  j.beginArr()
+  for (i in 0u64 until sc.objects.len) {
+    describe(j, sc.objects[i])
+  }
+  j.endArr()
+  j.key("compile_error")
+  if (compileErr.utf8.len > 0u64) { j.str(compileErr) } else { j.nil() }
+  j.kNum("compile_ms", res.compileMs)
+  j.key("last_diff"); j.nil()
+  j.kBool("can_undo", hasUndo)
+  j.endObj()
+  Ok(j.text())
+}
+
+partial fun viewportMain(
+  eout: &mut Out,
+  clock: &mut Clock,
+  net: &mut Net,
+  fs: &mut Fs,
+  paths: &Paths,
+  args: &Args,
+  rest: &Buf<String>
+): U8 {
+  var scene = ""
+  var port = 8765u64
+  var width = 960u64
+  var height = 540u64
+  var i = 0u64
+  while (i < rest.len) decreases (rest.len - i) {
+    val a = rest[i].share()
+    if (a == "--port" && i + 1u64 < rest.len) { port = toUint(rest[i + 1u64]) ?: 8765u64; i = i + 2u64 }
+    else if (a == "--w" && i + 1u64 < rest.len) { width = toUint(rest[i + 1u64]) ?: 960u64; i = i + 2u64 }
+    else if (a == "--h" && i + 1u64 < rest.len) { height = toUint(rest[i + 1u64]) ?: 540u64; i = i + 2u64 }
+    else if (scene == "") { scene = a; i = i + 1u64 }
+    else { i = i + 1u64 }
+  }
+  if (scene == "") {
+    puts(eout, "usage: cleverfx viewport <scene> [--port N] [--w W] [--h H]")
+    return 2u8
+  }
+  val absScene = paths.abs(scene)
+  val assetDir = sceneAssetDir(fs, paths, absScene)
+  var srcPath = absScene.share()
+  if (isDir(fs, paths, srcPath)) { srcPath = pathJoin(srcPath, "src/main.clvr") }
+  val hasSrc = srcPath.endsWith(".clvr") && isFile(fs, paths, srcPath)
+  val workDir = "${paths.repo}/out/viewport/${hex64(fnv64(absScene.utf8))}"
+  makeDirs(fs, paths, "${workDir}/frames")
+
+  var htmlPath = pathJoin(paths.repo, "viewport/index.html")
+  if (!isFile(fs, paths, htmlPath)) { htmlPath = pathJoin(paths.pkgRoot, "viewport/index.html") }
+  val htmlRes = readFile(fs, paths, htmlPath)
+  val indexHtml = when (htmlRes) {
+    is Ok -> htmlRes.value.share()
+    is Err -> b"<html><body><h1>CleverFX Viewport</h1><p>viewport/index.html not found</p></body></html>"
+  }
+
+  val listener = net.listenOn(b"127.0.0.1", port)
+  if (listener == 0u64) {
+    puts(eout, "cleverfx viewport: cannot listen on 127.0.0.1:${port}")
+    return 1u8
+  }
+  puts(eout, "cleverfx viewport: http://127.0.0.1:${port}/  scene ${absScene}")
+
+  var vp = ViewportState(absScene, srcPath, hasSrc, workDir, width, height, Buf<U64>(), Buf<String>())
+  var sess = sessionNew(args)
+  var version = 1u64
+  var nextId = 0u64
+  var latestId = 0u64
+  var lastW = width
+  var lastH = height
+  var undoBefore = Bytes()
+  var hasUndo = false
+  var compileErr = ""
+
+  while (true) {
+    val c = net.accept(listener)
+    if (c == 0u64) { break }
+    val req = readHttpRequest(net, c)
+    if (req != null) {
+      val method = req.method.share()
+      val target = req.target.share()
+      val body = req.body.share()
+      val qAt = target.find("?")
+      val path = if (qAt == null) target.share() else strRange(target.utf8, 0u64, qAt)
+
+      if (method == "GET" && (path == "/" || path == "/index.html")) {
+        httpSend(net, c, "200 OK", "text/html; charset=utf-8", indexHtml)
+      } else if (method == "GET" && path == "/api/state") {
+        val st = buildViewportStateJson(vp, sess, version, hasUndo, compileErr, clock, net, fs, paths)
+        when (st) {
+          is Ok -> sendJson(net, c, "200 OK", st.value)
+          is Err -> sendErrJson(net, c, "400 Bad Request", st.error)
+        }
+      } else if (method == "GET" && path == "/api/poll") {
+        var j = jsonWriter()
+        j.beginObj()
+        j.kBool("ok", true)
+        j.kUint("version", version)
+        j.key("compile_error")
+        if (compileErr.utf8.len > 0u64) { j.str(compileErr) } else { j.nil() }
+        j.endObj()
+        sendJson(net, c, "200 OK", j.text())
+      } else if (method == "GET" && path.startsWith("/frame/") && path.endsWith(".png")) {
+        val key = strRange(path.utf8, 7u64, path.utf8.len - 4u64)
+        val wantId = if (key == "latest") latestId else (toUint(key) ?: 0u64)
+        var foundPath = ""
+        for (fi in 0u64 until vp.frameIds.len) {
+          if (vp.frameIds[fi] == wantId) { foundPath = vp.frameFiles[fi].share() }
+        }
+        if (foundPath == "") {
+          sendErrJson(net, c, "404 Not Found", "no such frame")
+        } else {
+          val fr = readFile(fs, paths, foundPath)
+          when (fr) {
+            is Ok -> httpSend(net, c, "200 OK", "image/png", fr.value)
+            is Err -> sendErrJson(net, c, "404 Not Found", "no such frame")
+          }
+        }
+      } else if (method == "POST" && path == "/api/render") {
+        val parsed = parseJson(if (body.len == 0u64) "{}" else str(body))
+        when (parsed) {
+          is Err -> sendErrJson(net, c, "400 Bad Request", "bad JSON body")
+          is Ok -> {
+            val params = parsed.value.share()
+            val quality = jStr(params, "quality") ?: "draft"
+            val profile = if (quality == "final") "final" else "fast"
+            val defSpp = if (quality == "final") 4u64 else 1u64
+            val spp = (jNum(params, "spp") ?: defSpp.toF64()).truncU64()
+            val w = (jNum(params, "w") ?: vp.width.toF64()).truncU64()
+            val h = (jNum(params, "h") ?: vp.height.toF64()).truncU64()
+            val rid = nextId + 1u64
+            val outPng = "${vp.workDir}/frames/f${rid % 4u64}.png"
+            var r = jsonWriter()
+            r.beginObj()
+            r.kStr("op", "render")
+            r.kUint("id", rid)
+            r.kStr("scene", vp.sceneAbs)
+            r.kStr("out", outPng)
+            r.kUint("w", w)
+            r.kUint("h", h)
+            r.kStr("profile", profile)
+            r.kUint("spp", spp)
+            val view = params.get("view")
+            if (view != null && jIsObj(view)) { r.key("view"); r.value(view) }
+            val cont = jNum(params, "continue_from")
+            if (cont != null && cont > 0.0f64) { r.kUint("continue_from", cont.truncU64()) }
+            r.endObj()
+            val repStr = sess.handle(r.text(), clock, net, fs, paths)
+            val repP = parseJson(repStr)
+            when (repP) {
+              is Err -> sendErrJson(net, c, "400 Bad Request", "session reply error")
+              is Ok -> {
+                val rep = repP.value.share()
+                if (!(jBool(rep, "ok") ?: false)) {
+                  sendJson(net, c, "200 OK", repStr)
+                } else {
+                  nextId = rid; latestId = rid; lastW = w; lastH = h
+                  vp.frameIds.push(rid)
+                  vp.frameFiles.push(outPng)
+                  var j = jsonWriter()
+                  j.beginObj()
+                  j.kBool("ok", true)
+                  j.kUint("id", rid)
+                  j.kStr("image", "/frame/${rid}.png")
+                  j.kUint("w", w)
+                  j.kUint("h", h)
+                  j.kStr("quality", quality)
+                  j.kStr("profile", jStr(rep, "profile") ?: profile)
+                  j.kUint("spp_total", (jNum(rep, "spp_total") ?: spp.toF64()).truncU64())
+                  j.kUint("version", version)
+                  if (view != null && jIsObj(view)) { j.key("view"); j.value(view) }
+                  j.endObj()
+                  sendJson(net, c, "200 OK", j.text())
+                }
+              }
+            }
+          }
+        }
+      } else if (method == "POST" && path == "/api/pick") {
+        val parsed = parseJson(if (body.len == 0u64) "{}" else str(body))
+        when (parsed) {
+          is Err -> sendErrJson(net, c, "400 Bad Request", "bad JSON body")
+          is Ok -> {
+            val params = parsed.value.share()
+            val uOpt = jNum(params, "u")
+            val px = if (uOpt != null) (uOpt * lastW.toF64()).truncU64() else (jNum(params, "x") ?: 0.0f64).truncU64()
+            val vOpt = jNum(params, "v")
+            val py = if (vOpt != null) (vOpt * lastH.toF64()).truncU64() else (jNum(params, "y") ?: 0.0f64).truncU64()
+            var r = jsonWriter()
+            r.beginObj(); r.kStr("op", "pick"); r.kUint("x", px); r.kUint("y", py); r.endObj()
+            val repStr = sess.handle(r.text(), clock, net, fs, paths)
+            sendJson(net, c, "200 OK", repStr)
+          }
+        }
+      } else if (method == "POST" && path == "/api/camera") {
+        if (!vp.hasSource) {
+          sendErrJson(net, c, "200 OK", "the scene is .cfx IR; there is no source to write to")
+        } else {
+          val parsed = parseJson(if (body.len == 0u64) "{}" else str(body))
+          when (parsed) {
+            is Err -> sendErrJson(net, c, "400 Bad Request", "bad JSON body")
+            is Ok -> {
+              val posVal = parsed.value.get("pos")
+              val tgtVal = parsed.value.get("target")
+              val posV = if (posVal != null) jVec3(posVal) else null
+              val tgtV = if (tgtVal != null) jVec3(tgtVal) else null
+              if (posV == null || tgtV == null) {
+                sendErrJson(net, c, "400 Bad Request", "camera requires pos and target vectors")
+              } else {
+                val oldRes = readFile(fs, paths, vp.sourcePath)
+                when (oldRes) {
+                  is Err -> sendErrJson(net, c, "400 Bad Request", oldRes.error)
+                  is Ok -> {
+                    val oldBytes = oldRes.value.share()
+                    val updated = rewriteCameraSource(str(oldBytes), posV, tgtV)
+                    if (updated == null) {
+                      sendErrJson(net, c, "200 OK", "could not locate literal camera(Cam(pos = v3(..), target = v3(..)))")
+                    } else {
+                      val newBytes = updated.utf8
+                      val wr = writeFile(fs, paths, vp.sourcePath, newBytes)
+                      when (wr) {
+                        is Err -> sendErrJson(net, c, "400 Bad Request", wr.error)
+                        is Ok -> {
+                          version = version + 1u64
+                          undoBefore = oldBytes
+                          hasUndo = true
+                          var j = jsonWriter()
+                          j.beginObj()
+                          j.kBool("ok", true)
+                          j.kStr("file", vp.sourcePath)
+                          j.kBool("written", true)
+                          j.kUint("version", version)
+                          j.kBool("can_undo", true)
+                          j.endObj()
+                          sendJson(net, c, "200 OK", j.text())
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      } else if (method == "POST" && path == "/api/undo") {
+        if (!hasUndo || !vp.hasSource) {
+          sendErrJson(net, c, "200 OK", "nothing to undo")
+        } else {
+          val wr = writeFile(fs, paths, vp.sourcePath, undoBefore)
+          when (wr) {
+            is Err -> sendErrJson(net, c, "400 Bad Request", wr.error)
+            is Ok -> {
+              version = version + 1u64
+              hasUndo = false
+              var j = jsonWriter()
+              j.beginObj()
+              j.kBool("ok", true)
+              j.kStr("file", vp.sourcePath)
+              j.kUint("version", version)
+              j.kBool("can_undo", false)
+              j.endObj()
+              sendJson(net, c, "200 OK", j.text())
+            }
+          }
+        }
+      } else {
+        sendErrJson(net, c, "404 Not Found", "not found")
+      }
+    }
+    net.close(c)
+  }
+  net.close(listener)
+  0u8
+}

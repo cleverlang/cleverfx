@@ -9,7 +9,9 @@
 
 static NSString *agx_lut_path(void) {
   const char *env = getenv("CFX_AGX_LUT");
-  if (env && *env) return @(env);
+  if (env && *env && [NSFileManager.defaultManager fileExistsAtPath:@(env)]) return @(env);
+  NSString *bundled = cfx_data_path(@"luts/AgX_Base_sRGB.cube");
+  if (bundled) return bundled;
   NSArray<NSString *> *roots = @[@"/Applications/Blender.app/Contents/Resources"];
   for (NSString *root in roots) {
     NSArray<NSString *> *versions = [[NSFileManager.defaultManager contentsOfDirectoryAtPath:root error:NULL]

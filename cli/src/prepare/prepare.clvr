@@ -1,0 +1,302 @@
+package cleverfx_cli
+import std.*
+import self.util.*
+import self.ir.*
+
+// Pure-CleverLang scene IR preparation (replaces tools/scene_input.py and tools/mesh_assets.py).
+
+private fun escapeQuoted(s: &String): String {
+  val b = s.utf8
+  var o = Bytes()
+  for (i in 0u64 until b.len) {
+    val c = b[i]
+    if (c == 92u8 || c == 34u8) { o.push(92u8) }
+    o.push(c)
+  }
+  str(o)
+}
+
+private fun stripQuery(p: &String): String {
+  val q = p.find("?")
+  if (q == null) p.share() else strRange(p.utf8, 0u64, q)
+}
+
+private fun checkSandboxedPath(kind: &String, key: &String, rawPath: &String, assetDir: &String, geoDir: &String): Result<Bool, String> {
+  val clean = stripQuery(rawPath)
+  if (clean.utf8.len == 0u64) { return Ok(true) }
+  if (kind == "take" && isProceduralGeometry(clean)) { return Ok(true) }
+  if (clean.startsWith("@cleverfx-obj/")) { return Ok(true) }
+  val abs = absFrom(assetDir, clean)
+  if (isWithinDir(assetDir, abs) || isWithinDir(geoDir, abs)) { return Ok(true) }
+  Err("sandbox: ${kind} ${key} path '${rawPath}' resolves to '${abs}', outside allowed asset root '${assetDir}'")
+}
+
+private fun validateSandboxIr(ir: &Bytes, assetDir: &String, geoDir: &String): Result<Bool, String> {
+  val lines = splitLines(ir)
+  for (ln in 0u64 until lines.len) {
+    val line = lines[ln].trim()
+    if (line.utf8.len > 0u64 && !line.startsWith("#")) {
+      val toks = shlexSplit(line, true)
+      when (toks) {
+        is Err -> {}
+        is Ok -> {
+          val words = toks.value.share()
+          if (words.len >= 2u64) {
+            val kind = words[0u64].share()
+            var i = 1u64
+            while (i + 1u64 < words.len) decreases (words.len - i) {
+              val k = words[i].share()
+              val isPathKey =
+                (kind == "mesh" && k == "path") ||
+                (kind == "hdri" && k == "path") ||
+                (kind == "volume" && (k == "path" || k == "fallback")) ||
+                (kind == "dustpuffs" && k == "path") ||
+                (kind == "take" && (k == "path" || k == "geometry" || k == "fallback" || k == "fallbackgeometry")) ||
+                (kind == "material" && (k == "albedomap" || k == "normalmap" || k == "roughmap"))
+              if (isPathKey) {
+                checkSandboxedPath(kind, k, words[i + 1u64], assetDir, geoDir)?
+                i = i + 2u64
+              } else {
+                i = i + 1u64
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  Ok(true)
+}
+
+private fun rewriteObjRefs(ir: &Bytes, assets: &IrAssets, geoDir: &String): Bytes {
+  if (assets.ids.len == 0u64) {
+    var same = Bytes()
+    same.append(ir)
+    return same
+  }
+  val needle = b"\"@cleverfx-obj/"
+  var out = Bytes()
+  var from = 0u64
+  var go = true
+  while (go) decreases (ir.len - from) {
+    val at = bytesFind(ir, needle, from)
+    if (at == null) {
+      go = false
+    } else {
+      var end = at + needle.len
+      while (end < ir.len && ir[end] >= 48u8 && ir[end] <= 57u8) decreases (ir.len - end) { end = end + 1u64 }
+      val id = strRange(ir, at + needle.len, end)
+      val closes = bytesAt(ir, end, b".obj\"")
+      out.append(ir.sub(from, at - from))
+      if (closes && assets.find(id) != null) {
+        val target = "\"${escapeQuoted(geoDir)}/${id}.obj\""
+        out.append(target.utf8)
+        from = end + 5u64
+      } else {
+        out.append(ir.sub(at, end - at))
+        from = end
+      }
+      if (from >= ir.len) { go = false }
+    }
+  }
+  if (from < ir.len) { out.append(ir.sub(from, ir.len - from)) }
+  out
+}
+
+private fun rewriteOneAudioLine(
+  line: &String,
+  assetDir: &String,
+  geoDir: &String,
+  sandbox: Bool,
+  fs: &mut Fs,
+  paths: &Paths,
+  audioOut: &mut Buf<String>
+): Result<String, String> {
+  if (!line.startsWith("mesh ") || !line.contains("audio=")) { return Ok(line.share()) }
+  val marker = b"path \""
+  val lb = line.utf8
+  val pAt = bytesFind(lb, marker, 0u64) ?: return Ok(line.share())
+  val valStart = pAt + marker.len
+  var valEnd = valStart
+  var escaped = false
+  while (valEnd < lb.len) decreases (lb.len - valEnd) {
+    val c = lb[valEnd]
+    if (escaped) { escaped = false }
+    else if (c == 92u8) { escaped = true }
+    else if (c == 34u8) { break }
+    valEnd = valEnd + 1u64
+  }
+  if (valEnd >= lb.len) { return Ok(line.share()) }
+  val rawVal = strRange(lb, valStart, valEnd)
+  val qAt = rawVal.find("?") ?: return Ok(line.share())
+  val filePart = strRange(rawVal.utf8, 0u64, qAt)
+  val queryPart = strRange(rawVal.utf8, qAt + 1u64, rawVal.utf8.len)
+  var newQuery = Bytes()
+  var pos = 0u64
+  val qb = queryPart.utf8
+  var first = true
+  while (pos <= qb.len) decreases (qb.len + 1u64 - pos) {
+    var amp = pos
+    while (amp < qb.len && qb[amp] != 38u8) decreases (qb.len - amp) { amp = amp + 1u64 }
+    val kv = strRange(qb, pos, amp)
+    if (kv.utf8.len > 0u64) {
+      if (!first) { newQuery.push(38u8) }
+      first = false
+      if (kv.startsWith("audio=")) {
+        val aVal = strRange(kv.utf8, 6u64, kv.utf8.len)
+        val resolved = absFrom(assetDir, aVal)
+        if (sandbox && !isWithinDir(assetDir, resolved) && !isWithinDir(geoDir, resolved)) {
+          return Err("sandbox: character audio path '${aVal}' resolves outside '${assetDir}'")
+        }
+        if (!isFile(fs, paths, resolved)) {
+          return Err("character audio does not exist: ${resolved}")
+        }
+        var seen = false
+        for (k in 0u64 until audioOut.len) { if (audioOut[k] == resolved) { seen = true } }
+        if (!seen) { audioOut.push(resolved.share()) }
+        newQuery.append(b"audio=")
+        newQuery.append(resolved.utf8)
+      } else {
+        newQuery.append(kv.utf8)
+      }
+    }
+    if (amp >= qb.len) { break }
+    pos = amp + 1u64
+  }
+  val rewritten = "${filePart}?${str(newQuery)}"
+  var out = Bytes()
+  out.append(lb.sub(0u64, valStart))
+  out.append(escapeQuoted(rewritten).utf8)
+  out.append(lb.sub(valEnd, lb.len - valEnd))
+  Ok(str(out))
+}
+
+private fun rewriteCharacterAudio(
+  ir: &Bytes,
+  assetDir: &String,
+  geoDir: &String,
+  sandbox: Bool,
+  fs: &mut Fs,
+  paths: &Paths,
+  audioOut: &mut Buf<String>
+): Result<Bytes, String> {
+  val lines = splitLines(ir)
+  var out = Bytes()
+  for (ln in 0u64 until lines.len) {
+    val rew = rewriteOneAudioLine(lines[ln], assetDir, geoDir, sandbox, fs, paths, audioOut)?
+    out.append(rew.utf8)
+    out.push(10u8)
+  }
+  Ok(out)
+}
+
+fun prepareMain(out: &mut Out, eout: &mut Out, fs: &mut Fs, paths: &Paths, rest: &Buf<String>): U8 {
+  var rawPath = ""
+  var workDir = ""
+  var assetDir = ""
+  var sandbox = false
+  var i = 0u64
+  while (i < rest.len) decreases (rest.len - i) {
+    val a = rest[i].share()
+    if (a == "--sandbox") {
+      sandbox = true
+      i = i + 1u64
+    } else if (a == "--asset-dir" && i + 1u64 < rest.len) {
+      assetDir = rest[i + 1u64].share()
+      i = i + 2u64
+    } else if (rawPath == "") {
+      rawPath = a
+      i = i + 1u64
+    } else if (workDir == "") {
+      workDir = a
+      i = i + 1u64
+    } else {
+      puts(eout, "cleverfx prepare: unexpected argument: ${a}")
+      return 2u8
+    }
+  }
+  if (rawPath == "" || workDir == "") {
+    puts(eout, "usage: cleverfx-cli prepare <raw-ir> <work-dir> --asset-dir <dir> [--sandbox]")
+    return 2u8
+  }
+  val absRaw = paths.abs(rawPath)
+  val absWork = paths.abs(workDir)
+  val absAsset = if (assetDir != "") paths.abs(assetDir) else (pathParent(absRaw) ?: "/")
+  val geoDir = pathJoin(absWork, "geometry")
+
+  val readRes = readFile(fs, paths, absRaw)
+  val raw = when (readRes) {
+    is Ok -> readRes.value.share()
+    is Err -> {
+      puts(eout, "cleverfx: ${readRes.error}")
+      return 1u8
+    }
+  }
+  val parts = splitStream(raw)
+  if (isBlank(parts.ir)) {
+    puts(eout, "cleverfx: no scene IR emitted by ${absRaw}")
+    return 1u8
+  }
+  val splitRes = splitAssets(parts.ir)
+  val split = when (splitRes) {
+    is Ok -> splitRes.value.share()
+    is Err -> {
+      puts(eout, "cleverfx: ${splitRes.error}")
+      return 1u8
+    }
+  }
+  for (k in 0u64 until split.assets.ids.len) {
+    val id = split.assets.ids[k].share()
+    val wRes = writeFile(fs, paths, "${geoDir}/${id}.obj", split.assets.texts[k])
+    when (wRes) {
+      is Err -> {
+        puts(eout, "cleverfx: ${wRes.error}")
+        return 1u8
+      }
+      is Ok -> {}
+    }
+  }
+  var ir = rewriteObjRefs(split.ir, split.assets, geoDir)
+  var audioList = Buf<String>()
+  val charRes = rewriteCharacterAudio(ir, absAsset, geoDir, sandbox, fs, paths, audioList)
+  when (charRes) {
+    is Ok -> { ir = charRes.value.share() }
+    is Err -> {
+      puts(eout, "cleverfx: ${charRes.error}")
+      return 1u8
+    }
+  }
+  if (sandbox) {
+    val sbRes = validateSandboxIr(ir, absAsset, geoDir)
+    when (sbRes) {
+      is Err -> {
+        puts(eout, "cleverfx: ${sbRes.error}")
+        return 1u8
+      }
+      is Ok -> {}
+    }
+  }
+  val w1 = writeFile(fs, paths, pathJoin(absWork, "scene.cfx"), ir)
+  when (w1) {
+    is Err -> { puts(eout, "cleverfx: ${w1.error}"); return 1u8 }
+    is Ok -> {}
+  }
+  val w2 = writeFile(fs, paths, pathJoin(absWork, "stream.jsonl"), parts.stream)
+  when (w2) {
+    is Err -> { puts(eout, "cleverfx: ${w2.error}"); return 1u8 }
+    is Ok -> {}
+  }
+  if (audioList.len > 0u64) {
+    var ab = Bytes()
+    for (k in 0u64 until audioList.len) {
+      ab.append(audioList[k].utf8)
+      ab.push(10u8)
+    }
+    val w3 = writeFile(fs, paths, pathJoin(absWork, "audio.list"), ab)
+    when (w3) {
+      is Err -> { puts(eout, "cleverfx: ${w3.error}"); return 1u8 }
+      is Ok -> {}
+    }
+  }
+  0u8
+}

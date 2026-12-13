@@ -1,0 +1,192 @@
+package cleverfx_cli
+import std.*
+import self.util.*
+
+// Pure-CleverLang project scaffolder: `cleverfx init <dir> [--template studio|optics|anim] [--name NAME]`
+// Creates a standalone sandboxed CleverFX scene package pointing at the installed CleverFX DSL package.
+
+private fun sanitizePkgName(s: &String): String {
+  val b = s.utf8
+  var o = Bytes()
+  for (i in 0u64 until b.len) {
+    val c = b[i]
+    if ((c >= 97u8 && c <= 122u8) || (c >= 48u8 && c <= 57u8) || c == 95u8) {
+      o.push(c)
+    } else if (c >= 65u8 && c <= 90u8) {
+      o.push(c + 32u8)
+    } else if (c == 45u8) {
+      o.push(95u8)
+    }
+  }
+  if (o.len == 0u64 || (o[0u64] >= 48u8 && o[0u64] <= 57u8)) {
+    var pref = Bytes()
+    pref.append(b"shot_")
+    pref.append(o)
+    return str(pref)
+  }
+  str(o)
+}
+
+private fun addLn(b: &mut Buf<U8>, s: &String) {
+  b.append(s.utf8)
+  b.push(10u8)
+}
+
+private fun studioTemplate(pkg: &String): Bytes {
+  var b = Bytes()
+  addLn(b, "package ${pkg}")
+  addLn(b, "import std.*")
+  addLn(b, "import cleverfx.*")
+  addLn(b, "")
+  addLn(b, "fun main(io: Io): U8 {")
+  addLn(b, "  val (sout, _, _, _, _, _, _, _) = io")
+  addLn(b, "  var out = sout")
+  addLn(b, "  runScene(out) {")
+  addLn(b, "    sunSky(SunSky(sunDir = v3(0.55f32, -0.45f32, 0.70f32), turbidity = 2.4f32, clouds = 0.28f32, exposure = 1.0f32))")
+  addLn(b, "    bounces(Bounces(diffuse = 3u32, glossy = 5u32, trans = 8u32, total = 10u32))")
+  addLn(b, "    camera(Cam(")
+  addLn(b, "      pos = v3(0.0f32, -5.8f32, 2.05f32),")
+  addLn(b, "      target = v3(0.0f32, 0.0f32, 0.95f32),")
+  addLn(b, "      lens = 45.0f32,")
+  addLn(b, "      fstop = 2.8f32")
+  addLn(b, "    ))")
+  addLn(b, "")
+  addLn(b, "    darkStudioFloor()")
+  addLn(b, "    softbox(Softbox(pos = v3(-3.2f32, -2.2f32, 3.6f32), aim = v3(0.0f32, 0.0f32, 0.9f32), size = 2.2f32, rad = rgb(14.0f32, 13.3f32, 12.3f32)))")
+  addLn(b, "    softbox(Softbox(pos = v3(3.4f32, 1.5f32, 2.8f32), aim = v3(0.0f32, 0.0f32, 0.9f32), size = 1.6f32, rad = rgb(6.8f32, 8.0f32, 9.2f32)))")
+  addLn(b, "")
+  addLn(b, "    val brass = metal(Metal(col = rgb(0.92f32, 0.72f32, 0.34f32), rough = 0.18f32))")
+  addLn(b, "    val ceramic = plastic(Plastic(col = rgb(0.86f32, 0.84f32, 0.80f32), rough = 0.24f32, coat = 0.6f32))")
+  addLn(b, "    val rubyGlass = glass(Glass(col = rgb(0.92f32, 0.24f32, 0.26f32), ior = 1.52f32, rough = 0.02f32))")
+  addLn(b, "    val slate = plastic(Plastic(col = rgb(0.14f32, 0.16f32, 0.20f32), rough = 0.42f32))")
+  addLn(b, "")
+  addLn(b, "    rbox(RBox(c = v3(0.0f32, 0.0f32, 0.22f32), half = v3(1.85f32, 1.15f32, 0.22f32), r = 0.04f32, mat = slate))")
+  addLn(b, "    sphere(Sphere(c = v3(-1.05f32, -0.05f32, 0.96f32), r = 0.52f32, mat = brass))")
+  addLn(b, "    sphere(Sphere(c = v3(1.02f32, -0.10f32, 0.92f32), r = 0.48f32, mat = rubyGlass))")
+  addLn(b, "    torus(Torus(c = v3(0.0f32, 0.20f32, 0.58f32), major = 0.34f32, minor = 0.14f32, mat = ceramic))")
+  addLn(b, "  }")
+  addLn(b, "}")
+  b
+}
+
+private fun opticsTemplate(pkg: &String): Bytes {
+  var b = Bytes()
+  addLn(b, "package ${pkg}")
+  addLn(b, "import std.*")
+  addLn(b, "import cleverfx.*")
+  addLn(b, "")
+  addLn(b, "fun main(io: Io): U8 {")
+  addLn(b, "  val (sout, _, _, _, _, _, _, _) = io")
+  addLn(b, "  var out = sout")
+  addLn(b, "  runScene(out) {")
+  addLn(b, "    sky(Sky(zenith = rgb(0.04f32, 0.05f32, 0.08f32), nadir = rgb(0.02f32, 0.02f32, 0.03f32)))")
+  addLn(b, "    bounces(Bounces(diffuse = 4u32, glossy = 6u32, trans = 10u32, total = 12u32))")
+  addLn(b, "    camera(Cam(")
+  addLn(b, "      pos = v3(0.0f32, -5.2f32, 2.2f32),")
+  addLn(b, "      target = v3(0.0f32, 0.0f32, 0.85f32),")
+  addLn(b, "      lens = 50.0f32")
+  addLn(b, "    ))")
+  addLn(b, "")
+  addLn(b, "    val floorMat = plastic(Plastic(col = rgb(0.28f32, 0.28f32, 0.30f32), rough = 0.35f32))")
+  addLn(b, "    floor(mat = floorMat)")
+  addLn(b, "    softbox(Softbox(pos = v3(-2.6f32, -1.8f32, 4.2f32), aim = v3(0.0f32, 0.0f32, 0.6f32), size = 1.4f32, rad = rgb(26.0f32, 25.0f32, 23.4f32), caustics = true))")
+  addLn(b, "    softbox(Softbox(pos = v3(3.2f32, 2.2f32, 2.5f32), aim = v3(0.0f32, 0.0f32, 0.8f32), size = 1.8f32, rad = rgb(7.0f32, 8.5f32, 10.0f32)))")
+  addLn(b, "")
+  addLn(b, "    val crystal = glass(Glass(col = rgb(0.96f32, 0.98f32, 1.0f32), ior = 1.62f32, rough = 0.01f32, abbe = 32.0f32))")
+  addLn(b, "    val gold = metal(Metal(col = rgb(0.95f32, 0.78f32, 0.36f32), rough = 0.14f32))")
+  addLn(b, "    sphere(Sphere(c = v3(0.0f32, 0.0f32, 0.85f32), r = 0.85f32, mat = crystal))")
+  addLn(b, "    cyl(Cyl(a = v3(-1.35f32, 0.45f32, 0.0f32), b = v3(-1.35f32, 0.45f32, 1.35f32), r = 0.28f32, mat = gold))")
+  addLn(b, "    cyl(Cyl(a = v3(1.35f32, 0.45f32, 0.0f32), b = v3(1.35f32, 0.45f32, 1.35f32), r = 0.28f32, mat = gold))")
+  addLn(b, "  }")
+  addLn(b, "}")
+  b
+}
+
+private fun animTemplate(pkg: &String): Bytes {
+  var b = Bytes()
+  addLn(b, "package ${pkg}")
+  addLn(b, "import std.*")
+  addLn(b, "import cleverfx.*")
+  addLn(b, "")
+  addLn(b, "fun main(io: Io): U8 {")
+  addLn(b, "  val (sout, _, _, _, _, _, _, _) = io")
+  addLn(b, "  var out = sout")
+  addLn(b, "  runScene(out) {")
+  addLn(b, "    sunSky(SunSky(sunDir = v3(0.5f32, -0.5f32, 0.7f32), clouds = 0.35f32))")
+  addLn(b, "    darkStudioFloor()")
+  addLn(b, "    camera(Cam(pos = v3(0.0f32, -5.5f32, 2.0f32), target = v3(0.0f32, 0.0f32, 0.9f32), lens = 45.0f32))")
+  addLn(b, "    softbox(Softbox(pos = v3(-3.0f32, -2.0f32, 3.5f32), aim = v3(0.0f32, 0.0f32, 0.9f32), size = 2.0f32, rad = rgb(14.0f32, 13.5f32, 12.6f32)))")
+  addLn(b, "")
+  addLn(b, "    val copper = metal(Metal(col = rgb(0.92f32, 0.56f32, 0.40f32), rough = 0.20f32))")
+  addLn(b, "    val orb = sphere(Sphere(c = v3(0.0f32, 0.0f32, 0.90f32), r = 0.75f32, mat = copper))")
+  addLn(b, "    val ring = torus(Torus(c = v3(0.0f32, 0.0f32, 0.90f32), major = 1.25f32, minor = 0.10f32, mat = copper))")
+  addLn(b, "")
+  addLn(b, "    animate(24u32, 24u32) { f, t ->")
+  addLn(b, "      val a = t * 6.2831853f32")
+  addLn(b, "      val r = 5.5f32")
+  addLn(b, "      camera(Cam(pos = v3(a.sin() * r, 0.0f32 - a.cos() * r, 2.0f32 + 0.3f32 * a.sin()), target = v3(0.0f32, 0.0f32, 0.9f32), lens = 45.0f32))")
+  addLn(b, "      set(orb, Pose(pos = v3(0.0f32, 0.0f32, 0.15f32 * (a * 2.0f32).sin())))")
+  addLn(b, "      set(ring, Pose(rot = v3(a * 0.5f32, a, 0.0f32)))")
+  addLn(b, "    }")
+  addLn(b, "  }")
+  addLn(b, "}")
+  b
+}
+
+fun initMain(out: &mut Out, eout: &mut Out, fs: &mut Fs, paths: &Paths, rest: &Buf<String>): U8 {
+  var dir = ""
+  var tmpl = "studio"
+  var pkgOverride = ""
+  var i = 0u64
+  while (i < rest.len) decreases (rest.len - i) {
+    val a = rest[i].share()
+    if (a == "--template" && i + 1u64 < rest.len) {
+      tmpl = rest[i + 1u64].share()
+      i = i + 2u64
+    } else if (a == "--name" && i + 1u64 < rest.len) {
+      pkgOverride = rest[i + 1u64].share()
+      i = i + 2u64
+    } else if (dir == "") {
+      dir = a
+      i = i + 1u64
+    } else {
+      puts(eout, "cleverfx init: unexpected argument: ${a}")
+      return 2u8
+    }
+  }
+  if (dir == "") {
+    puts(eout, "usage: cleverfx init <dir> [--template studio|optics|anim] [--name NAME]")
+    return 2u8
+  }
+  if (!(tmpl == "studio" || tmpl == "optics" || tmpl == "anim")) {
+    puts(eout, "cleverfx init: unknown template '${tmpl}' (expected studio, optics or anim)")
+    return 2u8
+  }
+  val absDir = paths.abs(dir)
+  val tomlPath = pathJoin(absDir, "clever.toml")
+  if (isFile(fs, paths, tomlPath)) {
+    puts(eout, "cleverfx init: ${absDir} already contains clever.toml")
+    return 1u8
+  }
+  val baseName = if (pkgOverride != "") pkgOverride else (pathFileName(absDir) ?: "shot")
+  val pkg = sanitizePkgName(baseName)
+  var j = jsonWriter()
+  j.str(paths.pkgRoot)
+  val toml = "[package]\nname = \"${pkg}\"\n\n[deps]\ncleverfx = { path = ${j.text()} }\n"
+  val src = if (tmpl == "optics") opticsTemplate(pkg) else if (tmpl == "anim") animTemplate(pkg) else studioTemplate(pkg)
+  val w1 = writeFile(fs, paths, tomlPath, toml.utf8)
+  when (w1) {
+    is Err -> { puts(eout, "cleverfx init: ${w1.error}"); return 1u8 }
+    is Ok -> {}
+  }
+  val w2 = writeFile(fs, paths, pathJoin(absDir, "src/main.clvr"), src)
+  when (w2) {
+    is Err -> { puts(eout, "cleverfx init: ${w2.error}"); return 1u8 }
+    is Ok -> {}
+  }
+  puts(out, "created ${absDir} (template: ${tmpl})")
+  puts(out, "  cleverfx lint ${dir} --strict")
+  puts(out, "  cleverfx preview ${dir} --frames 1 --strict --out ${dir}/preview.png")
+  puts(out, "  cleverfx render ${dir} --frames 1 --grade agx --strict --out ${dir}/render.mp4")
+  0u8
+}
