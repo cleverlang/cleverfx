@@ -80,4 +80,13 @@ def test_obj_with_many_corners_at_one_point():
     ask({"m.obj": b"v 0 0 0\nv 1 0 0\nv 0 0 1\n" + b"".join(b"vt %d 0\n" % k for k in range(n)) + b"".join(b"f 1/%d 2/1 3/1\n" % (k + 1) for k in range(n))}, MESH)
 
 
+def deform(points, triangles, frames=1):
+    nv, nt = len(points), len(triangles)
+    return b"CFXD0001" + struct.pack("<14I", 1, 1, nv, nt, frames, 24, 1, 0, 0, 0, 0, 0, 0, 0) + b"".join(struct.pack("<3I", *t) for t in triangles) + b"\0" * (8 * nv) + b"".join(struct.pack("<3f", *p) for p in points) * frames
+
+
+def test_cloth_of_points_that_are_no_numbers():
+    ask({"m.obj": deform([(float("nan"),) * 3] * 100000, [(0, 1, 2)])}, MESH)
+
+
 main(globals())
