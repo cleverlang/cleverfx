@@ -1,0 +1,5 @@
+[package]
+name = "coastal_dunes_oasis"
+
+[deps]
+cleverfx = { path = "../../.." }

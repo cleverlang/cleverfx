@@ -1,0 +1,5 @@
+[package]
+name = "autumn_maple_grove"
+
+[deps]
+cleverfx = { path = "../../.." }

@@ -1,0 +1,567 @@
+package cleverfx
+import std.*
+import self.*
+
+private const OAK: U32 = 0u32
+private const MAPLE: U32 = 1u32
+private const CHERRY: U32 = 2u32
+private const BANYAN: U32 = 3u32
+private const WILLOW: U32 = 4u32
+private const BIRCH: U32 = 5u32
+
+// Height of first fork, leader, crown radius, lower and upper drip lines,
+// trunk radius, colony spread, and the two foliage pigments.
+private data Habit(val fork: F32, val height: F32, val reach: F32, val low: F32, val high: F32,
+  val girth: F32, val spread: F32, val shade: Vec3, val light: Vec3)
+
+private fun habit(kind: U32): Habit {
+  if (kind == MAPLE) { Habit(
+    1.37f32,
+    5.4f32,
+    2.86f32,
+    3.1f32,
+    6.63f32,
+    0.237f32,
+    0.94f32,
+    rgb(0.54f32, 0.014f32, 0.009f32),
+    rgb(0.94f32, 0.154f32, 0.012f32)
+  ) }
+  else if (kind == CHERRY) { Habit(
+    1.12f32,
+    3.53f32,
+    3.04f32,
+    2.95f32,
+    4.48f32,
+    0.221f32,
+    0.89f32,
+    rgb(0.87f32, 0.196f32, 0.324f32),
+    rgb(1.0f32, 0.57f32, 0.651f32)
+  ) }
+  else if (kind == BANYAN) { Habit(
+    1.62f32,
+    5.35f32,
+    5.36f32,
+    4.7f32,
+    6.32f32,
+    0.59f32,
+    1.42f32,
+    rgb(0.037f32, 0.115f32, 0.031f32),
+    rgb(0.15f32, 0.269f32, 0.061f32)
+  ) }
+  else if (kind == WILLOW) { Habit(
+    1.52f32,
+    4.65f32,
+    3.64f32,
+    3.9f32,
+    5.31f32,
+    0.35f32,
+    0.98f32,
+    rgb(0.12f32, 0.209f32, 0.036f32),
+    rgb(0.31f32, 0.44f32, 0.095f32)
+  ) }
+  else if (kind == BIRCH) { Habit(
+    2.46f32,
+    8.2f32,
+    1.59f32,
+    3.41f32,
+    8.53f32,
+    0.145f32,
+    0.72f32,
+    rgb(0.34f32, 0.364f32, 0.041f32),
+    rgb(0.89f32, 0.51f32, 0.047f32)
+  ) }
+  else { Habit(
+    1.63f32,
+    5.58f32,
+    4.31f32,
+    3.76f32,
+    7.02f32,
+    0.46f32,
+    1.33f32,
+    rgb(0.063f32, 0.141f32, 0.019f32),
+    rgb(0.177f32, 0.27f32, 0.04f32)
+  ) }
+}
+
+private fun colony(m: &mut TriMesh, p: Vec3, k: U32, w: F32, kind: U32, lod: U32) {
+  val cherry = kind == CHERRY
+  val h = if (cherry) { 0.44f32 } else if (kind == BIRCH) { 0.85f32 } else { 0.64f32 }
+  if (lod >= 2u32) {
+    tuft(m, p, w, h * w, k, 7u32)
+    return
+  }
+  // A dark interior of overlapping lobes under a broken shell of leaves.
+  for (i in 0u32 until detail(lod, 9u32, 6u32, 0u32)) {
+    val key = k +% 59u32 * i
+    val a = 2.4f32 * i.toF32() + PI * jitter(k)
+    val q =
+      p +
+      (ray(a).scale(0.54f32 + 0.17f32 * jitter(key)) + up(0.41f32 * h * jitter(key +% 1u32))).scale(w)
+    tuft(m, q, w * 0.366f32, h * w * 0.51f32, key, detail(lod, 7u32, 5u32, 4u32))
+  }
+  val n = if (cherry) { detail(lod, 119u32, 53u32, 0u32) } else { detail(lod, 178u32, 67u32, 0u32) }
+  for (i in 0u32 until n) {
+    val f = k +% 419u32 * i
+    val a = i.toF32() * 2.399963f32 + PI * jitter(k)
+    val z = jitter(f +% 1u32)
+    val r = (1.0f32 - z * z).sqrt() * (0.91f32 + 0.23f32 * jitter(f))
+    val q = p + (ray(a).scale(r) + up(h * z)).scale(w)
+    val size = w * (0.17f32 + 0.054f32 * jitter(f +% 2u32))
+    if (cherry) { bloom(m, q, a, size, f, lod == 0u32) }
+    else if (kind == MAPLE) { palmate(m, q, a, size * 1.35f32, 0.82f32 * jitter(f +% 4u32)) }
+    else {
+      val d = ray(a) + up(0.93f32 * jitter(f +% 3u32))
+      blade(m, q, d.scale(1.92f32 * size), ray(a + HALF_PI).scale(size * 0.74f32))
+    }
+  }
+}
+
+// A willow carries two staggered ranks of blades on each pendant stem.
+// Cherry racemes taper to single blossoms at the last few nodes.
+private fun pendant(
+  wood: &mut TriMesh,
+  m: &mut TriMesh,
+  p: Vec3,
+  a: F32,
+  k: U32,
+  lod: U32,
+  cherry: Bool
+) {
+  val len =
+    if (cherry) { 0.98f32 + 0.53f32 * jitter(k) } else { p.z * (0.71f32 + 0.22f32 * jitter(k)) }
+  val end = p + ray(a).scale(0.34f32) + v3(0.24f32, 0.0f32, -len)
+  val mid = p.lerp(end, 0.5f32) + ray(a).scale(0.14f32)
+  limb(wood, p, mid, end, 0.014f32, 0.003f32, 3u32, k)
+  val n = if (cherry) { detail(lod, 19u32, 12u32, 6u32) } else { detail(lod, 39u32, 22u32, 12u32) }
+  for (i in 0u32 until n) {
+    val t = (1.0f32 + i.toF32()) / n.toF32()
+    val q = along(p, mid, end, t, 3u32)
+    val b = a + 2.4f32 * i.toF32()
+    val w = 1.22f32 - 0.53f32 * t
+    if (cherry) { bloom(m, q, b, w * 0.116f32, k +% i, lod == 0u32) }
+    else { blade(
+      m,
+      q,
+      (ray(b).scale(0.16f32) - up(0.37f32)).scale(w),
+      ray(b + HALF_PI).scale(w * 0.067f32)
+    ) }
+  }
+}
+
+private fun broadleaf(s: &mut Scene, pos: Vec3, seed: U32, scale: F32, lod: U32, kind: U32) {
+  var wood = TriMesh()
+  var dark = TriMesh()
+  var light = TriMesh()
+  var scars = TriMesh()
+  val h = habit(kind)
+  val white = kind == BIRCH
+  val droop = kind == WILLOW || kind == CHERRY
+  val n = detail(lod, 24u32, 12u32, 7u32)
+  val d = ray(PI * jitter(seed))
+  val root = up(-0.086f32)
+  val elbow = up(0.5f32 * h.height) + d.scale(if (white) { 0.16f32 } else { 0.39f32 })
+  val head = up(h.height) - d.scale(0.21f32) + ray(2.4f32).scale(0.42f32)
+  limb(wood, root, elbow, head, h.girth, 0.042f32, n, seed)
+  val foot = along(root, elbow, head, 0.74f32 / h.height, n)
+  for (i in 0u32 until 8u32) {
+    val k = seed +% 61u32 * i
+    val a = 0.785f32 * i.toF32() + 0.17f32 * jitter(k)
+    val toe = ray(a).scale(h.girth * (3.86f32 + jitter(k +% 1u32))) - up(0.081f32)
+    limb(
+      wood,
+      foot,
+      toe.scale(0.45f32) + up(0.17f32),
+      toe,
+      h.girth * 0.51f32,
+      0.019f32,
+      detail(lod, 10u32, 6u32, 4u32),
+      k
+    )
+  }
+  if (white) {
+    for (i in 0u32 until detail(lod, 90u32, 58u32, 31u32)) {
+      val k = seed +% 41u32 * i
+      val t = 0.022f32 + 0.91f32 * unitRand(k)
+      val p = along(root, elbow, head, t, n)
+      val a = PI * jitter(k +% 1u32)
+      val r = lerpf(h.girth, 0.042f32, t) * 1.035f32
+      val w = 0.43f32 + 0.29f32 * jitter(k +% 2u32)
+      limb(scars, p + ray(a - w).scale(0.86f32 * r), p + ray(a).scale(r), p + ray(a + w).scale(0.89f32 * r),
+        0.018f32 + 0.009f32 * jitter(k +% 3u32), 0.006f32, 4u32, k)
+    }
+  }
+  val forks = if (white) { 16u32 } else { 12u32 }
+  for (i in 0u32 until forks) {
+    val k = seed *% 211u32 +% 1999u32 * i
+    val t = i.toF32() / (forks - 1u32).toF32()
+    val a = 2.399963f32 * i.toF32() + 0.34f32 * jitter(k) + PI * jitter(seed)
+    val start = along(root, elbow, head, lerpf(h.fork / h.height, 1.0f32, t), n)
+    val reach = h.reach * (1.0f32 - 0.88f32 * t * t + 0.119f32 * jitter(k +% 1u32))
+    val end = ray(a).scale(reach) + up(lerpf(h.low, h.high, t) + 0.29f32 * jitter(k +% 2u32))
+    val bulge =
+      if (droop) { 0.41f32 + 0.39f32 * jitter(k +% 3u32) } else if (white) { -0.32f32 } else if (kind == MAPLE) { -0.26f32 + 0.29f32 * jitter(k +% 3u32) } else { 0.48f32 * jitter(k +% 3u32) }
+    val mid = start.lerp(end, 0.48f32) + up(bulge) +
+      ray(a + HALF_PI).scale(h.girth * 1.45f32 * jitter(k +% 4u32))
+    val width = h.girth * (0.52f32 - 0.33f32 * t)
+    val sides = detail(lod, 12u32, 7u32, 4u32)
+    limb(wood, start, mid, end, width, 0.027f32, sides, k)
+    if (kind == OAK && lod < 2u32) {
+      // Elbows swell on the compression side of old lateral branches.
+      for (j in 0u32 until 3u32) {
+        val u = 0.24f32 + 0.19f32 * j.toF32()
+        val burl = along(start, mid, end, u, sides)
+        tuft(wood, burl, width * 1.12f32, width * 1.33f32, k +% j, 8u32)
+      }
+    }
+    if (kind == BANYAN && i < 9u32) {
+      for (j in 0u32 until 4u32) {
+        val key = k +% j * 53u32
+        val from = along(start, mid, end, 0.38f32 + 0.164f32 * j.toF32(), sides)
+        val to =
+          v3(from.x + 0.14f32 * jitter(key), from.y + 0.21f32 * jitter(key +% 1u32), -0.07f32)
+        val knee = from.lerp(to, 0.6f32) + ray(a).scale(0.082f32 * jitter(key +% 2u32))
+        limb(
+          wood,
+          from,
+          knee,
+          to,
+          0.054f32,
+          if (j % 2u32 == 0u32) { 0.106f32 } else { 0.028f32 },
+          sides,
+          key
+        )
+      }
+    }
+    for (j in 0u32 until 5u32) {
+      val key = k +% 269u32 * j
+      val b = a + 2.4f32 * j.toF32() + 0.32f32 * jitter(key +% 11u32)
+      val p = along(start, mid, end, 0.55f32 + 0.11f32 * j.toF32(), sides)
+      val q =
+        end +
+        (ray(b).scale(0.97f32 + 0.24f32 * jitter(key)) + up(0.23f32 + 0.48f32 * jitter(key +% 1u32))).scale(h.spread)
+      val knot = p.lerp(q, 0.5f32) + ray(b + HALF_PI).scale(0.19f32 * jitter(key +% 6u32)) +
+        up(if (droop) { 0.31f32 } else { -0.123f32 })
+      limb(wood, p, knot, q, 0.048f32, 0.012f32, detail(lod, 7u32, 5u32, 3u32), key)
+      val w = h.spread * (0.946f32 + 0.16f32 * jitter(key +% 2u32))
+      if (jitter(key +% 5u32) + 0.41f32 * t > 0.24f32) { colony(light, q, key, w, kind, lod) }
+      else { colony(dark, q, key, w, kind, lod) }
+      if (droop) {
+        val trails = if (kind == WILLOW) { detail(
+          lod,
+          8u32,
+          5u32,
+          3u32
+        ) } else { detail(lod, 4u32, 3u32, 1u32) }
+        for (f in 0u32 until trails) {
+          val az = b + 2.4f32 * f.toF32()
+          val from = q + ray(az).scale(w * 0.63f32)
+          limb(
+            wood,
+            q,
+            q.lerp(from, 0.5f32) + up(0.086f32),
+            from,
+            0.024f32,
+            0.011f32,
+            3u32,
+            key +% f
+          )
+          pendant(wood, light, from, az, key +% 31u32 * f, lod, kind == CHERRY)
+        }
+      }
+    }
+  }
+  val bark = earth(s, if (white) { rgb(
+    0.745f32,
+    0.704f32,
+    0.599f32
+  ) } else if (kind == CHERRY) { rgb(0.101f32, 0.043f32, 0.037f32) }
+    else { rgb(0.127f32, 0.078f32, 0.043f32) }, 0.38f32)
+  val low = pigment(s, h.shade)
+  val high = pigment(s, h.light)
+  plant(s, wood, bark, pos, scale)
+  plant(s, dark, low, pos, scale)
+  plant(s, light, high, pos, scale)
+  if (white) {
+    val ink = earth(s, rgb(0.041f32, 0.029f32, 0.022f32))
+    plant(s, scars, ink, pos, scale)
+  }
+}
+fun oakTree(s: &mut Scene, pos: Vec3, seed: U32 = 13u32, scale: F32 = 1.0f32, lod: U32 = 0u32) {
+  broadleaf(s, pos, seed, scale, lod, OAK)
+}
+fun mapleTree(s: &mut Scene, pos: Vec3, seed: U32 = 37u32, scale: F32 = 1.0f32, lod: U32 = 0u32) {
+  broadleaf(s, pos, seed, scale, lod, MAPLE)
+}
+fun sakuraTree(s: &mut Scene, pos: Vec3, seed: U32 = 41u32, scale: F32 = 1.0f32, lod: U32 = 0u32) {
+  broadleaf(s, pos, seed, scale, lod, CHERRY)
+}
+fun banyanTree(s: &mut Scene, pos: Vec3, seed: U32 = 53u32, scale: F32 = 1.0f32, lod: U32 = 0u32) {
+  broadleaf(s, pos, seed, scale, lod, BANYAN)
+}
+fun willowTree(s: &mut Scene, pos: Vec3, seed: U32 = 62u32, scale: F32 = 1.0f32, lod: U32 = 0u32) {
+  broadleaf(s, pos, seed, scale, lod, WILLOW)
+}
+fun birchTree(s: &mut Scene, pos: Vec3, seed: U32 = 71u32, scale: F32 = 1.0f32, lod: U32 = 0u32) {
+  broadleaf(s, pos, seed, scale, lod, BIRCH)
+}
+
+fun fallenPetals(
+  s: &mut Scene,
+  pos: Vec3,
+  seed: U32 = 87u32,
+  scale: F32 = 1.0f32,
+  lod: U32 = 0u32,
+  radius: F32 = 3.0f32
+) {
+  var m = TriMesh()
+  for (i in 0u32 until detail(lod, 835u32, 410u32, 170u32)) {
+    val k = seed +% i * 79u32
+    val p = ray(PI * jitter(k)).scale(radius * unitRand(k +% 1u32).sqrt()) +
+      up(0.004f32 + 0.003f32 * jitter(k +% 3u32))
+    val a = PI * jitter(k +% 2u32)
+    val d = ray(a).scale(0.057f32 + 0.022f32 * jitter(k +% 4u32))
+    val w = ray(a + HALF_PI).scale(0.023f32)
+    val b = m.addVertex(p)
+    m.addVertex(p + d.scale(0.55f32) - w)
+    m.addVertex(p + d - w.scale(0.36f32) + up(0.01f32))
+    m.addVertex(p + d.scale(0.81f32) + up(0.006f32))
+    m.addVertex(p + d + w.scale(0.36f32) + up(0.01f32))
+    m.addVertex(p + d.scale(0.59f32) + w)
+    for (j in 1u32 until 5u32) { m.addTriangle(b, b + j, b + j + 1u32) }
+  }
+  val mat = pigment(s, rgb(0.93f32, 0.381f32, 0.532f32))
+  plant(s, m, mat, pos, scale)
+}
+
+fun pineTree(s: &mut Scene, pos: Vec3, seed: U32 = 5u32, scale: F32 = 1.0f32, lod: U32 = 0u32) {
+  var wood = TriMesh()
+  var needles = TriMesh()
+  val n = detail(lod, 19u32, 11u32, 6u32)
+  val root = up(-0.14f32)
+  val elbow = up(4.32f32) + ray(PI * jitter(seed)).scale(0.156f32)
+  val head = up(8.46f32)
+  limb(wood, root, elbow, head, 0.219f32, 0.017f32, n, seed)
+  for (i in 0u32 until 13u32) {
+    val t = i.toF32() / 12.0f32
+    val k = seed +% i * 1873u32
+    val start = along(root, elbow, head, 0.17f32 + 0.81f32 * t, n)
+    val count = detail(lod, 9u32, 7u32, 5u32)
+    for (j in 0u32 until count) {
+      val f = k +% j * 131u32
+      val a = TAU * j.toF32() / count.toF32() + 2.4f32 * i.toF32() + 0.23f32 * jitter(f)
+      val d = ray(a)
+      val reach = (2.17f32 - 1.94f32 * t) * (1.0f32 + 0.17f32 * jitter(f +% 1u32))
+      val q = start + d.scale(reach) + up(-0.66f32 + 0.81f32 * t + 0.212f32 * jitter(f +% 2u32))
+      val mid = start.lerp(q, 0.58f32) - up(0.155f32 * (1.0f32 - t))
+      if (lod < 2u32) { limb(wood, start, mid, q, 0.043f32, 0.007f32, 4u32, f) }
+      val sprays = detail(lod, 11u32, 7u32, 4u32)
+      for (v in 0u32 until sprays) {
+        val u = (v.toF32() + 1.0f32) / sprays.toF32()
+        val p = along(start, mid, q, u, 4u32)
+        val side = ray(a + HALF_PI)
+        val w = (0.51f32 - 0.27f32 * t) * (1.15f32 - 0.47f32 * u)
+        val axis = d.scale(0.68f32) + up(0.38f32 + 0.38f32 * u)
+        if (lod >= 2u32) {
+          tuft(needles, p, w * 1.38f32, w * 0.65f32, f +% v, 4u32)
+        } else {
+          for (b in 0u32 until 2u32) {
+            val sign = if (b == 0u32) { 1.0f32 } else { -1.0f32 }
+            val tip = p + (axis + side.scale(sign)).scale(w)
+            blade(needles, p, tip - p, (d.scale(-sign) + side + up(0.34f32)).scale(w * 0.42f32))
+            for (m in 0u32 until detail(lod, 9u32, 4u32, 1u32)) {
+              val key = f +% v * 11u32 +% m
+              val angle = a + 2.4f32 * m.toF32()
+              val base = p.lerp(tip, unitRand(key))
+              val spike = (ray(angle) + axis + up(0.7f32 * jitter(key +% 1u32))).scale(w * 0.59f32)
+              blade(needles, base, spike, ray(angle + HALF_PI).scale(w * 0.115f32))
+            }
+          }
+        }
+      }
+    }
+  }
+  val bark = earth(s, rgb(0.154f32, 0.079f32, 0.046f32), 0.37f32)
+  val green = pigment(s, rgb(0.031f32, 0.11f32, 0.064f32))
+  plant(s, wood, bark, pos, scale)
+  plant(s, needles, green, pos, scale)
+}
+
+// A ring projects beyond each culm wall. Build the whole grove in three
+// meshes so a dense screen does not require materials per stalk.
+private fun culms(
+  s: &mut Scene,
+  pos: Vec3,
+  seed: U32,
+  scale: F32,
+  lod: U32,
+  count: U32,
+  radius: F32
+) {
+  var trunks = TriMesh()
+  var nodes = TriMesh()
+  var leaves = TriMesh()
+  for (i in 0u32 until count) {
+    val k = seed +% i *% 1613u32
+    val p = ray(2.4f32 * i.toF32()).scale(radius * unitRand(k).sqrt())
+    val d = ray(PI * jitter(k +% 1u32)).scale(0.39f32 + 0.29f32 * jitter(k +% 2u32))
+    val h = 6.9f32 + 1.67f32 * jitter(k +% 3u32)
+    val sides = detail(lod, 12u32, 7u32, 5u32)
+    var last = p
+    for (j in 0u32 until 17u32) {
+      val f = k +% j * 79u32
+      val t = (1.0f32 + j.toF32()) / 17.0f32
+      val q = p + d.scale(t * t) + up(t * h)
+      val w = 0.082f32 - 0.047f32 * t
+      limb(trunks, last, last.lerp(q, 0.5f32), q, w, w * 0.98f32, sides, k)
+      limb(nodes, q - up(0.017f32), q, q + up(0.014f32), w * 1.18f32, w * 1.12f32, 6u32, k)
+      if (j >= 5u32 && (j % 2u32 == 0u32 || lod == 0u32)) {
+        val a = j.toF32() * 2.4f32 + PI * jitter(k)
+        val tip = q + ray(a).scale(0.79f32 + 0.19f32 * jitter(f)) +
+          up(0.34f32 + 0.19f32 * jitter(f +% 1u32))
+        val mid = q.lerp(tip, 0.5f32) + up(0.13f32)
+        limb(trunks, q, mid, tip, 0.013f32, 0.004f32, 3u32, f)
+        val n = detail(lod, 22u32, 13u32, 8u32)
+        for (b in 0u32 until n) {
+          val u = 0.26f32 + 0.74f32 * b.toF32() / n.toF32()
+          val r = along(q, mid, tip, u, 3u32)
+          val angle = a + 1.25f32 * jitter(f +% b)
+          val axis = ray(angle).scale(0.325f32) - up(0.128f32 + 0.174f32 * jitter(f +% b +% 23u32))
+          blade(leaves, r, axis, ray(angle + HALF_PI).scale(0.038f32))
+        }
+      }
+      last = q
+    }
+  }
+  val culm =
+    s.plastic(Plastic(col = rgb(0.133f32, 0.202f32, 0.034f32), rough = 0.43f32, coat = 0.19f32))
+  val straw = earth(s, rgb(0.296f32, 0.314f32, 0.096f32))
+  val green = pigment(s, rgb(0.086f32, 0.194f32, 0.044f32))
+  plant(s, trunks, culm, pos, scale)
+  plant(s, nodes, straw, pos, scale)
+  plant(s, leaves, green, pos, scale)
+}
+fun bambooStalk(s: &mut Scene, pos: Vec3, seed: U32 = 44u32, scale: F32 = 1.0f32, lod: U32 = 0u32) {
+  culms(s, pos, seed, scale, lod, 1u32, 0.0f32)
+}
+fun bambooGrove(
+  s: &mut Scene,
+  pos: Vec3,
+  seed: U32 = 42u32,
+  scale: F32 = 1.0f32,
+  lod: U32 = 0u32,
+  count: U32 = 15u32,
+  radius: F32 = 1.9f32
+) {
+  culms(s, pos, seed, scale, lod, count, radius)
+}
+
+fun palmTree(s: &mut Scene, pos: Vec3, seed: U32 = 25u32, scale: F32 = 1.0f32, lod: U32 = 0u32) {
+  var trunk = TriMesh()
+  var rings = TriMesh()
+  var fronds = TriMesh()
+  val root = up(-0.16f32)
+  val lean = ray(PI * jitter(seed))
+  val top = lean.scale(1.84f32) + up(5.75f32)
+  val mid = lean.scale(1.35f32) + up(2.52f32)
+  val n = detail(lod, 24u32, 14u32, 9u32)
+  limb(trunk, root, mid, top, 0.252f32, 0.123f32, n, seed)
+  for (i in 1u32 until 31u32) {
+    val t = i.toF32() / 31.0f32
+    val q = along(root, mid, top, t, n)
+    val d = (along(root, mid, top, t + 0.01f32, n) - q).norm()
+    val w = 0.252f32 - 0.129f32 * t
+    limb(rings, q - d.scale(0.056f32), q, q + d.scale(0.031f32), w * 1.01f32, w * 1.124f32, n, seed)
+  }
+  for (i in 0u32 until 19u32) {
+    val k = seed +% i * 109u32
+    val t = i.toF32() / 18.0f32
+    val a = 2.39996f32 * i.toF32() + 0.36f32 * jitter(k)
+    val d = ray(a)
+    val side = ray(a + HALF_PI)
+    val end = top + d.scale(2.91f32 - 1.79f32 * t * t + 0.39f32 * jitter(k +% 1u32)) +
+      up(-1.46f32 + 3.13f32 * t)
+    val knee = top.lerp(end, 0.53f32) + up(1.21f32 - 0.47f32 * t)
+    limb(fronds, top, knee, end, 0.054f32, 0.009f32, 9u32, k)
+    val pairs = detail(lod, 32u32, 22u32, 13u32)
+    for (j in 0u32 until pairs) {
+      val u = 0.1f32 + 0.89f32 * j.toF32() / pairs.toF32()
+      val p = along(top, knee, end, u, 9u32)
+      val w = (PI * u).sin().sqrt() * (0.64f32 + 0.073f32 * jitter(k +% j))
+      for (v in 0u32 until 2u32) {
+        val sign = if (v == 0u32) { 1.0f32 } else { -1.0f32 }
+        val dir = side.scale(sign) + d.scale(0.38f32 + 0.71f32 * u) +
+          up(0.37f32 - 1.5f32 * u + 0.21f32 * jitter(k +% j +% v))
+        val wing = (d + up(1.18f32 - 2.1f32 * u)).scale(-sign * 2.1f32 / pairs.toF32())
+        val q = p + dir.scale(w)
+        val bend = p.lerp(q, 0.49f32) + up(0.15f32 * w)
+        val b = fronds.addVertex(p)
+        fronds.addVertex(bend - wing)
+        fronds.addVertex(bend + wing)
+        fronds.addVertex(q)
+        fronds.addTriangle(b, b + 1u32, b + 2u32)
+        fronds.addTriangle(b + 1u32, b + 3u32, b + 2u32)
+      }
+    }
+  }
+  val wood = earth(s, rgb(0.21f32, 0.12f32, 0.062f32), 0.36f32)
+  val collar = earth(s, rgb(0.296f32, 0.191f32, 0.111f32), 0.24f32)
+  val green = pigment(s, rgb(0.078f32, 0.229f32, 0.052f32))
+  plant(s, trunk, wood, pos, scale)
+  plant(s, rings, collar, pos, scale)
+  plant(s, fronds, green, pos, scale)
+}
+
+fun bonsaiTree(s: &mut Scene, pos: Vec3, seed: U32 = 31u32, scale: F32 = 1.0f32, lod: U32 = 0u32) {
+  var profile = Buf<Vec2>()
+  profile.push(Vec2(0.0f32, 0.0f32))
+  profile.push(Vec2(0.391f32, 0.0f32))
+  profile.push(Vec2(0.47f32, 0.116f32))
+  profile.push(Vec2(0.49f32, 0.132f32))
+  profile.push(Vec2(0.484f32, 0.158f32))
+  profile.push(Vec2(0.441f32, 0.158f32))
+  profile.push(Vec2(0.369f32, 0.03f32))
+  profile.push(Vec2(0.0f32, 0.03f32))
+  var tray = lathe(profile, detail(lod, 64u32, 32u32, 16u32))
+  tray.scale(v3(1.37f32, 0.85f32, 1.0f32))
+  var moss = TriMesh()
+  var wood = TriMesh()
+  var crown = TriMesh()
+  for (i in 0u32 until detail(lod, 148u32, 73u32, 44u32)) {
+    val k = seed +% i * 71u32
+    val p =
+      ray(PI * jitter(k)).mul(v3(0.493f32, 0.284f32, 0.0f32)).scale(unitRand(k +% 1u32).sqrt())
+    tuft(moss, p + up(0.115f32), 0.103f32, 0.079f32, k, 6u32)
+  }
+  val start = v3(-0.19f32, 0.0f32, 0.14f32)
+  val bend = v3(0.054f32, 0.028f32, 0.51f32)
+  val knot = v3(-0.116f32, 0.0f32, 0.793f32)
+  val shoulder = v3(0.133f32, 0.054f32, 0.961f32)
+  val head = v3(0.486f32, 0.027f32, 1.179f32)
+  val n = detail(lod, 26u32, 13u32, 9u32)
+  limb(wood, start, bend, knot, 0.127f32, 0.071f32, n, seed)
+  limb(wood, knot, shoulder, head, 0.074f32, 0.018f32, n, seed)
+  for (i in 0u32 until 8u32) {
+    val k = seed +% i * 137u32
+    val t = i.toF32() / 7.0f32
+    val a = 2.4f32 * i.toF32()
+    val p = if (i < 4u32) { along(start, bend, knot, 0.39f32 + 1.35f32 * t, n) }
+    else { along(knot, shoulder, head, 2.0f32 * t - 1.0f32, n) }
+    val q = p + v3(0.44f32 - 0.31f32 * t, 0.0f32, 0.135f32) + ray(a).scale(0.279f32)
+    limb(wood, p, p.lerp(q, 0.39f32) - up(0.086f32), q, 0.043f32, 0.008f32, n, k)
+    for (j in 0u32 until detail(lod, 37u32, 18u32, 8u32)) {
+      val f = k +% j * 19u32
+      val r = 0.225f32 * unitRand(f).sqrt()
+      val off = ray(PI * jitter(f +% 1u32)).scale(r) + up(0.109f32 - 0.39f32 * r)
+      tuft(crown, q + off, 0.118f32, 0.084f32, f, 6u32)
+    }
+  }
+  val glaze =
+    s.plastic(Plastic(col = rgb(0.021f32, 0.124f32, 0.133f32), rough = 0.21f32, coat = 0.56f32))
+  val velvet = earth(s, rgb(0.177f32, 0.269f32, 0.041f32))
+  val bark = earth(s, rgb(0.16f32, 0.091f32, 0.043f32), 0.33f32)
+  val green = pigment(s, rgb(0.037f32, 0.158f32, 0.079f32))
+  plant(s, tray, glaze, pos, scale)
+  plant(s, moss, velvet, pos, scale)
+  plant(s, wood, bark, pos, scale)
+  plant(s, crown, green, pos, scale)
+}

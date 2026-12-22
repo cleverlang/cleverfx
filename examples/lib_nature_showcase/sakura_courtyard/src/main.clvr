@@ -1,0 +1,67 @@
+package sakura_courtyard
+import std.*
+import cleverfx.*
+import cleverfx.lib.nature.*
+
+@limits(heap = 1024 MiB)
+fun main(io: Io): U8 {
+  val (sout, _, _, _, _, _, _, _) = io
+  var out = sout
+  runScene(out) {
+    goldenHourSky(this, scale = 1.49f32, azimuth = 1.02f32)
+    camera(Cam(
+      pos = v3(0.0f32, -8.17f32, 3.18f32),
+      target = v3(0.0f32, 0.68f32, 1.62f32),
+      lens = 30.0f32
+    ))
+    softbox(Softbox(
+      pos = v3(-1.0f32, -4.2f32, 5.1f32),
+      aim = v3(0.0f32, 1.0f32, 1.8f32),
+      oneside = false,
+      size = 4.3f32,
+      rad = rgb(3.21f32, 2.28f32, 2.24f32)
+    ))
+    val bank = heightfield(159u32, 159u32, 31.0f32, 31.0f32) { x, y ->
+        0.16f32 - 0.61f32 * smoothstep(11.66f32, 7.83f32, x * x + 1.88f32 * y * y) +
+        0.051f32 * noiseAt(v3(x, y, 0.0f32), 9u32)
+    }
+    triMesh(bank, clay(Clay(col = rgb(0.046f32, 0.112f32, 0.081f32), sss = 0.0f32, bump = 0.14f32)))
+    terracedHills(this, v3(-0.8f32, 19.51f32, -0.35f32), 28u32, 0.87f32, 1u32)
+    rippledPond(this, Vec3())
+    rectLight(v3(
+      0.0f32,
+      -0.44f32,
+      1.39f32
+    ), v3(1.16f32, 0.0f32, 0.0f32), v3(0.0f32, -0.75f32, 0.0f32),
+      rgb(2.3f32, 2.66f32, 2.8f32), oneside = false, unshadowed = true)
+    sakuraTree(this, v3(-2.1f32, 2.39f32, 0.11f32), 41u32, 0.81f32)
+    sakuraTree(this, v3(5.3f32, 5.7f32, 0.12f32), 71u32, 0.84f32, 1u32)
+    for (i in 0u32 until 5u32) {
+      bambooGrove(this, v3(i.toF32() * 3.7f32 - 7.4f32, 7.5f32, 0.1f32), i, 0.91f32, 1u32)
+    }
+    bambooGrove(this, v3(4.8f32, 1.74f32, 0.13f32), 27u32, 0.87f32, 1u32)
+    for (i in 0u32 until 7u32) {
+      val a = PI * i.toF32() / 6.0f32
+      grassPatch(this, v3(4.3f32 * a.cos(), 3.65f32 * a.sin() - 0.3f32, 0.132f32), i, 1.25f32, 1u32)
+    }
+    lantern(this, v3(2.18f32, 1.94f32, 0.149f32), 1.27f32)
+    lantern(this, v3(-3.24f32, 1.26f32, 0.138f32), 0.85f32)
+    for (i in 0u32 until 22u32) {
+      val a = TAU * i.toF32() / 22.0f32
+      val p = v3(3.31f32 * a.cos(), 2.39f32 * a.sin(), 0.123f32)
+      rockOutcrop(this, p, i, 0.34f32 + 0.128f32 * (a * 7.0f32).sin(), 1u32)
+      fernClump(this, p, i, 0.94f32, 1u32)
+    }
+    for (i in 0u32 until 9u32) {
+      val a = 2.4f32 * i.toF32()
+      val p = v3(2.23f32 * a.cos(), 1.52f32 * a.sin(), 0.01f32)
+      lotusPad(this, p, i, 1.29f32)
+      if (i % 2u32 == 0u32) { lotusFlower(this, p, i, 1.34f32) }
+    }
+    koi(this, v3(-0.96f32, -0.73f32, -0.11f32), 0.36f32)
+    koi(this, v3(0.5f32, -0.43f32, -0.12f32), -0.72f32)
+    koi(this, v3(0.23f32, 0.19f32, -0.119f32), 2.1f32)
+    fallenPetals(this, v3(-0.33f32, 0.0f32, 0.009f32), 29u32, 0.94f32, 1u32, 2.67f32)
+  }
+  0u8
+}
