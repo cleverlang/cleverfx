@@ -9,7 +9,8 @@
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)"
 cd "$ROOT"
-CLEVER=${CLEVER_BIN:-/Users/betterclever/projects/clever/worktrees/gpu-reg-lean/.lake/build/bin/clever}
+CLEVER=${CLEVER_BIN:-$(command -v clever || true)}
+[[ -n "$CLEVER" && -x "$CLEVER" ]] || { echo "tests/host/run.sh: clever not found (set CLEVER_BIN or install clever on PATH)" >&2; exit 1; }
 mkdir -p out/build/cli
 "$CLEVER" build cli --target exe --release --no-lock -o out/build/cli
 cp out/build/cli/cleverfx_cli out/cleverfx-cli

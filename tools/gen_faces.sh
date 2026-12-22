@@ -3,7 +3,8 @@
 #   tools/gen_faces.sh [path to a built font_bake]
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-CLEVER=${CLEVER_BIN:-/Users/betterclever/projects/clever/worktrees/gpu-reg-lean/.lake/build/bin/clever}
+CLEVER=${CLEVER_BIN:-$(command -v clever || true)}
+[[ -n "$CLEVER" && -x "$CLEVER" ]] || { echo "gen_faces: clever not found (set CLEVER_BIN or install clever on PATH)" >&2; exit 1; }
 BAKE=${1:-}
 if [[ -z "$BAKE" ]]; then
   mkdir -p "$ROOT/out/build/font_bake"

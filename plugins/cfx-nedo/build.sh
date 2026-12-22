@@ -7,8 +7,8 @@
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$ROOT"
-STAGES=${CLEVER_STAGES_BIN:-/Users/betterclever/projects/clever/worktrees/gpu-graphics-stages/.lake/build/bin/clever}
-[[ -x "$STAGES" ]] || { echo "cfx-nedo: CleverLang stages compiler not found at $STAGES (set CLEVER_STAGES_BIN)" >&2; exit 1; }
+STAGES=${CLEVER_STAGES_BIN:-${CLEVER_BIN:-$(command -v clever || true)}}
+[[ -n "$STAGES" && -x "$STAGES" ]] || { echo "cfx-nedo: CleverLang compiler not found (install clever 0.4.1+ or set CLEVER_BIN)" >&2; exit 1; }
 OUT=out
 mkdir -p "$OUT/metal-cache"
 MODULES=(${NEDO_MODULES:-network energy collision})

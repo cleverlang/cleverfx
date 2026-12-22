@@ -56,16 +56,16 @@ fun Scene.sportsCarSilhouette(&mut this, paint: Mat? = null) {
   val lamp = emit(Emit(rad = rgb(3.1f32, 3.65f32, 4.16f32)))
   val brake = emit(Emit(rad = rgb(2.6f32, 0.032f32, 0.009f32)))
   poly(coachwork(), body)
-  slab(rubber, Vec3(z = 0.46f32), 3.83f32, 1.37f32, 0.59f32, 0.116f32)
+  archSlab(rubber, Vec3(z = 0.46f32), 3.83f32, 1.37f32, 0.59f32, 0.116f32)
   var canopy = polyBox(v3(2.68f32, 1.63f32, 0.697f32), Vec3(x = 0.203f32, z = 1.025f32), 4u32)
   canopy.deform { p ->
     val t = clampf((p.z - 0.75f32) / 0.62f32, 0.0f32, 1.0f32)
     v3(p.x * (1.0f32 - t * 0.42f32) + t * 0.192f32, p.y * (1.0f32 - 0.25f32 * t), p.z - 0.098f32 * p.y * p.y)
   }
   poly(canopy.subdivided(2u32), glassy)
-  slab(body, v3(0.327f32, 0.0f32, 1.362f32), 1.09f32, 1.029f32, 0.074f32, 0.035f32)
-  slab(gunmetal, v3(-2.248f32, 0.0f32, 0.283f32), 0.068f32, 1.18f32, 0.164f32, 0.031f32)
-  slab(gunmetal, v3(2.235f32, 0.0f32, 0.366f32), 0.071f32, 1.36f32, 0.192f32)
+  archSlab(body, v3(0.327f32, 0.0f32, 1.362f32), 1.09f32, 1.029f32, 0.074f32, 0.035f32)
+  archSlab(gunmetal, v3(-2.248f32, 0.0f32, 0.283f32), 0.068f32, 1.18f32, 0.164f32, 0.031f32)
+  archSlab(gunmetal, v3(2.235f32, 0.0f32, 0.366f32), 0.071f32, 1.36f32, 0.192f32)
   var tyre = Buf<Vec2>()
   tyre.push(Vec2(0.299f32, -0.137f32)); tyre.push(Vec2(0.373f32, -0.153f32))
   tyre.push(Vec2(0.412f32, -0.109f32)); tyre.push(Vec2(0.412f32, 0.109f32))
@@ -76,12 +76,12 @@ fun Scene.sportsCarSilhouette(&mut this, paint: Mat? = null) {
     val sign = side(s)
     rod(body, v3(-0.218f32, sign * 0.524f32, 1.345f32), v3(-1.013f32, sign * 0.787f32, 0.82f32), 0.037f32)
     rod(body, v3(0.764f32, sign * 0.524f32, 1.345f32), v3(1.43f32, sign * 0.77f32, 0.93f32), 0.071f32)
-    slab(body, v3(-0.47f32, sign * 0.934f32, 0.98f32), 0.23f32, 0.197f32, 0.121f32, 0.057f32)
+    archSlab(body, v3(-0.47f32, sign * 0.934f32, 0.98f32), 0.23f32, 0.197f32, 0.121f32, 0.057f32)
     val start = v3(-2.253f32, sign * 0.394f32, 0.439f32)
     val end = v3(-2.062f32, sign * 0.743f32, 0.573f32)
     rod(gunmetal, start, end, 0.057f32)
     rod(lamp, start + Vec3(z = 0.039f32), end + Vec3(z = 0.039f32), 0.026f32)
-    slab(gunmetal, v3(0.46f32, sign * 0.918f32, 0.731f32), 0.168f32, 0.034f32, 0.031f32)
+    archSlab(gunmetal, v3(0.46f32, sign * 0.918f32, 0.731f32), 0.168f32, 0.034f32, 0.031f32)
     rod(gunmetal, v3(-0.891f32, sign * 0.904f32, 0.209f32), v3(0.89f32, sign * 0.904f32, 0.209f32), 0.051f32)
     rod(brake, v3(2.261f32, sign * 0.221f32, 0.764f32), v3(2.246f32, sign * 0.826f32, 0.762f32), 0.031f32)
     for (k in 0u32 until 2u32) {
@@ -165,8 +165,8 @@ private fun piece(sc: &mut Scene, kind: U32, finish: Mat, trim: Mat, facing: F32
     sc.bead(trim, Vec3(z = h + 0.161f32), 0.032f32)
   } else if (kind == 4u32) {
     sc.bead(finish, Vec3(z = h + 0.046f32), 0.083f32)
-    sc.slab(finish, Vec3(z = h + 0.175f32), 0.041f32, 0.046f32, 0.173f32, 0.007f32)
-    sc.slab(finish, Vec3(z = h + 0.201f32), 0.148f32, 0.046f32, 0.042f32, 0.007f32)
+    sc.archSlab(finish, Vec3(z = h + 0.175f32), 0.041f32, 0.046f32, 0.173f32, 0.007f32)
+    sc.archSlab(finish, Vec3(z = h + 0.201f32), 0.148f32, 0.046f32, 0.042f32, 0.007f32)
   } else { sc.bead(finish, Vec3(z = h + 0.072f32), 0.093f32) }
 }
 
@@ -179,15 +179,15 @@ fun Scene.chessSet(&mut this) {
   triMesh(extrude(profileRoundedRect(3.79f32, 3.79f32, 0.089f32, 6u32), 0.146f32, 0.039f32), walnut)
   for (i in 0u32 until 2u32) {
     val d = side(i) * 1.66f32
-    slab(brass, Vec3(x = d, z = 0.149f32), 0.019f32, 3.34f32, 0.014f32)
-    slab(brass, Vec3(y = d, z = 0.149f32), 3.34f32, 0.019f32, 0.014f32)
+    archSlab(brass, Vec3(x = d, z = 0.149f32), 0.019f32, 3.34f32, 0.014f32)
+    archSlab(brass, Vec3(y = d, z = 0.149f32), 3.34f32, 0.019f32, 0.014f32)
   }
   val rank = [0u32, 1u32, 2u32, 3u32, 4u32, 2u32, 1u32, 0u32]
   for (i in 0u32 until 8u32) {
     val x = (i.toF32() - 3.5f32) * 0.4f32
     for (j in 0u32 until 8u32) {
       val square = if ((i + j) % 2u32 == 0u32) { walnut } else { marble }
-      slab(square, v3(x, (j.toF32() - 3.5f32) * 0.4f32, 0.16f32), 0.398f32, 0.398f32, 0.029f32, 0.004f32)
+      archSlab(square, v3(x, (j.toF32() - 3.5f32) * 0.4f32, 0.16f32), 0.398f32, 0.398f32, 0.029f32, 0.004f32)
     }
     for (s in 0u32 until 2u32) {
       val finish = if (s == 0u32) { marble } else { ebony }

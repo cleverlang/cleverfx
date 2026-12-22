@@ -22,10 +22,10 @@ private fun facade(sc: &mut Scene): Facade {
 // Four independent curtain faces. The light mask is stable when floors are added.
 private fun tower(sc: &mut Scene, skin: Facade, floors: U32, seed: U32) {
   val height = floors.toF32() * 0.48f32
-  sc.slab(skin.trim, Vec3(z = height * 0.5f32), 2.21f32, 2.21f32, height, 0.09f32)
+  sc.archSlab(skin.trim, Vec3(z = height * 0.5f32), 2.21f32, 2.21f32, height, 0.09f32)
   for (floor in 0u32 until floors) {
     val z = floor.toF32() * 0.48f32
-    sc.slab(skin.nickel, Vec3(z = z + 0.038f32), 2.89f32, 2.89f32, 0.076f32)
+    sc.archSlab(skin.nickel, Vec3(z = z + 0.038f32), 2.89f32, 2.89f32, 0.076f32)
     for (face in 0u32 until 4u32) {
       val xFace = face < 2u32
       val edge = side(face % 2u32) * 1.29f32
@@ -33,31 +33,31 @@ private fun tower(sc: &mut Scene, skin: Facade, floors: U32, seed: U32) {
         val u = i.toF32() * 0.46f32 - 1.15f32
         val c = if (xFace) { v3(edge, u, z + 0.273f32) } else { v3(u, edge, z + 0.273f32) }
         if (noiseAt(c.scale(5.0f32), seed) > 0.43f32) {
-          if (xFace) { sc.slab(skin.occupied, c, 0.016f32, 0.41f32, 0.338f32) }
-          else { sc.slab(skin.occupied, c, 0.41f32, 0.016f32, 0.338f32) }
+          if (xFace) { sc.archSlab(skin.occupied, c, 0.016f32, 0.41f32, 0.338f32) }
+          else { sc.archSlab(skin.occupied, c, 0.41f32, 0.016f32, 0.338f32) }
         }
       }
     }
   }
   for (s in 0u32 until 2u32) {
     val x = side(s) * 1.39f32
-    sc.slab(skin.glazing, v3(x, 0.0f32, height * 0.5f32), 0.021f32, 2.78f32, height)
-    sc.slab(skin.glazing, v3(0.0f32, x, height * 0.5f32), 2.78f32, 0.021f32, height)
+    sc.archSlab(skin.glazing, v3(x, 0.0f32, height * 0.5f32), 0.021f32, 2.78f32, height)
+    sc.archSlab(skin.glazing, v3(0.0f32, x, height * 0.5f32), 2.78f32, 0.021f32, height)
     for (i in 0u32 until 7u32) {
       val y = i.toF32() * 0.46f32 - 1.38f32
-      sc.slab(skin.nickel, v3(x, y, height * 0.5f32), 0.135f32, 0.041f32, height)
-      sc.slab(skin.nickel, v3(y, x, height * 0.5f32), 0.041f32, 0.135f32, height)
+      sc.archSlab(skin.nickel, v3(x, y, height * 0.5f32), 0.135f32, 0.041f32, height)
+      sc.archSlab(skin.nickel, v3(y, x, height * 0.5f32), 0.041f32, 0.135f32, height)
     }
   }
   for (k in 0u32 until 3u32) {
     val w = 2.94f32 - 0.46f32 * k.toF32()
     val z = height + k.toF32() * 0.21f32
-    sc.slab(skin.trim, Vec3(z = z + 0.105f32), w, w, 0.22f32, 0.065f32)
-    sc.slab(skin.nickel, Vec3(z = z + 0.2f32), w, w, 0.041f32)
+    sc.archSlab(skin.trim, Vec3(z = z + 0.105f32), w, w, 0.22f32, 0.065f32)
+    sc.archSlab(skin.nickel, Vec3(z = z + 0.2f32), w, w, 0.041f32)
   }
   for (s in 0u32 until 2u32) {
     val p = v3(side(s) * 0.42f32, 0.0f32, height + 0.64f32)
-    sc.slab(skin.nickel, p + Vec3(z = 0.16f32), 0.66f32, 1.35f32, 0.32f32)
+    sc.archSlab(skin.nickel, p + Vec3(z = 0.16f32), 0.66f32, 1.35f32, 0.32f32)
     for (k in 0u32 until 2u32) {
       val fan = p + Vec3(y = side(k) * 0.32f32, z = 0.32f32)
       sc.disc(skin.trim, fan, 0.24f32, 0.02f32)
@@ -77,10 +77,10 @@ fun Scene.cityBlock(&mut this, seed: U32 = 42u32) {
   val skin = facade(this)
   val asphalt = masonry(gray(0.058f32))
   val kerb = masonry(gray(0.48f32))
-  slab(asphalt, Vec3(z = -0.08f32), 16.5f32, 16.5f32, 0.16f32)
+  archSlab(asphalt, Vec3(z = -0.08f32), 16.5f32, 16.5f32, 0.16f32)
   for (i in 0u32 until 9u32) {
     val p = v3(((i % 3u32).toF32() - 1.0f32) * 5.5f32, ((i / 3u32).toF32() - 1.0f32) * 5.5f32, 0.0f32)
-    slab(kerb, p + Vec3(z = 0.045f32), 4.2f32, 4.2f32, 0.09f32, 0.04f32)
+    archSlab(kerb, p + Vec3(z = 0.045f32), 4.2f32, 4.2f32, 0.09f32, 0.04f32)
     val key = (seed +% i) *% 2654435761u32
     val floors = 6u32 + ((key ^ (key >> 15)) % 17u32)
     at(p + Vec3(z = 0.09f32)) { tower(this, skin, floors, key) }
@@ -89,7 +89,7 @@ fun Scene.cityBlock(&mut this, seed: U32 = 42u32) {
       val top = base + Vec3(z = 0.91f32)
       rod(skin.trim, base, top, 0.022f32)
       rod(skin.trim, top, top - Vec3(y = 0.33f32), 0.018f32)
-      slab(skin.occupied, top - Vec3(y = 0.31f32, z = 0.031f32), 0.103f32, 0.21f32, 0.041f32)
+      archSlab(skin.occupied, top - Vec3(y = 0.31f32, z = 0.031f32), 0.103f32, 0.21f32, 0.041f32)
     }
   }
   for (i in 0u32 until 24u32) {
@@ -97,8 +97,8 @@ fun Scene.cityBlock(&mut this, seed: U32 = 42u32) {
     for (s in 0u32 until 2u32) {
       val x = side(s) * 2.75f32
       if (y.abs() < 2.03f32 || y.abs() > 3.47f32) {
-        slab(kerb, v3(x, y, 0.003f32), 0.04f32, 0.38f32, 0.006f32)
-        slab(kerb, v3(y, x, 0.003f32), 0.38f32, 0.04f32, 0.006f32)
+        archSlab(kerb, v3(x, y, 0.003f32), 0.04f32, 0.38f32, 0.006f32)
+        archSlab(kerb, v3(y, x, 0.003f32), 0.38f32, 0.04f32, 0.006f32)
       }
     }
   }

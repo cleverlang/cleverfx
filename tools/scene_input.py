@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -14,7 +15,7 @@ from mesh_assets import materialize_assets
 
 
 ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_CLEVER = "/Users/betterclever/projects/clever/worktrees/gpu-reg-lean/.lake/build/bin/clever"
+DEFAULT_CLEVER = shutil.which("clever") or "clever"
 STREAM_MARKER = "===CLEVERFX_STREAM==="
 MESH_PATH = re.compile(r'(\bmesh\b[^\n]*?\bpath[ \t]+)"((?:[^"\\\n]|\\.)*)"')
 LIPSYNC_FPS = 60

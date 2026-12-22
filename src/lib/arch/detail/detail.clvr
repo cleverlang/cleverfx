@@ -13,7 +13,7 @@ internal fun polar(r: F32, a: F32, z: F32 = 0.0f32): Vec3 = v3(r * a.cos(), r * 
 internal fun phase(i: U32, count: U32): F32 = TAU * i.toF32() / count.toF32()
 internal fun side(i: U32): F32 = if (i == 0u32) { -1.0f32 } else { 1.0f32 }
 
-fun Scene.slab(&mut this, mat: Mat, p: Vec3, w: F32, d: F32, h: F32, bevel: F32 = 0.018f32) {
+fun Scene.archSlab(&mut this, mat: Mat, p: Vec3, w: F32, d: F32, h: F32, bevel: F32 = 0.018f32) {
   val half = v3(w, d, h).scale(0.5f32)
   val edge = clampf(bevel, 0.0f32, clampf(half.x, 0.0f32, clampf(half.y, 0.0f32, half.z)) * 0.95f32)
   rbox(RBox(c = p, half = half, r = edge, mat = mat))

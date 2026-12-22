@@ -97,7 +97,7 @@ fun Scene.quadDrone(&mut this, t: F32 = 0.0f32) {
   val green = emit(Emit(rad = rgb(0.024f32, 4.1f32, 0.67f32)))
   val body = polyBox(v3(0.88f32, 1.23f32, 0.451f32), Vec3(z = 0.591f32), 2u32)
   poly(body.subdivided(2u32), shell)
-  slab(carbon, Vec3(z = 0.421f32), 0.7f32, 0.991f32, 0.162f32, 0.073f32)
+  archSlab(carbon, Vec3(z = 0.421f32), 0.7f32, 0.991f32, 0.162f32, 0.073f32)
   for (i in 0u32 until 4u32) {
     val a = 0.25f32 * PI + phase(i, 4u32)
     val p = polar(1.346f32, a, 0.59f32)
@@ -135,7 +135,7 @@ fun Scene.serverRack(&mut this, seed: U32 = 17u32) {
   val orange = enamel(rgb(0.84f32, 0.184f32, 0.026f32))
   val ok = emit(Emit(rad = rgb(0.021f32, 2.7f32, 0.48f32)))
   val busy = emit(Emit(rad = rgb(3.6f32, 0.61f32, 0.053f32)))
-  slab(black, Vec3(y = 0.066f32, z = 1.74f32), 1.58f32, 1.21f32, 3.48f32, 0.06f32)
+  archSlab(black, Vec3(y = 0.066f32, z = 1.74f32), 1.58f32, 1.21f32, 3.48f32, 0.06f32)
   // Punch actual rack-mount holes into each flange before standing it upright.
   var rail = profileRoundedRect(0.109f32, 3.34f32, 0.018f32, 3u32)
   var ends = Buf<U32>()
@@ -151,16 +151,16 @@ fun Scene.serverRack(&mut this, seed: U32 = 17u32) {
   for (s in 0u32 until 2u32) { triMesh(flange, aluminum, v3(side(s) * 0.703f32, -0.536f32, 1.74f32), Vec3(x = HALF_PI)) }
   for (i in 0u32 until 14u32) {
     val z = 0.25f32 + i.toF32() * 0.23f32
-    slab(aluminum, Vec3(y = -0.55f32, z = z), 1.284f32, 0.24f32, 0.214f32)
+    archSlab(aluminum, Vec3(y = -0.55f32, z = z), 1.284f32, 0.24f32, 0.214f32)
     for (j in 0u32 until 8u32) {
       val x = j.toF32() * 0.114f32 - 0.546f32
-      slab(port, v3(x, -0.672f32, z), 0.101f32, 0.026f32, 0.139f32, 0.007f32)
-      slab(black, v3(x, -0.689f32, z + 0.03f32), 0.069f32, 0.018f32, 0.046f32, 0.005f32)
+      archSlab(port, v3(x, -0.672f32, z), 0.101f32, 0.026f32, 0.139f32, 0.007f32)
+      archSlab(black, v3(x, -0.689f32, z + 0.03f32), 0.069f32, 0.018f32, 0.046f32, 0.005f32)
       val status = if (noiseAt(v3(x, z, 0.0f32).scale(20.0f32), seed) > 0.61f32) { busy } else { ok }
       bead(status, v3(x, -0.692f32, z - 0.044f32), 0.012f32)
     }
     for (j in 0u32 until 9u32) {
-      slab(port, v3(0.348f32 + j.toF32() * 0.031f32, -0.671f32, z), 0.016f32, 0.02f32, 0.126f32)
+      archSlab(port, v3(0.348f32 + j.toF32() * 0.031f32, -0.671f32, z), 0.016f32, 0.02f32, 0.126f32)
     }
   }
   for (i in 0u32 until 12u32) {

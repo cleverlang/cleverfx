@@ -6,16 +6,16 @@
 #   make test-clever  src/hal/gpu_hal.clvr -> `clever c --caps=host`, ABI-checked against
 #                     cfx_hal.h, linked with each archive and run (gpuHalSmoke)
 #   make loc          line counts of the HAL sources
-CLEVER ?= /Users/betterclever/projects/clever/worktrees/gpu-reg-lean/.lake/build/bin/clever
-CLEVER_STAGES ?= /Users/betterclever/projects/clever/worktrees/gpu-graphics-stages/.lake/build/bin/clever
-SHADOW ?= /Users/betterclever/projects/clever/worktrees/gpu-graphics-stages/tests/gpu/hwrt_shadow_query.clvr
+CLEVER ?= $(shell command -v clever || echo clever)
+CLEVER_STAGES ?= $(CLEVER)
+SHADOW ?= $(CURDIR)/shaders/hwrt_shadow_query.clvr
 ifeq ($(shell uname -s),Darwin)
   # The Android emulator ships glslangValidator without the executable bit; use a copy.
   GLSLANG ?= build/glslangValidator
 else
   GLSLANG ?= glslangValidator
 endif
-VK_SDK ?= /Users/betterclever/projects/clever/clever-world/packages/clever-vulkan-rt/build/sdk/include
+VK_SDK ?= $(VULKAN_SDK)/include
 VK_LOADER ?= $(HOME)/Library/Android/sdk/emulator/lib64/vulkan/libvulkan.dylib
 PKG_CONFIG ?= pkg-config
 JSON_CFLAGS := $(shell $(PKG_CONFIG) --cflags json-c)
@@ -73,7 +73,7 @@ build/shadow.metal build/shadow.metallib.json: $(SHADOW) | build
 # The compiler at this revision decorates function-local struct copies with Offset
 # (VUID-StandaloneSpirv-None-10684); clever-vulkan-rt's offline spirv-layout pass gives them an
 # undecorated type, keeping the descriptor ABI. Without the tool the raw module is used.
-SPIRV_LAYOUT ?= /Users/betterclever/projects/clever/clever-world/packages/clever-vulkan-rt/build/spirv-layout
+SPIRV_LAYOUT ?= spirv-layout
 fix_layout = if [ -x "$(SPIRV_LAYOUT)" ]; then "$(SPIRV_LAYOUT)" $(1) $(2); else cp $(1) $(2); fi
 build/shadow.spv build/shadow.spv.json: $(SHADOW) | build
 	$(CLEVER_STAGES) spirv $< -o build/shadow.raw.spv --emit-reflection build/shadow.spv.json

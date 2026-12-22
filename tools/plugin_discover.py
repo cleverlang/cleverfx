@@ -18,6 +18,7 @@ import os
 from pathlib import Path
 import platform
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -26,7 +27,7 @@ import urllib.request
 
 
 ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_CLEVER = "/Users/betterclever/projects/clever/worktrees/gpu-reg-lean/.lake/build/bin/clever"
+DEFAULT_CLEVER = shutil.which("clever") or "clever"
 RECORD = "#@cleverfx-plugin "
 API = 1
 KINDS = ("geometry", "sim", "shader", "pass", "oracle")

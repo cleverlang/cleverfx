@@ -40,7 +40,7 @@ private fun hipRoof(sc: &mut Scene, w: F32, z: F32, tile: Mat, copper: Mat, wood
     sc.pipe(copper, edge, 0.025f32)
   }
   val h = z + (w - 1.0f32) * 0.46f32
-  sc.slab(tile, Vec3(z = h), 2.33f32, 0.24f32, 0.25f32, 0.045f32)
+  sc.archSlab(tile, Vec3(z = h), 2.33f32, 0.24f32, 0.25f32, 0.045f32)
   for (s in 0u32 until 2u32) {
     sc.bead(copper, v3(side(s) * 1.14f32, 0.0f32, h + 0.09f32), 0.104f32)
   }
@@ -53,44 +53,44 @@ fun Scene.japanesePavilion(&mut this, tiers: U32 = 2u32) {
   val tile = alloy(rgb(0.085f32, 0.131f32, 0.15f32), 0.46f32)
   val copper = alloy(rgb(0.62f32, 0.285f32, 0.091f32))
   for (j in 0u32 until 21u32) {
-    slab(hinoki, Vec3(y = (j.toF32() - 10.0f32) * 0.25f32, z = 0.43f32), 7.6f32, 0.244f32, 0.12f32)
+    archSlab(hinoki, Vec3(y = (j.toF32() - 10.0f32) * 0.25f32, z = 0.43f32), 7.6f32, 0.244f32, 0.12f32)
   }
   for (s in 0u32 until 2u32) {
     val y = side(s) * 1.79f32
-    slab(beam, Vec3(y = y, z = 0.29f32), 7.5f32, 0.225f32, 0.22f32)
-    slab(beam, Vec3(y = y, z = 2.91f32), 7.64f32, 0.22f32, 0.24f32)
+    archSlab(beam, Vec3(y = y, z = 0.29f32), 7.5f32, 0.225f32, 0.22f32)
+    archSlab(beam, Vec3(y = y, z = 2.91f32), 7.64f32, 0.22f32, 0.24f32)
     for (i in 0u32 until 5u32) {
       val x = (i.toF32() - 2.0f32) * 1.46f32
-      slab(beam, v3(x, y, 1.53f32), 0.2f32, 0.2f32, 3.06f32)
-      slab(hinoki, v3(x, y, 2.73f32), 0.51f32, 0.26f32, 0.14f32)
-      slab(hinoki, v3(x, 0.0f32, 2.95f32), 0.15f32, 5.27f32, 0.155f32)
-      slab(copper, v3(x, y, 0.58f32), 0.212f32, 0.212f32, 0.177f32)
+      archSlab(beam, v3(x, y, 1.53f32), 0.2f32, 0.2f32, 3.06f32)
+      archSlab(hinoki, v3(x, y, 2.73f32), 0.51f32, 0.26f32, 0.14f32)
+      archSlab(hinoki, v3(x, 0.0f32, 2.95f32), 0.15f32, 5.27f32, 0.155f32)
+      archSlab(copper, v3(x, y, 0.58f32), 0.212f32, 0.212f32, 0.177f32)
     }
     val x = side(s) * 2.88f32
-    slab(screen, v3(x, 0.0f32, 1.63f32), 0.044f32, 3.5f32, 2.21f32)
+    archSlab(screen, v3(x, 0.0f32, 1.63f32), 0.044f32, 3.5f32, 2.21f32)
     for (j in 0u32 until 13u32) {
-      slab(beam, v3(x, j.toF32() * 0.29f32 - 1.74f32, 1.63f32), 0.11f32, 0.039f32, 2.28f32)
+      archSlab(beam, v3(x, j.toF32() * 0.29f32 - 1.74f32, 1.63f32), 0.11f32, 0.039f32, 2.28f32)
     }
     for (i in 0u32 until 9u32) {
       val z = 0.55f32 + i.toF32() * 0.27f32
-      slab(beam, v3(x, 0.0f32, z), 0.094f32, 3.57f32, 0.035f32)
-      slab(beam, v3(0.0f32, y, z), 5.8f32, 0.113f32, 0.035f32)
+      archSlab(beam, v3(x, 0.0f32, z), 0.094f32, 3.57f32, 0.035f32)
+      archSlab(beam, v3(0.0f32, y, z), 5.8f32, 0.113f32, 0.035f32)
     }
-    slab(screen, v3(0.0f32, y, 1.63f32), 5.8f32, 0.041f32, 2.21f32)
+    archSlab(screen, v3(0.0f32, y, 1.63f32), 5.8f32, 0.041f32, 2.21f32)
     for (j in 0u32 until 21u32) {
-      slab(beam, v3(j.toF32() * 0.292f32 - 2.92f32, y, 1.63f32), 0.04f32, 0.098f32, 2.28f32)
+      archSlab(beam, v3(j.toF32() * 0.292f32 - 2.92f32, y, 1.63f32), 0.04f32, 0.098f32, 2.28f32)
     }
   }
   for (k in 0u32 until 3u32) {
     val d = k.toF32()
-    slab(hinoki, v3(0.0f32, -3.31f32 + d * 0.27f32, 0.081f32 + d * 0.163f32), 2.93f32, 0.29f32, 0.162f32)
+    archSlab(hinoki, v3(0.0f32, -3.31f32 + d * 0.27f32, 0.081f32 + d * 0.163f32), 2.93f32, 0.29f32, 0.162f32)
   }
-  slab(beam, Vec3(z = 3.03f32), 6.53f32, 4.35f32, 0.2f32)
+  archSlab(beam, Vec3(z = 3.03f32), 6.53f32, 4.35f32, 0.2f32)
   hipRoof(this, 4.06f32, 3.02f32, tile, copper, beam)
   if (tiers > 1u32) {
-    slab(beam, Vec3(z = 4.17f32), 3.78f32, 1.83f32, 0.79f32)
+    archSlab(beam, Vec3(z = 4.17f32), 3.78f32, 1.83f32, 0.79f32)
     for (i in 0u32 until 17u32) {
-      slab(hinoki, v3(i.toF32() * 0.22f32 - 1.76f32, -0.93f32, 4.26f32), 0.095f32, 0.16f32, 0.51f32)
+      archSlab(hinoki, v3(i.toF32() * 0.22f32 - 1.76f32, -0.93f32, 4.26f32), 0.095f32, 0.16f32, 0.51f32)
     }
     hipRoof(this, 2.69f32, 4.46f32, tile, copper, beam)
   }
@@ -105,19 +105,19 @@ fun Scene.toriiGate(&mut this, span: F32 = 3.5f32) {
     val x = side(s) * span * 0.5f32
     val base = Vec3(x = x)
     val head = v3(x * 0.935f32, 0.0f32, 3.91f32)
-    slab(stone, base + Vec3(z = 0.135f32), 0.76f32, 0.76f32, 0.27f32, 0.048f32)
+    archSlab(stone, base + Vec3(z = 0.135f32), 0.76f32, 0.76f32, 0.27f32, 0.048f32)
     disc(stone, base + Vec3(z = 0.26f32), 0.31f32, 0.14f32)
     rod(red, base + Vec3(z = 0.37f32), head, 0.19f32)
     disc(ink, base + Vec3(z = 0.39f32), 0.216f32, 0.57f32)
     rim(gold, base + Vec3(z = 0.955f32), 0.214f32, 0.015f32)
     disc(ink, head - Vec3(z = 0.141f32), 0.27f32, 0.17f32)
-    slab(red, head - Vec3(z = 0.11f32), 0.64f32, 0.55f32, 0.125f32)
-    slab(red, v3(x * 1.12f32, 0.0f32, 3.19f32), 0.088f32, 0.29f32, 0.38f32)
+    archSlab(red, head - Vec3(z = 0.11f32), 0.64f32, 0.55f32, 0.125f32)
+    archSlab(red, v3(x * 1.12f32, 0.0f32, 3.19f32), 0.088f32, 0.29f32, 0.38f32)
   }
-  slab(red, Vec3(z = 3.18f32), span * 1.36f32, 0.195f32, 0.242f32)
-  slab(red, Vec3(z = 3.57f32), 0.26f32, 0.16f32, 0.57f32)
-  slab(gold, Vec3(y = -0.12f32, z = 3.51f32), 0.52f32, 0.055f32, 0.72f32)
-  slab(ink, Vec3(y = -0.152f32, z = 3.51f32), 0.45f32, 0.037f32, 0.64f32)
+  archSlab(red, Vec3(z = 3.18f32), span * 1.36f32, 0.195f32, 0.242f32)
+  archSlab(red, Vec3(z = 3.57f32), 0.26f32, 0.16f32, 0.57f32)
+  archSlab(gold, Vec3(y = -0.12f32, z = 3.51f32), 0.52f32, 0.055f32, 0.72f32)
+  archSlab(ink, Vec3(y = -0.152f32, z = 3.51f32), 0.45f32, 0.037f32, 0.64f32)
   rim(gold, v3(0.0f32, -0.176f32, 3.51f32), 0.147f32, 0.012f32, 121u8)
   for (i in 0u32 until 6u32) {
     val a = phase(i, 6u32)
@@ -174,7 +174,7 @@ fun Scene.stoneArchBridge(&mut this, width: F32 = 1.74f32) {
       }
     }
     triMesh(sweep(rail, Buf<F32>(), profileRoundedRect(0.175f32, 0.14f32, 0.028f32, 3u32), true, false, true), pale)
-    slab(dark, v3(side(j) * 3.35f32, 0.0f32, -0.28f32), 0.71f32, width + 0.24f32, 0.78f32)
+    archSlab(dark, v3(side(j) * 3.35f32, 0.0f32, -0.28f32), 0.71f32, width + 0.24f32, 0.78f32)
   }
 }
 
@@ -182,18 +182,18 @@ fun Scene.courtyardPool(&mut this, ripples: F32 = 0.016f32) {
   val travertine = masonry(rgb(0.7f32, 0.59f32, 0.44f32))
   val slate = masonry(rgb(0.054f32, 0.125f32, 0.114f32))
   val pond = water(Water(col = rgb(0.83f32, 0.965f32, 0.957f32), absorb = rgb(0.71f32, 0.216f32, 0.13f32), waveAmp = ripples))
-  slab(slate, Vec3(z = -0.68f32), 13.1f32, 8.1f32, 0.16f32)
-  slab(pond, Vec3(z = -0.35f32), 13.0f32, 8.0f32, 0.49f32)
+  archSlab(slate, Vec3(z = -0.68f32), 13.1f32, 8.1f32, 0.16f32)
+  archSlab(pond, Vec3(z = -0.35f32), 13.0f32, 8.0f32, 0.49f32)
   for (i in 0u32 until 2u32) {
     val s = side(i)
     for (j in 0u32 until 2u32) {
       val shift = j.toF32() * 0.42f32
       val z = -0.386f32 + 0.114f32 * j.toF32()
       for (k in 0u32 until 14u32) {
-        slab(travertine, v3(k.toF32() - 6.5f32, s * (4.19f32 + shift), z), 0.991f32, 0.433f32, 0.77f32)
+        archSlab(travertine, v3(k.toF32() - 6.5f32, s * (4.19f32 + shift), z), 0.991f32, 0.433f32, 0.77f32)
       }
       for (k in 0u32 until 8u32) {
-        slab(travertine, v3(s * (6.68f32 + shift), k.toF32() - 3.5f32, z), 0.43f32, 0.991f32, 0.77f32)
+        archSlab(travertine, v3(s * (6.68f32 + shift), k.toF32() - 3.5f32, z), 0.43f32, 0.991f32, 0.77f32)
       }
     }
   }

@@ -53,14 +53,14 @@ fun Scene.precisionWatch(&mut this, t: F32 = 0.0f32) {
     val y = side(s)
     for (k in 0u32 until 2u32) {
       val x = side(k) * 0.504f32
-      slab(steel, v3(x, y * 0.934f32, 0.139f32), 0.158f32, 0.491f32, 0.252f32, 0.056f32)
-      slab(gold, v3(x, y * 1.014f32, 0.259f32), 0.077f32, 0.245f32, 0.016f32)
+      archSlab(steel, v3(x, y * 0.934f32, 0.139f32), 0.158f32, 0.491f32, 0.252f32, 0.056f32)
+      archSlab(gold, v3(x, y * 1.014f32, 0.259f32), 0.077f32, 0.245f32, 0.016f32)
     }
     rod(steel, v3(-0.46f32, y * 1.098f32, 0.14f32), v3(0.46f32, y * 1.098f32, 0.14f32), 0.048f32)
     for (j in 0u32 until 4u32) {
       val center = v3(0.0f32, y * (1.111f32 + 0.148f32 * j.toF32()), 0.129f32)
-      slab(steel, center, 0.832f32, 0.146f32, 0.189f32, 0.034f32)
-      slab(gold, center + Vec3(z = 0.091f32), 0.348f32, 0.131f32, 0.043f32, 0.016f32)
+      archSlab(steel, center, 0.832f32, 0.146f32, 0.189f32, 0.034f32)
+      archSlab(gold, center + Vec3(z = 0.091f32), 0.348f32, 0.131f32, 0.043f32, 0.016f32)
     }
   }
   val crown = Vec3(x = 0.982f32, z = 0.17f32)
@@ -181,11 +181,11 @@ fun Scene.glassPrismSet(&mut this) {
   for (s in 0u32 until 2u32) {
     val y = side(s) * 0.154f32
     rod(frame, v3(-1.35f32, y, 0.093f32), v3(1.35f32, y, 0.093f32), 0.052f32)
-    slab(brass, Vec3(x = side(s) * 1.297f32, z = 0.06f32), 0.09f32, 0.45f32, 0.12f32)
+    archSlab(brass, Vec3(x = side(s) * 1.297f32, z = 0.06f32), 0.09f32, 0.45f32, 0.12f32)
   }
   for (i in 0u32 until 3u32) {
     val x = (i.toF32() - 1.0f32) * 0.89f32
-    slab(frame, Vec3(x = x, z = 0.14f32), 0.44f32, 0.46f32, 0.134f32)
+    archSlab(frame, Vec3(x = x, z = 0.14f32), 0.44f32, 0.46f32, 0.134f32)
     disc(brass, Vec3(x = x, z = 0.2f32), 0.096f32, 0.274f32)
     rim(frame, Vec3(x = x, z = 0.391f32), 0.095f32, 0.012f32)
     if (i == 1u32) {

@@ -77,7 +77,7 @@ fun Scene.pendulumWave(&mut this, t: F32 = 0.0f32) {
   val cord = alloy(gray(0.46f32))
   for (s in 0u32 until 2u32) {
     val x = side(s) * 2.12f32
-    slab(frame, Vec3(x = x, z = 0.056f32), 0.29f32, 2.06f32, 0.112f32)
+    archSlab(frame, Vec3(x = x, z = 0.056f32), 0.29f32, 2.06f32, 0.112f32)
     for (k in 0u32 until 2u32) {
       rod(frame, v3(x, side(k) * 0.92f32, 0.06f32), v3(x, side(k) * 0.24f32, 2.23f32), 0.048f32)
     }
@@ -98,7 +98,7 @@ fun Scene.pendulumWave(&mut this, t: F32 = 0.0f32) {
 
 fun Scene.acousticWaveGrid(&mut this, t: F32 = 0.0f32) {
   val body = alloy(rgb(0.11f32, 0.19f32, 0.23f32))
-  slab(body, Vec3(z = -0.07f32), 4.12f32, 4.12f32, 0.14f32, 0.05f32)
+  archSlab(body, Vec3(z = -0.07f32), 4.12f32, 4.12f32, 0.14f32, 0.05f32)
   var caps = Buf<Mat>()
   for (i in 0u32 until 12u32) {
     val u = i.toF32() / 11.0f32
@@ -111,7 +111,7 @@ fun Scene.acousticWaveGrid(&mut this, t: F32 = 0.0f32) {
     val b = v3(x + 0.86f32, y, 0.0f32).len()
     val u = 0.5f32 + 0.25f32 * ((a * 6.0f32 - t * 3.0f32).sin() + (b * 6.0f32 - t * 3.0f32).sin())
     val h = 0.1f32 + 1.32f32 * u
-    slab(body, v3(x, y, h * 0.5f32), 0.16f32, 0.16f32, h)
-    slab(caps[(clampf(u, 0.0f32, 1.0f32) * 11.0f32).truncU64()], v3(x, y, h + 0.019f32), 0.164f32, 0.164f32, 0.038f32)
+    archSlab(body, v3(x, y, h * 0.5f32), 0.16f32, 0.16f32, h)
+    archSlab(caps[(clampf(u, 0.0f32, 1.0f32) * 11.0f32).truncU64()], v3(x, y, h + 0.019f32), 0.164f32, 0.164f32, 0.038f32)
   }
 }

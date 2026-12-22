@@ -33,7 +33,7 @@ import tempfile
 import zlib
 
 ROOT = Path(__file__).resolve().parents[2]
-CLEVER = os.environ.get("CLEVER_BIN") or "/Users/betterclever/projects/clever/worktrees/gpu-reg-lean/.lake/build/bin/clever"
+CLEVER = os.environ.get("CLEVER_BIN") or shutil.which("clever") or "clever"
 FFMPEG = shutil.which("ffmpeg") or "/opt/homebrew/bin/ffmpeg"
 SIPS = shutil.which("sips")
 BLENDER_PY = next(iter(sorted(Path("/Applications/Blender.app/Contents/Resources").glob("*/python/bin/python3*"))), None)

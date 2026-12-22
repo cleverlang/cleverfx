@@ -20,7 +20,7 @@ fun Scene.vinylTurntable(&mut this, t: F32 = 0.0f32) {
     disc(ebony, v3(side(i % 2u32) * 1.19f32, side(i / 2u32) * 0.89f32, 0.0f32), 0.129f32, 0.107f32)
   }
   triMesh(extrude(profileRoundedRect(2.93f32, 2.29f32, 0.161f32, 8u32), 0.255f32, 0.04f32), walnut, Vec3(z = 0.084f32))
-  slab(ebony, Vec3(z = 0.344f32), 2.81f32, 2.17f32, 0.035f32)
+  archSlab(ebony, Vec3(z = 0.344f32), 2.81f32, 2.17f32, 0.035f32)
   val p = v3(-0.296f32, 0.0f32, 0.36f32)
   disc(silver, p, 1.027f32, 0.169f32)
   rim(ebony, p + Vec3(z = 0.088f32), 1.028f32, 0.036f32)
@@ -48,8 +48,8 @@ fun Scene.vinylTurntable(&mut this, t: F32 = 0.0f32) {
   }
   pipe(silver, arm, 0.031f32)
   val tip = arm[40u64]
-  slab(ebony, tip - Vec3(z = 0.032f32), 0.146f32, 0.218f32, 0.095f32)
-  slab(label, tip - Vec3(z = 0.089f32), 0.093f32, 0.127f32, 0.043f32)
+  archSlab(ebony, tip - Vec3(z = 0.032f32), 0.146f32, 0.218f32, 0.095f32)
+  archSlab(label, tip - Vec3(z = 0.089f32), 0.093f32, 0.127f32, 0.043f32)
   rod(silver, tip - Vec3(z = 0.1f32), tip - Vec3(y = 0.066f32, z = 0.108f32), 0.005f32)
   disc(silver, v3(1.165f32, -0.789f32, 0.361f32), 0.148f32, 0.089f32)
   rim(lamp, v3(1.165f32, -0.789f32, 0.442f32), 0.15f32, 0.009f32)
@@ -62,11 +62,11 @@ fun Scene.espressoMachine(&mut this, pressure: F32 = 9.0f32) {
   val black = enamel(gray(0.024f32))
   val cup = enamel(rgb(0.91f32, 0.847f32, 0.715f32))
   val crema = enamel(rgb(0.46f32, 0.19f32, 0.041f32))
-  slab(body, Vec3(z = 0.123f32), 1.91f32, 1.53f32, 0.246f32, 0.075f32)
-  slab(body, Vec3(y = 0.41f32, z = 1.08f32), 1.91f32, 0.776f32, 1.89f32, 0.114f32)
-  slab(chrome, Vec3(y = 0.028f32, z = 0.87f32), 1.662f32, 0.047f32, 1.29f32)
-  slab(body, Vec3(z = 1.689f32), 1.94f32, 1.42f32, 0.651f32, 0.085f32)
-  slab(chrome, Vec3(z = 2.014f32), 1.85f32, 1.349f32, 0.056f32)
+  archSlab(body, Vec3(z = 0.123f32), 1.91f32, 1.53f32, 0.246f32, 0.075f32)
+  archSlab(body, Vec3(y = 0.41f32, z = 1.08f32), 1.91f32, 0.776f32, 1.89f32, 0.114f32)
+  archSlab(chrome, Vec3(y = 0.028f32, z = 0.87f32), 1.662f32, 0.047f32, 1.29f32)
+  archSlab(body, Vec3(z = 1.689f32), 1.94f32, 1.42f32, 0.651f32, 0.085f32)
+  archSlab(chrome, Vec3(z = 2.014f32), 1.85f32, 1.349f32, 0.056f32)
   for (j in 0u32 until 2u32) {
     val x = side(j) * 0.654f32
     rod(chrome, v3(x, -0.69f32, 1.69f32), v3(x, -0.816f32, 1.69f32), 0.133f32)
@@ -97,8 +97,8 @@ fun Scene.espressoMachine(&mut this, pressure: F32 = 9.0f32) {
   }
   pipe(chrome, wand, 0.032f32)
   rod(black, wand[19u64], wand[22u64], 0.042f32)
-  slab(black, Vec3(y = -0.381f32, z = 0.247f32), 1.76f32, 0.704f32, 0.038f32)
-  for (i in 0u32 until 27u32) { slab(chrome, v3((i.toF32() - 13.0f32) * 0.063f32, -0.383f32, 0.278f32), 0.032f32, 0.673f32, 0.03f32) }
+  archSlab(black, Vec3(y = -0.381f32, z = 0.247f32), 1.76f32, 0.704f32, 0.038f32)
+  for (i in 0u32 until 27u32) { archSlab(chrome, v3((i.toF32() - 13.0f32) * 0.063f32, -0.383f32, 0.278f32), 0.032f32, 0.673f32, 0.03f32) }
   val p = Vec3(y = -0.43f32, z = 0.293f32)
   disc(cup, p, 0.35f32, 0.038f32)
   rim(cup, p + Vec3(z = 0.034f32), 0.339f32, 0.021f32)
@@ -142,7 +142,7 @@ fun Scene.parametricChair(&mut this, recline: F32 = 0.34f32, width: F32 = 1.23f3
     pipe(steel, curve, 0.035f32)
     rod(steel, v3(x, -0.23f32, 0.611f32), v3(x, -0.23f32, 0.702f32), 0.047f32)
     rod(steel, v3(x, 0.125f32, 0.58f32), v3(x, 0.125f32, 0.661f32), 0.047f32)
-    for (k in 0u32 until 2u32) { slab(cork, v3(x, side(k) * 0.251f32, 0.034f32), 0.087f32, 0.145f32, 0.068f32) }
+    for (k in 0u32 until 2u32) { archSlab(cork, v3(x, side(k) * 0.251f32, 0.034f32), 0.087f32, 0.145f32, 0.068f32) }
   }
   rod(steel, v3(-width * 0.344f32, 0.454f32, 0.052f32), v3(width * 0.344f32, 0.454f32, 0.052f32), 0.034f32)
 }
@@ -155,7 +155,7 @@ fun Scene.neonSign(&mut this, color: Vec3? = null) {
   val radiance = color ?: rgb(7.0f32, 0.224f32, 0.082f32)
   val neon = emit(Emit(rad = radiance))
   val blue = emit(Emit(rad = rgb(0.07f32, 1.85f32, 3.87f32)))
-  slab(metal, Vec3(y = 0.2f32, z = 0.96f32), 3.91f32, 0.095f32, 1.92f32, 0.046f32)
+  archSlab(metal, Vec3(y = 0.2f32, z = 0.96f32), 3.91f32, 0.095f32, 1.92f32, 0.046f32)
   var frame = Buf<Vec3>()
   val profile = profileRoundedRect(3.53f32, 1.51f32, 0.33f32, 12u32)
   for (i in 0u64 until profile.len) { frame.push(v3(profile[i].x, 0.046f32, profile[i].y + 0.96f32)) }

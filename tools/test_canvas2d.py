@@ -10,12 +10,13 @@
 """
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parent.parent
-CLEVER = os.environ.get("CLEVER_BIN", "/Users/betterclever/projects/clever/worktrees/gpu-reg-lean/.lake/build/bin/clever")
+CLEVER = os.environ.get("CLEVER_BIN") or shutil.which("clever") or "clever"
 SCENE = """package canvas_parity
 import std.*
 import cleverfx.*

@@ -8,11 +8,10 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
-STAGES=/Users/betterclever/projects/clever/worktrees/gpu-graphics-stages
-CLEVER=${CLEVER_STAGES_BIN:-$STAGES/.lake/build/bin/clever}
-SPIRV_VAL=${SPIRV_VAL:-$(command -v spirv-val || echo "$STAGES/out/khronos/build/spirv-val")}
-[[ -x "$CLEVER" ]] || { echo "gpu_gate: CleverLang stages compiler not found at $CLEVER" >&2; exit 1; }
-[[ -x "$SPIRV_VAL" ]] || { echo "gpu_gate: spirv-val not found (set SPIRV_VAL)" >&2; exit 1; }
+CLEVER=${CLEVER_STAGES_BIN:-${CLEVER_BIN:-$(command -v clever || true)}}
+SPIRV_VAL=${SPIRV_VAL:-$(command -v spirv-val || true)}
+[[ -n "$CLEVER" && -x "$CLEVER" ]] || { echo "gpu_gate: CleverLang compiler not found (set CLEVER_BIN or install clever on PATH)" >&2; exit 1; }
+[[ -n "$SPIRV_VAL" && -x "$SPIRV_VAL" ]] || { echo "gpu_gate: spirv-val not found (set SPIRV_VAL or install spirv-tools)" >&2; exit 1; }
 
 SRC=engine/src/gpu
 OUT=out/gpu

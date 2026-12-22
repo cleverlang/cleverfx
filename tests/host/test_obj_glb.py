@@ -38,7 +38,7 @@ import time
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools"))
-CLEVER = os.environ.get("CLEVER_BIN") or "/Users/betterclever/projects/clever/worktrees/gpu-reg-lean/.lake/build/bin/clever"
+CLEVER = os.environ.get("CLEVER_BIN") or shutil.which("clever") or "clever"
 BLENDER = os.environ.get("BLENDER", "/Applications/Blender.app/Contents/MacOS/Blender")
 BLENDER_PY = next(iter(sorted(Path("/Applications/Blender.app/Contents/Resources").glob("*/python/bin/python3*"))), None)
 TOLERANCE = 1e-4   # metres, deformed vertices
