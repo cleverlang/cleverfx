@@ -205,7 +205,8 @@ private partial fun buildShape(scene: &mut AskScene, i: U64, fs: &mut Fs, paths:
     return Ok(shapeRect(loc, vmul(x, size.a * 0.5f64), vmul(y, size.b * 0.5f64)))
   }
   // mesh
-  val raw = f.text("path") ?: return Err("missing argument 'path'")
+  val reference = f.text("path") ?: return Err("missing argument 'path'")
+  val raw = strRange(reference.utf8, 0u64, reference.find("?") ?: reference.utf8.len)
   var verts = Buf<V3>()
   var tris = Buf<U32>()
   if (raw.startsWith("@cleverfx-obj/")) {

@@ -12,16 +12,21 @@ import self.prepare.*
 import self.init.*
 import self.plugin_cmd.*
 import self.viewport.*
+import self.host.*
 
 fun usage(o: &mut Out) {
   o.write(b"cleverfx-cli: CleverFX host tools in CleverLang\n\n")
+  o.write(b"  version | doctor | install-skill [--dir DIR]\n")
+  o.write(b"  import FILE.blend|FILE.glb|FILE.obj DIR [--animate|--frame N] [--bake N] [--force]\n")
   o.write(b"  init DIR [--template studio|optics|anim] [--name NAME]\n")
   o.write(b"  spec [SCENE] [--json]\n")
-  o.write(b"  plugin list|validate|init|fetch-plan|verify-pin ...\n")
+  o.write(b"  plugin list|validate|init|fetch|fetch-plan|verify-pin ...\n")
   o.write(b"  prepare RAW_IR WORK_DIR --asset-dir DIR [--shared-assets DIR] [--sandbox]\n")
   o.write(b"  oracle FILE|- [--strict]\n")
   o.write(b"  lint|inspect SCENE [--stream NDJSON|-] [--frames N] [--json] [--strict]\n")
-  o.write(b"  session | mcp          (JSON lines / MCP on stdin; replies on the error stream)\n")
+  o.write(b"  preview | render SCENE [--engine live|auto|classic] [--out FILE] [--strict] [--no-sandbox]\n")
+  o.write(b"  export SCENE | live\n")
+  o.write(b"  session | mcp          (JSON lines / MCP on stdio)\n")
   o.write(b"  viewport SCENE [--port N] [--w W] [--h H]\n")
   o.write(b"  probe FILE [--part NAME] [--t SECONDS]   .cgeo .cfxtake .cfxvol .glb .obj .hdr .png .exr\n")
   o.write(b"  gen cgeo|cfxtake|cfxvol OUT\n")
@@ -37,10 +42,32 @@ partial fun main(io: Io): U8 {
   var inp = sin
   var fs = fs0
   var clock = clock0
-  val paths = pathsOf(args)
   var rest = Buf<String>()
-  for (i in 1u64 until args.len()) { rest.push(str(args.bytes(i))) }
-  val cmd = str(args.bytes(0u64))
+  val cmd = if (args.len() > 0u64) str(args.bytes(0u64)) else "help"
+  var sandbox = true
+  for (i in 1u64 until args.len()) {
+    val a = str(args.bytes(i))
+    if (a == "--sandbox" || a == "--no-sandbox") { sandbox = a == "--sandbox" }
+    else { rest.push(a) }
+  }
+  val paths = hostPaths(fs, args, sandbox)
+  if (cmd == "help" || cmd == "-h" || cmd == "--help") { usage(out); return 0u8 }
+  if (cmd == "version" || cmd == "-v" || cmd == "--version") { puts(out, versionText()); return 0u8 }
+  if (cmd == "doctor") { return doctor(out, fs, paths, args) }
+  if (cmd == "import") {
+    val result = importCommand(fs,paths,net,args,rest)
+    when (result) {
+      is Ok -> { puts(out,result.value.stringify()); return if (jBool(result.value,"ok") ?: false) 0u8 else 1u8 }
+      is Err -> { puts(eout,result.error); return 1u8 }
+    }
+  }
+  if (cmd == "install-skill") {
+    val result = installSkill(out, fs, paths, args, rest)
+    when (result) {
+      is Ok -> return 0u8
+      is Err -> { puts(eout, "cleverfx: ${result.error}"); return 1u8 }
+    }
+  }
   if (cmd == "lint" || cmd == "inspect") { return lintMain(out, eout, inp, fs, paths, rest) }
   if (cmd == "ask") { return askMain(out, eout, inp, fs, paths, rest) }
   if (cmd == "probe") { return probeMain(out, eout, fs, paths, rest) }
@@ -51,15 +78,34 @@ partial fun main(io: Io): U8 {
   if (cmd == "spec") { return specMain(out, eout, fs, paths, args, rest) }
   if (cmd == "plugin") { return pluginMain(out, eout, fs, paths, args, rest) }
   if (cmd == "viewport") { return viewportMain(eout, clock, net, fs, paths, args, rest) }
+  if (cmd == "render" || cmd == "preview") {
+    val result = renderMain(out,eout,inp,fs,paths,clock,net,args,rest,cmd == "preview")
+    when (result) {
+      is Ok -> return result.value
+      is Err -> { puts(eout,"cleverfx: ${result.error}"); return 1u8 }
+    }
+  }
+  if (cmd == "live") { return liveMain(out, inp, fs, paths, clock, net, args) }
+  if (cmd == "export") {
+    if (rest.len != 1u64) { puts(eout,"usage: cleverfx export SCENE"); return 2u8 }
+    val result = exportScene(fs,paths,rest[0u64],"")
+    when (result) {
+      is Ok -> { puts(out,result.value.dir); return 0u8 }
+      is Err -> { puts(eout,result.error); return 1u8 }
+    }
+  }
   if (cmd == "now-ms") {
     val ms = clock.now() / 1000000u64
     puts(out, "${ms}")
     return 0u8
   }
-  // session and mcp answer on the error stream, which is unbuffered: the launcher swaps the
-  // two streams, so the peer reads replies on its standard output
-  if (cmd == "session") { return sessionMain(eout, inp, clock, net, fs, paths, args) }
-  if (cmd == "mcp") { return mcpMain(eout, inp, clock, net, fs, paths, args) }
+  // Older launchers swap the descriptors when starting a helper-backed session.
+  if (args.envString("CFX_HELPER_PORT") != null && args.envString("CFX_LAUNCHER") != null) {
+    if (cmd == "session") { return sessionMain(eout, inp, clock, net, fs, paths, args) }
+    if (cmd == "mcp") { return mcpMain(eout, inp, clock, net, fs, paths, args) }
+  }
+  if (cmd == "session") { return sessionMain(out, inp, clock, net, fs, paths, args) }
+  if (cmd == "mcp") { return mcpMain(out, inp, clock, net, fs, paths, args) }
   usage(eout)
   2u8
 }

@@ -1,13 +1,8 @@
 package cleverfx_cli
 import std.*
 
-// Files. A CleverLang program reaches the file system only through its `Fs` capability,
-// which is confined to one directory (the run's root: CLEVER_ROOT, else the working
-// directory), takes relative paths without `.`/`..` and refuses symbolic links. The
-// `cleverfx` launcher therefore starts this binary with CLEVER_ROOT=/ and passes the
-// physical working directory in CFX_CWD and the repository in CFX_ROOT; every path is made
-// absolute, normalized here, and handed to `Fs` relative to that root.
-
+// Fs resolves only physical, root-relative paths. Preserve its confinement even
+// when a command supplies an absolute path or changes installation prefixes.
 data Paths(
   // the directory `Fs` is confined to, absolute and physical (`/` under the launcher)
   val fsRoot: String,
@@ -18,7 +13,9 @@ data Paths(
   // the CleverFX DSL package directory containing clever.toml + src/
   val pkgRoot: String,
   // macOS: /tmp, /var and /etc are links into /private, which `Fs` would refuse
-  val privateLinks: Bool
+  val privateLinks: Bool,
+  val sandbox: Bool,
+  val work: String
 )
 
 fun pathsOf(args: &Args): Paths {
@@ -27,9 +24,24 @@ fun pathsOf(args: &Args): Paths {
   val fsRoot = if (root == null) cwd.share() else {
     if (pathIsAbsolute(root)) pathNormalize(root) else pathNormalize(pathJoin(cwd, root))
   }
-  val repo = args.envString("CFX_ROOT") ?: cwd.share()
+  val exe = args.envString("CFX_LAUNCHER") ?: args.envString("_") ?: ""
+  val bin = pathParent(absFrom(cwd, exe)) ?: cwd.share()
+  val inferred = if (bin.endsWith("/out/build/cli")) pathNormalize(pathJoin(bin, "../../.."))
+    else if ((bin.endsWith("/bin") || bin.endsWith("/out")) && (exe.endsWith("/cleverfx") || exe.endsWith("/cleverfx-cli") || exe.endsWith("/cleverfx_cli"))) (pathParent(bin) ?: cwd.share())
+    else cwd.share()
+  val repo = absFrom(cwd, args.envString("CFX_HOME") ?: args.envString("CFX_ROOT") ?: inferred)
   val pkg = args.envString("CFX_PKG_ROOT") ?: repo.share()
-  Paths(fsRoot, pathNormalize(cwd), pathNormalize(repo), pathNormalize(pkg), args.envString("CFX_PRIVATE_LINKS") != null)
+  val links = args.envString("CFX_PRIVATE_LINKS") != null || (args.envString("OSTYPE") ?: "").startsWith("darwin") || (args.envString("TMPDIR") ?: "").startsWith("/var/") || cwd.startsWith("/private/") || args.envString("__CF_USER_TEXT_ENCODING") != null
+  Paths(fsRoot, pathNormalize(cwd), repo.share(), pathNormalize(pkg), links, true, pathJoin(repo, "out"))
+}
+
+fun hostPaths(fs: &mut Fs, args: &Args, sandbox: Bool): Paths {
+  val base = pathsOf(args)
+  val share = pathJoin(base.repo, "share/cleverfx")
+  val bundle = isFile(fs, base, pathJoin(share, "SPEC.md"))
+  val pkg = if (bundle) share.share() else base.pkgRoot.share()
+  val work = if (bundle) pathJoin(args.envString("TMPDIR") ?: "/tmp", "cleverfx-work") else base.work.share()
+  base.copy(pkgRoot = pkg, work = absFrom(base.cwd, args.envString("CFX_WORK") ?: work), sandbox = sandbox)
 }
 
 // absolute, normalized form of a path given on the command line or in a request
@@ -56,7 +68,7 @@ fun Paths.fs(&this, abs: &String): Bytes? {
 }
 
 fun outsideRoot(p: &Paths, abs: &String): String =
-  "${abs} is outside ${p.fsRoot}, the only directory this process may read (run through ./cleverfx, which sets CLEVER_ROOT=/)"
+  "${abs} is outside ${p.fsRoot}, the only directory this process may read (set CLEVER_ROOT=/ to allow absolute paths)"
 
 fun isFile(fs: &mut Fs, p: &Paths, abs: &String): Bool {
   val f = p.fs(abs) ?: return false
@@ -67,7 +79,7 @@ fun isFile(fs: &mut Fs, p: &Paths, abs: &String): Bool {
 }
 
 fun isDir(fs: &mut Fs, p: &Paths, abs: &String): Bool {
-  val f = p.fs(abs) ?: return abs.utf8.len == 1u64
+  val f = p.fs(abs) ?: return abs.utf8.len == 1u64 || abs == p.fsRoot
   fs.isDir(f) == 1u64
 }
 
@@ -107,8 +119,18 @@ fun makeDirs(fs: &mut Fs, p: &Paths, abs: &String) {
   }
 }
 
+fun Paths.checkOutput(&this, file: &String): Result<Bool,String> {
+  val abs = this.abs(file)
+  if (this.fs(abs) == null) { return Err(outsideRoot(this,abs)) }
+  if (this.sandbox && isWithinDir(pathJoin(this.pkgRoot,"assets"),abs)) {
+    return Err("sandbox: shared assets are read-only")
+  }
+  Ok(true)
+}
+
 fun writeFile(fs: &mut Fs, p: &Paths, abs: &String, buf: &Bytes): Result<U64, String> {
   val f = p.fs(abs) ?: return Err(outsideRoot(p, abs))
+  p.checkOutput(abs)?
   val parent = pathParent(abs)
   if (parent != null) { makeDirs(fs, p, parent) }
   val h = fs.open(f, 1u64)
@@ -197,4 +219,26 @@ partial fun listDir(fs: &mut Fs, p: &Paths, abs: &String): Buf<String> {
     }
   }
   out
+}
+
+private fun bytesEq(a: &Bytes, b: &Bytes): Bool {
+  if (a.len != b.len) { return false }
+  for (i in 0u64 until a.len) {
+    if (a[i] != b[i]) { return false }
+  }
+  true
+}
+
+fun writeIfChanged(fs: &mut Fs, paths: &Paths, abs: &String, buf: &Bytes): Result<Bool, String> {
+  if (isFile(fs, paths, abs)) {
+    val old = readFile(fs, paths, abs)
+    when (old) {
+      is Ok -> {
+        if (bytesEq(old.value, buf)) { return Ok(false) }
+      }
+      is Err -> {}
+    }
+  }
+  writeFile(fs, paths, abs, buf)?
+  Ok(true)
 }

@@ -1,0 +1,112 @@
+package cleverfx_cli
+import std.*
+import cleverfx.host.loaders.*
+import self.util.*
+import self.ir.*
+import self.ask.*
+
+// A pinhole visibility pass for machines without a connected renderer.
+// It uses the oracle's world geometry and explicit flat material colours.
+// Occlusion, bounds and picking all use the same first surface intersection.
+data Coverage(val count: U64, val left: U64, val top: U64, val right: U64, val bottom: U64)
+
+private fun channel(c: F64): U8 = (255.0f64 * fclamp(c,0.0f64,1.0f64).sqrt()).truncU64().truncU8()
+
+private fun palette(raw: &Bytes, sc: &AskScene): Buf<V3> {
+  var colors = Buf<V3>()
+  for (i in 0u64 until sc.objects.len) { colors.push(V3(0.48f64,0.55f64,0.62f64)) }
+  val lines = splitLines(splitStream(raw).ir)
+  for (i in 0u64 until lines.len) {
+    val token = shlexSplit(lines[i],true)
+    when (token) {
+      is Ok -> {
+        val t = token.value.share()
+        if (t.len > 2u64 && t[0u64] == "material") {
+          val fields = irFields("material",t,3u64)
+          when (fields) {
+            is Ok -> {
+              val col = fields.value.vec("col")
+              if (col != null) {
+                for (k in 0u64 until colors.len) { if (sc.objects[k].mat == t[1u64]) { colors[k] = col } }
+              }
+            }
+            is Err -> {}
+          }
+        }
+      }
+      is Err -> {}
+    }
+  }
+  colors
+}
+
+private fun visible(sc: &AskScene, counts: &Buf<Coverage>, pixels: U64, limit: U64): JsonValue {
+  var order = Buf<U64>()
+  for (i in 0u64 until counts.len) { if (counts[i].count != 0u64) { order.push(i) } }
+  order.sortBy { a,b -> counts[a].count > counts[b].count }
+  var list = jsonArray()
+  for (k in 0u64 until order.len) {
+    if (k >= limit) { break }
+    val i = order[k]
+    val c = counts[i]
+    val rect = jsonArray().plus(jsonNum(c.left.toF64())).plus(jsonNum(c.top.toF64())).plus(jsonNum(c.right.toF64())).plus(jsonNum(c.bottom.toF64()))
+    val o = sc.objects[i].share()
+    val object = jsonObject().with("obj",jsonNum(i.toF64())).with("type",jsonStr(o.kind.share())).with("material",jsonStr(o.mat.share()))
+    list = list.plus(object.with("px",rect).with("pixels",jsonNum(c.count.toF64())).with("share",jsonNum(pyRound(c.count.toF64()/pixels.toF64(),6u32))))
+  }
+  list
+}
+
+partial fun Session.geometry(&mut this, index: U64, req: &JsonValue, fs: &mut Fs, p: &Paths): Result<JsonValue,String> {
+  val w = (jNum(req,"w") ?: 640.0f64).truncU64()
+  val h = (jNum(req,"h") ?: 360.0f64).truncU64()
+  if (w == 0u64 || h == 0u64 || w > 8388608u64 / h) { return Err("invalid preview dimensions") }
+  val view = req.get("view") ?: jsonObject()
+  val cam = askCamera(this.scenes[index],view,true,w.toF64(),h.toF64())?
+  var coverage = Buf<Coverage>()
+  for (i in 0u64 until this.scenes[index].objects.len) {
+    if (!this.scenes[index].objects[i].nocam) { this.scenes[index].ensure(i,fs,p)? }
+    coverage.push(Coverage(0u64,w,h,0u64,0u64))
+  }
+  val colors = palette(this.irs[index],this.scenes[index])
+  val light = vnorm(V3(-0.45f64,-0.60f64,0.85f64))
+  val nudge = req.get("nudge") ?: jsonObject()
+  var moved = this.scenes[index].objects.len
+  var offset = vzero()
+  val selector = jStr(nudge,"object")
+  if (selector != null) {
+    val ids = this.scenes[index].select(selector,selector)?
+    if (ids.len != 1u64) { return Err("select one object to move") }
+    moved = ids[0u64]
+    offset = jVec3(nudge.get("delta") ?: jsonNull()) ?: return Err("invalid drag delta")
+  }
+  var rgb = Bytes.withCapacity(w*h*3u64)
+  for (y in 0u64 until h) {
+    for (x in 0u64 until w) {
+      val d = cameraRay(cam,x.toF64()+0.5f64,y.toF64()+0.5f64)
+      val hit = tracePixel(this.scenes[index],cam.pos,d,moved,offset)
+      var col = vmul(V3(0.25f64,0.38f64,0.55f64),0.85f64 - d.z)
+      if (hit.hit.ok) {
+        val i = hit.index
+        val c = coverage[i]
+        coverage[i] = Coverage(c.count+1u64,if (x < c.left) x else c.left,if (y < c.top) y else c.top,if (x > c.right) x else c.right,y)
+        val diffuse = fmax(0.0f64,vdot(light,hit.hit.n))
+        val facing = fmax(0.0f64,0.0f64-vdot(d,hit.hit.n))
+        val rim = 0.13f64*(1.0f64-facing)*(1.0f64-facing)
+        col = vadd(vmul(colors[i],0.16f64 + 0.82f64*diffuse),vmul(vone(),rim))
+      }
+      rgb.push(channel(col.x)); rgb.push(channel(col.y)); rgb.push(channel(col.z))
+    }
+  }
+  val file = jStr(req,"out") ?: "${p.work}/session/geometry.png"
+  val path = p.abs(file)
+  if (!endsWithNoCase(path,".png")) { return Err("geometry preview requires PNG") }
+  var png = Bytes()
+  pngEncodeWith(png,Image8(w.truncU32(),h.truncU32(),3u32,rgb),false)?
+  writeFile(fs,p,path,png)?
+  this.cameras.clear(); this.cameras.push(cam)
+  this.n[1u64] = this.n[1u64] + 1u64
+  val limit = (jNum(req,"see") ?: 16.0f64).truncU64()
+  val objects = visible(this.scenes[index],coverage,w*h,limit)
+  Ok(jsonObject().with("ok",jsonBool(true)).with("profile",jsonStr("geometry")).with("visible",objects).with("out",jsonStr(path)))
+}

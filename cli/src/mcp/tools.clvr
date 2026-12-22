@@ -1,6 +1,99 @@
 package cleverfx_cli
 import std.*
+import self.util.*
 
-// The tools/list payload: eight tools, kept under the 2250-byte schema budget.
-fun mcpToolsJson(): String =
-  "{\"tools\":[{\"name\":\"spec\",\"description\":\"DSL and CLI reference; with a scene, its plugins too\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"source\":{\"type\":\"string\"}}}},{\"name\":\"inspect\",\"description\":\"Lint a repo-relative path or .clvr source\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"source\":{\"type\":\"string\"},\"stream\":{\"type\":\"string\"}}}},{\"name\":\"preview\",\"description\":\"720p preview and oracle (default one frame)\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"source\":{\"type\":\"string\"},\"frames\":{\"type\":\"integer\"}}}},{\"name\":\"render\",\"description\":\"1080p MP4 or still with oracle\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"source\":{\"type\":\"string\"},\"frames\":{\"type\":\"integer\"},\"fps\":{\"type\":\"integer\"},\"spp\":{\"type\":\"integer\"},\"grade\":{\"enum\":[\"none\",\"film\"]},\"wavefront\":{\"type\":\"boolean\"},\"strict\":{\"type\":\"boolean\"},\"out\":{\"type\":\"string\"}}}},{\"name\":\"render_view\",\"description\":\"Warm-session still; view overrides the camera\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"source\":{\"type\":\"string\"},\"view\":{\"type\":\"object\"},\"profile\":{\"enum\":[\"fast\",\"final\",\"path\"]},\"spp\":{\"type\":\"integer\"},\"w\":{\"type\":\"integer\"},\"h\":{\"type\":\"integer\"},\"out\":{\"type\":\"string\"},\"continue\":{\"type\":\"boolean\"}}}},{\"name\":\"pick\",\"description\":\"Object at pixel x,y of the last render_view\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"integer\"},\"y\":{\"type\":\"integer\"}}}},{\"name\":\"ask\",\"description\":\"Geometry oracle: bounds|screen|ray|contact|auto_frame|plugin\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"source\":{\"type\":\"string\"},\"queries\":{\"type\":\"array\",\"items\":{\"type\":\"object\"}},\"view\":{\"type\":\"object\"}}}},{\"name\":\"live\",\"description\":\"Warm renderer; requests run in order: {op:load,scene} {op:set,edits:[{obj|material,pos,rot,scale,visible,col,rough}]} {op:render,w,h,spp,see:N,view:{frame:all|[obj|material],az,el}} {op:vary,variants:[{edits,view}]} {op:animate,out} objects reset. show: return the picture\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"requests\":{\"type\":\"array\",\"items\":{\"type\":\"object\"}},\"show\":{\"type\":\"boolean\"}},\"required\":[\"requests\"]}}]}"
+// One declaration supplies discovery and validation.
+data Tool(val name: String, val doc: String, val fields: String)
+
+fun toolList(): Buf<Tool> {
+  val scene = "path source"
+  val image = "out w h spp view exposure denoise grade"
+  var tools = Buf<Tool>()
+  tools.push(Tool("load","Load a scene once. Use path or literal source.",scene.share()))
+  tools.push(Tool("edit","Set absolute offsets, light or surface edits [{obj|material,pos,rot,scale,col,rough,visible}] and/or camera view.","edits view"))
+  tools.push(Tool("render","Render the loaded scene or load a path. Set see for pixel statistics.","${scene} ${image} see frames fps strict wavefront"))
+  tools.push(Tool("vary","Contact sheet. Pass variants [{edits,view}] with independent overrides.","${scene} ${image} variants"))
+  tools.push(Tool("see","Visible objects by pixel share and inclusive pixel bounds. Limit defaults to 16.","${scene} ${image} limit"))
+  tools.push(Tool("ask","Authored geometry without rendering. Query objects, bounds, screen, ray, contact, auto_frame or plugin.","${scene} queries view w h"))
+  tools.push(Tool("inspect","Scene counts, budgets, contacts and fixes.","${scene} stream"))
+  tools.push(Tool("lint","Check camera frames and geometry. Strict fails on issues.","${scene} stream strict frames"))
+  tools.push(Tool("animate","Write an MP4 over an inclusive frame range or stream.","${scene} ${image} from to fps frames stream codec bitrate"))
+  tools.push(Tool("import","Import a mesh or convert a Blender file into a scene package.","file dir animate frame bake force"))
+  tools.push(Tool("spec","DSL reference with optional scene plugin signatures.",scene.share()))
+  tools.push(Tool("preview","Fast 720p preview.","${scene} ${image} frames strict"))
+  tools.push(Tool("render_view","Warm still with optional camera override.","${scene} out w h spp view profile continue"))
+  tools.push(Tool("pick","Pick a pixel of the last render_view.","x y"))
+  tools.push(Tool("live","Batch native live requests. Set show to include the last PNG.","requests show"))
+  tools
+}
+
+fun mcpToolKnown(name: &String): Bool {
+  val tools = toolList()
+  for (i in 0u64 until tools.len) { if (tools[i].name == name) { return true } }
+  false
+}
+
+fun argType(key: &String): String {
+  if (" strict wavefront denoise animate force continue show ".contains(" ${key} ")) { return "boolean" }
+  if (" queries requests variants edits ".contains(" ${key} ")) { return "array" }
+  if (key == "view") { return "object" }
+  if (key == "exposure") { return "number" }
+  if (" w h spp see limit x y fps from to frames frame bake bitrate ".contains(" ${key} ")) { return "integer" }
+  "string"
+}
+
+fun mcpToolsJson(): String {
+  val tools = toolList()
+  var j = jsonWriter()
+  j.beginObj(); j.key("tools"); j.beginArr()
+  for (i in 0u64 until tools.len) {
+    val t = tools[i].share()
+    j.beginObj(); j.kStr("name",t.name); j.kStr("description",t.doc)
+    j.key("inputSchema"); j.beginObj(); j.kStr("type","object"); j.kBool("additionalProperties",false)
+    j.key("properties"); j.beginObj()
+    val fields = t.fields.split(" ")
+    for (k in 0u64 until fields.size()) {
+      val key = fields.at(k)
+      j.key(key); j.beginObj(); j.kStr("type",argType(key)); j.endObj()
+    }
+    j.endObj()
+    val required = if (t.name == "vary") "variants" else if (t.name == "import") "file dir" else if (t.name == "pick") "x y" else if (t.name == "live") "requests" else ""
+    if (required != "") {
+      j.key("required"); j.beginArr()
+      val keys = required.split(" ")
+      for (k in 0u64 until keys.size()) { j.str(keys.at(k)) }
+      j.endArr()
+    }
+    j.endObj(); j.endObj()
+  }
+  j.endArr(); j.endObj()
+  j.text()
+}
+
+fun validate(tool: &String, args: &JsonValue): Result<Bool,String> {
+  if (!jIsObj(args)) { return Err("arguments must be an object") }
+  val tools = toolList()
+  var fields = ""
+  for (i in 0u64 until tools.len) { if (tools[i].name == tool) { fields = " ${tools[i].fields} " } }
+  for (i in 0u64 until args.size()) {
+    val key = args.keyAt(i) ?: ""
+    val v = args.at(i) ?: return Err("invalid argument")
+    if (key == "" || key.contains(" ") || !fields.contains(" ${key} ")) { return Err("unknown argument '${key}'") }
+    val kind = argType(key)
+    if (kind == "string") {
+      val s = v.asStr() ?: ""
+      if (s.trim() == "" || s.contains("\0") || (key != "source" && (s.contains("\n") || s.contains("\t") || s.contains("\r")))) { return Err("invalid string for ${key}") }
+    }
+    if (kind == "array" && !jIsArr(v)) { return Err("${key} must be an array") }
+    if (kind == "object" && !jIsObj(v)) { return Err("${key} must be an object") }
+    if (kind == "boolean" && !jIsBool(v)) { return Err("${key} must be boolean") }
+    if (kind == "number" && !jIsNum(v)) { return Err("${key} must be numeric") }
+    if (kind == "integer") {
+      val n = v.asF64() ?: return Err("${key} must be an integer")
+      val min = if (" from to frame x y ".contains(" ${key} ")) 0.0f64 else 1.0f64
+      if (n < min || n > 2147483647.0f64 || n != n.floor()) { return Err("${key} is out of range") }
+    }
+  }
+  if (jHas(args,"path") && jHas(args,"source")) { return Err("provide exactly one of path or source") }
+  Ok(true)
+}

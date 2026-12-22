@@ -1,0 +1,70 @@
+package cleverfx_cli
+import std.*
+import self.util.*
+
+fun versionText(): String = "cleverfx 0.1.0-preview"
+
+fun binaryDir(paths: &Paths): String = if (paths.pkgRoot != paths.repo) pathJoin(paths.repo, "bin") else pathJoin(paths.repo, "out")
+
+private fun checkFile(out: &mut Out, fs: &mut Fs, p: &Paths, name: &String, path: &String): Bool {
+  val ok = isFile(fs, p, path)
+  val status = if (ok) "ok" else "missing"
+  puts(out, "  ${name}: ${status} (${path})")
+  ok
+}
+
+partial fun doctor(out: &mut Out, fs: &mut Fs, p: &Paths, args: &Args): U8 {
+  val bin = binaryDir(p)
+  val bundle = p.pkgRoot != p.repo
+  val layout = if (bundle) "bundle" else "repo"
+  puts(out, "${versionText()} (${layout} layout)\n  root: ${p.repo}\n  Fs root: ${p.fsRoot}\n  cleverfx-cli: ok")
+  var compiler = args.envString("CLEVER_BIN") ?: pathJoin(bin, "clever")
+  if (!isFile(fs, p, compiler) && args.envString("CLEVER_BIN") == null) {
+    val search = (args.envString("PATH") ?: "").split(":")
+    for (i in 0u64 until search.size()) {
+      val candidate = pathJoin(search.at(i), "clever")
+      if (isFile(fs, p, candidate)) { compiler = candidate; break }
+    }
+  }
+  var ok = checkFile(out, fs, p, "clever", compiler)
+  val required = "cleverfx-live cleverfx-rt cleverfx_core".split(" ")
+  for (i in 0u64 until required.size()) {
+    val name = required.at(i)
+    if (!checkFile(out, fs, p, name, pathJoin(bin, name))) { ok = false }
+  }
+  checkFile(out, fs, p, "importer", pathJoin(bin, "cleverfx-import"))
+  val lib = if (bundle) pathJoin(p.repo, "lib") else pathJoin(bin, "lib")
+  val metal = args.envString("CFX_METALLIB_DIR") ?: if (bundle) pathJoin(p.pkgRoot, "metallib") else pathJoin(bin, "build")
+  val live = args.envString("CFXR_SHADERS") ?: pathJoin(metal, "live")
+  if (!checkFile(out, fs, p, "wavefront", pathJoin(live, "wavefront.metallib"))) { ok = false }
+  val files = listDir(fs, p, metal)
+  var count = 0u64
+  for (i in 0u64 until files.len) { if (files[i].endsWith(".metallib")) { count = count + 1u64 } }
+  puts(out, "  metallibs: ${count}/17 in ${metal}")
+  checkFile(out, fs, p, "OIDN", args.envString("OIDN_LIB") ?: pathJoin(lib, "libOpenImageDenoise.dylib"))
+  checkFile(out, fs, p, "AgX LUT", args.envString("CFX_AGX_LUT") ?: pathJoin(p.pkgRoot, "luts/AgX_Base_sRGB.cube"))
+  if (!checkFile(out, fs, p, "DSL", pathJoin(p.pkgRoot, "clever.toml"))) { ok = false }
+  puts(out, "  sandbox: default ON, confined asset reads, no in-process scene execution")
+  puts(out, "  process launch: unavailable in safe Io, use a running renderer")
+  if (ok && count >= 17u64) 0u8 else 1u8
+}
+
+fun installSkill(out: &mut Out, fs: &mut Fs, p: &Paths, args: &Args, rest: &Buf<String>): Result<Bool, String> {
+  var dirs = Buf<String>()
+  if (rest.len == 0u64) {
+    val home = args.envString("HOME") ?: return Err("HOME unset, pass --dir DIR")
+    dirs.push(pathJoin(home, ".agents/skills/cleverfx"))
+    dirs.push(pathJoin(home, ".claude/skills/cleverfx"))
+  } else if (rest.len == 2u64 && rest[0u64] == "--dir" && rest[1u64] != "") {
+    dirs.push(p.abs(rest[1u64]))
+  } else { return Err("usage: cleverfx install-skill [--dir DIR]") }
+  val skill = readFile(fs, p, pathJoin(p.pkgRoot, "SKILL.md"))?
+  val spec = pathJoin(p.pkgRoot, "SPEC.md")
+  for (i in 0u64 until dirs.len) {
+    val target = pathJoin(dirs[i], "SKILL.md")
+    writeFile(fs, p, target, skill)?
+    if (isFile(fs, p, spec)) { val doc = readFile(fs, p, spec)?; writeFile(fs, p, pathJoin(dirs[i], "SPEC.md"), doc)? }
+    puts(out, "installed CleverFX skill -> ${target}")
+  }
+  Ok(true)
+}

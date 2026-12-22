@@ -2,69 +2,83 @@ package cleverfx_cli
 import std.*
 import self.util.*
 
-// The launcher's helper: a loopback line service for what a CleverLang process cannot do
-// itself, which is starting other programs. `./cleverfx session|mcp` starts it and passes
-// CFX_HELPER_PORT and CFX_HELPER_TOKEN; without them the session serves what needs no other
-// process (.cfx scenes, ask, lint, tier planning) and reports the rest as unavailable.
-//
-// One request line `TOKEN \t verb \t arg...`, one reply line:
-//   ir   SCENE            -> ok \t RAW_IR_FILE \t hit|compiled \t MS       (compile a .clvr scene)
-//   gpu  JSON             -> the GPU daemon's reply line (out/cleverfx-rt --session)
-//   run  OUT ERR ARG...   -> status \t CODE                                (./cleverfx ARG...)
-
-data Bridge(val token: String, val state: Buf<U64>)  // state: [port, connection]
+// Each connection carries a single outstanding request. Native services
+// use plain JSON lines. The optional compatibility transport prefixes a
+// token and a verb for older installations.
+data Bridge(val token: String, val state: Buf<U64>, val direct: Bool)  // state: [port, connection]
 
 fun bridgeOf(args: &Args): Bridge {
   var state = Buf<U64>()
   val port = args.envString("CFX_HELPER_PORT") ?: ""
   state.push(toUint(port) ?: 0u64)
   state.push(0u64)
-  Bridge(args.envString("CFX_HELPER_TOKEN") ?: "", state)
+  Bridge(args.envString("CFX_HELPER_TOKEN") ?: "", state, false)
+}
+
+fun directBridge(args: &Args, name: &String): Bridge {
+  var state = Buf<U64>()
+  val port = toUint(args.envString(name) ?: "") ?: 0u64
+  state.push(if (port <= 65535u64) port else 0u64)
+  state.push(0u64)
+  if (name == "CFX_CLASSIC_PORT") { state.push(1u64) }
+  Bridge("", state, true)
 }
 
 fun Bridge.available(&this): Bool = this.state[0u64] != 0u64
 
 fun noHelper(what: &String): String =
-  "${what} needs the launcher's helper (run through ./cleverfx session or ./cleverfx mcp)"
+  "${what} needs a connected renderer"
 
 // One request, one reply line (without its line break).
 partial fun Bridge.call(&mut this, net: &mut Net, line: &String): Result<String, String> {
+  if (line.contains("\n") || line.contains("\r") || line.contains("\0")) { return Err("invalid line break in request") }
   if (!this.available()) { return Err(noHelper("this request")) }
   if (this.state[1u64] == 0u64) {
     var c = 0u64
     var tries = 0u32
-    while (c == 0u64 && tries < 50u32) {
+    while (c == 0u64 && tries < 50u32) decreases (50u32 - tries) {
       c = net.connectTimeout(b"127.0.0.1", this.state[0u64], 200u64)
       tries = tries + 1u32
     }
-    if (c == 0u64) { return Err("cannot reach the launcher's helper on port ${this.state[0u64]}") }
+    if (c == 0u64) { return Err("cannot reach native service on port ${this.state[0u64]}") }
     this.state[1u64] = c
+    if (this.state.len > 2u64) {
+      val greeting = this.receive(net)?
+      if (!greeting.contains("\"ready\"")) { return Err("expected classic session greeting") }
+    }
   }
   val c = this.state[1u64]
   var msg = Bytes()
-  msg.append(this.token.utf8)
-  msg.push(9u8)
+  if (!this.direct) { msg.append(this.token.utf8); msg.push(9u8) }
   msg.append(line.utf8)
   msg.push(10u8)
   var sent = 0u64
-  while (sent < msg.len) {
+  while (sent < msg.len) decreases (msg.len - sent) {
     val n = net.send(c, msg.sub(sent, msg.len - sent))
     if (n == 0u64 || n > msg.len - sent) {
+      net.close(c)
       this.state[1u64] = 0u64
-      return Err("the launcher's helper closed the connection")
+      return Err("renderer connection closed")
     }
     sent = sent + n
   }
+  this.receive(net)
+}
+
+partial fun Bridge.receive(&mut this, net: &mut Net): Result<String,String> {
+  val c = this.state[1u64]
   var reply = Bytes()
   var chunk = Bytes.zeros(65536u64)
   while (true) {
-    val n = net.recv(c, chunk)
+    val n = net.recvTimeout(c, chunk, 600000u64)
     if (n == 0u64 || n > chunk.len) {
+      net.close(c)
       this.state[1u64] = 0u64
-      return Err("the launcher's helper closed the connection")
+      return Err("renderer connection closed")
     }
     for (i in 0u64 until n) {
       if (chunk[i] == 10u8) { return Ok(str(reply)) }
+      if (reply.len >= 16777216u64) { net.close(c); this.state[1u64] = 0u64; return Err("renderer reply exceeds 16 MiB") }
       reply.push(chunk[i])
     }
   }

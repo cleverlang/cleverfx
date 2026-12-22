@@ -2,6 +2,7 @@ package cleverfx_cli
 import std.*
 import self.util.*
 import self.ir.*
+import self.prepare.*
 import self.ask.*
 
 // The warm session: a scene cache (parsed once per source change), the dirty-tier cache, the
@@ -21,82 +22,19 @@ data Session(
   val irs: Buf<Bytes>, val scenes: Buf<AskScene>,
   val tiers: TierCache,
   // [0] current scene + 1, [1] renders, [2] frame counter, [3] scene compiles, [4] cache hits,
-  // [5] the tier cache's scene + 1
+  // [5] the tier cache's scene + 1, [6] live renderer scene + 1
   val n: Buf<U64>,
-  val bridge: Bridge
+  val bridge: Bridge, val live: Bridge, val classic: Bridge, val cameras: Buf<Camera>
 )
 
 fun sessionNew(args: &Args): Session {
   var n = Buf<U64>()
-  for (i in 0u32 until 6u32) { n.push(0u64) }
+  for (i in 0u32 until 7u32) { n.push(0u64) }
   Session(Buf<String>(), Buf<String>(), Buf<String>(), Buf<String>(), Buf<Bytes>(), Buf<AskScene>(),
-    tierCache(), n, bridgeOf(args))
+    tierCache(), n, bridgeOf(args), directBridge(args, "CFX_LIVE_PORT"), directBridge(args, "CFX_CLASSIC_PORT"), Buf<Camera>())
 }
 
 data Resolved(val index: U64, val hit: Bool, val compileMs: F64)
-
-private fun bytesEq(a: &Bytes, b: &Bytes): Bool {
-  if (a.len != b.len) { return false }
-  for (i in 0u64 until a.len) {
-    if (a[i] != b[i]) { return false }
-  }
-  true
-}
-
-private fun writeIfChanged(fs: &mut Fs, paths: &Paths, abs: &String, buf: &Bytes): Result<Bool, String> {
-  if (isFile(fs, paths, abs)) {
-    val old = readFile(fs, paths, abs)
-    when (old) {
-      is Ok -> {
-        if (bytesEq(old.value, buf)) { return Ok(false) }
-      }
-      is Err -> {}
-    }
-  }
-  writeFile(fs, paths, abs, buf)?
-  Ok(true)
-}
-
-// Scene IR for the GPU daemon: embedded meshes written to a stable directory (only when their
-// bytes change, so unchanged geometry keeps its BLAS key) and their references resolved.
-private fun materialize(fs: &mut Fs, paths: &Paths, work: &String, ir: &Bytes, assets: &IrAssets): Result<Bytes, String> {
-  if (assets.ids.len == 0u64) {
-    var same = Bytes()
-    same.append(ir)
-    return Ok(same)
-  }
-  for (i in 0u64 until assets.ids.len) {
-    val id = assets.ids[i].share()
-    writeIfChanged(fs, paths, "${work}/geometry/${id}.obj", assets.texts[i])?
-  }
-  val needle = b"\"@cleverfx-obj/"
-  var out = Bytes()
-  var from = 0u64
-  var go = true
-  while (go) decreases (ir.len - from) {
-    val at = bytesFind(ir, needle, from)
-    if (at == null) {
-      go = false
-    } else {
-      var end = at + needle.len
-      while (end < ir.len && ir[end] >= 48u8 && ir[end] <= 57u8) decreases (ir.len - end) { end = end + 1u64 }
-      val id = strRange(ir, at + needle.len, end)
-      val closes = bytesAt(ir, end, b".obj\"")
-      out.append(ir.sub(from, at - from))
-      if (closes && assets.find(id) != null) {
-        val target = "\"${work}/geometry/${id}.obj\""
-        out.append(target.utf8)
-        from = end + 5u64
-      } else {
-        out.append(ir.sub(at, end - at))
-        from = end
-      }
-      if (from >= ir.len) { go = false }
-    }
-  }
-  if (from < ir.len) { out.append(ir.sub(from, ir.len - from)) }
-  Ok(out)
-}
 
 // Resolve a scene (package directory, .clvr program or .cfx IR; relative to the checkout).
 partial fun Session.resolve(&mut this, scene: &String, clock: &mut Clock, net: &mut Net, fs: &mut Fs, paths: &Paths): Result<Resolved, String> {
@@ -108,8 +46,8 @@ partial fun Session.resolve(&mut this, scene: &String, clock: &mut Clock, net: &
   if (isDir(fs, paths, abs)) { abs = pathJoin(abs, "src/main.clvr") }
   if (!isFile(fs, paths, abs)) { return Err("no such scene: ${key}") }
   var source = abs.share()
-  if (abs.endsWith(".clvr")) {
-    if (!this.bridge.available()) { return Err(noHelper("compiling ${key}")) }
+  if (abs.contains("\t")) { return Err("invalid scene path") }
+  if (abs.endsWith(".clvr") && this.bridge.available()) {
     val reply = tabFields(this.bridge.call(net, "ir\t${abs}")?)
     if (reply.len < 3u64 || reply[0u64] != "ok") {
       return Err(if (reply.len > 1u64) reply[1u64].share() else "scene compilation failed")
@@ -127,14 +65,14 @@ partial fun Session.resolve(&mut this, scene: &String, clock: &mut Clock, net: &
     this.n[4u64] = this.n[4u64] + 1u64
     return Ok(Resolved(index, true, 0.0f64))
   }
-  val raw = readFile(fs, paths, source)?
+  val raw = sceneBytes(fs, paths, source)?
   val parts = splitStream(raw)
   if (isBlank(parts.ir)) { return Err("no scene IR emitted by ${key}") }
   val split = splitAssets(parts.ir)?
-  val work = "${paths.repo}/out/session/${hex64(fnv64(key.utf8))}"
-  val text = materialize(fs, paths, work, split.ir, split.assets)?
+  val work = "${paths.work}/session/${hex64(fnv64(key.utf8))}"
+  val shared = pathJoin(paths.pkgRoot,"assets")
+  prepareParts(fs,paths,split,parts.stream,work,assetRoot,shared,paths.sandbox)?
   val cfx = "${work}/scene.cfx"
-  writeIfChanged(fs, paths, cfx, text)?
   val sceneAssets = IrAssets(split.assets.ids.share(), split.assets.texts.share())
   val parsed = askParse(split.ir, sceneAssets, assetRoot)?
   if (index == this.keys.len) {
@@ -153,6 +91,7 @@ partial fun Session.resolve(&mut this, scene: &String, clock: &mut Clock, net: &
     // the tier cache compared against this scene's old text
     if (this.n[5u64] == index + 1u64) { this.n[5u64] = 0u64 }
   }
+  if (this.n[6u64] == index + 1u64) { this.n[6u64] = 0u64 }
   this.n[3u64] = this.n[3u64] + 1u64
   Ok(Resolved(index, false, (clock.now() - t0).toF64() / 1.0e6f64))
 }
@@ -228,24 +167,51 @@ partial fun Session.render(&mut this, req: &JsonValue, dry: Bool, clock: &mut Cl
     j.endObj()
     return Ok(j.text())
   }
-  if (!this.bridge.available()) {
-    var j = jsonWriter()
-    j.beginObj()
-    idOf(j, req)
-    j.kBool("ok", false)
-    j.kStr("error", noHelper("rendering (the GPU daemon out/cleverfx-rt --session)"))
-    planJson(j, plan)
-    j.endObj()
-    return Ok(j.text())
+  if (jHas(req,"nudge") && !this.classic.available()) {
+    val preview = this.geometry(index,req,fs,paths)?
+    return Ok(preview.with("id",req.get("id") ?: jsonNull()).stringify())
+  }
+  if (this.live.available() && !this.classic.available()) {
+    if (!hit || this.n[6u64] != index + 1u64) {
+      val load = jsonObject().with("op",jsonStr("load")).with("scene",jsonStr(this.cfx[index].share())).with("asset_dir",jsonStr(this.assetDirs[index].share()))
+      val loaded = this.liveCall(net,load)?
+      requireOk(loaded)?
+      this.n[6u64] = index + 1u64
+    }
+    var request = jsonObject().with("op",jsonStr("render"))
+    val keys = "view w h spp exposure denoise see time".split(" ")
+    for (i in 0u64 until keys.size()) {
+      val key = keys.at(i)
+      val v = req.get(key)
+      if (v != null) { request = request.with(key.share(), v) }
+    }
+    val path = jStr(req,"out") ?: "${paths.work}/session/frame-${this.n[1u64]}.png"
+    val output = paths.abs(path)
+    paths.checkOutput(output)?
+    val parent = pathParent(output) ?: paths.cwd.share()
+    makeDirs(fs,paths,parent)
+    request = request.with("out",jsonStr(output.share()))
+    val view = req.get("view") ?: jsonObject()
+    val cam = askCamera(this.scenes[index],view,true,jNum(req,"w") ?: 1920.0f64,jNum(req,"h") ?: 1080.0f64)?
+    val reply = this.liveCall(net,request)?
+    requireOk(reply)?
+    this.cameras.clear(); this.cameras.push(cam)
+    this.n[1u64] = this.n[1u64] + 1u64
+    return Ok(reply.with("id",req.get("id") ?: jsonNull()).with("out",jsonStr(output)).stringify())
+  }
+  if (!this.bridge.available() && !this.classic.available()) {
+    val preview = this.geometry(index,req,fs,paths)?
+    return Ok(preview.with("id",req.get("id") ?: jsonNull()).stringify())
   }
   this.n[1u64] = this.n[1u64] + 1u64
   this.n[2u64] = this.n[2u64] + 1u64
-  var out = "${paths.repo}/out/session/frames/frame-${this.n[2u64]}.png"
+  var out = "${paths.work}/session/frames/frame-${this.n[2u64]}.png"
   val outArg = req.get("out")
   if (outArg != null) {
     val o = outArg.asStr() ?: ""
     if (o.utf8.len > 0u64) { out = absFrom(paths.repo, o) }
   }
+  paths.checkOutput(out)?
   val parent = pathParent(out)
   if (parent != null) { makeDirs(fs, paths, parent) }
   var g = jsonWriter()
@@ -266,7 +232,7 @@ partial fun Session.render(&mut this, req: &JsonValue, dry: Bool, clock: &mut Cl
   }
   g.kStr("out", out)
   g.endObj()
-  val reply = this.bridge.call(net, "gpu\t${g.text()}")?
+  val reply = this.gpuCall(net, g.text())?
   val parsed = parseJson(reply)
   val gpu = when (parsed) {
     is Ok -> parsed.value.share()
@@ -305,7 +271,7 @@ partial fun Session.render(&mut this, req: &JsonValue, dry: Bool, clock: &mut Cl
 partial fun Session.pick(&mut this, req: &JsonValue, net: &mut Net): Result<String, String> {
   var g = jsonWriter()
   g.value(req)
-  val reply = this.bridge.call(net, "gpu\t${g.text()}")?
+  val reply = this.gpuCall(net, g.text())?
   val parsed = parseJson(reply)
   val gpu = when (parsed) {
     is Ok -> parsed.value.share()
@@ -398,8 +364,8 @@ partial fun Session.ask(&mut this, req: &JsonValue, clock: &mut Clock, net: &mut
 // has rendered in this session.
 partial fun Session.statsAll(&mut this, req: &JsonValue, net: &mut Net): String {
   var daemon = ""
-  if (this.n[1u64] > 0u64 && this.bridge.available()) {
-    val reply = this.bridge.call(net, "gpu\t{\"op\":\"stats\"}")
+  if (this.n[1u64] > 0u64 && (this.bridge.available() || this.classic.available())) {
+    val reply = this.gpuCall(net, "{\"op\":\"stats\"}")
     when (reply) {
       is Ok -> {
         val parsed = parseJson(reply.value)
@@ -435,7 +401,7 @@ fun Session.stats(&this, req: &JsonValue): String {
   j.beginObj()
   for (t in 0u32 until 4u32) { j.kUint(tierName(t), this.tiers.n[4u64 + t.toU64()]) }
   j.endObj()
-  j.kBool("gpu", this.bridge.available())
+  j.kBool("gpu", this.bridge.available() || this.classic.available() || this.live.available())
   j.endObj()
   j.text()
 }
@@ -453,6 +419,7 @@ partial fun Session.handle(&mut this, line: &String, clock: &mut Clock, net: &mu
   val r = if (op == "render") this.render(req, jBool(req, "dry") ?: false, clock, net, fs, paths)
     else if (op == "plan") this.render(req, true, clock, net, fs, paths)
     else if (op == "ask") this.ask(req, clock, net, fs, paths)
+    else if (op == "pick" && !this.classic.available() && !this.bridge.available()) this.localPick(req,fs,paths)
     else if (op == "pick") this.pick(req, net)
     else if (op == "stats") Ok(this.statsAll(req, net))
     else Err("unknown op ${pyQuote(op)}; expected render, plan, pick, ask, stats or quit")
@@ -469,7 +436,7 @@ partial fun sessionMain(reply: &mut Out, inp: &mut In, clock: &mut Clock, net: &
   hello.beginObj()
   hello.kBool("ready", true)
   hello.kStr("server", "cleverfx-cli")
-  hello.kBool("gpu", session.bridge.available())
+  hello.kBool("gpu", session.bridge.available() || session.classic.available() || session.live.available())
   hello.endObj()
   puts(reply, hello.text())
   var line = Buf<U8>()

@@ -1,12 +1,7 @@
 package cleverfx_cli
 import std.*
 import self.util.*
-
-// Reading a scene from disk (`read_scene` / `asset_directory` of tools/scene_input.py).
-// This binary reads scene IR (`.cfx`, or the IR a compiled scene program printed). Turning
-// a `.clvr` program into IR means running the CleverLang compiler and the program, and a
-// CleverLang process cannot start another one: the `cleverfx` launcher does that step and
-// passes the IR file with `--asset-dir`.
+import self.source.*
 
 data LoadedScene(
   val path: String, val assetRoot: String, val ir: Bytes, val assets: IrAssets,
@@ -23,18 +18,26 @@ fun sceneAssetDir(fs: &mut Fs, paths: &Paths, abs: &String): String {
   parent
 }
 
+fun sceneBytes(fs: &mut Fs, p: &Paths, file: &String): Result<Bytes, String> {
+  val raw = readFile(fs, p, file)?
+  if (!file.endsWith(".clvr")) { return Ok(raw) }
+  val program = literalScene(raw, p.sandbox)
+  when (program) {
+    is Ok -> Ok(program.value.ir.share())
+    is Err -> Err("${program.error}. For procedural scenes, provide compiler-emitted .cfx IR.")
+  }
+}
+
 fun loadScene(fs: &mut Fs, paths: &Paths, scene: &String, assetDir: &String): Result<LoadedScene, String> {
   var abs = paths.abs(scene)
   if (isDir(fs, paths, abs)) { abs = pathJoin(abs, "src/main.clvr") }
   if (!isFile(fs, paths, abs)) { return Err("scene file does not exist: ${abs}") }
-  if (abs.endsWith(".clvr")) {
-    return Err("${abs} is a CleverLang scene program: run it through ./cleverfx, which compiles it to IR first (this binary reads .cfx IR)")
-  }
-  val raw = readFile(fs, paths, abs)?
+  val raw = sceneBytes(fs, paths, abs)?
   val parts = splitStream(raw)
   if (isBlank(parts.ir)) { return Err("no scene IR emitted by ${abs}") }
   val split = splitAssets(parts.ir)?
   val root = if (assetDir.utf8.len > 0u64) paths.abs(assetDir) else sceneAssetDir(fs, paths, paths.abs(scene))
+  if (paths.sandbox) { validateSandboxIr(split.ir, root, "", pathJoin(paths.pkgRoot, "assets"))? }
   Ok(LoadedScene(abs, root, split.ir.share(), IrAssets(split.assets.ids.share(), split.assets.texts.share()),
     parts.stream.share(), raw))
 }

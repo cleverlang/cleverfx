@@ -101,6 +101,7 @@ private fun screenOf(j: &mut Json, pts: &Buf<V3>, cam: &Camera) {
   if (front == 0u64) {
     j.kBool("visible", false)
     j.kBool("behind_camera", true)
+    j.kStr("hint","Aim at the object or use auto_frame.")
     j.kNum("inside_fraction", 0.0f64)
     j.kNum("coverage_pct", 0.0f64)
     return
@@ -139,6 +140,7 @@ private fun screenOf(j: &mut Json, pts: &Buf<V3>, cam: &Camera) {
   if (front == pts.len) { j.rnd(fmin(1.0f64, clipped / full), 4u32) } else { j.nil() }
   j.kBool("behind_camera", front < pts.len)
   j.kBool("cropped", ins < 0.999f64)
+  if (ins < 0.999f64) { j.kStr("hint","Use auto_frame with fill 0.8 or move the camera back.") }
 }
 
 private fun imageJson(j: &mut Json, cam: &Camera) {
@@ -300,6 +302,8 @@ private partial fun qContact(j: &mut Json, scene: &mut AskScene, q: &JsonValue, 
   j.kRnd("gap_m", d, 6u32)
   j.kRnd("penetration_m", fmax(0.0f64, 0.0f64 - d), 6u32)
   j.kStr("status", status)
+  if (d > CONTACT_TOL) { j.kStr("hint","To make contact, move A toward B by gap_m.") }
+  if (d < 0.0f64 - CONTACT_TOL) { j.kStr("hint","Separate the objects by penetration_m and recheck contact.") }
   rndVec(j, "point_a", if (fromA) p else qp, 5u32)
   rndVec(j, "point_b", if (fromA) qp else p, 5u32)
   j.kNum("tolerance_m", CONTACT_TOL)

@@ -1,0 +1,171 @@
+package cleverfx_cli
+import std.*
+import self.util.*
+import self.session.*
+import self.oracle.*
+
+private fun renderOption(key: &String, value: &String): Result<JsonValue, String> {
+  if (key == "grade" || key == "codec" || key == "oidn-q" || key == "denoiser" ||
+      (key == "exposure" && value == "auto")) { return Ok(jsonStr(value.share())) }
+  if (key == "exposure" || key == "temporal" || key == "adaptive") {
+    val n = pyFloat(value) ?: return Err("--${key} needs a number")
+    if (!finite(n) || n < 0.0f64) { return Err("invalid --${key}") }
+    return Ok(jsonNum(n))
+  }
+  val n = toUint(value) ?: return Err("--${key} needs a positive integer")
+  if (n == 0u64 || n > 2147483647u64) { return Err("invalid --${key}") }
+  Ok(jsonNum(n.toF64()))
+}
+
+partial fun renderMain(out: &mut Out, err: &mut Out, inp: &mut In, fs: &mut Fs, paths: &Paths, clock: &mut Clock,
+    net: &mut Net, args: &Args, rest: &Buf<String>, preview: Bool): Result<U8,String> {
+  if (rest.len == 0u64) { return Err("render requires a scene") }
+  var scene = ""
+  var output = if (paths.repo == paths.pkgRoot) pathJoin(paths.work,"cleverfx.mp4") else paths.abs("cleverfx.mp4")
+  var engine = args.envString("CLEVERFX_ENGINE") ?: "live"
+  var assets = ""
+  var stream = ""
+  var strict = false
+  var options = jsonObject()
+  var stills = jsonArray()
+  var i = 0u64
+  while (i < rest.len) decreases (rest.len - i) {
+    val a = rest[i].share()
+    i = i + 1u64
+    if (a == "--help" || a == "-h") {
+      puts(out,"render SCENE [--engine live|auto|classic] [--out FILE] [--w W --h H --spp S --frames N --fps FPS] [--grade G] [--strict] [--no-sandbox]")
+      return Ok(0u8)
+    } else if (a == "--strict") { strict = true }
+    else if (a == "--no-overlay") { options = options.with("overlay",jsonBool(false)) }
+    else if (a == "--no-fx") { options = options.with("denoise",jsonBool(false)) }
+    else if (a == "--motion-blur") { options = options.with("shutter",jsonNum(0.5f64)) }
+    else if (a == "--hwrt") {}
+    else if (!a.startsWith("--") && scene == "") { scene = paths.abs(a) }
+    else {
+      if (i >= rest.len) { return Err("${a} needs a value") }
+      val v = rest[i].share()
+      i = i + 1u64
+      if (a == "--engine") { engine = v }
+      else if (a == "--out") { output = paths.abs(v) }
+      else if (a == "--asset-dir" || a == "--asset-root") { assets = paths.abs(v) }
+      else if (a == "--stream") { stream = if (v == "-") v.share() else paths.abs(v) }
+      else if (a == "--dump-frame" || a == "--dump-linear") {
+        val frame = toUint(v) ?: return Err("invalid dump frame")
+        if (i >= rest.len) { return Err("${a} needs a path") }
+        if (a == "--dump-frame" && !endsWithNoCase(rest[i],".png") && !endsWithNoCase(rest[i],".ppm")) {
+          return Err("--dump-frame expects PNG or PPM")
+        }
+        val key = if (a == "--dump-frame") "out" else "linear"
+        stills = stills.plus(jsonObject().with("frame",jsonNum(frame.toF64())).with(key,jsonStr(paths.abs(rest[i]))))
+        i = i + 1u64
+      } else {
+        val key = strRange(a.utf8,2u64,a.utf8.len)
+        if (!" w h spp fps frames exposure temporal bitrate adaptive oidn-q denoiser grade codec ".contains(" ${key} ")) { return Err("unknown option ${a}") }
+        if (jHas(options,key)) { return Err("duplicate option ${a}") }
+        options = options.with(key.share(),renderOption(key,v)?)
+      }
+    }
+  }
+  if (engine != "live" && engine != "classic" && engine != "auto") { return Err("--engine must be live, auto or classic") }
+  if (scene == "") { return Err("missing scene") }
+  paths.checkOutput(output)?
+  val dir = pathParent(output) ?: paths.cwd.share()
+  makeDirs(fs,paths,dir)
+  val film = endsWithNoCase(output,".mp4")
+  if (!film && !endsWithNoCase(output,".png") && !endsWithNoCase(output,".ppm")) {
+    return Err("use .png or .ppm for stills, or .mp4 for movies")
+  }
+  val frames = jNum(options,"frames")
+  val prepared = exportScene(fs,paths,scene,assets)?
+  if (stream == "") { stream = prepared.stream.share() }
+  if (stream == "-") {
+    stream = pathJoin(prepared.dir,"stdin.jsonl")
+    writeFile(fs,paths,stream,readStdin(inp))?
+  }
+  val w = jNum(options,"w") ?: if (preview) 1280.0f64 else 1920.0f64
+  val h = jNum(options,"h") ?: if (preview) 720.0f64 else 1080.0f64
+  val spp = jNum(options,"spp") ?: if (preview) 16.0f64 else 24.0f64
+  if (w * h > 8388608.0f64) { return Err("image exceeds 8388608 pixels") }
+  val grade = jStr(options,"grade") ?: if (preview) "film" else "none"
+  val denoiser = jStr(options,"denoiser") ?: "oidn"
+  val base = jsonObject().with("w",jsonNum(w)).with("h",jsonNum(h)).with("spp",jsonNum(spp))
+  var session = sessionNew(args)
+  val oraclePath = if (film) "${prepared.dir}/oracle-${clock.now()}.ppm" else output.share()
+  if (strict && film) {
+    stills = stills.plus(jsonObject().with("frame",jsonNum(0.0f64)).with("out",jsonStr(oraclePath.share())))
+  }
+  // A draft can be computed from the exact ask geometry without any service.
+  val local = preview && !film && engine != "classic" && !session.live.available() && !session.bridge.available() &&
+    !session.classic.available() && stills.size() == 0u64 && stream == ""
+  if (local) {
+    val resolved = session.resolve(scene,clock,net,fs,paths)?
+    val req = base.with("out",jsonStr(output.share()))
+    val draft = session.geometry(resolved.index,req,fs,paths)?
+    puts(err,"cleverfx: geometry preview (no live renderer connected)")
+    puts(err,draft.stringify())
+  }
+  var reason = ""
+  if (!local && engine != "classic") {
+    val load = jsonObject().with("op",jsonStr("load")).with("scene",jsonStr(pathJoin(prepared.dir,"scene.cfx"))).with("asset_dir",jsonStr(prepared.assets.share()))
+    val loaded = session.liveCall(net,load)
+    when (loaded) {
+      is Err -> { reason = loaded.error.share() }
+      is Ok -> {
+        val status = requireOk(loaded.value)
+        when (status) {
+          is Err -> { reason = status.error.share() }
+          is Ok -> {}
+        }
+      }
+    }
+    if (denoiser != "none" && denoiser != "oidn") { reason = "unsupported live denoiser" }
+    if (reason == "") {
+      var req = base.with("grade",jsonStr(grade)).with("denoise",jsonBool(denoiser != "none" && (jBool(options,"denoise") ?: true)))
+      val keys = "codec exposure temporal bitrate overlay shutter fps".split(" ")
+      for (k in 0u64 until keys.size()) {
+        val value = options.get(keys.at(k))
+        if (value != null) { req = req.with(keys.at(k),value) }
+      }
+      if (!film && stills.size() == 0u64 && stream == "" && frames == null && endsWithNoCase(output,".png")) {
+        req = req.with("op",jsonStr("render")).with("out",jsonStr(output.share()))
+      } else {
+        val last = if (frames != null) frames - 1.0f64 else if (!film) 0.0f64 else if (stream == "") 71.0f64 else 4000000000.0f64
+        req = req.with("op",jsonStr("animate")).with("to",jsonNum(last))
+        if (film) { req = req.with("out",jsonStr(output.share())) }
+        else { stills = stills.plus(jsonObject().with("frame",jsonNum(0.0f64)).with("out",jsonStr(output.share()))) }
+        if (stream != "") { req = req.with("stream",jsonStr(stream.share())) }
+        req = req.with("stills",stills.share())
+      }
+      checkImageOutputs(paths,req)?
+      val reply = session.liveCall(net,req)?
+      val status = requireOk(reply)
+      when (status) {
+        is Err -> { reason = status.error.share() }
+        is Ok -> puts(err,reply.stringify())
+      }
+    }
+    if (reason != "" && engine == "live") { return Err(reason) }
+  }
+  if (engine == "classic" || reason != "") {
+    if (reason != "") { puts(err,"live: ${reason}. Trying classic.") }
+    if (film || stills.size() > 0u64 || stream != "") { return Err("classic session supports stills only") }
+    if (!session.classic.available() && !session.bridge.available()) { return Err("connect cleverfx-rt --session via CFX_CLASSIC_PORT") }
+    val request = base.with("op",jsonStr("render")).with("scene",jsonStr(scene)).with("out",jsonStr(output.share())).with("profile",jsonStr("final"))
+    val result = session.render(request,false,clock,net,fs,paths)?
+    val reply = parseJson(result)
+    when (reply) {
+      is Err -> return Err("invalid classic reply")
+      is Ok -> { requireOk(reply.value)? }
+    }
+    puts(err,result)
+  }
+  if (!isFile(fs,paths,output)) { return Err("renderer did not write ${output}") }
+  if (strict) {
+    if (film) { puts(err,"cleverfx: strict movie check samples frame 0") }
+    var optionsOracle = Buf<String>()
+    optionsOracle.push(oraclePath)
+    optionsOracle.push("--strict")
+    return Ok(oracleMain(out,err,inp,fs,paths,optionsOracle))
+  }
+  Ok(0u8)
+}
