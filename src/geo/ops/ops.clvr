@@ -805,6 +805,113 @@ fun extrudeContours(points: &Buf<Vec2>, ends: &Buf<U32>, depth: F32,
   mesh
 }
 
+// The same with the true directions of a smooth outline: at each point its unit normals, away from the
+// fill, where the outline arrives (into) and where it leaves (away). Sides are smooth where the two
+// agree and creased where they differ; caps are flat, and the bevel is round from one to the other.
+// Contours must run with the fill on their left (the outer loop anticlockwise, holes clockwise).
+fun extrudeOutline(points: &Buf<Vec2>, ends: &Buf<U32>, into: &Buf<Vec2>, away: &Buf<Vec2>, depth: F32,
+  bevel: F32 = 0.0f32, bevelSegs: U32 = 4u32): TriMesh {
+  if (!geoFinite(depth) || !geoFinite(bevel) || depth <= 0.0f32 || bevel < 0.0f32 || ends.len == 0u64 ||
+      points.len > GEO_INDEX_LIMIT / 256u64 || into.len != points.len || away.len != points.len ||
+      !polygonLoopsValid(points, ends)) { return TriMesh() }
+  val b = if (bevel > 0.0f32 && bevelSegs > 0u32) { safeInset(points, ends, geoMin(depth * 0.49f32, bevel)) } else { 0.0f32 }
+  val steps = if (b > 0.0f32) { bevelSegs } else { 0u32 }
+  val rim = if (steps == 0u32) { points.share() } else { inwardOffset(points, ends, b) }
+  val caps = capPolygon(rim, ends)
+  if (caps.len == 0u64) { return TriMesh() }
+  var min = points[0u64]
+  var max = min
+  for (i in 1u64 until points.len) {
+    val p = points[i]
+    min = Vec2(geoMin(min.x, p.x), geoMin(min.y, p.y))
+    max = Vec2(geoMax(max.x, p.x), geoMax(max.y, p.y))
+  }
+  val size = Vec2(max.x - min.x, max.y - min.y)
+  // Each ring has one vertex a point, and a second for the leaving side of every corner.
+  var second = Buf<U32>()
+  var count = points.len.truncU32()
+  for (i in 0u64 until points.len) {
+    if (into[i].x == away[i].x && into[i].y == away[i].y) { second.push(i.truncU32()) } else { second.push(count); count += 1u32 }
+  }
+  var mesh = TriMesh()
+  val rings = 2u32 * steps + 2u32
+  for (r in 0u32 until rings) {
+    val front = r > steps
+    val k = if (front) { rings - 1u32 - r } else { r }
+    val angle = if (steps > 0u32) { HALF_PI * k.toF32() / steps.toF32() } else { HALF_PI }
+    val side = if (k == steps) { 1.0f32 } else { angle.sin() }
+    val lift = if (k == steps) { 0.0f32 } else { angle.cos() }
+    val z = if (front) { depth - b * (1.0f32 - lift) } else { b * (1.0f32 - lift) }
+    val ring = if (k == steps) { points.share() } else { inwardOffset(points, ends, b * (1.0f32 - side)) }
+    val up = if (front) { lift } else { -lift }
+    for (pass in 0u32 until 2u32) {
+      for (i in 0u64 until ring.len) {
+        if (pass == 0u32 || second[i].toU64() != i) {
+          val p = ring[i]
+          val n = if (pass == 0u32) { into[i] } else { away[i] }
+          val v = mesh.addVertex(Vec3(p.x, p.y, z), (p.x - min.x) / size.x, (p.y - min.y) / size.y)
+          mesh.setNormal(v.toU64(), geoUnit(Vec3(n.x * side, n.y * side, up)))
+        }
+      }
+    }
+    if (r > 0u32) {
+      val low = (r - 1u32) * count
+      val high = r * count
+      var start = 0u64
+      for (h in 0u64 until ends.len) {
+        val end = ends[h].toU64()
+        for (i in start until end) {
+          val a = second[i]
+          val c = (if (i + 1u64 < end) { i + 1u64 } else { start }).truncU32()
+          mesh.addTriangle(low + a, low + c, high + c)
+          mesh.addTriangle(low + a, high + c, high + a)
+        }
+        start = end
+      }
+    }
+  }
+  if (steps > 0u32) {
+    meshCap(mesh, caps, 0u32, true)
+    meshCap(mesh, caps, (rings - 1u32) * count, false)
+    return mesh
+  }
+  for (face in 0u32 until 2u32) { // without a bevel the caps meet the sides at an edge
+    val offset = mesh.vertexCount().truncU32()
+    val front = face == 1u32
+    for (i in 0u64 until rim.len) {
+      val p = rim[i]
+      val v = mesh.addVertex(Vec3(p.x, p.y, if (front) { depth } else { 0.0f32 }), (p.x - min.x) / size.x, (p.y - min.y) / size.y)
+      mesh.setNormal(v.toU64(), Vec3(0.0f32, 0.0f32, if (front) { 1.0f32 } else { -1.0f32 }))
+    }
+    meshCap(mesh, caps, offset, !front)
+  }
+  mesh
+}
+
+// The same for polygons whose sides are all flat: any winding, the outer loop first.
+fun extrudeFacets(points: &Buf<Vec2>, ends: &Buf<U32>, depth: F32, bevel: F32 = 0.0f32, bevelSegs: U32 = 4u32): TriMesh {
+  var poly = Buf<Vec2>()
+  var into = Buf<Vec2>()
+  var away = Buf<Vec2>()
+  var start = 0u64
+  for (h in 0u64 until ends.len) {
+    val end = ends[h].toU64()
+    if (end < start + 3u64 || end > points.len) { return TriMesh() }
+    val reverse = (polygonArea(points, loopIndices(start, end)) < 0.0f64) == (h == 0u64)
+    for (i in start until end) { poly.push(points[if (reverse) { end - 1u64 - (i - start) } else { i }]) }
+    for (i in start until end) {
+      val p = poly[i]
+      val a = poly[if (i > start) { i - 1u64 } else { end - 1u64 }]
+      val b = poly[if (i + 1u64 < end) { i + 1u64 } else { start }]
+      val from = geoWideUnit(p.y.toF64() - a.y.toF64(), a.x.toF64() - p.x.toF64(), 0.0f64)
+      val to = geoWideUnit(b.y.toF64() - p.y.toF64(), p.x.toF64() - b.x.toF64(), 0.0f64)
+      into.push(Vec2(from.x, from.y)); away.push(Vec2(to.x, to.y))
+    }
+    start = end
+  }
+  extrudeOutline(poly, ends, into, away, depth, bevel, bevelSegs)
+}
+
 private data LoopEdge(val a: U32, val b: U32, val c: U32, val d: U64)
 private data LoopPoint(val p: Vec3, val u: F32, val v: F32)
 

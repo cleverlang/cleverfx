@@ -18,6 +18,13 @@ private fun putCoord(b: &mut Buf<U8>, v: F32) {
   if (q > 65535.0f32) { q = 65535.0f32 }
   putHex(b, q.truncU32(), 4u32)
 }
+// The same in 16000ths, in 20 bits.
+private fun putFine(b: &mut Buf<U8>, v: F32) {
+  var q = (v * 16000.0f32).round() + 524288.0f32
+  if (q < 0.0f32) { q = 0.0f32 }
+  if (q > 1048575.0f32) { q = 1048575.0f32 }
+  putHex(b, q.truncU32(), 5u32)
+}
 // Rounded to a whole number: font units are integers.
 private fun putDec(b: &mut Buf<U8>, v: F32) {
   var n = v.round()
@@ -43,13 +50,18 @@ partial fun main(io: Io): U8 {
   }
   val font = parseTtf(raw)
   if (!font.ok || args.len() < 1u64) { err.write(b"font_bake: not a TrueType font, or no mode\n"); return 1u8 }
+  for (i in 0u64 until font.glyphs.len) {
+    if (font.glyphs[i].advance < 0.0f32) { val code = "${i + 32u64}"
+      err.write(b"font_bake: an outline does not close, character "); err.write(code.utf8); err.write(b"\n")
+      return 1u8 }
+  }
   val mode = String(args.bytes(0u64))
   var b = Buf<U8>()
   if (mode == "dump") {
     b.append(b"upm "); putDec(b, font.upm); b.append(b" cap "); putDec(b, font.capHeight)
     b.append(b" asc "); putDec(b, font.ascender); b.append(b" desc "); putDec(b, font.descender); b.push(10u8)
     for (i in 0u64 until font.glyphs.len) {
-      val g = font.glyphs[i].share()
+      val g = flattenCurves(font.glyphs[i], font.upm * 0.0012f32)
       var corners = 0u32
       for (k in 0u64 until g.corner.len) { if (g.corner[k] == 1u8) { corners += 1u32 } }
       var minX = 1.0e9f32
@@ -94,8 +106,9 @@ partial fun main(io: Io): U8 {
       val end = g.ends[k].toU64()
       putHex(body, (end - prev).truncU32(), 3u32)
       for (p in prev until end) {
-        putCoord(body, g.xs[p] * s); putCoord(body, g.ys[p] * s)
-        body.push(if (g.corner[p] == 1u8) { 49u8 } else { 48u8 })
+        putFine(body, g.xs[p] * s); putFine(body, g.ys[p] * s)
+        body.push(48u8 + g.sharp[p] + 2u8 * g.quad[p])
+        if (g.quad[p] == 1u8) { putFine(body, g.cx[p] * s); putFine(body, g.cy[p] * s) }
       }
       prev = end
     }

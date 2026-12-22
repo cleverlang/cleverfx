@@ -21,6 +21,8 @@ EXPECTED = {
     "sculpture": (0, 1),
 }
 
+CREASED = {"logo"}
+
 LOADER_CHECK = r"""
 #include "mesh_loader.h"
 
@@ -89,6 +91,13 @@ def verify_obj(path, expectation):
     vertices = channels["v"]
     require(vertices and faces, f"{path.name}: empty mesh")
     require(all(len(values) == len(vertices) for values in channels.values()), path.name)
+    if path.stem in CREASED:  # its edges carry two normals: one vertex a side
+        first = {}
+        at = [first.setdefault(p, len(first)) for p in vertices]
+        faces = [tuple(at[i] for i in face) for face in faces]
+        vertices, counts = list(first), (len(vertices), len(faces))
+    else:
+        counts = len(vertices), len(faces)
     edges = defaultdict(list)
     links = [defaultdict(set) for _ in vertices]
     neighbors = [set() for _ in vertices]
@@ -138,7 +147,7 @@ def verify_obj(path, expectation):
     print(f"{path.name}: {len(vertices):,} vertices, {len(faces):,} triangles, bounds {bounds}, "
           f"{boundary} boundary edges, {components} components, NaN/Inf=0, "
           f"nonmanifold=0, winding errors=0")
-    return len(vertices), len(faces)
+    return counts
 
 
 def visit(graph, start):
