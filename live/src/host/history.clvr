@@ -34,7 +34,7 @@ fun matrixAt(b: &Bytes, k: U64): M3 {
 }
 fun translation(b: &Bytes, k: U64): V3 = V3(real(b, k + 3), real(b, k + 7), real(b, k + 11))
 // World-space transform from the current instance into the previous frame.
-fun moves(d: &mut Device, h: &mut GpuDevice, s: &Scene, b: &mut Buf<U8>): Bool {
+fun moves(d: &mut Device, h: &mut GpuDevice, e: &mut GpuEncoder, s: &Scene, b: &mut Buf<U8>): Bool {
   val same = d.history != 0 && d.previous.len == s.instances.len
   if (same) {
     var delta = Bytes.zeros(s.instances.len / 112 * 48)
@@ -61,7 +61,7 @@ fun moves(d: &mut Device, h: &mut GpuDevice, s: &Scene, b: &mut Buf<U8>): Bool {
         transform.c1
       ); vec(delta, i * 12 + 6, transform.c2); vec(delta, i * 12 + 9, pos)
     }
-    if (!upload(d, h, R_MOVED, delta)) { return false }
+    if (!upload(d, h, e, R_MOVED, delta)) { return false }
     u(b, 11, 32)
   }
   for (i in 0u64 until 76u64) {

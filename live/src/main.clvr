@@ -26,7 +26,7 @@ fun request(a: &Session, s: &mut Scene, c: &mut Cache, d: &mut Device, h: &mut G
     val assets = if (op == "reset") s.dir.share() else jStr(r, "asset_dir") ?: ""
     val dir = if (assets == "") pathParent(file) ?: a.paths.cwd.share() else a.paths.abs(assets)
     val before = d.builds
-    val loaded = load(d, h, c, fs, a.paths, file, dir, a.jail)?
+    val loaded = load(d, h, e, c, fs, a.paths, file, dir, a.jail)?
     resident(c, d, h, e)?
     s = loaded
     d.history = 0

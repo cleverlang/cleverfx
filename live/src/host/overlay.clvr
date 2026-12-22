@@ -177,7 +177,7 @@ fun draw(s: &Scene, d: &mut Device, h: &mut GpuDevice, e: &mut GpuEncoder, fs: &
     d.atlas.sub(16, base * 4)
   )) ||
       (ink.len > 0 && !h.bufferWrite(d.ids[R_ATLAS], base * 4, ink)) ||
-      !upload(d, h, R_HEAD, head) || !upload(d, h, R_ITEMS, all) ||
+      !upload(d, h, e, R_HEAD, head) || !upload(d, h, e, R_ITEMS, all) ||
       !bindAt(d, h, CANVAS, b"head", R_HEAD, 0) || !bindAt(d, h, CANVAS, b"items", R_ITEMS, 0) ||
       !bindAt(d, h, CANVAS, b"atlas", R_ATLAS, 0) ||
       !bindAt(d, h, CANVAS, b"out", R_OUT, 0)) { return Err(failure(h)) }
