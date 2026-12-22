@@ -30,13 +30,14 @@ const ALIGN_LEFT: U8 = 0u8
 const ALIGN_MIDDLE: U8 = 1u8
 const ALIGN_RIGHT: U8 = 2u8
 
-// `items` is the display list (16 words each); `state` = [alpha multiplier, x offset, y offset].
-data Canvas2D(val items: Buf<U32>, val state: Buf<F32>)
+// `items` is the display list (16 words each); `state` = [alpha multiplier, x offset, y offset];
+// `pictures` are the files its `picture` items name by index.
+data Canvas2D(val items: Buf<U32>, val state: Buf<F32>, val pictures: Buf<String>)
 
 fun newCanvas2D(): Canvas2D {
   var state = Buf<F32>()
   state.push(1.0f32); state.push(0.0f32); state.push(0.0f32)
-  Canvas2D(Buf<U32>(), state)
+  Canvas2D(Buf<U32>(), state, Buf<String>())
 }
 
 // ── Motion ──────────────────────────────────────────────────────────────────
@@ -198,6 +199,14 @@ impl Canvas2D {
     val oy = y + this.state[2u64]
     this.item(CV_IMAGE, ox, oy, ox + w, oy + h, ox, oy, w, h, radius, offset.toF32(), pw.toF32(), ph.toF32(),
       Vec3(1.0f32, 1.0f32, 1.0f32), alpha)
+  }
+
+  // A PNG or JPEG file, by its path in the scene's package, filling the rectangle. With h = 0 the
+  // height follows from the picture's own shape (the corner at x, y stays put).
+  fun picture(&mut this, path: String, x: F32, y: F32, w: F32, h: F32 = 0.0f32, alpha: F32 = 1.0f32, radius: F32 = 0.0f32) {
+    this.pictures.push(path)
+    // No size in texels: the renderer loads the file and fills it in.
+    this.image(x, y, w, h, (this.pictures.len - 1u64).truncU32(), 0u32, 0u32, alpha, radius)
   }
 
   // ── Typography ────────────────────────────────────────────────────────────
@@ -391,8 +400,19 @@ impl Scene {
       if (this.frameOverlay.len > 0u64) { this.frameOverlay.push(44u8) }
       this.frameOverlay.append(b"{\"k\":\"canvas\",\"words\":\"")
       putHexWords(this.frameOverlay, canvas.items)
-      this.frameOverlay.append(b"\"}")
+      this.frameOverlay.append(b"\"")
+      for (i in 0u64 until canvas.pictures.len) {
+        this.frameOverlay.append(if (i == 0u64) { b",\"pictures\":[" } else { b"," })
+        putJsonText(this.frameOverlay, canvas.pictures[i])
+      }
+      if (canvas.pictures.len > 0u64) { this.frameOverlay.push(93u8) }
+      this.frameOverlay.push(125u8)
     } else {
+      for (i in 0u64 until canvas.pictures.len) {
+        this.ir.append(b"#@picture ")
+        this.ir.append(canvas.pictures[i].utf8)
+        this.ir.push(10u8)
+      }
       this.ir.append(b"#@canvas2d ")
       putHexWords(this.ir, canvas.items)
       this.ir.push(10u8)
