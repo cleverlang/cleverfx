@@ -35,8 +35,13 @@ impl Keys {
     var out = Buf<F32>()
     if (s == 0u64 || this.v.len < s) { return out }
     val rows = this.v.len / s
+    // Upper bound keeps the last of coincident keys, including a held final sample.
     var k = 0u64
-    while (k + 1u64 < rows && this.v[(k + 1u64) * s] <= t) decreases (rows - k) { k = k + 1u64 }
+    var hi = rows
+    while (k + 1u64 < hi) decreases (hi - k) {
+      val mid = k + (hi - k) / 2u64
+      if (this.v[mid * s] <= t) { k = mid } else { hi = mid }
+    }
     val next = if (k + 1u64 < rows) k + 1u64 else k
     val t0 = this.v[k * s]
     val t1 = this.v[next * s]
@@ -44,7 +49,7 @@ impl Keys {
     if (w < 0.0f32) { w = 0.0f32 }
     for (c in 0u64 until s) {
       val a = this.v[k * s + c]
-      out.push(a + (this.v[next * s + c] - a) * w)
+      out.push(if (w == 0.0f32) a else a + (this.v[next * s + c] - a) * w)
     }
     out
   }

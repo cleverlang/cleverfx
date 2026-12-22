@@ -23,7 +23,10 @@ data Cam(
   val shiftY: F32 = 0.0f32,
   val bokeh: F32 = 1.0f32,
   val roll: F32 = 0.0f32, // radians about the viewing direction
-  val shutter: F32 = 0.0f32 // fraction of the preceding frame interval
+  val shutter: F32 = 0.0f32, // fraction of the preceding frame interval
+  val orthoScale: F32 = 0.0f32, // horizontal span in world units, zero for perspective
+  val clipStart: F32 = 0.0f32,
+  val clipEnd: F32 = 0.0f32
 )
 
 data Sky(

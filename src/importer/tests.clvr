@@ -1,5 +1,7 @@
 package blendimport
 import std.*
+import cleverfx.scene.*
+import cleverfx.types.*
 import cleverfx.host.loaders.*
 
 private fun integer(out: &mut Buf<U8>, x: U64, n: U64, big: Bool) {
@@ -58,6 +60,27 @@ fun selfTest(): Result<U64, String> {
         is Err -> {}
       }
     }
+  }
+  val path = keys("0 0 1 1 2 2 3 3", 2u32)
+  for (k in 0u32 until 101u32) {
+    val t = k.toF32() / 24.0f32
+    val sample = path.at(t)
+    if (sample[1u64] != (if (t < 3.0f32) t else 3.0f32)) { return Err("linear interpolation") }
+  }
+  var scene = newScene()
+  val obj = scene.mesh(Mesh("m.cfxdeform?deform=1"))
+  val lamp = keys("0 1 1 1 0.458333333 2 3 4", 4u32)
+  val surface = keys("0 0 0 0 1 0.458333333 1 0 0 0", 5u32)
+  scene.camera(Cam(orthoScale = 4.0f32))
+  scene.animate(12u32, 24u32) { _, t ->
+    playLight(obj, lamp, t)
+    playMaterial(obj, surface, t)
+  }
+  val stream = String.fromUtf8(scene.stream.share()) ?: ""
+  val ir = String.fromUtf8(scene.ir.share()) ?: ""
+  if (!ir.contains("&loop=0") || !ir.contains("ortho 4") || !stream.contains("\"frame\":11,") ||
+      !stream.contains("\"em\":[2.00000,3.00000,4.00000]") || !stream.contains("\"rough\":0.00000")) {
+    return Err("film endpoint")
   }
   Ok(4u64)
 }

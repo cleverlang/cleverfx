@@ -354,6 +354,9 @@ impl Scene {
       putBytes(this.stream, b",\"shift\":["); putF32(this.stream, c.shiftX); this.stream.push(44u8); putF32(this.stream, c.shiftY); this.stream.push(93u8)
       putBytes(this.stream, b",\"bokeh\":"); putF32(this.stream, c.bokeh)
       putBytes(this.stream, b",\"roll\":"); putF32(this.stream, c.roll)
+      if (c.orthoScale > 0.0f32) { putBytes(this.stream, b",\"ortho\":"); putF32(this.stream, c.orthoScale) }
+      if (c.clipStart > 0.0f32) { putBytes(this.stream, b",\"clipstart\":"); putF32(this.stream, c.clipStart) }
+      if (c.clipEnd > 0.0f32) { putBytes(this.stream, b",\"clipend\":"); putF32(this.stream, c.clipEnd) }
       if (c.shutter != 0.0f32) { this.meta[5u64] = 1u32 }
       if (this.meta[5u64] != 0u32) { putBytes(this.stream, b",\"shutter\":"); putF32(this.stream, c.shutter) }
       putBytes(this.stream, b"},")
@@ -361,6 +364,9 @@ impl Scene {
       putBytes(this.ir, b"camera pos "); putVec3Ir(this.ir, pos)
       putBytes(this.ir, b" target "); putVec3Ir(this.ir, tgt)
       putBytes(this.ir, b" lens "); putF32(this.ir, c.lens)
+      if (c.orthoScale > 0.0f32) { putBytes(this.ir, b" ortho "); putF32(this.ir, c.orthoScale) }
+      if (c.clipStart > 0.0f32) { putBytes(this.ir, b" clipstart "); putF32(this.ir, c.clipStart) }
+      if (c.clipEnd > 0.0f32) { putBytes(this.ir, b" clipend "); putF32(this.ir, c.clipEnd) }
       putBytes(this.ir, b" fstop "); putF32(this.ir, c.fstop)
       putBytes(this.ir, b" focus "); putVec3Ir(this.ir, foc)
       if (c.shiftX != 0.0f32 || c.shiftY != 0.0f32) {
@@ -523,7 +529,10 @@ impl Scene {
     val p = this.origin() + (m.pos ?: Vec3(0.0f32, 0.0f32, 0.0f32))
     val part = m.part.share()
     putBytes(this.ir, b"mesh path ")
-    if (part != null) { putPartPath(this.ir, m.path, part) } else { putPath(this.ir, m.path) }
+    // Imported deformation takes include the terminal sample. Wrapping at
+    // duration would replace it with the first shape. Respect explicit loop options.
+    val path = if (m.path.endsWith(".cfxdeform?deform=1")) "${m.path}&loop=0" else m.path.share()
+    if (part != null) { putPartPath(this.ir, path, part) } else { putPath(this.ir, path) }
     putBytes(this.ir, b" pos "); putVec3Ir(this.ir, p)
     if (m.rot != null) { putBytes(this.ir, b" rot "); putVec3Ir(this.ir, m.rot!!) }
     if (m.scale != null) { putBytes(this.ir, b" scale "); putVec3Ir(this.ir, m.scale!!) }
@@ -782,13 +791,13 @@ impl Scene {
 
   fun animate(&mut this, frames: U32, fps: U32 = 30u32, body: (&mut Scene).(U32, F32) -> Unit) {
     this.meta[3u64] = 1u32
-    val invFps = 1.0f32 / fps.toF32()
+    val rate = if (fps == 0u32) 1.0f32 else fps.toF32()
     for (f in 0u32 until frames) {
       this.meta[4u64] = 1u32
       this.meta[2u64] = 0u32
       putBytes(this.stream, b"{\"frame\":"); putU32(this.stream, f); this.stream.push(44u8)
-      val t = f.toF32() * invFps
-      putBytes(this.stream, b"\"time\":"); putF32(this.stream, t); this.stream.push(44u8)
+      val t = f.toF32() / rate
+      putBytes(this.stream, b"\"time\":"); putStr(this.stream, t.toFixed(9u32)); this.stream.push(44u8)
       body(this, f, t)
       if (this.meta[2u64] == 0u32) {
         putBytes(this.stream, b"\"objs\":[]")
@@ -843,6 +852,21 @@ impl Scene {
       this.set(obj, Pose(pos = Vec3(r[1u64] - track.v[1u64], r[2u64] - track.v[2u64], r[3u64] - track.v[3u64]),
         rot = Vec3(r[4u64], r[5u64], r[6u64]), scale = Vec3(r[7u64], r[8u64], r[9u64]), visible = true))
     }
+  }
+
+  // Radiance and surface overrides are per primitive, like set(Pose).
+  // Rows are seconds, linear RGB for a lamp, or seconds, RGB, roughness,
+  // and optionally emission RGB for a material.
+  fun playLight(&mut this, obj: Obj, track: &Keys, t: F32) {
+    val r = track.at(t)
+    if (r.len >= 4u64) { this.set(obj, Pose(em = Vec3(r[1u64], r[2u64], r[3u64]))) }
+  }
+
+  fun playMaterial(&mut this, obj: Obj, track: &Keys, t: F32) {
+    val r = track.at(t)
+    if (r.len < 5u64) { return }
+    val glow: Vec3? = if (r.len >= 8u64) Vec3(r[5u64], r[6u64], r[7u64]) else null
+    this.set(obj, Pose(col = Vec3(r[1u64], r[2u64], r[3u64]), rough = r[4u64], em = glow))
   }
 
   fun setHollow(&mut this, h: HollowObj, p: Pose) {
