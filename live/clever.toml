@@ -1,0 +1,7 @@
+[package]
+name = "cleverfx_live"
+
+[deps]
+cleverfx = { path = ".." }
+cleverfx_rt = { path = "../engine" }
+cleverfx_cli = { path = "../cli" }

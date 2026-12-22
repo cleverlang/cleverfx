@@ -1,0 +1,19 @@
+package cleverfx_live
+import std.*
+import cleverfx_cli.util.*
+import cleverfx.hal.*
+import self.host.*
+
+@limits(heap = 16384 MiB)
+partial fun main(io: Io, hal: &mut GpuDevice, enc: &mut GpuEncoder): U8 {
+  val dev = hal.init(0u32)
+  val paths = pathsOf(io.args)
+  val dir = io.args.envString("CFXR_SHADERS") ?: "out/build/live"
+  val result = startup(hal, dev, io.fs, paths, paths.abs(dir))
+  when (result) {
+    is Err -> { puts(io.err, result.error); return 1u8 }
+    is Ok -> { puts(io.err, result.value.name) }
+  }
+  hal.shutdown(dev)
+  0u8
+}
