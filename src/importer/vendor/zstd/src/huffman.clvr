@@ -1,0 +1,660 @@
+package zstd
+
+// Huffman-coded literals (RFC 8878 §4.2): the tree description (weights, §4.2.1), the
+// single-symbol decoding table, and the decoding of one or four streams (§4.2.2).
+//
+// Table: 2^tableLog U16 entries at WS_HUF, entry = symbol << 8 | code length. A stream is
+// read tableLog bits at a time: the entry at those bits gives the symbol and how many of
+// them its code used. The table is always built with tableLog 12 (HUF_TABLELOG_MAX), each
+// entry repeated for the bits shorter trees leave unused (libzstd's fast decoder does the
+// same at 11), so the fast loops index it with the constant shift `w >> 52`.
+
+// Reads the tree description at src[start, end) and builds the table: (bytes read or an
+// error, the table's log: 12). Every rule is HUF_readStats's.
+fun readHuffmanTree(ws: &mut Bytes, src: &Bytes, start: U64, end: U64): (U64, U64) {
+  if (ws.len < WS_SIZE || start >= end || end > src.len) { return (zerr(ERR_CORRUPTION), 0u64) }
+  val hb = src[start].toU64()
+  var n = 0u64
+  var used = 0u64
+  if (hb >= 128u64) {
+    // direct representation: hb - 127 weights of 4 bits, high nibble first
+    n = hb - 127u64
+    used = 1u64 + (n + 1u64) / 2u64
+    if (used > end - start) { return (zerr(ERR_CORRUPTION), 0u64) }
+    for (i in 0u64 until n) {
+      val b = src[start + 1u64 + i / 2u64]
+      ws[WS_WGT + i] = if (i % 2u64 == 0u64) { b >> 4 } else { b & 15u8 }
+    }
+  } else {
+    used = 1u64 + hb
+    if (used > end - start) { return (zerr(ERR_CORRUPTION), 0u64) }
+    n = decodeFseWeights(ws, src, start + 1u64, start + used)
+    if (isError(n)) { return (n, 0u64) }
+  }
+  if (n > 255u64) { return (zerr(ERR_CORRUPTION), 0u64) }
+  // weight statistics; the last weight is implied (the total must reach a power of 2)
+  for (w in 0u64 until 16u64) { ws.storeLe32(WS_RANK + w * 4u64, 0u32) }
+  var total = 0u64
+  for (i in 0u64 until n) {
+    val w = ws[WS_WGT + i].toU64()
+    if (w > 12u64) { return (zerr(ERR_CORRUPTION), 0u64) }
+    ws.storeLe32(WS_RANK + w * 4u64, ws.loadLe32(WS_RANK + w * 4u64) +% 1u32)
+    if (total > 0x100000u64) { return (zerr(ERR_CORRUPTION), 0u64) }
+    total = total + ((1u64 << w) >> 1)
+  }
+  if (total == 0u64) { return (zerr(ERR_CORRUPTION), 0u64) }
+  val tl = highbit(total) + 1u64
+  if (tl > 12u64 || total >= (1u64 << tl)) { return (zerr(ERR_CORRUPTION), 0u64) }
+  val rest = (1u64 << tl) - total
+  val hr = highbit(rest) & 63u64
+  val lastW = hr + 1u64
+  if ((1u64 << hr) != rest || lastW > 12u64) { return (zerr(ERR_CORRUPTION), 0u64) }
+  ws[WS_WGT + n] = lastW.truncU8()
+  ws.storeLe32(WS_RANK + lastW * 4u64, ws.loadLe32(WS_RANK + lastW * 4u64) +% 1u32)
+  val r1 = ws.loadLe32(WS_RANK + 4u64)
+  if (r1 < 2u32 || (r1 & 1u32) != 0u32) { return (zerr(ERR_CORRUPTION), 0u64) }
+  // the table: weight-1 symbols first (longest codes), each symbol 2^(w-1) entries,
+  // in symbol order within a weight (RFC 8878 §4.2.1.3); 2^(w-1+up) in the table of log tlog
+  // (11 when tl <= 11: 2048 entries, half the build cost and 5 steps per refill; 12 only for tl == 12)
+  val tlog = if (tl <= 11u64) { 11u64 } else { 12u64 }
+  val tsize = 1u64 << tlog
+  val up = (tlog - tl) & 15u64
+  var pos = 0u64
+  for (w in 1u64 until 13u64) {
+    val c = ws.loadLe32(WS_RANK + w * 4u64).toU64()
+    ws.storeLe32(WS_RANK + w * 4u64, pos.truncU32())
+    pos = pos +% (c << ((w - 1u64 + up) & 15u64))
+  }
+  for (s in 0u64 until n + 1u64) {
+    val w = ws[WS_WGT + s].toU64()
+    if (w >= 1u64 && w <= tl) {
+      val at = ws.loadLe32(WS_RANK + w * 4u64).toU64()
+      val len = 1u64 << ((w - 1u64 + up) & 15u64)
+      if (at + len > tsize || tsize > 4096u64) { return (zerr(ERR_CORRUPTION), 0u64) }
+      val e = ((s << 8) | (tl + 1u64 - w)).truncU16()
+      if (len >= 4u64) {
+        val eu = e.toU64()
+        val e64 = eu | (eu << 16) | (eu << 32) | (eu << 48)
+        var j = 0u64
+        while (j <= len && len - j >= 4u64) decreases (len - j) {
+          ws.storeLe64(WS_HUF + (at + j) * 2u64, e64)
+          j = j + 4u64
+        }
+      } else {
+        for (j in 0u64 until len) { ws.storeLe16(WS_HUF + (at + j) * 2u64, e) }
+      }
+      ws.storeLe32(WS_RANK + w * 4u64, (at + len).truncU32())
+    }
+  }
+  (used, tlog)
+}
+
+// The two-symbol table (libzstd's X2 idea, built here from the one-symbol table): for each
+// tableLog-bit prefix, the first symbol and, when the next code also fits in the prefix's
+// bits, the second: entry = bits | s1 << 8 | s2 << 16 | symbols << 24 (bits <= tableLog
+// in the low byte, as in the one-symbol entries). Unrolled 4x with 64-bit loads/stores.
+fun buildHufX2(ws: &mut Bytes, tl: U64) {
+  if (ws.len < WS_SIZE || tl == 0u64 || tl > 12u64) { return }
+  val size = 1u64 << tl
+  val mask = size - 1u64
+  if (size >= 4u64 && size <= 4096u64) {
+    var i = 0u64
+    while (i <= size && size - i >= 4u64) decreases (size - i) {
+      val q = ws.loadLe64(WS_HUF + (i & 4092u64) * 2u64)
+      val e0 = q & 0xFFFFu64
+      val n0 = e0 & 15u64
+      val f0 = ws.loadLe16(WS_HUF + (((i << n0) & mask) & 4095u64) * 2u64).toU64()
+      val t0 = n0 + (f0 & 15u64) <= tl
+      val v0 = (if (t0) { n0 + (f0 & 15u64) } else { n0 }) | ((e0 >> 8) << 8) | ((f0 >> 8) << 16) | ((if (t0) { 2u64 } else { 1u64 }) << 24)
+
+      val e1 = (q >> 16) & 0xFFFFu64
+      val n1 = e1 & 15u64
+      val f1 = ws.loadLe16(WS_HUF + ((((i + 1u64) << n1) & mask) & 4095u64) * 2u64).toU64()
+      val t1 = n1 + (f1 & 15u64) <= tl
+      val v1 = (if (t1) { n1 + (f1 & 15u64) } else { n1 }) | ((e1 >> 8) << 8) | ((f1 >> 8) << 16) | ((if (t1) { 2u64 } else { 1u64 }) << 24)
+      ws.storeLe64(WS_HUF2 + (i & 4092u64) * 4u64, v0 | (v1 << 32))
+
+      val e2 = (q >> 32) & 0xFFFFu64
+      val n2 = e2 & 15u64
+      val f2 = ws.loadLe16(WS_HUF + ((((i + 2u64) << n2) & mask) & 4095u64) * 2u64).toU64()
+      val t2 = n2 + (f2 & 15u64) <= tl
+      val v2 = (if (t2) { n2 + (f2 & 15u64) } else { n2 }) | ((e2 >> 8) << 8) | ((f2 >> 8) << 16) | ((if (t2) { 2u64 } else { 1u64 }) << 24)
+
+      val e3 = (q >> 48) & 0xFFFFu64
+      val n3 = e3 & 15u64
+      val f3 = ws.loadLe16(WS_HUF + ((((i + 3u64) << n3) & mask) & 4095u64) * 2u64).toU64()
+      val t3 = n3 + (f3 & 15u64) <= tl
+      val v3 = (if (t3) { n3 + (f3 & 15u64) } else { n3 }) | ((e3 >> 8) << 8) | ((f3 >> 8) << 16) | ((if (t3) { 2u64 } else { 1u64 }) << 24)
+      ws.storeLe64(WS_HUF2 + ((i + 2u64) & 4094u64) * 4u64, v2 | (v3 << 32))
+      i = i + 4u64
+    }
+    return
+  }
+  for (i in 0u64 until size) {
+    val e1 = ws.loadLe16(WS_HUF + (i & 4095u64) * 2u64).toU64()
+    val n1 = e1 & 15u64
+    val e2 = ws.loadLe16(WS_HUF + (((i << n1) & mask) & 4095u64) * 2u64).toU64()
+    val n2 = e2 & 15u64
+    val two = n1 + n2 <= tl
+    val v = (if (two) { n1 + n2 } else { n1 }) | ((e1 >> 8) << 8) | ((e2 >> 8) << 16) | ((if (two) { 2u64 } else { 1u64 }) << 24)
+    ws.storeLe32(WS_HUF2 + (i & 4095u64) * 4u64, v.truncU32())
+  }
+}
+
+// The table index of the window w (consumed bits shifted out): its top tl bits (11 or 12).
+inline fun hufIx(w: U64): U64 = w >> 52
+inline fun hufIx11(w: U64): U64 = (w >> 53) & 2047u64
+inline fun hufIxTl(w: U64, sh: U64): U64 = (w >> (sh & 63u64)) & 4095u64
+
+// One two-symbol step on the window w: stores the entry's two symbols at ws[o..];
+// returns the window with their bits shifted out, o advanced by the symbols decoded, and
+// the bits used.
+inline fun hufStep2(ws: &mut Bytes, w: U64, o: U64, tl: U64): (U64, U64, U64) {
+  if (ws.len < WS_SIZE || o > WS_LIT + LIT_CAP) { (w, o, 0u64) }
+  else {
+    val f = wsLoad32(ws, WS_HUF2 + hufIx(w) * 4u64)
+    ws.storeLe16(o, (f >> 8).truncU16())
+    (w << (f & 63u64), o + ((f >> 24) & 3u64), f & 15u64)
+  }
+}
+
+// The entry for the next tableLog bits.
+inline fun hufEntry(ws: &Bytes, bits: U64, cons: U64, tl: U64): U64 =
+  if (ws.len >= WS_SIZE) { ws.loadLe16(WS_HUF + (bitLookFast(bits, cons, tl) & 4095u64) * 2u64).toU64() } else { 0u64 }
+
+// Four symbols of one stream as a little-endian word, and the bits their codes used, from
+// the window w = bits << cons (at most 4 * 12 bits are read: callers keep cons < 16, so the
+// window holds them all). Works for tableLog 11 (sh = 53) or 12 (sh = 52).
+inline fun huf4(ws: &Bytes, w0: U64, tl: U64): (U64, U64) {
+  if (ws.len < WS_SIZE) { (0u64, 0u64) }
+  else {
+    val sh = (64u64 -% (tl & 15u64)) & 63u64
+    val e0 = wsLoad16(ws, WS_HUF + hufIxTl(w0, sh) * 2u64)
+    val w1 = w0 << (e0 & 63u64)
+    val e1 = wsLoad16(ws, WS_HUF + hufIxTl(w1, sh) * 2u64)
+    val w2 = w1 << (e1 & 63u64)
+    val e2 = wsLoad16(ws, WS_HUF + hufIxTl(w2, sh) * 2u64)
+    val w3 = w2 << (e2 & 63u64)
+    val e3 = wsLoad16(ws, WS_HUF + hufIxTl(w3, sh) * 2u64)
+    ((e0 >> 8) | ((e1 >> 8) << 8) | ((e2 >> 8) << 16) | ((e3 >> 8) << 24),
+     (e0 & 15u64) + (e1 & 15u64) + (e2 & 15u64) + (e3 & 15u64))
+  }
+}
+
+// Five symbols of one stream at tableLog 11 with sentinel-bit window w (LSB = 1 before shift):
+// returns (5 packed bytes in low 40 bits, shifted window w5 whose ctz is total consumed bits).
+inline fun huf5x11(ws: &Bytes, w0: U64): (U64, U64) {
+  if (ws.len < WS_SIZE) { (0u64, w0) }
+  else {
+    val e0 = wsLoad16(ws, WS_HUF + hufIx11(w0) * 2u64)
+    val w1 = w0 << (e0 & 63u64)
+    val e1 = wsLoad16(ws, WS_HUF + hufIx11(w1) * 2u64)
+    val w2 = w1 << (e1 & 63u64)
+    val e2 = wsLoad16(ws, WS_HUF + hufIx11(w2) * 2u64)
+    val w3 = w2 << (e2 & 63u64)
+    val e3 = wsLoad16(ws, WS_HUF + hufIx11(w3) * 2u64)
+    val w4 = w3 << (e3 & 63u64)
+    val e4 = wsLoad16(ws, WS_HUF + hufIx11(w4) * 2u64)
+    val w5 = w4 << (e4 & 63u64)
+    ((e0 >> 8) | ((e1 >> 8) << 8) | ((e2 >> 8) << 16) | ((e3 >> 8) << 24) | ((e4 >> 8) << 32), w5)
+  }
+}
+
+// The rest of a stream src[start, ..) read from (bits, cons, ptr): its literals to
+// ws[o, oend), one at a time; then the stream must be consumed exactly (RFC 8878 §4.2.2).
+// 0 or an error.
+fun hufTail(ws: &mut Bytes, src: &Bytes, start: U64, bits0: U64, cons0: U64, ptr0: U64, o0: U64, oend: U64,
+    tl: U64): U64 {
+  if (ws.len < WS_SIZE || o0 > oend || oend > WS_LIT + LIT_CAP) { return zerr(ERR_CORRUPTION) }
+  var bits = bits0
+  var cons = cons0
+  var ptr = ptr0
+  var o = o0
+  val sh = (64u64 -% (tl & 15u64)) & 63u64
+  // four symbols per reload while 8 bytes of stream are left behind ptr (the main loops'
+  // step, one stream alone)
+  while (o <= oend && oend - o >= 4u64 && ptr >= start && ptr - start >= 8u64 && cons < 16u64 &&
+         ptr <= src.len && src.len - ptr >= 8u64) decreases (oend - o) {
+    val (w, d) = huf4(ws, bits << (cons & 63u64), tl)
+    ws.storeLe32(o, w.truncU32())
+    o = o + 4u64
+    val n1 = cons + (d & 63u64)
+    ptr = ptr - ((n1 & 63u64) >> 3)
+    bits = src.loadLe64(ptr)
+    cons = n1 & 7u64
+  }
+  // fewer than 8 bytes behind ptr: the same, the reload moving back at most to the start
+  // (BIT_reloadDStream's end-of-buffer case, as a min)
+  while (o <= oend && oend - o >= 4u64 && ptr > start && cons <= 16u64 && ptr <= src.len &&
+         src.len - ptr >= 8u64) decreases (oend - o) {
+    val (w, d) = huf4(ws, bits << (cons & 63u64), tl)
+    ws.storeLe32(o, w.truncU32())
+    o = o + 4u64
+    val n1 = cons + (d & 63u64)
+    val k = n1 >> 3
+    val room = ptr - start
+    val mv = if (k < room) { k } else { room }
+    ptr = ptr - mv
+    bits = src.loadLe64(ptr)
+    cons = (n1 & 7u64) + (k - mv) * 8u64
+  }
+  // at the start, the window holds all that is left of the stream: no more reloads
+  if (ptr == start && cons <= 64u64 && ws.len >= WS_SIZE) {
+    var w = if (cons < 64u64) { bits << (cons & 63u64) } else { 0u64 }
+    while (o < oend) decreases (oend - o) {
+      if (cons > 64u64) { return zerr(ERR_CORRUPTION) }
+      val e = wsLoad16(ws, WS_HUF + hufIxTl(w, sh) * 2u64)
+      ws[o] = (e >> 8).truncU8()
+      o = o + 1u64
+      w = w << (e & 15u64)
+      cons = cons + (e & 15u64)
+    }
+  }
+  while (o < oend) decreases (oend - o) {
+    if (cons > 64u64) { return zerr(ERR_CORRUPTION) }
+    val e = hufEntry(ws, bits, cons, tl)
+    ws[o] = (e >> 8).truncU8()
+    o = o + 1u64
+    val (b, c, p) = bitReload(src, start, bits, cons + (e & 15u64), ptr)
+    bits = b; cons = c; ptr = p
+  }
+  if (!bitDone(start, cons, ptr)) { return zerr(ERR_CORRUPTION) }
+  0u64
+}
+
+// One stream src[start, end) holding exactly n literals, to ws[op, op + n). 0 or an error.
+fun decodeHufStream(ws: &mut Bytes, src: &Bytes, start: U64, end: U64, op: U64, n: U64, tl: U64): U64 {
+  if (ws.len < WS_SIZE || op < WS_LIT || op > WS_LIT + LIT_CAP || n > WS_LIT + LIT_CAP - op) {
+    return zerr(ERR_CORRUPTION)
+  }
+  if (start >= end || end > src.len || src[end - 1u64] == 0u8) { return zerr(ERR_CORRUPTION) }
+  val (bi, ci, pi) = bitInit(src, start, end)
+  var bits = bi
+  var cons = ci
+  var ptr = pi
+  var o = op
+  val oend = op + n
+  while (o <= oend && oend - o >= 4u64 && ptr >= start && ptr - start >= 8u64 && cons < 16u64)
+    decreases (oend - o) {
+    val (w, d) = huf4(ws, bits << (cons & 63u64), tl)
+    ws.storeLe32(o, w.truncU32())
+    o = o + 4u64
+    val (b1, c1, p1) = bitReload(src, start, bits, cons + (d & 63u64), ptr)
+    bits = b1; cons = c1; ptr = p1
+  }
+  hufTail(ws, src, start, bits, cons, ptr, o, oend, tl)
+}
+
+// Four streams (§4.2.2): a 6-byte jump table of the first three sizes, then the streams;
+// the literals split in segments of (n + 3) / 4 (the last one shorter). The streams are
+// decoded together, five symbols of each per round at tableLog 11 (four at 12), using a
+// sentinel bit (ctz) for branch-free reloads without bit counters; then each is finished
+// alone. 0 or an error.
+fun hufJump(src: &Bytes, start: U64, end: U64, n: U64): (U64, U64, U64) {
+  if (start > end || end > src.len || end - start < 10u64 || n < 6u64 || n > LIT_CAP) { return (0u64, 0u64, 0u64) }
+  val l1 = src.loadLe16(start).toU64()
+  val l2 = src.loadLe16(start + 2u64).toU64()
+  val l3 = src.loadLe16(start + 4u64).toU64()
+  if (l1 + l2 + l3 + 6u64 > end - start) { return (0u64, 0u64, 0u64) }
+  val s1 = start + 6u64
+  val s2 = s1 + l1
+  val s3 = s2 + l2
+  val s4 = s3 + l3
+  if (s1 >= s2 || s2 >= s3 || s3 >= s4 || s4 >= end) { return (0u64, 0u64, 0u64) }
+  if (src[s2 - 1u64] == 0u8 || src[s3 - 1u64] == 0u8 || src[s4 - 1u64] == 0u8 || src[end - 1u64] == 0u8) {
+    return (0u64, 0u64, 0u64)
+  }
+  (s2, s3, s4)
+}
+
+// Fast tableLog-11 4-stream X1 decoder: 5 symbols per stream per round using sentinel-bit
+// ctz and 8-byte overlapping stores (each stream stops >= 8 bytes before its end).
+fun decodeHuf4_11(ws: &mut Bytes, src: &Bytes, start: U64, end: U64, n: U64): U64 {
+  if (ws.len < WS_SIZE || start > end || end > src.len || end - start < 10u64 || n < 6u64 || n > LIT_CAP) {
+    return zerr(ERR_CORRUPTION)
+  }
+  val seg = (n + 3u64) / 4u64
+  if (3u64 * seg > n) { return zerr(ERR_CORRUPTION) }
+  val s1 = start + 6u64
+  val (s2, s3, s4) = hufJump(src, start, end, n)
+  if (s1 >= s2 || s2 >= s3 || s3 >= s4 || s4 >= end) { return zerr(ERR_CORRUPTION) }
+  val (ba, ca, pa) = bitInit(src, s1, s2)
+  val (bb, cb, pb) = bitInit(src, s2, s3)
+  val (bc, cc, pc) = bitInit(src, s3, s4)
+  val (bd, cd, pd) = bitInit(src, s4, end)
+  var b1 = ba; var c1 = ca; var p1 = pa
+  var b2 = bb; var c2 = cb; var p2 = pb
+  var b3 = bc; var c3 = cc; var p3 = pc
+  var b4 = bd; var c4 = cd; var p4 = pd
+  var o1 = WS_LIT
+  var o2 = WS_LIT + seg
+  var o3 = WS_LIT + 2u64 * seg
+  var o4 = WS_LIT + 3u64 * seg
+  val e1 = o2
+  val e2 = o3
+  val e3 = o4
+  val e4 = WS_LIT + n
+  if (src.len >= 8u64 && c1 <= 8u64 && c2 <= 8u64 && c3 <= 8u64 && c4 <= 8u64 &&
+      e4 - o4 >= 8u64 && s2 - s1 >= 8u64 && s3 - s2 >= 8u64 && s4 - s3 >= 8u64 && end - s4 >= 8u64 &&
+      p1 <= src.len - 8u64 && p2 <= src.len - 8u64 && p3 <= src.len - 8u64 && p4 <= src.len - 8u64) {
+    val pmax = src.len - 8u64
+    val ps1 = s1 + 7u64
+    val ps2 = s2 + 7u64
+    val ps3 = s3 + 7u64
+    val ps4 = s4 + 7u64
+    val lim4 = e4 - 8u64
+    val omax = WS_LIT + LIT_CAP - 8u64
+    var w1 = (b1 | 1u64) << (c1 & 63u64)
+    var w2 = (b2 | 1u64) << (c2 & 63u64)
+    var w3 = (b3 | 1u64) << (c3 & 63u64)
+    var w4 = (b4 | 1u64) << (c4 & 63u64)
+    var it = 0u64
+    while (it < n && o4 <= lim4 && o1 <= omax && o2 <= omax && o3 <= omax && o4 <= omax &&
+           p1 >= ps1 && p2 >= ps2 && p3 >= ps3 && p4 >= ps4 &&
+           p1 <= pmax && p2 <= pmax && p3 <= pmax && p4 <= pmax) decreases (n - it) {
+      it = it + 1u64
+      val (v1, nw1) = huf5x11(ws, w1)
+      val (v2, nw2) = huf5x11(ws, w2)
+      val (v3, nw3) = huf5x11(ws, w3)
+      val (v4, nw4) = huf5x11(ws, w4)
+      ws.storeLe64(o1, v1)
+      ws.storeLe64(o2, v2)
+      ws.storeLe64(o3, v3)
+      ws.storeLe64(o4, v4)
+      o1 = o1 + 5u64
+      o2 = o2 + 5u64
+      o3 = o3 + 5u64
+      o4 = o4 + 5u64
+      val k1 = ctz(nw1) & 63u64
+      val k2 = ctz(nw2) & 63u64
+      val k3 = ctz(nw3) & 63u64
+      val k4 = ctz(nw4) & 63u64
+      p1 = p1 - (k1 >> 3)
+      p2 = p2 - (k2 >> 3)
+      p3 = p3 - (k3 >> 3)
+      p4 = p4 - (k4 >> 3)
+      w1 = (src.loadLe64(p1) | 1u64) << (k1 & 7u64)
+      w2 = (src.loadLe64(p2) | 1u64) << (k2 & 7u64)
+      w3 = (src.loadLe64(p3) | 1u64) << (k3 & 7u64)
+      w4 = (src.loadLe64(p4) | 1u64) << (k4 & 7u64)
+    }
+    if (it > 0u64 && p1 <= pmax && p2 <= pmax && p3 <= pmax && p4 <= pmax) {
+      b1 = src.loadLe64(p1); c1 = ctz(w1) & 63u64
+      b2 = src.loadLe64(p2); c2 = ctz(w2) & 63u64
+      b3 = src.loadLe64(p3); c3 = ctz(w3) & 63u64
+      b4 = src.loadLe64(p4); c4 = ctz(w4) & 63u64
+    }
+  }
+  val r1 = hufTail(ws, src, s1, b1, c1, p1, o1, e1, 11u64)
+  if (isError(r1)) { return r1 }
+  val r2 = hufTail(ws, src, s2, b2, c2, p2, o2, e2, 11u64)
+  if (isError(r2)) { return r2 }
+  val r3 = hufTail(ws, src, s3, b3, c3, p3, o3, e3, 11u64)
+  if (isError(r3)) { return r3 }
+  hufTail(ws, src, s4, b4, c4, p4, o4, e4, 11u64)
+}
+
+fun decodeHuf4(ws: &mut Bytes, src: &Bytes, start: U64, end: U64, n: U64, tl: U64): U64 {
+  if (tl == 11u64) { return decodeHuf4_11(ws, src, start, end, n) }
+  if (ws.len < WS_SIZE || start > end || end > src.len || end - start < 10u64 || n < 6u64 || n > LIT_CAP) {
+    return zerr(ERR_CORRUPTION)
+  }
+  val seg = (n + 3u64) / 4u64
+  if (3u64 * seg > n) { return zerr(ERR_CORRUPTION) }
+  val s1 = start + 6u64
+  val (s2, s3, s4) = hufJump(src, start, end, n)
+  if (s1 >= s2 || s2 >= s3 || s3 >= s4 || s4 >= end) { return zerr(ERR_CORRUPTION) }
+  val (ba, ca, pa) = bitInit(src, s1, s2)
+  val (bb, cb, pb) = bitInit(src, s2, s3)
+  val (bc, cc, pc) = bitInit(src, s3, s4)
+  val (bd, cd, pd) = bitInit(src, s4, end)
+  var b1 = ba; var c1 = ca; var p1 = pa
+  var b2 = bb; var c2 = cb; var p2 = pb
+  var b3 = bc; var c3 = cc; var p3 = pc
+  var b4 = bd; var c4 = cd; var p4 = pd
+  var o1 = WS_LIT
+  var o2 = WS_LIT + seg
+  var o3 = WS_LIT + 2u64 * seg
+  var o4 = WS_LIT + 3u64 * seg
+  val e1 = o2
+  val e2 = o3
+  val e3 = o4
+  val e4 = WS_LIT + n
+  while (o1 <= e1 && e1 - o1 >= 4u64 && o2 <= e2 && e2 - o2 >= 4u64 && o3 <= e3 && e3 - o3 >= 4u64 &&
+         o4 <= e4 && e4 - o4 >= 4u64 &&
+         p1 >= s1 && p1 - s1 >= 8u64 && p2 >= s2 && p2 - s2 >= 8u64 && p3 >= s3 && p3 - s3 >= 8u64 &&
+         p4 >= s4 && p4 - s4 >= 8u64 && c1 < 16u64 && c2 < 16u64 && c3 < 16u64 && c4 < 16u64 &&
+         p1 <= src.len && src.len - p1 >= 8u64 && p2 <= src.len && src.len - p2 >= 8u64 &&
+         p3 <= src.len && src.len - p3 >= 8u64 && p4 <= src.len && src.len - p4 >= 8u64)
+    decreases (e1 - o1) {
+    val (w1, d1) = huf4(ws, b1 << (c1 & 63u64), tl)
+    val (w2, d2) = huf4(ws, b2 << (c2 & 63u64), tl)
+    val (w3, d3) = huf4(ws, b3 << (c3 & 63u64), tl)
+    val (w4, d4) = huf4(ws, b4 << (c4 & 63u64), tl)
+    ws.storeLe32(o1, w1.truncU32())
+    ws.storeLe32(o2, w2.truncU32())
+    ws.storeLe32(o3, w3.truncU32())
+    ws.storeLe32(o4, w4.truncU32())
+    o1 = o1 + 4u64; o2 = o2 + 4u64; o3 = o3 + 4u64; o4 = o4 + 4u64
+    val n1 = c1 + (d1 & 63u64); p1 = p1 - ((n1 & 63u64) >> 3); b1 = src.loadLe64(p1); c1 = n1 & 7u64
+    val n2 = c2 + (d2 & 63u64); p2 = p2 - ((n2 & 63u64) >> 3); b2 = src.loadLe64(p2); c2 = n2 & 7u64
+    val n3 = c3 + (d3 & 63u64); p3 = p3 - ((n3 & 63u64) >> 3); b3 = src.loadLe64(p3); c3 = n3 & 7u64
+    val n4 = c4 + (d4 & 63u64); p4 = p4 - ((n4 & 63u64) >> 3); b4 = src.loadLe64(p4); c4 = n4 & 7u64
+  }
+  val r1 = hufTail(ws, src, s1, b1, c1, p1, o1, e1, tl)
+  if (isError(r1)) { return r1 }
+  val r2 = hufTail(ws, src, s2, b2, c2, p2, o2, e2, tl)
+  if (isError(r2)) { return r2 }
+  val r3 = hufTail(ws, src, s3, b3, c3, p3, o3, e3, tl)
+  if (isError(r3)) { return r3 }
+  hufTail(ws, src, s4, b4, c4, p4, o4, e4, tl)
+}
+
+// Five two-symbol steps of one stream at tableLog 11 with sentinel-bit window w0:
+// stores 5..10 literals starting at ws[o0..], returns (shifted window w5, new output pos).
+// Kept as a small helper so the fact engine proves all 5 stores in one pass with zero
+// per-step checks; clang inlines it and folds the entry guard from the caller's loop check.
+fun huf5X2(ws: &mut Bytes, w0: U64, o0: U64): (U64, U64) {
+  if (ws.len < WS_SIZE || o0 > WS_LIT + LIT_CAP - 16u64) { (w0, o0) }
+  else {
+    val fa = wsLoad32(ws, WS_HUF2 +% ((w0 >> 51) & 8188u64))
+    ws.storeLe16(o0, (fa >> 8).truncU16())
+    val w1 = w0 << (fa & 63u64)
+    val o1 = o0 + ((fa >> 24) & 3u64)
+    val fb = wsLoad32(ws, WS_HUF2 +% ((w1 >> 51) & 8188u64))
+    ws.storeLe16(o1, (fb >> 8).truncU16())
+    val w2 = w1 << (fb & 63u64)
+    val o2 = o1 + ((fb >> 24) & 3u64)
+    val fc = wsLoad32(ws, WS_HUF2 +% ((w2 >> 51) & 8188u64))
+    ws.storeLe16(o2, (fc >> 8).truncU16())
+    val w3 = w2 << (fc & 63u64)
+    val o3 = o2 + ((fc >> 24) & 3u64)
+    val fd = wsLoad32(ws, WS_HUF2 +% ((w3 >> 51) & 8188u64))
+    ws.storeLe16(o3, (fd >> 8).truncU16())
+    val w4 = w3 << (fd & 63u64)
+    val o4 = o3 + ((fd >> 24) & 3u64)
+    val fe = wsLoad32(ws, WS_HUF2 +% ((w4 >> 51) & 8188u64))
+    ws.storeLe16(o4, (fe >> 8).truncU16())
+    (w4 << (fe & 63u64), o4 + ((fe >> 24) & 3u64))
+  }
+}
+
+// Single-stream X2 tail at tableLog 11: runs 5 two-symbol lookups per branch-free reload
+// while >= 16 bytes of output and >= 7 bytes of input remain, then hands off to hufTail.
+fun hufTailX2(ws: &mut Bytes, src: &Bytes, start: U64, bits0: U64, cons0: U64, ptr0: U64, o0: U64, oend: U64): U64 {
+  if (ws.len < WS_SIZE || o0 > oend || oend > WS_LIT + LIT_CAP) { return zerr(ERR_CORRUPTION) }
+  var bits = bits0
+  var cons = cons0
+  var ptr = ptr0
+  var o = o0
+  if (src.len >= 8u64 && cons <= 8u64 && oend >= 16u64 && start <= src.len && src.len - start >= 8u64 &&
+      ptr <= src.len - 8u64) {
+    val pmax = src.len - 8u64
+    val ps = start + 7u64
+    val lim = oend - 16u64
+    var w = (bits | 1u64) << (cons & 63u64)
+    var it = 0u64
+    val cap = oend - o
+    while (it < cap && ws.len >= WS_SIZE && o <= lim && ptr >= ps && ptr <= pmax) decreases (cap - it) {
+      it = it + 1u64
+      val (nw, no) = huf5X2(ws, w, o)
+      o = no
+      val k = ctz(nw) & 63u64
+      ptr = ptr - (k >> 3)
+      w = (src.loadLe64(ptr) | 1u64) << (k & 7u64)
+    }
+    if (it > 0u64 && ptr <= pmax) {
+      bits = src.loadLe64(ptr)
+      cons = ctz(w) & 63u64
+    }
+  }
+  hufTail(ws, src, start, bits, cons, ptr, o, oend, 11u64)
+}
+
+// Fast tableLog-11 4-stream X2 decoder: 5 two-symbol lookups per stream per round using
+// sentinel-bit ctz, zero per-step bounds checks, and X2 tails for uneven streams.
+fun decodeHuf4X2_11(ws: &mut Bytes, src: &Bytes, start: U64, end: U64, n: U64): U64 {
+  if (ws.len < WS_SIZE || start > end || end > src.len || end - start < 10u64 || n < 6u64 || n > LIT_CAP) {
+    return zerr(ERR_CORRUPTION)
+  }
+  val seg = (n + 3u64) / 4u64
+  if (3u64 * seg > n) { return zerr(ERR_CORRUPTION) }
+  val s1 = start + 6u64
+  val (s2, s3, s4) = hufJump(src, start, end, n)
+  if (s1 >= s2 || s2 >= s3 || s3 >= s4 || s4 >= end) { return zerr(ERR_CORRUPTION) }
+  val (ba, ca, pa) = bitInit(src, s1, s2)
+  val (bb, cb, pb) = bitInit(src, s2, s3)
+  val (bc, cc, pc) = bitInit(src, s3, s4)
+  val (bd, cd, pd) = bitInit(src, s4, end)
+  var b1 = ba; var c1 = ca; var p1 = pa
+  var b2 = bb; var c2 = cb; var p2 = pb
+  var b3 = bc; var c3 = cc; var p3 = pc
+  var b4 = bd; var c4 = cd; var p4 = pd
+  var o1 = WS_LIT
+  var o2 = WS_LIT + seg
+  var o3 = WS_LIT + 2u64 * seg
+  var o4 = WS_LIT + 3u64 * seg
+  val e1 = o2
+  val e2 = o3
+  val e3 = o4
+  val e4 = WS_LIT + n
+  if (src.len >= 8u64 && c1 <= 8u64 && c2 <= 8u64 && c3 <= 8u64 && c4 <= 8u64 &&
+      e1 >= 16u64 && e2 >= 16u64 && e3 >= 16u64 && e4 >= 16u64 &&
+      e1 <= WS_LIT + LIT_CAP && e2 <= WS_LIT + LIT_CAP && e3 <= WS_LIT + LIT_CAP && e4 <= WS_LIT + LIT_CAP &&
+      s2 - s1 >= 8u64 && s3 - s2 >= 8u64 && s4 - s3 >= 8u64 && end - s4 >= 8u64 &&
+      p1 <= src.len - 8u64 && p2 <= src.len - 8u64 && p3 <= src.len - 8u64 && p4 <= src.len - 8u64) {
+    val pmax = src.len - 8u64
+    val ps1 = s1 + 7u64
+    val ps2 = s2 + 7u64
+    val ps3 = s3 + 7u64
+    val ps4 = s4 + 7u64
+    val lim1 = e1 - 16u64
+    val lim2 = e2 - 16u64
+    val lim3 = e3 - 16u64
+    val lim4 = e4 - 16u64
+    var w1 = (b1 | 1u64) << (c1 & 63u64)
+    var w2 = (b2 | 1u64) << (c2 & 63u64)
+    var w3 = (b3 | 1u64) << (c3 & 63u64)
+    var w4 = (b4 | 1u64) << (c4 & 63u64)
+    var it = 0u64
+    while (it < n && ws.len >= WS_SIZE && o1 <= lim1 && o2 <= lim2 && o3 <= lim3 && o4 <= lim4 &&
+           p1 >= ps1 && p2 >= ps2 && p3 >= ps3 && p4 >= ps4 &&
+           p1 <= pmax && p2 <= pmax && p3 <= pmax && p4 <= pmax) decreases (n - it) {
+      it = it + 1u64
+      val (nw1, no1) = huf5X2(ws, w1, o1)
+      val (nw2, no2) = huf5X2(ws, w2, o2)
+      val (nw3, no3) = huf5X2(ws, w3, o3)
+      val (nw4, no4) = huf5X2(ws, w4, o4)
+      o1 = no1; o2 = no2; o3 = no3; o4 = no4
+      val k1 = ctz(nw1) & 63u64; p1 = p1 - (k1 >> 3); w1 = (src.loadLe64(p1) | 1u64) << (k1 & 7u64)
+      val k2 = ctz(nw2) & 63u64; p2 = p2 - (k2 >> 3); w2 = (src.loadLe64(p2) | 1u64) << (k2 & 7u64)
+      val k3 = ctz(nw3) & 63u64; p3 = p3 - (k3 >> 3); w3 = (src.loadLe64(p3) | 1u64) << (k3 & 7u64)
+      val k4 = ctz(nw4) & 63u64; p4 = p4 - (k4 >> 3); w4 = (src.loadLe64(p4) | 1u64) << (k4 & 7u64)
+    }
+    if (it > 0u64 && p1 <= pmax && p2 <= pmax && p3 <= pmax && p4 <= pmax) {
+      b1 = src.loadLe64(p1); c1 = ctz(w1) & 63u64
+      b2 = src.loadLe64(p2); c2 = ctz(w2) & 63u64
+      b3 = src.loadLe64(p3); c3 = ctz(w3) & 63u64
+      b4 = src.loadLe64(p4); c4 = ctz(w4) & 63u64
+    }
+  }
+  val r1 = hufTailX2(ws, src, s1, b1, c1, p1, o1, e1)
+  if (isError(r1)) { return r1 }
+  val r2 = hufTailX2(ws, src, s2, b2, c2, p2, o2, e2)
+  if (isError(r2)) { return r2 }
+  val r3 = hufTailX2(ws, src, s3, b3, c3, p3, o3, e3)
+  if (isError(r3)) { return r3 }
+  hufTailX2(ws, src, s4, b4, c4, p4, o4, e4)
+}
+
+// decodeHuf4 with the two-symbol table at WS_HUF2 (built by buildHufX2) in the fast loop:
+// dispatches to the 5-step tableLog-11 loop when tl == 11, else 4-step tableLog-12.
+fun decodeHuf4X2(ws: &mut Bytes, src: &Bytes, start: U64, end: U64, n: U64, tl: U64): U64 {
+  if (tl == 11u64) { return decodeHuf4X2_11(ws, src, start, end, n) }
+  if (ws.len < WS_SIZE || start > end || end > src.len || end - start < 10u64 || n < 6u64 || n > LIT_CAP) {
+    return zerr(ERR_CORRUPTION)
+  }
+  val seg = (n + 3u64) / 4u64
+  if (3u64 * seg > n) { return zerr(ERR_CORRUPTION) }
+  val s1 = start + 6u64
+  val (s2, s3, s4) = hufJump(src, start, end, n)
+  if (s1 >= s2 || s2 >= s3 || s3 >= s4 || s4 >= end) { return zerr(ERR_CORRUPTION) }
+  val (ba, ca, pa) = bitInit(src, s1, s2)
+  val (bb, cb, pb) = bitInit(src, s2, s3)
+  val (bc, cc, pc) = bitInit(src, s3, s4)
+  val (bd, cd, pd) = bitInit(src, s4, end)
+  var b1 = ba; var c1 = ca; var p1 = pa
+  var b2 = bb; var c2 = cb; var p2 = pb
+  var b3 = bc; var c3 = cc; var p3 = pc
+  var b4 = bd; var c4 = cd; var p4 = pd
+  var o1 = WS_LIT
+  var o2 = WS_LIT + seg
+  var o3 = WS_LIT + 2u64 * seg
+  var o4 = WS_LIT + 3u64 * seg
+  val e1 = o2
+  val e2 = o3
+  val e3 = o4
+  val e4 = WS_LIT + n
+  var it = 0u64
+  while (it < n && o1 <= e1 && e1 - o1 >= 16u64 && o2 <= e2 && e2 - o2 >= 16u64 && o3 <= e3 && e3 - o3 >= 16u64 &&
+         o4 <= e4 && e4 - o4 >= 16u64 &&
+         p1 >= s1 && p1 - s1 >= 8u64 && p2 >= s2 && p2 - s2 >= 8u64 && p3 >= s3 && p3 - s3 >= 8u64 &&
+         p4 >= s4 && p4 - s4 >= 8u64 && c1 < 16u64 && c2 < 16u64 && c3 < 16u64 && c4 < 16u64 &&
+         p1 <= src.len && src.len - p1 >= 8u64 && p2 <= src.len && src.len - p2 >= 8u64 &&
+         p3 <= src.len && src.len - p3 >= 8u64 && p4 <= src.len && src.len - p4 >= 8u64)
+    decreases (n - it) {
+    it = it + 1u64
+    val (w1a, o1a, d1a) = hufStep2(ws, b1 << (c1 & 63u64), o1, tl)
+    val (w2a, o2a, d2a) = hufStep2(ws, b2 << (c2 & 63u64), o2, tl)
+    val (w3a, o3a, d3a) = hufStep2(ws, b3 << (c3 & 63u64), o3, tl)
+    val (w4a, o4a, d4a) = hufStep2(ws, b4 << (c4 & 63u64), o4, tl)
+    val (w1b, o1b, d1b) = hufStep2(ws, w1a, o1a, tl)
+    val (w2b, o2b, d2b) = hufStep2(ws, w2a, o2a, tl)
+    val (w3b, o3b, d3b) = hufStep2(ws, w3a, o3a, tl)
+    val (w4b, o4b, d4b) = hufStep2(ws, w4a, o4a, tl)
+    val (w1c, o1c, d1c) = hufStep2(ws, w1b, o1b, tl)
+    val (w2c, o2c, d2c) = hufStep2(ws, w2b, o2b, tl)
+    val (w3c, o3c, d3c) = hufStep2(ws, w3b, o3b, tl)
+    val (w4c, o4c, d4c) = hufStep2(ws, w4b, o4b, tl)
+    val (w1d, o1d, d1d) = hufStep2(ws, w1c, o1c, tl)
+    val (w2d, o2d, d2d) = hufStep2(ws, w2c, o2c, tl)
+    val (w3d, o3d, d3d) = hufStep2(ws, w3c, o3c, tl)
+    val (w4d, o4d, d4d) = hufStep2(ws, w4c, o4c, tl)
+    o1 = o1d; o2 = o2d; o3 = o3d; o4 = o4d
+    c1 = c1 + (d1a & 15u64) + (d1b & 15u64) + (d1c & 15u64) + (d1d & 15u64)
+    c2 = c2 + (d2a & 15u64) + (d2b & 15u64) + (d2c & 15u64) + (d2d & 15u64)
+    c3 = c3 + (d3a & 15u64) + (d3b & 15u64) + (d3c & 15u64) + (d3d & 15u64)
+    c4 = c4 + (d4a & 15u64) + (d4b & 15u64) + (d4c & 15u64) + (d4d & 15u64)
+    p1 = p1 - ((c1 & 63u64) >> 3); b1 = src.loadLe64(p1); c1 = c1 & 7u64
+    p2 = p2 - ((c2 & 63u64) >> 3); b2 = src.loadLe64(p2); c2 = c2 & 7u64
+    p3 = p3 - ((c3 & 63u64) >> 3); b3 = src.loadLe64(p3); c3 = c3 & 7u64
+    p4 = p4 - ((c4 & 63u64) >> 3); b4 = src.loadLe64(p4); c4 = c4 & 7u64
+  }
+  val r1 = hufTail(ws, src, s1, b1, c1, p1, o1, e1, tl)
+  if (isError(r1)) { return r1 }
+  val r2 = hufTail(ws, src, s2, b2, c2, p2, o2, e2, tl)
+  if (isError(r2)) { return r2 }
+  val r3 = hufTail(ws, src, s3, b3, c3, p3, o3, e3, tl)
+  if (isError(r3)) { return r3 }
+  hufTail(ws, src, s4, b4, c4, p4, o4, e4, tl)
+}

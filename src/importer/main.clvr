@@ -1,0 +1,79 @@
+package blendimport
+import std.*
+import cleverfx.host.loaders.*
+
+@limits(heap = 3072 MiB)
+
+fun loadInput(fs: &mut Fs, path: &Bytes): Result<Bytes, String> {
+  var b = Bytes()
+  val r = fs.withMappedFile(path) { view ->
+    if (view.len <= 1073741824u64) { b.append(view) }
+    1u64
+  }
+  if (b.len == 0u64) { return Err("missing, empty or oversized input") }
+  Ok(b)
+}
+
+partial fun main(io: Io): U8 {
+  val (sout, serr, _, fs0, _, _, _, args) = io
+  var out = sout
+  var err = serr
+  var fs = fs0
+  if (args.bytes(0u64) == b"--test") {
+    val test = selfTest()
+    when (test) {
+      is Err -> { err.println(test.error.utf8); return 1u8 }
+      is Ok -> { out.println(b"PASS"); return 0u8 }
+    }
+  }
+  val raw = loadInput(fs, args.bytes(0u64))
+  when (raw) {
+    is Err -> { err.println(raw.error.utf8); return 1u8 }
+    is Ok -> {
+      val decoded = unpack(raw.value)
+      when (decoded) {
+        is Err -> { err.println(decoded.error.utf8); return 1u8 }
+        is Ok -> { val result = parseBlend(decoded.value.share())
+          val what = String.fromUtf8(args.bytes(1u64)) ?: ""
+          when (result) {
+            is Err -> { err.println(result.error.utf8); return 1u8 }
+            is Ok -> inspect(result.value,out," $what ")
+          } }
+      }
+    }
+  }
+  0u8
+}
+fun inspect(d: &Blend, out: &mut Out, filter: &String) {
+  out.println("v${d.h.version} ${d.blocks.len} blocks".utf8)
+  for (i in 0u64 until d.dna.types.len) {
+    val t = d.dna.types[i].share()
+    if (filter.contains(" $t ")) {
+    var s = stringBuilder()
+    s.add("$t ")
+    for (j in d.dna.first[i] until d.dna.first[i] + d.dna.counts[i]) {
+      val f = d.dna.fields[j].share()
+      if (f.pointer) { s.add("*") }
+      s.add("${f.name} ")
+    }
+    out.println(s.build().utf8) }
+  }
+  for (i in 0u64 until d.blocks.len) {
+    val r = d.block(i)
+    val t = d.kind(r)
+    if (filter.contains(" +$t ")) {
+    var s = stringBuilder()
+    s.add("$t ${r.p} ${d.blocks[i].count} ")
+    for (j in d.dna.first[r.typ] until d.dna.first[r.typ] + d.dna.counts[r.typ]) {
+      val f = d.dna.fields[j].share()
+      val n = f.name.share()
+      if (f.pointer) {
+        val x = d.ptr(r,n)
+        if (x.p != 0u64) { s.add("$n=*${d.kind(x)}:${x.p} ") }
+      } else if (d.dna.types[f.typ] == "float") { s.add("$n=${d.real(r,n).toFixed(3u32)} ") }
+      else if (d.dna.types[f.typ] == "char" && f.size > 1u64) { s.add("$n=${d.str(r,n)} ") }
+      else if (f.size <= 8u64) { s.add("$n=${d.number(r,n)} ") }
+    }
+    out.println(s.build().utf8) }
+  }
+}

@@ -1,0 +1,61 @@
+package zstd
+
+// The decoder's workspace: every table and buffer it uses, in one caller-provided byte
+// buffer (so decoding never allocates; ZSTD_DCtx's role). Offsets in bytes.
+
+const WS_HUF: U64 = 0u64          // Huffman decoding table: 4096 U16 entries (8 KiB used)
+const WS_LLT: U64 = 16384u64      // literal length FSE table: 512 entries of 8 bytes
+const WS_OFT: U64 = 20480u64      // offset FSE table: 256 entries
+const WS_MLT: U64 = 22528u64      // match length FSE table: 512 entries
+const WS_NORM: U64 = 26624u64     // normalized counts: 256 U16
+const WS_NEXT: U64 = 27136u64     // next states while building a table: 256 U16
+const WS_WFSE: U64 = 27648u64     // FSE table of Huffman weights: 64 entries of 8 bytes
+const WS_WGT: U64 = 28160u64      // Huffman weights: 256 bytes
+const WS_RANK: U64 = 28416u64     // Huffman ranks: 16 U32
+const WS_STATE: U64 = 28480u64    // per-frame state: 16 U64 (the ST_ slots below)
+const WS_SEQ: U64 = 28608u64      // a batch of decoded sequences: SEQ_BATCH of 16 bytes (room for 128)
+const SEQ_BATCH: U64 = 4u64
+const WS_HUF2: U64 = 30656u64     // the two-symbol Huffman table: 4096 U32 entries
+const WS_LIT: U64 = 47040u64      // literals of one block
+const LIT_CAP: U64 = 131072u64    // ZSTD_BLOCKSIZE_MAX: the most literals a block has
+const WS_SLACK: U64 = 64u64       // after the literals: room for 16-byte wild copies
+const WS_SIZE: U64 = 178176u64    // WS_LIT + LIT_CAP + WS_SLACK
+
+// The per-frame state slots at WS_STATE (one U64 each), kept between the blocks of a frame.
+const ST_REP0: U64 = 0u64         // the three repeat offsets (RFC 8878 §3.1.2.5)
+const ST_REP1: U64 = 8u64
+const ST_REP2: U64 = 16u64
+const ST_LLLOG: U64 = 24u64       // accuracy logs of the current sequence tables
+const ST_OFLOG: U64 = 32u64
+const ST_MLLOG: U64 = 40u64
+const ST_HUFLOG: U64 = 48u64      // tableLog of the Huffman table, 0 when there is none yet
+const ST_FSEOK: U64 = 56u64       // 1 once a block decoded sequences (tables may repeat)
+const ST_BITS: U64 = 64u64        // the sequence bitstream's reader between batches
+const ST_CONS: U64 = 72u64
+const ST_PTR: U64 = 80u64
+const ST_LLS: U64 = 88u64         // the three FSE states between batches
+const ST_OFS: U64 = 96u64
+const ST_MLS: U64 = 104u64
+const ST_HUF2: U64 = 112u64       // 1 when WS_HUF2 holds the two-symbol form of WS_HUF's table
+const X2_MIN: U64 = 2048u64       // literals from which a 4-stream section may use WS_HUF2
+const X2_BITS: U64 = 7u64         // ... when they average fewer bits than this
+
+inline fun stGet(ws: &Bytes, slot: U64): U64 =
+  if (ws.len >= WS_SIZE) { ws.loadLe64(WS_STATE + (slot & 127u64)) } else { 0u64 }
+
+inline fun stSet(ws: &mut Bytes, slot: U64, v: U64) {
+  if (ws.len >= WS_SIZE) { ws.storeLe64(WS_STATE + (slot & 127u64), v) }
+}
+
+// The 8 bytes at ws[at..] (a table entry); 0 if they are outside the workspace, which no
+// caller's offset is (each is a fixed table base plus a masked index).
+inline fun wsLoad64(ws: &Bytes, at: U64): U64 =
+  if (at <= ws.len && ws.len - at >= 8u64) { ws.loadLe64(at) } else { 0u64 }
+
+// The same for 4 and 2 bytes (Huffman entries, indexed by a window's top 12 bits). The
+// check is the fact the prover needs on every target (on wasm it kept these loads
+// otherwise); clang folds it.
+inline fun wsLoad32(ws: &Bytes, at: U64): U64 =
+  if (at <= ws.len && ws.len - at >= 4u64) { ws.loadLe32(at).toU64() } else { 0u64 }
+inline fun wsLoad16(ws: &Bytes, at: U64): U64 =
+  if (at <= ws.len && ws.len - at >= 2u64) { ws.loadLe16(at).toU64() } else { 0u64 }

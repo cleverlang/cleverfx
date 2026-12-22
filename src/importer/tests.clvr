@@ -1,0 +1,63 @@
+package blendimport
+import std.*
+import cleverfx.host.loaders.*
+
+private fun integer(out: &mut Buf<U8>, x: U64, n: U64, big: Bool) {
+  for (i in 0u64 until n) {
+    val shift = if (big) n - 1u64 - i else i
+    out.push((x >> (shift * 8u64)).truncU8())
+  }
+}
+
+private fun bhead(out: &mut Buf<U8>, code: &Bytes, size: U64, addr: U64, ptr: U64, big: Bool) {
+  out.append(code)
+  integer(out, size, 4u64, big); integer(out, addr, ptr, big)
+  integer(out, 0u64, 4u64, big); integer(out, 1u64, 4u64, big)
+}
+
+private fun fixture(ptr: U64, big: Bool): Bytes {
+  var b = Bytes()
+  b.append(b"BLENDER")
+  b.push(if (ptr == 4u64) 95u8 else 45u8)
+  b.push(if (big) 86u8 else 118u8)
+  b.append(b"300")
+  bhead(b, b"DATA", 4u64 + ptr, 42u64, ptr, big)
+  integer(b, 42u64, ptr, big)
+  integer(b, 0x3fc00000u64, 4u64, big)
+  var dna = Bytes()
+  dna.append(b"SDNANAME"); integer(dna, 2u64, 4u64, big)
+  dna.append(b"*next"); dna.push(0u8); dna.append(b"x"); dna.push(0u8)
+  dna.append(b"TYPE"); integer(dna, 2u64, 4u64, big)
+  dna.append(b"float"); dna.push(0u8); dna.append(b"T"); dna.push(0u8)
+  dna.append(b"TLEN"); integer(dna, 4u64, 2u64, big); integer(dna, ptr + 4u64, 2u64, big)
+  dna.append(b"STRC"); integer(dna, 1u64, 4u64, big)
+  integer(dna, 1u64, 2u64, big); integer(dna, 2u64, 2u64, big)
+  integer(dna, 1u64, 2u64, big); integer(dna, 0u64, 4u64, big); integer(dna, 1u64, 2u64, big)
+  bhead(b, b"DNA1", dna.len, 0u64, ptr, big); b.append(dna)
+  bhead(b, b"ENDB", 0u64, 0u64, ptr, big)
+  b
+}
+
+fun selfTest(): Result<U64, String> {
+  var magic = Bytes()
+  putU32(magic, 0xfd2fb528u32)
+  if (compression(magic) != "zstd") { return Err("zstd magic") }
+  magic.clear(); putU16(magic, 0x8b1fu32)
+  if (compression(magic) != "gzip") { return Err("gzip magic") }
+  for (i in 0u64 until 4u64) {
+    val b = fixture(if (i < 2u64) 4u64 else 8u64, i % 2u64 == 1u64)
+    val d = parseBlend(b.share())?
+    val r = d.resolve(42u64)
+    if (d.kind(r) != "T" || d.real(r, "x") != 1.5f32 || d.ptr(r, "next").p != r.p ||
+        d.resolve(17u64).p != 0u64 || d.field(r, "xx").p != 0u64) { return Err("field or pointer resolution") }
+    for (k in 0u64 until b.len) {
+      var prefix = Bytes(); prefix.append(b.sub(0u64, k))
+      val result = parseBlend(prefix)
+      when (result) {
+        is Ok -> { return Err("accepted truncated file") }
+        is Err -> {}
+      }
+    }
+  }
+  Ok(4u64)
+}

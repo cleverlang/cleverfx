@@ -1,0 +1,405 @@
+# clever.lock (SPEC-v3 §8.4): the trust surface of every dependency this package
+# uses. Written by `clever lock --accept`; `clever build` fails when it differs.
+version 1
+toolchain clever sha256:04b431f099885c16eabc88c462e8e3571de519cd1b45316750944ff1be798a02
+dep cleverfx
+  def cleverfx::/host/loaders::beU16 fun code=sha256:4ec4d45c1487066951702aeb8b4f0a30928fd9e5e79671d0afc9b17ce55d0bba spec=sha256:84a4586f705b253c53a0334c51814c2b2475bfaa415bb7d1f722338581d40f53 sig=(&Slice<U8>, U64): U32
+  def cleverfx::/host/loaders::beU32 fun code=sha256:070ce0efb21970fe8640b367249f1cdc2d2ff278368062c5a37195a1d5ef67bb spec=sha256:84a4586f705b253c53a0334c51814c2b2475bfaa415bb7d1f722338581d40f53 sig=(&Slice<U8>, U64): U32
+  def cleverfx::/host/loaders::crcTable fun code=sha256:c6c4a18b28d96b457ed92f434188f00de2fe76c816b7b532d9b92e57ce467ab7 spec=sha256:2f14855bd8e7a11fe42d40e09c1ecbb006104829b6980dcab08d116700da3bc2 sig=(): Buf<U32>
+  def cleverfx::/host/loaders::crcUpdate fun code=sha256:a7f1f7e0d77bb5530cd2a028e6e2e698fe93bc610faa20a9f429bbfb1756293a spec=sha256:3cac3bf629b824e4a854010f97bcef2dc967db03365ee24b3dde6995536a8b1f sig=(&Buf<U32>, U32, &Slice<U8>, U64, U64): U32
+  def cleverfx::/host/loaders::finite32 fun code=sha256:7904e42b7ed2c67d8b15ca187cbc881c110561740fff57a119d280e4cea3e544 spec=sha256:6e1c9dafe4e4f6e67b3587c7b369b1e0b1b8de84d1c4153da24254d521cfbefd sig=(F32): Bool
+  def cleverfx::/host/loaders::hasMagic fun code=sha256:1a739ed48ed16cc817e497f9d371c9a1d1743e5837f1d1dbdf96dd033892187d spec=sha256:3b72eb78da2d892127d42b0e61245d2d00184a3280dea3321874eae174caea3a sig=(&Slice<U8>, U64, &Slice<U8>): Bool
+  def cleverfx::/host/loaders::inRange fun code=sha256:39c3e617552744a65aa903809df46c2522c1cf3c5db0a07ca99f6bc9498f69b1 spec=sha256:ba2d689e7bbcf4f8900fc78f4ab032cf4b6104dee7e60cd6a13a70f452a33273 sig=(U64, U64, U64, U64): Bool
+  def cleverfx::/host/loaders::inflate::INFL_DIST_BASE const code=sha256:a6d55f7e554d20cefd6265b0afa64aa945477bfef7ca96f6372b4de8b0650c9f spec=sha256:b3286a98c283ffe5e8fc79b75c83599b324678821b2ebaf2ddb33d6975948703
+  def cleverfx::/host/loaders::inflate::INFL_DIST_EXTRA const code=sha256:668d50723ca34c4c9989b2f06ebc1d0342ac7caa3ae626f5c30a7a11725f581b spec=sha256:b3286a98c283ffe5e8fc79b75c83599b324678821b2ebaf2ddb33d6975948703
+  def cleverfx::/host/loaders::inflate::INFL_EOF const code=sha256:40144e999a432d64ad4a2bd07a8bbc0b975715393396aac3fa58cd58d8ee1cdc spec=sha256:b3286a98c283ffe5e8fc79b75c83599b324678821b2ebaf2ddb33d6975948703
+  def cleverfx::/host/loaders::inflate::INFL_LEN_BASE const code=sha256:84990f6ae7ed51e585066805c375b223e8a71581ddbbf542f2a11d73f64a9880 spec=sha256:b3286a98c283ffe5e8fc79b75c83599b324678821b2ebaf2ddb33d6975948703
+  def cleverfx::/host/loaders::inflate::INFL_LEN_EXTRA const code=sha256:6edb86795cbe5e698d2219fe3121b1f5ce310e2a98140191925e90d6539a528f spec=sha256:b3286a98c283ffe5e8fc79b75c83599b324678821b2ebaf2ddb33d6975948703
+  def cleverfx::/host/loaders::inflate::INFL_ORDER const code=sha256:ff830933a3a108e02df40061273a92cd7c5e204f87a4c06d88a9d13b20ff6f40 spec=sha256:b3286a98c283ffe5e8fc79b75c83599b324678821b2ebaf2ddb33d6975948703
+  def cleverfx::/host/loaders::inflate::inflBits fun code=sha256:a3f82e1b469c43a3ee48b9251c73749efdf40cbf96436ad96b6ebe349ac8ed1d spec=sha256:3aa89590b4c670fc4bf054cdbfb5548deca3e7946bcfe7167048d5213303a4b0 sig=(&Slice<U8>, U64, &mut U64, &mut U64, &mut U64, U64): U64
+  def cleverfx::/host/loaders::inflate::inflBuild fun code=sha256:700cf9aff2b365e583c771d70768db4643fe1b087a5de455c539481806c2734b spec=sha256:ba2d689e7bbcf4f8900fc78f4ab032cf4b6104dee7e60cd6a13a70f452a33273 sig=(&Buf<U32>, U64, U64, &mut Buf<U32>): Bool
+  def cleverfx::/host/loaders::inflate::inflCodes fun code=sha256:c941c2b36d53bf72682f1b4530811445435b897503f9f6ab2121aefc2de37c99 spec=sha256:ec58f5e8c100e5db9c51fbda044b9ba51a910cf0c77621aa92982ad4e7db725f sig=(&Slice<U8>, U64, &mut U64, &mut U64, &mut U64, &Buf<U32>, &Buf<U32>, &mut Bytes, U64, U64): Bytes?
+  def cleverfx::/host/loaders::inflate::inflSymbol fun code=sha256:3891bb8c2ae7301cb3d66281e6e13eef17a5b44802421333d88a43c11b0aef65 spec=sha256:3aa89590b4c670fc4bf054cdbfb5548deca3e7946bcfe7167048d5213303a4b0 sig=(&Slice<U8>, U64, &mut U64, &mut U64, &mut U64, &Buf<U32>): U64
+  def cleverfx::/host/loaders::inflateRaw fun code=sha256:a54ddb1e22a923b333f62773f14f4b5fe995ecbfbcc308aacb59cbf159b5727f spec=sha256:3cac3bf629b824e4a854010f97bcef2dc967db03365ee24b3dde6995536a8b1f sig=(&Slice<U8>, U64, U64, &mut Bytes, U64): Result<U64, Bytes>
+  def cleverfx::/host/loaders::leU16 fun code=sha256:ba04a34ecdb2ac6655445ca475ca6b266f97996102aa244c65f758db89c75627 spec=sha256:84a4586f705b253c53a0334c51814c2b2475bfaa415bb7d1f722338581d40f53 sig=(&Slice<U8>, U64): U32
+  def cleverfx::/host/loaders::leU32 fun code=sha256:fca24bb75f5322df8dbf4908fde02af115a43f431bcb1fb1652553f56de64832 spec=sha256:84a4586f705b253c53a0334c51814c2b2475bfaa415bb7d1f722338581d40f53 sig=(&Slice<U8>, U64): U32
+  def cleverfx::/host/loaders::leU64 fun code=sha256:02ce16288ec757091a5f9db91a2ee530d0a0a4a667db9d940dc7e258d4f7f468 spec=sha256:84a4586f705b253c53a0334c51814c2b2475bfaa415bb7d1f722338581d40f53 sig=(&Slice<U8>, U64): U64
+  def cleverfx::/host/loaders::putU16 fun code=sha256:4df4f9c9b4204248e37fde770f915e51a83564746e8f194e0440c5301f0ef550 spec=sha256:84a4586f705b253c53a0334c51814c2b2475bfaa415bb7d1f722338581d40f53 sig=(&mut Bytes, U32): Unit
+  def cleverfx::/host/loaders::putU32 fun code=sha256:db64764755670089e6b6e7ee5a4a5ccceb32bf6f076e9dee6e6a9d197393dca1 spec=sha256:84a4586f705b253c53a0334c51814c2b2475bfaa415bb7d1f722338581d40f53 sig=(&mut Bytes, U32): Unit
+  def cleverfx::/host/loaders::textOf fun code=sha256:54077f78fda627b31b7b1ed2517fdef1d9eeaecc0009c46b1e47c77f744b101b spec=sha256:3b72eb78da2d892127d42b0e61245d2d00184a3280dea3321874eae174caea3a sig=(&Slice<U8>, U64, U64): Bytes
+  intrinsic prim.float
+dep std
+  def ALL_EMPTY const code=sha256:40144e999a432d64ad4a2bd07a8bbc0b975715393396aac3fa58cd58d8ee1cdc spec=sha256:b3286a98c283ffe5e8fc79b75c83599b324678821b2ebaf2ddb33d6975948703
+  def Buf$contains generic code=sha256:486428bb2b98b21d6d0a80c9bdd0d24b91667ef6a5863423680622eca1176126 spec=sha256:84a4586f705b253c53a0334c51814c2b2475bfaa415bb7d1f722338581d40f53 sig=(&Buf<T>, &T): Bool
+  def CTRL_EMPTY const code=sha256:cab0c7c5c3246380a934bae1f8a87c1e65c9024a45be465d42aa1a2debe6030f spec=sha256:b3286a98c283ffe5e8fc79b75c83599b324678821b2ebaf2ddb33d6975948703
+  def F32$toFixed fun code=sha256:510a3c37f33c87ff51772f1f96819e71131687ca91b8540d9ee45c35df2515db spec=sha256:84a4586f705b253c53a0334c51814c2b2475bfaa415bb7d1f722338581d40f53 sig=(F32, U32): Bytes
+  def F64$toFixed fun code=sha256:eb361e29891095f3211085103247cf5e8f1401a520747e2fe845e9137eb9b74d spec=sha256:84a4586f705b253c53a0334c51814c2b2475bfaa415bb7d1f722338581d40f53 sig=(F64, U32): Bytes
+  def FT_G const code=sha256:69c6c0914b5a04e0e09c37522f4659fd25aeaba9f9f1e976e93eec3ec202500e spec=sha256:b3286a98c283ffe5e8fc79b75c83599b324678821b2ebaf2ddb33d6975948703
+  def FT_POW10 const code=sha256:a7aa390b9d528b314bc716482f7d3792ea20487811d1701e676a8e6243f4d63a spec=sha256:b3286a98c283ffe5e8fc79b75c83599b324678821b2ebaf2ddb33d6975948703
+  def FoldHasher data code=sha256:8665c072dd88309f726a664e28ec3cc996b61ef6f6c3fc769e5487b6483b2711 spec=sha256:fedd10a4156b1772b70d89e5994273ac28033975b789fffb8e6cf9f0452bd286
+  def GROUP_LO_BITS const code=sha256:1271d740f1ff4457d2af5f723f99bddf67f55c149a41121f9c9bfb50d44808bd spec=sha256:b3286a98c283ffe5e8fc79b75c83599b324678821b2ebaf2ddb33d6975948703
+  def HASH_DEFAULT_KEY const code=sha256:1910ac413975e8e14deb2318b8eccb45f59c38322dac1bf6fb61653f91952778 spec=sha256:b3286a98c283ffe5e8fc79b75c83599b324678821b2ebaf2ddb33d6975948703
+  def HASH_DEFAULT_SEED const code=sha256:aa8de5ca0368a09857a3138ad92d60acbbeb89bcbcccebf1faca315d8fe8cdbe spec=sha256:b3286a98c283ffe5e8fc79b75c83599b324678821b2ebaf2ddb33d6975948703
+  def HASH_LANE_K0 const code=sha256:9999389ea4dcd23d1a3ad67beccc0204df9ed2e1c0b5594940bac1c48b74c3ae spec=sha256:b3286a98c283ffe5e8fc79b75c83599b324678821b2ebaf2ddb33d6975948703
+  def HASH_LANE_K1 const code=sha256:0fc20789c06d08fb8c138fcc0846f476170c3eddf853ba866b7a4c59cf32549d spec=sha256:b3286a98c283ffe5e8fc79b75c83599b324678821b2ebaf2ddb33d6975948703
+  def HASH_LANE_K2 const code=sha256:d5d631e05c57d92773819deba2ce225de09f023fc6d194f05ca96071875f3315 spec=sha256:b3286a98c283ffe5e8fc79b75c83599b324678821b2ebaf2ddb33d6975948703
+  def HASH_LANE_K3 const code=sha256:aa7b9cbc7de1bfb016b7eea56ac7fcd002d6ecb05da14b3d1d9b27e3c765b40d spec=sha256:b3286a98c283ffe5e8fc79b75c83599b324678821b2ebaf2ddb33d6975948703
+  def HASH_LANE_K4 const code=sha256:4cd47e84fb4313694090e121e4744e6c46a2b7729be25221595f4aa089046570 spec=sha256:b3286a98c283ffe5e8fc79b75c83599b324678821b2ebaf2ddb33d6975948703
+  def HASH_LANE_K5 const code=sha256:bc6621b71bb02a6e4124862870dd3e5fc044386a54950624f9dc6651a6a5f2dc spec=sha256:b3286a98c283ffe5e8fc79b75c83599b324678821b2ebaf2ddb33d6975948703
+  def HEntry data code=sha256:0abc3e0dc78fa608d11010c0ab2cb98abdf27a64da38a96881336c8ea40a6a97 spec=sha256:3486f459d94cd8da0aa6b95d716baeeaaeec06bef9f541ff2b3fdd32a3f6a893
+  def HI_BITS const code=sha256:a65abd5b28d635543ec54a0c8e802ef8e3f9cef2ba7cd7df6e1d3dde6d70261a spec=sha256:b3286a98c283ffe5e8fc79b75c83599b324678821b2ebaf2ddb33d6975948703
+  def HT_FREE const code=sha256:c5a174e033e5a0610151006129b8219720319bff17f2b8419874d99bf930661a spec=sha256:b3286a98c283ffe5e8fc79b75c83599b324678821b2ebaf2ddb33d6975948703
+  def HT_NONE const code=sha256:40144e999a432d64ad4a2bd07a8bbc0b975715393396aac3fa58cd58d8ee1cdc spec=sha256:b3286a98c283ffe5e8fc79b75c83599b324678821b2ebaf2ddb33d6975948703
+  def HashMap data code=sha256:90b556d25f58dfc7444d13a0278584c03703028f224b41686c37e15c94dcc79c spec=sha256:3ecdd9492bbf24b5388fb7ae55864ba381376077fdec1dfa850de8fe49f61b1a
+  def HashMap$capacity generic code=sha256:5bf33de234fe7c9fc68a8d60b25512bdc0205bd02c56f2ef1ba02d7ac562bae2 spec=sha256:6e1c9dafe4e4f6e67b3587c7b369b1e0b1b8de84d1c4153da24254d521cfbefd sig=(&HashMap<K, V>): U64
+  def HashMap$clear generic code=sha256:29e9388a8ff37efb5eddb8f3f28c6553d6f33206711a5baedab773aab20538d6 spec=sha256:6e1c9dafe4e4f6e67b3587c7b369b1e0b1b8de84d1c4153da24254d521cfbefd sig=(&mut HashMap<K, V>): Unit
+  def HashMap$contains generic code=sha256:ec00d66188234fb3112787443189f1230910cc225a294ab241df7836fe10fa8e spec=sha256:84a4586f705b253c53a0334c51814c2b2475bfaa415bb7d1f722338581d40f53 sig=(&HashMap<K, V>, &K): Bool
+  def HashMap$ctrlAt generic code=sha256:fe4c13b589b069babd8026d6f20db70d615dd0d3979fe1f469f2eb8d6410b1c0 spec=sha256:84a4586f705b253c53a0334c51814c2b2475bfaa415bb7d1f722338581d40f53 sig=(&HashMap<K, V>, U64): U64
+  def HashMap$eraseAt generic code=sha256:11a7f01f9981cfe0ee0e7ae9655ba863ddc72dbcf1e31410bb863c3409beaaa7 spec=sha256:84a4586f705b253c53a0334c51814c2b2475bfaa415bb7d1f722338581d40f53 sig=(&mut HashMap<K, V>, U64): Unit
+  def HashMap$fillSlots generic code=sha256:9a23a1472fe7cfbb6e8b4a94860e386312f2adf2dd5a6e14498872ccc3f3c1cd spec=sha256:ba2d689e7bbcf4f8900fc78f4ab032cf4b6104dee7e60cd6a13a70f452a33273 sig=(&mut HashMap<K, V>, U64, K, V): Unit
+  def HashMap$findInGroup generic code=sha256:39fd4fb1eae2a0e7f6653deb1ceee063350284532180ba4860bf8257898bf960 spec=sha256:ba2d689e7bbcf4f8900fc78f4ab032cf4b6104dee7e60cd6a13a70f452a33273 sig=(&HashMap<K, V>, &K, U64, U64): U64
+  def HashMap$findOrFree generic code=sha256:e00247d36b341ca874e97dec6df3adfc5cdcbdef9fc3ff85c5c33510cc6aebd2 spec=sha256:3b72eb78da2d892127d42b0e61245d2d00184a3280dea3321874eae174caea3a sig=(&HashMap<K, V>, &K, U64): U64
+  def HashMap$findOrFreeMore generic code=sha256:c79a2c9325ef83f2756da1af5dcf91b12eb1c15979a051e1ba9703e7ff20b05e spec=sha256:3cac3bf629b824e4a854010f97bcef2dc967db03365ee24b3dde6995536a8b1f sig=(&HashMap<K, V>, &K, U64, U64, U64): U64
+  def HashMap$findSlot generic code=sha256:e83ec30c26cc64d3ccf63f41003b30b980005030b743a3f8a1734971671f4490 spec=sha256:3b72eb78da2d892127d42b0e61245d2d00184a3280dea3321874eae174caea3a sig=(&HashMap<K, V>, &K, U64): U64
+  def HashMap$findSlotMore generic code=sha256:8ea730502b8154056e357784a49f879ae8446083472f1ea14b31c3074a17fbaf spec=sha256:ba2d689e7bbcf4f8900fc78f4ab032cf4b6104dee7e60cd6a13a70f452a33273 sig=(&HashMap<K, V>, &K, U64, U64): U64
+  def HashMap$freeSlot generic code=sha256:482e850782630cbe434cb4de8684f2fa1ad7455dffb17d575e5b9d418bf7241a spec=sha256:84a4586f705b253c53a0334c51814c2b2475bfaa415bb7d1f722338581d40f53 sig=(&HashMap<K, V>, U64): U64
+  def HashMap$get generic code=sha256:473270bd053d15128e22f6799a43b814a44fabe72204e21ca172f812b8aed097 spec=sha256:84a4586f705b253c53a0334c51814c2b2475bfaa415bb7d1f722338581d40f53 sig=(&HashMap<K, V>, &K): V?
+  def HashMap$getOrInsert generic code=sha256:246c48b79c666d7abdf7139762fdfa4184278c29de4cbbf4e395e9d76b35c578 spec=sha256:3b72eb78da2d892127d42b0e61245d2d00184a3280dea3321874eae174caea3a sig=(&mut HashMap<K, V>, K, V): V
+  def HashMap$groups generic code=sha256:08b528a1f1fe88a90e800ef7064a860cabac18483d3cadf5c5fd18798feff3a1 spec=sha256:6e1c9dafe4e4f6e67b3587c7b369b1e0b1b8de84d1c4153da24254d521cfbefd sig=(&HashMap<K, V>): U64
+  def HashMap$hashKey generic code=sha256:5d2ee6aa20f7bb52910107188ecb26087c9e2b205b85c35784b80d3ba31a11d9 spec=sha256:84a4586f705b253c53a0334c51814c2b2475bfaa415bb7d1f722338581d40f53 sig=(&HashMap<K, V>, &K): U64
+  def HashMap$insert generic code=sha256:de953ba80e9abdddfac1ce6583d1e1540625ff13b81b9a7ac681dddeabfec8dc spec=sha256:3b72eb78da2d892127d42b0e61245d2d00184a3280dea3321874eae174caea3a sig=(&mut HashMap<K, V>, K, V): V?
+  def HashMap$insertFree generic code=sha256:07bdd9ed38bcd47767219930123bc7338e8a806525237277c0c00974c2739804 spec=sha256:3cac3bf629b824e4a854010f97bcef2dc967db03365ee24b3dde6995536a8b1f sig=(&mut HashMap<K, V>, U64, K, V, U64): Unit
+  def HashMap$insertGrow generic code=sha256:fdb9050c509fed95e720855c15d0e9f2465a677840a2188b123b3daa9df25a3e spec=sha256:ba2d689e7bbcf4f8900fc78f4ab032cf4b6104dee7e60cd6a13a70f452a33273 sig=(&mut HashMap<K, V>, K, V, U64): Unit
+  def HashMap$insertNew generic code=sha256:c1d5ea3b23fdbeac47f08e8343092ccc5b81a7b4aecf7f1a6ed5871999a86ff9 spec=sha256:ba2d689e7bbcf4f8900fc78f4ab032cf4b6104dee7e60cd6a13a70f452a33273 sig=(&mut HashMap<K, V>, K, V, U64): Unit
+  def HashMap$isEmpty generic code=sha256:b594150e6ba5610ad60d05eb269a58a55d7704634d694200daf4aa6be2c6d585 spec=sha256:6e1c9dafe4e4f6e67b3587c7b369b1e0b1b8de84d1c4153da24254d521cfbefd sig=(&HashMap<K, V>): Bool
+  def HashMap$isFull generic code=sha256:31304dfc161e4fe2af14b3f9447935c6b4584b2e253968f9b3782f03fdfd0cf2 spec=sha256:84a4586f705b253c53a0334c51814c2b2475bfaa415bb7d1f722338581d40f53 sig=(&HashMap<K, V>, U64): Bool
+  def HashMap$keyAt generic code=sha256:97d7be22c1104c2acc50a346aac9ddfa7f3b51cc77d687701f2ad94aeeeade9b spec=sha256:84a4586f705b253c53a0334c51814c2b2475bfaa415bb7d1f722338581d40f53 sig=(&HashMap<K, V>, U64): K
+  def HashMap$keyList generic code=sha256:6c8ae51cd3e8c3d13c703ad546b2d90bedb6a4d9ebcbfff01e89ef6d02443206 spec=sha256:6e1c9dafe4e4f6e67b3587c7b369b1e0b1b8de84d1c4153da24254d521cfbefd sig=(&HashMap<K, V>): Buf<K>
+  def HashMap$len generic code=sha256:5284e2007955701dc04b99a5c91b2c27101ae0b9b3c4889fe9dab6a106b4db2f spec=sha256:6e1c9dafe4e4f6e67b3587c7b369b1e0b1b8de84d1c4153da24254d521cfbefd sig=(&HashMap<K, V>): U64
+  def HashMap$makeRoom generic code=sha256:e8192208910a28a0332b3f33d645eb48a5513d2a4e84f8482c23ad64d7dd8918 spec=sha256:6e1c9dafe4e4f6e67b3587c7b369b1e0b1b8de84d1c4153da24254d521cfbefd sig=(&mut HashMap<K, V>): Unit
+  def HashMap$nextFull generic code=sha256:e94f1c2f54468b9a43a30ccabc5f89a3a102b49561acebd7a40e8485d0d2c005 spec=sha256:84a4586f705b253c53a0334c51814c2b2475bfaa415bb7d1f722338581d40f53 sig=(&HashMap<K, V>, U64): U64
+  def HashMap$putAt generic code=sha256:c6aedf698941f837943a2fef4332722b3c8dcb9031a7f961bea18a238102c19a spec=sha256:3aa89590b4c670fc4bf054cdbfb5548deca3e7946bcfe7167048d5213303a4b0 sig=(&mut HashMap<K, V>, U64, U64, U64, K, V): Unit
+  def HashMap$rebuild generic code=sha256:2a2cb58de1c76e3363d6feb7c3577e7e6d1738d1bacc0a51a2f505e2b63e8adb spec=sha256:84a4586f705b253c53a0334c51814c2b2475bfaa415bb7d1f722338581d40f53 sig=(&mut HashMap<K, V>, U64): Unit
+  def HashMap$remove generic code=sha256:0655cb06b50dad4748cdcaa0bbee68dd4eae415f202d856303d2743b67207cb1 spec=sha256:84a4586f705b253c53a0334c51814c2b2475bfaa415bb7d1f722338581d40f53 sig=(&mut HashMap<K, V>, &K): V?
+  def HashMap$reserve generic code=sha256:62ce4bb2b965543e812d20b974581cb7f31c94b567468a9aad93e2f9e03c8431 spec=sha256:84a4586f705b253c53a0334c51814c2b2475bfaa415bb7d1f722338581d40f53 sig=(&mut HashMap<K, V>, U64): Unit
+  def HashMap$sameAs generic code=sha256:d43673906c444e4a0fa9e3bed930151508dd9edb26a816b4265e8300561c70d7 spec=sha256:84a4586f705b253c53a0334c51814c2b2475bfaa415bb7d1f722338581d40f53 sig=(&HashMap<K, V>, &HashMap<K, V>): Bool
+  def HashMap$set generic code=sha256:a2dc531f4ea54d0dafaedb1bfe49ecd351fad958691cef2d4758ad197c5d0611 spec=sha256:3b72eb78da2d892127d42b0e61245d2d00184a3280dea3321874eae174caea3a sig=(&mut HashMap<K, V>, K, V): Unit
+  def HashMap$setValue generic code=sha256:276d8671b082534dfd6c0ed65d67bd6df037229a7c3b096201655cc847b5ebab spec=sha256:3b72eb78da2d892127d42b0e61245d2d00184a3280dea3321874eae174caea3a sig=(&mut HashMap<K, V>, U64, V): Unit
+  def HashMap$shrinkAfterRemove generic code=sha256:05f3a8c4e41ce2df1a3c64627287a6207477a6588e5c78fb8e60f9fcd68be5cb spec=sha256:6e1c9dafe4e4f6e67b3587c7b369b1e0b1b8de84d1c4153da24254d521cfbefd sig=(&mut HashMap<K, V>): Unit
+  def HashMap$slotCount generic code=sha256:fa4977f44ab10074e832cc711fabe358549401a623d9be54897aecc8c36b0af6 spec=sha256:6e1c9dafe4e4f6e67b3587c7b369b1e0b1b8de84d1c4153da24254d521cfbefd sig=(&HashMap<K, V>): U64
+  def HashMap$sparse generic code=sha256:0cf2c867e5acc91f61b46bfa2db523b1861b1e45b23ccaa0b317d59e23b07751 spec=sha256:6e1c9dafe4e4f6e67b3587c7b369b1e0b1b8de84d1c4153da24254d521cfbefd sig=(&HashMap<K, V>): Bool
+  def HashMap$valueAt generic code=sha256:53a4eb49514fbfbd7a1c9a6f02b25e04128620c258576dad845e88ce9cd9a6b9 spec=sha256:84a4586f705b253c53a0334c51814c2b2475bfaa415bb7d1f722338581d40f53 sig=(&HashMap<K, V>, U64): V
+  def HashMap$valueList generic code=sha256:10e6ea758390fa30c9dfb2435cecb3c00493da7d6a1437e3582cf65daa86ad48 spec=sha256:6e1c9dafe4e4f6e67b3587c7b369b1e0b1b8de84d1c4153da24254d521cfbefd sig=(&HashMap<K, V>): Buf<V>
+  def LOW7_BITS const code=sha256:95670e89f4b25d64d51848298b91f68afdc17119247b3059b3175b605614a5ed spec=sha256:b3286a98c283ffe5e8fc79b75c83599b324678821b2ebaf2ddb33d6975948703
+  def PROBE_EMPTY_BITS const code=sha256:a2bfa5832f28f4a1c9cc6b1e6c208de1d1029b785f73dd254e69d3a4b969d004 spec=sha256:b3286a98c283ffe5e8fc79b75c83599b324678821b2ebaf2ddb33d6975948703
+  def SLOT_BITS const code=sha256:632512426515dd176f181a88d43d646876c74425da129c0d1c65913da2ade5c4 spec=sha256:b3286a98c283ffe5e8fc79b75c83599b324678821b2ebaf2ddb33d6975948703
+  def SipHasher data code=sha256:1b4e904282511c92d7212bfda14b1cf9f5f667d8cd3973a056a36cb67ffb773a spec=sha256:392c96b59b9dc2432b3439756de2889a2d7aa7e03e88bef1f2d170ba43707169
+  def SipHasher$compress fun code=sha256:5599b1d9153ead5261599a1268fab0b5c7baef8ecce8b362a61c9f111c3013db spec=sha256:84a4586f705b253c53a0334c51814c2b2475bfaa415bb7d1f722338581d40f53 sig=(&mut SipHasher, U64): Unit
+  def String$contains fun code=sha256:bdddc745e399ae71bdafa5c5788c615bc82c4f44a5d1f1039d08040f64ec30c6 spec=sha256:84a4586f705b253c53a0334c51814c2b2475bfaa415bb7d1f722338581d40f53 sig=(&Bytes, &Bytes): Bool
+  def StringBuilder data code=sha256:ee8acf326dedad525ad3edb685d1ef569469b30171e65be54e37ef219cc32913 spec=sha256:6ce234266b760a07bc7c90bb160b68a3206da2c22e1d6d344837eb4d74a668f8
+  def StringBuilder$add fun code=sha256:56900124a4441fbcc59902cf54ffff5fd2799871df7f5b1ab09572d60212657e spec=sha256:84a4586f705b253c53a0334c51814c2b2475bfaa415bb7d1f722338581d40f53 sig=(&mut StringBuilder, &Bytes): Unit
+  def StringBuilder$addChar fun code=sha256:5020f2c2de22c5b03e41ead26abce883761cb1756bb62c5008913069442eb9b6 spec=sha256:84a4586f705b253c53a0334c51814c2b2475bfaa415bb7d1f722338581d40f53 sig=(&mut StringBuilder, U32): Unit
+  def StringBuilder$addF64 fun code=sha256:92105ca9f14c8eea0b149bdf57d956c2c3b3d4cf0a8efa9b2e935ce06def52e7 spec=sha256:84a4586f705b253c53a0334c51814c2b2475bfaa415bb7d1f722338581d40f53 sig=(&mut StringBuilder, F64): Unit
+  def StringBuilder$addFixed fun code=sha256:5a9696a3108d9bebd20cae60d8ee9f4e8f8ab1e55f3234be1ea0706c79c925b9 spec=sha256:3b72eb78da2d892127d42b0e61245d2d00184a3280dea3321874eae174caea3a sig=(&mut StringBuilder, F64, U32): Unit
+  def StringBuilder$addI64 fun code=sha256:a1cb9083683bb8442aa991cb8b4c4937b4d3eb8786d5a19844ace0be3a621b1f spec=sha256:84a4586f705b253c53a0334c51814c2b2475bfaa415bb7d1f722338581d40f53 sig=(&mut StringBuilder, I64): Unit
+  def StringBuilder$addU64 fun code=sha256:47df8c5d156d4363cea00a7b3482c6284d16051bc99362e9672b8198460474ef spec=sha256:84a4586f705b253c53a0334c51814c2b2475bfaa415bb7d1f722338581d40f53 sig=(&mut StringBuilder, U64): Unit
+  def StringBuilder$build fun code=sha256:fd97a28d9658a1d977cd0f9075bf92c9296928a78ad130773ae326123197a95d spec=sha256:6e1c9dafe4e4f6e67b3587c7b369b1e0b1b8de84d1c4153da24254d521cfbefd sig=(&StringBuilder): Bytes
+  def StringBuilder$clear fun code=sha256:045f9ac043595344f6d883119760e06b0b3f5529c21ee5442278f24e8f4d74c0 spec=sha256:6e1c9dafe4e4f6e67b3587c7b369b1e0b1b8de84d1c4153da24254d521cfbefd sig=(&mut StringBuilder): Unit
+  def StringBuilder$size fun code=sha256:2f85e8673ed43516601987b5077f4d259fe519ad77c0b32917204d9d4c79fb81 spec=sha256:6e1c9dafe4e4f6e67b3587c7b369b1e0b1b8de84d1c4153da24254d521cfbefd sig=(&StringBuilder): U64
+  def bnAdd fun code=sha256:42057d9c34831c3e1fc96f64deadf4e7bbcdca644b28e432a834818894cdd46e spec=sha256:84a4586f705b253c53a0334c51814c2b2475bfaa415bb7d1f722338581d40f53 sig=(&mut Buf<U64>, &Buf<U64>): Unit
+  def bnAddSmall fun code=sha256:9befa68b868f2321926a7929e3c248b8451c96fdef839eb4745242650701702b spec=sha256:84a4586f705b253c53a0334c51814c2b2475bfaa415bb7d1f722338581d40f53 sig=(&mut Buf<U64>, U64): Unit
+  def bnBit fun code=sha256:d6a2836594c3e69da2382599ca317e2ebc31942b19e6e71f34398068370c6422 spec=sha256:84a4586f705b253c53a0334c51814c2b2475bfaa415bb7d1f722338581d40f53 sig=(&Buf<U64>, U64): Bool
+  def bnBits fun code=sha256:ace6c215e7e8401422d1c668682f38790a171c94681acef605be903611d71f90 spec=sha256:6e1c9dafe4e4f6e67b3587c7b369b1e0b1b8de84d1c4153da24254d521cfbefd sig=(&Buf<U64>): U64
+  def bnBitsAt fun code=sha256:25387f1dad98b50a512454273eeda837384498b3d7d8422198b1be30ae4f1707 spec=sha256:84a4586f705b253c53a0334c51814c2b2475bfaa415bb7d1f722338581d40f53 sig=(&Buf<U64>, U64): U64
+  def bnCmp fun code=sha256:a824c68915242dddb4f101c05021a95f08c7e24c507bd54c6fbb6b3419ae0392 spec=sha256:84a4586f705b253c53a0334c51814c2b2475bfaa415bb7d1f722338581d40f53 sig=(&Buf<U64>, &Buf<U64>): I32
+  def bnDecimal fun code=sha256:4c2906c664f33bfc22abca095000f6c83aeba5ce45dbb8cb3b335cb4cdbb158d spec=sha256:84a4586f705b253c53a0334c51814c2b2475bfaa415bb7d1f722338581d40f53 sig=(&mut Bytes, &Buf<U64>): Unit
+  def bnDivSmall fun code=sha256:2768088e8c6e1538bcb449c46727b0e067c15963dd67114670101815a240f879 spec=sha256:84a4586f705b253c53a0334c51814c2b2475bfaa415bb7d1f722338581d40f53 sig=(&mut Buf<U64>, U64): U64
+  def bnMulPow10 fun code=sha256:0a68109b1451b97b984772d53322fab0d672f3e02124d0640fa9838ced5f3397 spec=sha256:84a4586f705b253c53a0334c51814c2b2475bfaa415bb7d1f722338581d40f53 sig=(&mut Buf<U64>, U64): Unit
+  def bnMulSmall fun code=sha256:5f136bf3ed142e1618e423018236bdf63bdabed45e9a65c019b380732e10299a spec=sha256:84a4586f705b253c53a0334c51814c2b2475bfaa415bb7d1f722338581d40f53 sig=(&mut Buf<U64>, U64): Unit
+  def bnOf fun code=sha256:7e3029816d66947af8b48ac941febbfbc92860346d52120b237b9951bf73a294 spec=sha256:6e1c9dafe4e4f6e67b3587c7b369b1e0b1b8de84d1c4153da24254d521cfbefd sig=(U64): Buf<U64>
+  def bnPow2 fun code=sha256:960cdbd154dc3a47d4ca4639ab432b1f64ecd2e9fec92db5c0aba74754ec4f53 spec=sha256:6e1c9dafe4e4f6e67b3587c7b369b1e0b1b8de84d1c4153da24254d521cfbefd sig=(U64): Buf<U64>
+  def bnShl fun code=sha256:74d4a1523b20ffe86747e596d4b12ea9526c3c66fffcd83fe7b1219f91cc0706 spec=sha256:84a4586f705b253c53a0334c51814c2b2475bfaa415bb7d1f722338581d40f53 sig=(&mut Buf<U64>, U64): Unit
+  def bnSub fun code=sha256:90b37b9667a151ad8dbbda43ca4c08c4747f13f2f11f9e075c25eaeaa1c136b5 spec=sha256:84a4586f705b253c53a0334c51814c2b2475bfaa415bb7d1f722338581d40f53 sig=(&mut Buf<U64>, &Buf<U64>): Unit
+  def bnTrim fun code=sha256:cb734265ad2a60764f4e6a30d99466740fb79a8b1c090a5c84dd0e0c664101e8 spec=sha256:6e1c9dafe4e4f6e67b3587c7b369b1e0b1b8de84d1c4153da24254d521cfbefd sig=(&mut Buf<U64>): Unit
+  def byteOf fun code=sha256:38ee5b6154d52ecd9ea99a32563d14b434c4fc0d5216317750e7473acadf4c72 spec=sha256:84a4586f705b253c53a0334c51814c2b2475bfaa415bb7d1f722338581d40f53 sig=(U64, U64): U64
+  def ctrlByte fun code=sha256:fd26ce72da33113d07047db72915d748d522037ad464c732ae01ef7b11dc3e1e spec=sha256:84a4586f705b253c53a0334c51814c2b2475bfaa415bb7d1f722338581d40f53 sig=(U64, U64): U64
+  def ctrlPos fun code=sha256:92cac1eab100c29a9189afcc7ada3db16b68f8ee5dee7c7f6bdfe78f24f7a984 spec=sha256:6e1c9dafe4e4f6e67b3587c7b369b1e0b1b8de84d1c4153da24254d521cfbefd sig=(U64): U64
+  def foldHashKeyed generic code=sha256:95de4d77b86bbca6ded30dd5b39353b4f3934e9b1a17c789272445d662a3a9db spec=sha256:3b72eb78da2d892127d42b0e61245d2d00184a3280dea3321874eae174caea3a sig=(&T, U64, U64): U64
+  def foldHasherKeyed fun code=sha256:24de1b28025b20089247acd483b0c0d1d30dc0c76be182178e4283c909269a01 spec=sha256:84a4586f705b253c53a0334c51814c2b2475bfaa415bb7d1f722338581d40f53 sig=(U64, U64): FoldHasher
+  def foldLd fun code=sha256:ce99c683f5a8e427ea8912a12be1f221fe16c2e394f03cf24bf0c05f4c39e296 spec=sha256:84a4586f705b253c53a0334c51814c2b2475bfaa415bb7d1f722338581d40f53 sig=(&Slice<U8>, U64): U64
+  def foldMul fun code=sha256:a17eaf4ec0bdf68537c6bcf74e98e9eb446500707ae1ae46af2c810fa90101e0 spec=sha256:84a4586f705b253c53a0334c51814c2b2475bfaa415bb7d1f722338581d40f53 sig=(U64, U64): U64
+  def foldSponge fun code=sha256:9c60a4cc3c5ff1edfd056cfadefa36f0fd2b39837d2a2a06ea8eeb3486aeac73 spec=sha256:3b72eb78da2d892127d42b0e61245d2d00184a3280dea3321874eae174caea3a sig=(U64, U64, U128): U64
+  def ftDecLen fun code=sha256:b2afb94634908b58f8d54d349bac967cc77b1830d3dbfb1937eaec538cc27200 spec=sha256:6e1c9dafe4e4f6e67b3587c7b369b1e0b1b8de84d1c4153da24254d521cfbefd sig=(U64): U64
+  def ftDigits16 fun code=sha256:2d0d0778746adddca89250acb47c94d28bf8fca25460b7429f822ff5f9b20a48 spec=sha256:6e1c9dafe4e4f6e67b3587c7b369b1e0b1b8de84d1c4153da24254d521cfbefd sig=(U64): (U64, U64)
+  def ftDigits8 fun code=sha256:d95c6f5334082c0995ee550fd8d9c47214adad99b00d753d615385e838d73702 spec=sha256:6e1c9dafe4e4f6e67b3587c7b369b1e0b1b8de84d1c4153da24254d521cfbefd sig=(U64): U64
+  def ftFixed fun code=sha256:f7aca1d52c2ac7344dab464fec79b696803d9d05b44ffb0bfffa2107dec8e6aa spec=sha256:3aa89590b4c670fc4bf054cdbfb5548deca3e7946bcfe7167048d5213303a4b0 sig=(&mut Bytes, U64, U64, U64, I64, U64): Unit
+  def ftFixed64 fun code=sha256:a3b612a85302ca0a362b9f40c34b7e11c8be7f13740056fc62bdbc125989db19 spec=sha256:d70fe46994808940fd238fe925f61fc1553c8923b92d7ab7330234e19c8a644f sig=(&mut Bytes, U64, U64): Bool
+  def ftFixedRef fun code=sha256:a923943b011695c4a164890726e506b033b37fac7340f893b040cdd4ae7ffc77 spec=sha256:3aa89590b4c670fc4bf054cdbfb5548deca3e7946bcfe7167048d5213303a4b0 sig=(&mut Bytes, U64, U64, U64, I64, U64): Unit
+  def ftFormat fun code=sha256:876222774bfe2ee10bb077ecb3662d9a16dea0d1c499d877b0e0def91e9e4a25 spec=sha256:3cac3bf629b824e4a854010f97bcef2dc967db03365ee24b3dde6995536a8b1f sig=(&mut Bytes, U64, U64, U64, I64): Unit
+  def ftFormat64 fun code=sha256:0c8dff0673498fcb40c46945f0809af6d34943f31db88df0474556ade78ce3f6 spec=sha256:84a4586f705b253c53a0334c51814c2b2475bfaa415bb7d1f722338581d40f53 sig=(&mut Bytes, U64): Unit
+  def ftFormatGen fun code=sha256:58e7e2e14d1a4f6e58078500a8e2f774b027386855914096638aaf05e6d60a7f spec=sha256:3cac3bf629b824e4a854010f97bcef2dc967db03365ee24b3dde6995536a8b1f sig=(&mut Bytes, U64, U64, U64, I64): Unit
+  def ftFormatRef fun code=sha256:ca39825f1e040676642683af9e0b17894538100f7c9e89e7c66a4e9f2dafb534 spec=sha256:3cac3bf629b824e4a854010f97bcef2dc967db03365ee24b3dde6995536a8b1f sig=(&mut Bytes, U64, U64, U64, I64): Unit
+  def ftLayout fun code=sha256:b6e81f1b16996fb7ce8fe8117e930f8b379ae80969261932fba5c58ece44748b spec=sha256:ba2d689e7bbcf4f8900fc78f4ab032cf4b6104dee7e60cd6a13a70f452a33273 sig=(&mut Bytes, Bool, &Slice<U8>, I64): Unit
+  def ftLayoutDec fun code=sha256:66521842049cce675facbe68ad63602602566748bba135fc0372798c397c2fb6 spec=sha256:6f670533fe86d5cbd05d5427529db47cf48f05451d35392c7c6edfec62809c97 sig=(&mut Bytes, Bool, U64, I64): Unit
+  def ftLog10Pow2 fun code=sha256:d64cfb3d2bbc6ec0772f1c6dce471802f9d0505d4eade1dff61e4a3921ef3bec spec=sha256:6e1c9dafe4e4f6e67b3587c7b369b1e0b1b8de84d1c4153da24254d521cfbefd sig=(I64): I64
+  def ftPushDec fun code=sha256:f77e98e2f9d0d9707d39dfce05c9e4fcbc44af769042eaa30a6d2ec405994a68 spec=sha256:1ba46e0f0f8ea7a49eb50decd6068bccfed1f9390e50bab886f74fafd8167830 sig=(&mut Bytes, U64): Unit
+  def ftShortest fun code=sha256:6680b5f44305382f29874e2138dd59e5f277f6a4a46e4652a8c6f934f2414fa8 spec=sha256:ba2d689e7bbcf4f8900fc78f4ab032cf4b6104dee7e60cd6a13a70f452a33273 sig=(U64, I64, U64, I64): Tuple$2<Bytes, I64>
+  def groupBits fun code=sha256:7fee78f69e88153d2c45510dd5741f43ef0cb1ff9415f4af618a45fa916eaf20 spec=sha256:6e1c9dafe4e4f6e67b3587c7b369b1e0b1b8de84d1c4153da24254d521cfbefd sig=(Vec<U8, 16>): U64
+  def groupByte fun code=sha256:cd0f094f64e19b0cb44d8354c2b41a5460cd970b95c0be2dd227c8c53137a17b spec=sha256:3b72eb78da2d892127d42b0e61245d2d00184a3280dea3321874eae174caea3a sig=(U64, U64, U64): U64
+  def groupMask fun code=sha256:b3f036eb7eb5ba15624bc52e58a67b622a1990e302e20d2015745f94342b7855 spec=sha256:84a4586f705b253c53a0334c51814c2b2475bfaa415bb7d1f722338581d40f53 sig=(U64, U64): U64
+  def groupMatchEmpty fun code=sha256:dc44001f64aad81915e35f1ea82e34bbb523c7861e8575283b153fb6eb33b5f0 spec=sha256:84a4586f705b253c53a0334c51814c2b2475bfaa415bb7d1f722338581d40f53 sig=(&Slice<U8>, U64): U64
+  def groupMatchEmptyV fun code=sha256:d17c94ec095ec0056646c80d67f389188db1a0d8e059402226a793eb8c34982f spec=sha256:84a4586f705b253c53a0334c51814c2b2475bfaa415bb7d1f722338581d40f53 sig=(&Slice<U8>, U64): U64
+  def groupMatchFree fun code=sha256:a6faa0ac8f274209c5f7abd122a8fcf8edf1f828d5a4409946835f31e49b30b6 spec=sha256:84a4586f705b253c53a0334c51814c2b2475bfaa415bb7d1f722338581d40f53 sig=(&Slice<U8>, U64): U64
+  def groupMatchFreeV fun code=sha256:c910e8f027740169ebc40a199e8f8c77b6438eaaad0a0fa7252af7bbe933aaba spec=sha256:84a4586f705b253c53a0334c51814c2b2475bfaa415bb7d1f722338581d40f53 sig=(&Slice<U8>, U64): U64
+  def groupMatchFull fun code=sha256:540ecc7117d396f1b482b8f2b1bbc566afb99e3c1fc5f1c868e95a8e1e18a49e spec=sha256:84a4586f705b253c53a0334c51814c2b2475bfaa415bb7d1f722338581d40f53 sig=(&Slice<U8>, U64): U64
+  def groupMatchFullV fun code=sha256:073cf85c84a97504318c26a06e5de980ae3a105d7f8eb541e6f1831cd3401075 spec=sha256:84a4586f705b253c53a0334c51814c2b2475bfaa415bb7d1f722338581d40f53 sig=(&Slice<U8>, U64): U64
+  def groupProbe fun code=sha256:05453a0d906251de3a62137fd9a2454466411c84a4bd9ff841387741a1dc4192 spec=sha256:3b72eb78da2d892127d42b0e61245d2d00184a3280dea3321874eae174caea3a sig=(&Slice<U8>, U64, U64): U64
+  def groupProbeV fun code=sha256:f19a88f8a2512ec8746fe12150d848889c351f53c124ef2ed0994ad98eaa5600 spec=sha256:3b72eb78da2d892127d42b0e61245d2d00184a3280dea3321874eae174caea3a sig=(&Slice<U8>, U64, U64): U64
+  def groupsFor fun code=sha256:f85b5701e4a1a318a1881f5858812d40c90ca6aa1bd39e5f546680e08ff1cf18 spec=sha256:6e1c9dafe4e4f6e67b3587c7b369b1e0b1b8de84d1c4153da24254d521cfbefd sig=(U64): U64
+  def hashFoldBytes fun code=sha256:3d84ffefa389d5e2d1b630b14a855ac7714dd06291df1c533af90d353904d4cf spec=sha256:3b72eb78da2d892127d42b0e61245d2d00184a3280dea3321874eae174caea3a sig=(U64, U64, &Slice<U8>): U64
+  def hashGroup fun code=sha256:999ad7c89529a860cd1802030d19dc0e1e0e47faeb40510f13f93ab31af4764a spec=sha256:84a4586f705b253c53a0334c51814c2b2475bfaa415bb7d1f722338581d40f53 sig=(U64, U64): U64
+  def hashMapOf generic code=sha256:72c967f080ff29f9607128756e23552167f188dc63c770370014a8568b5dcbb0 spec=sha256:2f14855bd8e7a11fe42d40e09c1ecbb006104829b6980dcab08d116700da3bc2 sig=(): HashMap<K, V>
+  def hashTag fun code=sha256:160ea3ba8e773421c1d90782ad651acd9d44496440c2a6e23cda87d06ec0a0a4 spec=sha256:6e1c9dafe4e4f6e67b3587c7b369b1e0b1b8de84d1c4153da24254d521cfbefd sig=(U64): U64
+  def isScalar fun code=sha256:9b4c8ea9a2c21d97bab7ce225a5a724243be4c3766f9523381183c46cf28fddd spec=sha256:6e1c9dafe4e4f6e67b3587c7b369b1e0b1b8de84d1c4153da24254d521cfbefd sig=(U32): Bool
+  def lowestSlot fun code=sha256:d948ea548b3560cea16393087c3ca34ef6b0fdf9491f89f453e75ef6c665b9a9 spec=sha256:6e1c9dafe4e4f6e67b3587c7b369b1e0b1b8de84d1c4153da24254d521cfbefd sig=(U64): U64
+  def matchByte fun code=sha256:a8b0372ea3856b4c3678a3774a22dcafdacba45810ab56ed7322eb64c7020304 spec=sha256:84a4586f705b253c53a0334c51814c2b2475bfaa415bb7d1f722338581d40f53 sig=(U64, U64): U64
+  def matchByteSpec fun code=sha256:123db20e76440728f356a7c845428290601b837d8d30f17a43d47afe5c9b0c4f spec=sha256:84a4586f705b253c53a0334c51814c2b2475bfaa415bb7d1f722338581d40f53 sig=(U64, U64): U64
+  def matchEmpty fun code=sha256:495a3db3913681c5940190f682c0a27d84d3b50dce0dee3e80f2440a0adcf358 spec=sha256:6e1c9dafe4e4f6e67b3587c7b369b1e0b1b8de84d1c4153da24254d521cfbefd sig=(U64): U64
+  def matchEmptyOrDeleted fun code=sha256:53d811427ded0861d2e347abc8958ec468f47d015a87a0c19a6ac31fba9e4d10 spec=sha256:6e1c9dafe4e4f6e67b3587c7b369b1e0b1b8de84d1c4153da24254d521cfbefd sig=(U64): U64
+  def matchEmptyOrDeletedSpec fun code=sha256:c2f1896071346e5278d9d15a148c1fa5eb7a4c0e90063ed56172c8242fca3430 spec=sha256:6e1c9dafe4e4f6e67b3587c7b369b1e0b1b8de84d1c4153da24254d521cfbefd sig=(U64): U64
+  def matchEmptySpec fun code=sha256:11d5a753a23ecd836292464996497a303209c8710d137044801468ba8e7b4ac4 spec=sha256:6e1c9dafe4e4f6e67b3587c7b369b1e0b1b8de84d1c4153da24254d521cfbefd sig=(U64): U64
+  def matchFull fun code=sha256:4fb9790ff7a292d1a88172a238bacc4a13259cc74f0a83461e0edcccac6998f0 spec=sha256:6e1c9dafe4e4f6e67b3587c7b369b1e0b1b8de84d1c4153da24254d521cfbefd sig=(U64): U64
+  def matchFullSpec fun code=sha256:3abd0940f64c4b9a04cf6026c551245494d4abbeb1f16c226f6be4ae7b9b11f0 spec=sha256:6e1c9dafe4e4f6e67b3587c7b369b1e0b1b8de84d1c4153da24254d521cfbefd sig=(U64): U64
+  def probeMask fun code=sha256:442922c4454d21bbc25a54f71e6076603e6c983eda3508adb3de65d52bd0f373 spec=sha256:6e1c9dafe4e4f6e67b3587c7b369b1e0b1b8de84d1c4153da24254d521cfbefd sig=(U8): U64
+  def probeNext fun code=sha256:7e2fa178a14d984e4aaa4eb392bdddb23b6cbb8115ea7b8c01a9d644df39b0ed spec=sha256:3b72eb78da2d892127d42b0e61245d2d00184a3280dea3321874eae174caea3a sig=(U64, U64, U64): U64
+  def probeTri fun code=sha256:0a6e6f0096f485d6b52263c84fd463ec44c55759f3af41b3a183d644164ab01b spec=sha256:6e1c9dafe4e4f6e67b3587c7b369b1e0b1b8de84d1c4153da24254d521cfbefd sig=(U64): U64
+  def repeatByte fun code=sha256:8808c33f52aeaad2c1eddabc6c2a217fcf76842862f27b0a4b5de15e3eb844f7 spec=sha256:6e1c9dafe4e4f6e67b3587c7b369b1e0b1b8de84d1c4153da24254d521cfbefd sig=(U64): U64
+  def setCtrlByte fun code=sha256:7f24599545388611ed178b92d7d3ddcaa5867e946f5d3c8567298d224da7992d spec=sha256:3b72eb78da2d892127d42b0e61245d2d00184a3280dea3321874eae174caea3a sig=(U64, U64, U64): U64
+  def sipHashOf generic code=sha256:9c8093d748c14ec628e0389d27d1426f7cf515d54b63486b8e44403f445665c4 spec=sha256:3b72eb78da2d892127d42b0e61245d2d00184a3280dea3321874eae174caea3a sig=(&T, U64, U64): U64
+  def sipHasher13 fun code=sha256:4fa61cbfe597972119311de38acd1b3ea5c1bbceae18a2fc1d20ae1e1d052e11 spec=sha256:84a4586f705b253c53a0334c51814c2b2475bfaa415bb7d1f722338581d40f53 sig=(U64, U64): SipHasher
+  def sipHasherOf fun code=sha256:c425305a7cd97b6534c4328a8960fd65ed648589f1461c7be021936b8d5aabb1 spec=sha256:ba2d689e7bbcf4f8900fc78f4ab032cf4b6104dee7e60cd6a13a70f452a33273 sig=(U64, U64, U64, U64): SipHasher
+  def sipRoundSpec fun code=sha256:e3e12f29efa3b0a1a9b8926d6a193e8f7c4b243b34c0ed3fc8d053fc02ad8033 spec=sha256:3cac3bf629b824e4a854010f97bcef2dc967db03365ee24b3dde6995536a8b1f sig=(U64, U64, U64, U64, U8): U64
+  def sipRoundW fun code=sha256:9fb28e38470912fd33e77ac13bc6af5caab9d42daa7050293ef40aa93e044f06 spec=sha256:3cac3bf629b824e4a854010f97bcef2dc967db03365ee24b3dde6995536a8b1f sig=(U64, U64, U64, U64, U8): U64
+  def sipRounds fun code=sha256:1ad905f3bcf4d81c9ab4f8f4aadd718cdbdb0763cd57d20b09b4cd3178bb8b49 spec=sha256:3cac3bf629b824e4a854010f97bcef2dc967db03365ee24b3dde6995536a8b1f sig=(U64, U64, U64, U64, U64): (U64, U64, U64, U64)
+  def sipTailWord fun code=sha256:471579da85db7ca3f08aeaebc6d6eb029e5811fac7394808ef96efd5b176480b spec=sha256:84a4586f705b253c53a0334c51814c2b2475bfaa415bb7d1f722338581d40f53 sig=(&Slice<U8>, U64): U64
+  def slotBit fun code=sha256:aa101d6e251a1d1a396f671869fcb9c12db83a8aa09581a387a778b3a3aebfb7 spec=sha256:84a4586f705b253c53a0334c51814c2b2475bfaa415bb7d1f722338581d40f53 sig=(U64, U64): Bool
+  def slotByte fun code=sha256:621ed81a1fe01c52f0b25811b87632323265ccc504e80837fe7b70cce9efd7f4 spec=sha256:3b72eb78da2d892127d42b0e61245d2d00184a3280dea3321874eae174caea3a sig=(U64, U64, U64): U64
+  def std::/math::floattext::FT_FB const code=sha256:b7810a3307362ba893447b50a7f162df6675f145bea4ff47e8e531b7e05bcf55 spec=sha256:b3286a98c283ffe5e8fc79b75c83599b324678821b2ebaf2ddb33d6975948703
+  def std::/math::floattext::FT_KB const code=sha256:8cd845d10239d7cd0d912fb72f06039107067e8fd6187ee0c402ae8282b3ead5 spec=sha256:b3286a98c283ffe5e8fc79b75c83599b324678821b2ebaf2ddb33d6975948703
+  def std::/math::floattext::ftFlog10Pow2 fun code=sha256:e80c04139e583fa770ffdf12eb43d4cc79dd623aa03b335dbe817024f381d168 spec=sha256:6e1c9dafe4e4f6e67b3587c7b369b1e0b1b8de84d1c4153da24254d521cfbefd sig=(I64): I64
+  def std::/math::floattext::ftFlog10ThreeQuartersPow2 fun code=sha256:0e0eb847901a692ddab8a6ca573b746197505c0c6f7800477fdb573f9671e82c spec=sha256:6e1c9dafe4e4f6e67b3587c7b369b1e0b1b8de84d1c4153da24254d521cfbefd sig=(I64): I64
+  def std::/math::floattext::ftFlog2Pow10 fun code=sha256:e1dc69fcab3278b0e07ed9c64d58ca033e7c9d02b9d9b92ef4e73405884e59d8 spec=sha256:6e1c9dafe4e4f6e67b3587c7b369b1e0b1b8de84d1c4153da24254d521cfbefd sig=(I64): I64
+  def std::/math::floattext::ftFormat64Fast fun code=sha256:737a417e103b5454cf06c0d3d69320e6c3f7cb1ec1614b0ffdba5bd2d398d161 spec=sha256:6f670533fe86d5cbd05d5427529db47cf48f05451d35392c7c6edfec62809c97 sig=(&mut Bytes, Bool, U64, U64): Bool
+  def std::/math::floattext::ftRop fun code=sha256:d8983b7a76daeb4e232d14707897b10b221289798cf7b93a4822c4d56e5997d6 spec=sha256:3b72eb78da2d892127d42b0e61245d2d00184a3280dea3321874eae174caea3a sig=(U64, U64, U64): U64
+  def std::/math::floattext::ftRop32 fun code=sha256:005a24b86ec8a8f701161048e04577b6b8b3c2ca1042277529036bad878fe035 spec=sha256:84a4586f705b253c53a0334c51814c2b2475bfaa415bb7d1f722338581d40f53 sig=(U64, U64): U64
+  def std::/math::floattext::ftSchubfach32 fun code=sha256:ab3d25918ffd44eb9b045f58001acdc08ffad9879bec88d30a6c9c905b48463c spec=sha256:84a4586f705b253c53a0334c51814c2b2475bfaa415bb7d1f722338581d40f53 sig=(I64, U64): (U64, I64)
+  def std::/math::floattext::ftSchubfach64 fun code=sha256:2d1c6b470b625e304fae858ff8287426b0f7049a1c589f30e0c5cc195de5f3f1 spec=sha256:84a4586f705b253c53a0334c51814c2b2475bfaa415bb7d1f722338581d40f53 sig=(I64, U64): (U64, I64)
+  def std::/math::floattext::ftWriteDigits fun code=sha256:6d4b31a3a7a8fb37aeb7db49046fe337fadc68c2c6f9637311d8deeab795d6b0 spec=sha256:ba2d689e7bbcf4f8900fc78f4ab032cf4b6104dee7e60cd6a13a70f452a33273 sig=(&mut Array<U8, 48>, U64, U64, U64): U64
+  def std::/strings::strings::SEARCH_LETTER_RANK const code=sha256:f1af35a5306655da230a1dc524ce405e12727db3c6a3cf0fa4307ea24e3ca8a1 spec=sha256:b3286a98c283ffe5e8fc79b75c83599b324678821b2ebaf2ddb33d6975948703
+  def std::/strings::strings::bytesAt fun code=sha256:602590ad399059a19321f59a77dfb6995981ff45fd2e2c5573b46b9b196ee228 spec=sha256:3b72eb78da2d892127d42b0e61245d2d00184a3280dea3321874eae174caea3a sig=(&Slice<U8>, U64, &Slice<U8>): Bool
+  def std::/strings::strings::bytesFind fun code=sha256:fa3110dcb09e2a8a013b0a8ff2f69078b6783bcdacdcb383731121ea7f30ea32 spec=sha256:3b72eb78da2d892127d42b0e61245d2d00184a3280dea3321874eae174caea3a sig=(&Slice<U8>, &Slice<U8>, U64): U64?
+  def std::/strings::strings::bytesFind64 fun code=sha256:54e64d0e2038e2d4aeb7411f64cedd0e87f202f2fc9ede9dc19389e67f7fc0b8 spec=sha256:3aa89590b4c670fc4bf054cdbfb5548deca3e7946bcfe7167048d5213303a4b0 sig=(&Slice<U8>, &Slice<U8>, U64, U64, Vec<U8, 64>, Vec<U8, 64>): U64?
+  def std::/strings::strings::bytesSame fun code=sha256:7a16686cd0b7fd6fb97979b58e1726e1f17f85f2db4b7ca7ab18448ff4be8bb7 spec=sha256:84a4586f705b253c53a0334c51814c2b2475bfaa415bb7d1f722338581d40f53 sig=(&Slice<U8>, &Slice<U8>): Bool
+  def std::/strings::strings::searchRank fun code=sha256:5a49266f87e42292f1097618837bbaf34e7e7b7d7ec88949103efa4b0825972f spec=sha256:6e1c9dafe4e4f6e67b3587c7b369b1e0b1b8de84d1c4153da24254d521cfbefd sig=(U8): U8
+  def stringBuilder fun code=sha256:e0a7a398e508cdba1dd084c75422e3ab5ccd88020ee4af7d168ae6b0df3236c1 spec=sha256:2f14855bd8e7a11fe42d40e09c1ecbb006104829b6980dcab08d116700da3bc2 sig=(): StringBuilder
+  def tableHash generic code=sha256:10cde4e995c027ee8e0c52a032ecc91322e77239851fd02ecdbdae47db945ba0 spec=sha256:ba2d689e7bbcf4f8900fc78f4ab032cf4b6104dee7e60cd6a13a70f452a33273 sig=(&K, U64, U64, U64): U64
+  def utf8Encode fun code=sha256:7a660559700f08defc051eda2687673608523384a7c4eb2f761138ff1fbc1812 spec=sha256:84a4586f705b253c53a0334c51814c2b2475bfaa415bb7d1f722338581d40f53 sig=(&mut Bytes, U32): Bool
+  def validCtrl fun code=sha256:c48a415099eb631b4c81595bf6b8e464ff0fa553bfc0349e7cd65238aec67109 spec=sha256:6e1c9dafe4e4f6e67b3587c7b369b1e0b1b8de84d1c4153da24254d521cfbefd sig=(U64): Bool
+  def zeroBytes fun code=sha256:96dd22f9bbfbdd96fa29361dfa86d0c1611d076dd5e905da2362ceb6e4dd5593 spec=sha256:6e1c9dafe4e4f6e67b3587c7b369b1e0b1b8de84d1c4153da24254d521cfbefd sig=(U64): U64
+  intrinsic mulHi
+  intrinsic mulWide
+  intrinsic prim.float
+  intrinsic prim.scalar
+  intrinsic prim.vec
+  intrinsic rotl
+  intrinsic rotr
+  intrinsic uabs
+  law ctrl_byte_read claimed law ctrl_byte_read(w: U64, j: U8): j > 7u8 || ctrlByte(w, j.toU64()) == byteOf(w, j.toU64())
+  law ctrl_pos_distinct claimed law ctrl_pos_distinct(s: U64, t: U64): s == t || ctrlPos(s) != ctrlPos(t)
+  law ctrl_pos_group claimed law ctrl_pos_group(s: U64): ctrlPos(s) >> 4 == s >> 4
+  law group_match_byte_bits claimed law group_match_byte_bits(lo: U64, hi: U64, t: U8): groupMask(matchByte(lo, t.toU64()), matchByte(hi, t.toU64())) & ~SLOT_BITS == 0u64
+  law group_match_byte_spec claimed law group_match_byte_spec(lo: U64, hi: U64, t: U8, k: U8): k > 15u8 || slotBit(groupMask(matchByte(lo, t.toU64()), matchByte(hi, t.toU64())), k.toU64()) == (slotByte(lo, hi, k.toU64()) == t.toU64())
+  law group_match_empty_bits claimed law group_match_empty_bits(lo: U64, hi: U64): groupMask(matchEmpty(lo), matchEmpty(hi)) & ~SLOT_BITS == 0u64
+  law group_match_empty_spec claimed law group_match_empty_spec(lo: U64, hi: U64, k: U8): k > 15u8 || !validCtrl(lo) || !validCtrl(hi) || slotBit(groupMask(matchEmpty(lo), matchEmpty(hi)), k.toU64()) == (slotByte(lo, hi, k.toU64()) == CTRL_EMPTY)
+  law group_match_free_bits claimed law group_match_free_bits(lo: U64, hi: U64): groupMask(matchEmptyOrDeleted(lo), matchEmptyOrDeleted(hi)) & ~SLOT_BITS == 0u64
+  law group_match_free_spec claimed law group_match_free_spec(lo: U64, hi: U64, k: U8): k > 15u8 || slotBit(groupMask(matchEmptyOrDeleted(lo), matchEmptyOrDeleted(hi)), k.toU64()) == (slotByte(lo, hi, k.toU64()) >= 0x80u64)
+  law group_match_full_bits claimed law group_match_full_bits(lo: U64, hi: U64): groupMask(matchFull(lo), matchFull(hi)) & ~SLOT_BITS == 0u64
+  law group_match_full_spec claimed law group_match_full_spec(lo: U64, hi: U64, k: U8): k > 15u8 || slotBit(groupMask(matchFull(lo), matchFull(hi)), k.toU64()) == (slotByte(lo, hi, k.toU64()) < 0x80u64)
+  law hash_group_range claimed law hash_group_range(h: U64, k: U8): k > 57u8 || hashGroup(h, 1u64 << k.toU64()) < 1u64 << k.toU64()
+  law hash_group_tag_free claimed law hash_group_tag_free(h: U64, k: U8): k > 57u8 || hashGroup(h, 1u64 << k.toU64()) == hashGroup(h & 0x01FFFFFFFFFFFFFFu64, 1u64 << k.toU64())
+  law hash_split claimed law hash_split(h: U64): (hashTag(h) << 57) | (h & 0x01FFFFFFFFFFFFFFu64) == h
+  law hash_tag_full claimed law hash_tag_full(h: U64): hashTag(h) < 0x80u64
+  law lowest_slot_first claimed law lowest_slot_first(m: U64): m == 0u64 || m & SLOT_BITS != m || (lowestSlot(m) < 16u64 && (m >> (4u64 * lowestSlot(m) + 3u64)) & 1u64 == 1u64 && m & ((1u64 << (4u64 * lowestSlot(m) + 3u64)) -% 1u64) == 0u64)
+  law match_byte_spec claimed law match_byte_spec(g: U64, t: U8): matchByte(g, t.toU64()) == matchByteSpec(g, t.toU64())
+  law match_empty_or_deleted_spec claimed law match_empty_or_deleted_spec(g: U64): matchEmptyOrDeleted(g) == matchEmptyOrDeletedSpec(g)
+  law match_empty_spec claimed law match_empty_spec(g: U64): !validCtrl(g) || matchEmpty(g) == matchEmptySpec(g)
+  law match_full_spec claimed law match_full_spec(g: U64): matchFull(g) == matchFullSpec(g)
+  law probe_closed claimed law probe_closed(g0: U64, s: U64, k: U8): k > 57u8 || s == 0u64 || probeNext((g0 +% probeTri(s -% 1u64)) & probeMask(k), s, 1u64 << k.toU64()) == (g0 +% probeTri(s)) & probeMask(k)
+  law probe_distinct claimed law probe_distinct(g0: U64, i: U64, j: U64, k: U8): k > 57u8 || i > probeMask(k) || j > probeMask(k) || i == j || (g0 +% probeTri(i)) & probeMask(k) != (g0 +% probeTri(j)) & probeMask(k)
+  law set_ctrl_byte claimed law set_ctrl_byte(g: U64, j: U8, c: U8, i: U8): j > 7u8 || i > 7u8 || byteOf(setCtrlByte(g, j.toU64(), c.toU64()), i.toU64()) == (if (i == j) { c.toU64() } else { byteOf(g, i.toU64()) })
+  law sip_round_spec0 claimed law sip_round_spec0(a: U64, b: U64, c: U64, d: U64): sipRoundW(a, b, c, d, 0u8) == sipRoundSpec(a, b, c, d, 0u8)
+  law sip_round_spec1 claimed law sip_round_spec1(a: U64, b: U64, c: U64, d: U64): sipRoundW(a, b, c, d, 1u8) == sipRoundSpec(a, b, c, d, 1u8)
+  law sip_round_spec2 claimed law sip_round_spec2(a: U64, b: U64, c: U64, d: U64): sipRoundW(a, b, c, d, 2u8) == sipRoundSpec(a, b, c, d, 2u8)
+  law sip_round_spec3 claimed law sip_round_spec3(a: U64, b: U64, c: U64, d: U64): sipRoundW(a, b, c, d, 3u8) == sipRoundSpec(a, b, c, d, 3u8)
+  requires HashMap$keyAt#1 this.isFull(s)
+  requires HashMap$valueAt#1 this.isFull(s)
+  requires std::/math::floattext::ftFormat64Fast#1 be >= 1u64
+  requires std::/math::floattext::ftFormat64Fast#2 be <= 2045u64
+  requires std::/math::floattext::ftFormat64Fast#3 c < 9007199254740992u64
+  requires std::/math::floattext::ftWriteDigits#1 n >= 1u64
+  requires std::/math::floattext::ftWriteDigits#2 n <= 20u64
+  unsafe HashMap$fillSlots#block1 block hash=sha256:3aad1d7560161f541b6f2b735dd749c55594585711571c4ade2ad074b5a3ad9c
+  unsafe HashMap$fillSlots.resizeUninit uninit
+  unsafe HashMap$rebuild#block1 block hash=sha256:2b68c4822e4efc1ed8c5f33011dc5e2a49d6a3674ca2b962871f347a1a4bc4cd
+  unsafe HashMap$rebuild.resizeUninit uninit
+dep zstd
+  def zstd::CONTENTSIZE_UNKNOWN const code=sha256:40144e999a432d64ad4a2bd07a8bbc0b975715393396aac3fa58cd58d8ee1cdc spec=sha256:b3286a98c283ffe5e8fc79b75c83599b324678821b2ebaf2ddb33d6975948703
+  def zstd::ERR_CHECKSUM const code=sha256:23c94ba2f07e8c82895c37e795a8d2fe3a3217e8463cd57fc4efba024a457822 spec=sha256:b3286a98c283ffe5e8fc79b75c83599b324678821b2ebaf2ddb33d6975948703
+  def zstd::ERR_CORRUPTION const code=sha256:3ac238220b19845a34b790ff988cce57603364064d50695cc94e81964905749b spec=sha256:b3286a98c283ffe5e8fc79b75c83599b324678821b2ebaf2ddb33d6975948703
+  def zstd::ERR_DICTIONARY_CORRUPTED const code=sha256:b1a1ae0ff0e5ae1c145632770304e71b85b4240c298b1592a8e22357307169bb spec=sha256:b3286a98c283ffe5e8fc79b75c83599b324678821b2ebaf2ddb33d6975948703
+  def zstd::ERR_DICTIONARY_WRONG const code=sha256:8890c28bf2a53392962ebe5397e3866f391132bc0b7bad1f74f63395b6d990ae spec=sha256:b3286a98c283ffe5e8fc79b75c83599b324678821b2ebaf2ddb33d6975948703
+  def zstd::ERR_DST_TOO_SMALL const code=sha256:b0d3df2f4368d246c710e990bfdcefc555a835e4fe679748212ccc860dd1e393 spec=sha256:b3286a98c283ffe5e8fc79b75c83599b324678821b2ebaf2ddb33d6975948703
+  def zstd::ERR_FRAME_PARAMETER_UNSUPPORTED const code=sha256:a537d948fd3433a563100f4344e128db6eb63f21a2e67fea49b25794c7f4f700 spec=sha256:b3286a98c283ffe5e8fc79b75c83599b324678821b2ebaf2ddb33d6975948703
+  def zstd::ERR_GENERIC const code=sha256:817241bed208e19337333f2a7e04e750490d3db84ebcfc88ca7c2c85673de39b spec=sha256:b3286a98c283ffe5e8fc79b75c83599b324678821b2ebaf2ddb33d6975948703
+  def zstd::ERR_LITERALS_HEADER const code=sha256:022ede24dd0ddd35e8fa53db576559cca091c58eaf16d12ed0e859a1197ef6e3 spec=sha256:b3286a98c283ffe5e8fc79b75c83599b324678821b2ebaf2ddb33d6975948703
+  def zstd::ERR_MAX_CODE const code=sha256:e9662c451a87e0ec15a9b86b75e4e7c5013d6d6ad9d94e0ef851b30b49656968 spec=sha256:b3286a98c283ffe5e8fc79b75c83599b324678821b2ebaf2ddb33d6975948703
+  def zstd::ERR_PREFIX_UNKNOWN const code=sha256:17dded149eb1e3d60a45f372ce5ef66968b530537e9d22b4d72b066c888c2b91 spec=sha256:b3286a98c283ffe5e8fc79b75c83599b324678821b2ebaf2ddb33d6975948703
+  def zstd::ERR_SRC_SIZE_WRONG const code=sha256:3c81d5d9c5e31b8ef54ebb09cc8de8d3ffb80ae600c88cf58bb9f76b87b4cc67 spec=sha256:b3286a98c283ffe5e8fc79b75c83599b324678821b2ebaf2ddb33d6975948703
+  def zstd::ERR_WINDOW_TOO_LARGE const code=sha256:bf8692eb060dc8c7fca723e2f59259c2d959b7657649a2fa733395d26b62d494 spec=sha256:b3286a98c283ffe5e8fc79b75c83599b324678821b2ebaf2ddb33d6975948703
+  def zstd::ERR_WORKSPACE_TOO_SMALL const code=sha256:254f99360a814cc3b7358d3ea0ae26469eced5871151039b655ec0929b37157f spec=sha256:b3286a98c283ffe5e8fc79b75c83599b324678821b2ebaf2ddb33d6975948703
+  def zstd::KIND_LL const code=sha256:445db949fdd7ffab631864109db23d52386ce74eae69f03a08c9c68b2fbecf8a spec=sha256:b3286a98c283ffe5e8fc79b75c83599b324678821b2ebaf2ddb33d6975948703
+  def zstd::KIND_ML const code=sha256:b0cd2d59c9bb5e8f138eb7250393e3b682500cb6c15fb1bedf9d993f077c5da1 spec=sha256:b3286a98c283ffe5e8fc79b75c83599b324678821b2ebaf2ddb33d6975948703
+  def zstd::KIND_OF const code=sha256:817241bed208e19337333f2a7e04e750490d3db84ebcfc88ca7c2c85673de39b spec=sha256:b3286a98c283ffe5e8fc79b75c83599b324678821b2ebaf2ddb33d6975948703
+  def zstd::KIND_SYM const code=sha256:f368c4369c76a833c3cf8201cb4f6f6a542faf3acf23c1a965844473f8d6857c spec=sha256:b3286a98c283ffe5e8fc79b75c83599b324678821b2ebaf2ddb33d6975948703
+  def zstd::LIT_CAP const code=sha256:9f02b00151c39bc95cb6eb289b6cc5c0e2cabf4906994aadbd7989702222e269 spec=sha256:b3286a98c283ffe5e8fc79b75c83599b324678821b2ebaf2ddb33d6975948703
+  def zstd::LL_BASE const code=sha256:04abacee9f108b62383fa3bf7f274cd3178ecadf0337b5f15182f1d980d12a89 spec=sha256:b3286a98c283ffe5e8fc79b75c83599b324678821b2ebaf2ddb33d6975948703
+  def zstd::LL_BITS const code=sha256:df142da9ad0b1573684521992ab7a7050e74084e7c6f45af22a63868f679d3fa spec=sha256:b3286a98c283ffe5e8fc79b75c83599b324678821b2ebaf2ddb33d6975948703
+  def zstd::LL_PREDEF_TBL const code=sha256:74c41815064dbd229341fca2b2a8d955b5db704e2b1d376c3d1e8c1c1688c2e2 spec=sha256:b3286a98c283ffe5e8fc79b75c83599b324678821b2ebaf2ddb33d6975948703
+  def zstd::ML_BASE const code=sha256:853ae2a9552a8fe149fb17bef72c73ace4e5b6bde696aa6a4eaa528403357d2f spec=sha256:b3286a98c283ffe5e8fc79b75c83599b324678821b2ebaf2ddb33d6975948703
+  def zstd::ML_BITS const code=sha256:eb4de598586ef7b0f686e69545ee86101b6f5e48fb39d6e774789f850cb1a72d spec=sha256:b3286a98c283ffe5e8fc79b75c83599b324678821b2ebaf2ddb33d6975948703
+  def zstd::ML_PREDEF_TBL const code=sha256:5c3b5c8966932692504e33be11f95c0c4725f3369822d43e53effe5c22060e6a spec=sha256:b3286a98c283ffe5e8fc79b75c83599b324678821b2ebaf2ddb33d6975948703
+  def zstd::OF_PREDEF_TBL const code=sha256:17eac6f4aef0b0e2ed0abba856a1747b1cbadb1d68de835c3eab9351b7ed3f71 spec=sha256:b3286a98c283ffe5e8fc79b75c83599b324678821b2ebaf2ddb33d6975948703
+  def zstd::SEQ_BATCH const code=sha256:5bcc4fe3567b9fdd3cd1894d8f9e7f8d744b7cd2607247e7324e1886e0ffce59 spec=sha256:b3286a98c283ffe5e8fc79b75c83599b324678821b2ebaf2ddb33d6975948703
+  def zstd::SKIPPABLE_MAGIC const code=sha256:fcbff9a631dae6bd406354e0bc4682c448872d35f21e663c25f7147a16119d87 spec=sha256:b3286a98c283ffe5e8fc79b75c83599b324678821b2ebaf2ddb33d6975948703
+  def zstd::ST_BITS const code=sha256:8d1146fd1f0aed2c5f327856c6c443c8da4e561acabbfa100017bde7d65c0553 spec=sha256:b3286a98c283ffe5e8fc79b75c83599b324678821b2ebaf2ddb33d6975948703
+  def zstd::ST_CONS const code=sha256:3c81d5d9c5e31b8ef54ebb09cc8de8d3ffb80ae600c88cf58bb9f76b87b4cc67 spec=sha256:b3286a98c283ffe5e8fc79b75c83599b324678821b2ebaf2ddb33d6975948703
+  def zstd::ST_FSEOK const code=sha256:30e1f7f7060da60f49ef8a12eb1cb84d8f6c39babb8b90632ae37e87310e8426 spec=sha256:b3286a98c283ffe5e8fc79b75c83599b324678821b2ebaf2ddb33d6975948703
+  def zstd::ST_HUF2 const code=sha256:0ca901fa18095dbd370c0c4e52496d5186d93e272f6512dd806e588f29cbd33c spec=sha256:b3286a98c283ffe5e8fc79b75c83599b324678821b2ebaf2ddb33d6975948703
+  def zstd::ST_HUFLOG const code=sha256:fab960ac328705f74b311c36c7f59216dd81dc7c263fa9526273c2a3c7d37ba0 spec=sha256:b3286a98c283ffe5e8fc79b75c83599b324678821b2ebaf2ddb33d6975948703
+  def zstd::ST_LLLOG const code=sha256:022ede24dd0ddd35e8fa53db576559cca091c58eaf16d12ed0e859a1197ef6e3 spec=sha256:b3286a98c283ffe5e8fc79b75c83599b324678821b2ebaf2ddb33d6975948703
+  def zstd::ST_LLS const code=sha256:355e3d867f4d74a4c09aadf736477290b0445ff207170cf2c1c37690b8bcf1b6 spec=sha256:b3286a98c283ffe5e8fc79b75c83599b324678821b2ebaf2ddb33d6975948703
+  def zstd::ST_MLLOG const code=sha256:c564284c4adcb35adb6b812f4458cb8fde389be1d715102c4ab8b0fe8dc9cc6c spec=sha256:b3286a98c283ffe5e8fc79b75c83599b324678821b2ebaf2ddb33d6975948703
+  def zstd::ST_MLS const code=sha256:d8adc57137c6b3e9fa7ee6135fc14e3c7f1f803100b0d49d7933e79aa742ae9e spec=sha256:b3286a98c283ffe5e8fc79b75c83599b324678821b2ebaf2ddb33d6975948703
+  def zstd::ST_OFLOG const code=sha256:8890c28bf2a53392962ebe5397e3866f391132bc0b7bad1f74f63395b6d990ae spec=sha256:b3286a98c283ffe5e8fc79b75c83599b324678821b2ebaf2ddb33d6975948703
+  def zstd::ST_OFS const code=sha256:036fcf1720d7e4d87215b64f671d9b67cf96cc7f85c8d795b6294c9b7d1a6a9e spec=sha256:b3286a98c283ffe5e8fc79b75c83599b324678821b2ebaf2ddb33d6975948703
+  def zstd::ST_PTR const code=sha256:dd93bd7ce6375df1cfca9dc19f71e32e2a1ad49804fcfb451892dbffc0cdc971 spec=sha256:b3286a98c283ffe5e8fc79b75c83599b324678821b2ebaf2ddb33d6975948703
+  def zstd::ST_REP0 const code=sha256:445db949fdd7ffab631864109db23d52386ce74eae69f03a08c9c68b2fbecf8a spec=sha256:b3286a98c283ffe5e8fc79b75c83599b324678821b2ebaf2ddb33d6975948703
+  def zstd::ST_REP1 const code=sha256:3252db4da867d1e487aeae12b3adf738cdaa45ef4d109decc8835313749d2269 spec=sha256:b3286a98c283ffe5e8fc79b75c83599b324678821b2ebaf2ddb33d6975948703
+  def zstd::ST_REP2 const code=sha256:bf8692eb060dc8c7fca723e2f59259c2d959b7657649a2fa733395d26b62d494 spec=sha256:b3286a98c283ffe5e8fc79b75c83599b324678821b2ebaf2ddb33d6975948703
+  def zstd::WINDOWLOG_MAX const code=sha256:a396604e62f699b5c3425db1d575e76febe99b7a1bffd83b19a6231fb52cc400 spec=sha256:b3286a98c283ffe5e8fc79b75c83599b324678821b2ebaf2ddb33d6975948703
+  def zstd::WS_HUF const code=sha256:445db949fdd7ffab631864109db23d52386ce74eae69f03a08c9c68b2fbecf8a spec=sha256:b3286a98c283ffe5e8fc79b75c83599b324678821b2ebaf2ddb33d6975948703
+  def zstd::WS_HUF2 const code=sha256:8910722e649d4d73e6996d69b663996619df3e5409e8c548e25ba1ff77b2fd5f spec=sha256:b3286a98c283ffe5e8fc79b75c83599b324678821b2ebaf2ddb33d6975948703
+  def zstd::WS_LIT const code=sha256:0342eadb992d60ac1033b5fad9133ef9489c42f6ca5026daa30d7f427bb20305 spec=sha256:b3286a98c283ffe5e8fc79b75c83599b324678821b2ebaf2ddb33d6975948703
+  def zstd::WS_LLT const code=sha256:5041c4f10aee1b533548d4cef9ef849e0c121a57ddf555c286ff46adc29cfb0e spec=sha256:b3286a98c283ffe5e8fc79b75c83599b324678821b2ebaf2ddb33d6975948703
+  def zstd::WS_MLT const code=sha256:2b75ddf858337e7a1dc14253572f9dfdf9fcbbb72ef28f5230b8cb7c282fa9d2 spec=sha256:b3286a98c283ffe5e8fc79b75c83599b324678821b2ebaf2ddb33d6975948703
+  def zstd::WS_NEXT const code=sha256:87e67aedf7c54ec96304d436c4a5bfc8bba3aede0801b7f70995a03bd5cd528e spec=sha256:b3286a98c283ffe5e8fc79b75c83599b324678821b2ebaf2ddb33d6975948703
+  def zstd::WS_NORM const code=sha256:a60d86fb343e60a2da25a21e4f3a5fd9527a7b6c39bebf908c8aebac9c75161e spec=sha256:b3286a98c283ffe5e8fc79b75c83599b324678821b2ebaf2ddb33d6975948703
+  def zstd::WS_OFT const code=sha256:fefed1fb820ba6ae09f5a6974b238e48532d2807be01c2a8073bf69fccc3210f spec=sha256:b3286a98c283ffe5e8fc79b75c83599b324678821b2ebaf2ddb33d6975948703
+  def zstd::WS_RANK const code=sha256:058a03f5fad7c8d496a9332861806f63dbadc4f340c12d8f5ee7c5d7de434280 spec=sha256:b3286a98c283ffe5e8fc79b75c83599b324678821b2ebaf2ddb33d6975948703
+  def zstd::WS_SEQ const code=sha256:a35034f2d461da3a6aeccf4a0e283ff2d3d80d83e16ec5316b1a95e3d79714c7 spec=sha256:b3286a98c283ffe5e8fc79b75c83599b324678821b2ebaf2ddb33d6975948703
+  def zstd::WS_SIZE const code=sha256:a1298ce71167168a672709a7f5c8a9525edb1ee37d39cbc9bcf76794edcc3199 spec=sha256:b3286a98c283ffe5e8fc79b75c83599b324678821b2ebaf2ddb33d6975948703
+  def zstd::WS_STATE const code=sha256:8202ffc9c1988111555c7cd9d9d9b2e14fc37a39d5a4e5b6b53305968a198b05 spec=sha256:b3286a98c283ffe5e8fc79b75c83599b324678821b2ebaf2ddb33d6975948703
+  def zstd::WS_WFSE const code=sha256:69c2fc11b235c1a9407bfe7f77aa961c15a6cba786506b377263ef9a734021d7 spec=sha256:b3286a98c283ffe5e8fc79b75c83599b324678821b2ebaf2ddb33d6975948703
+  def zstd::WS_WGT const code=sha256:8b589743913061c755d8a3323ac5eb4a62368b421f20531027709c67e98702b4 spec=sha256:b3286a98c283ffe5e8fc79b75c83599b324678821b2ebaf2ddb33d6975948703
+  def zstd::X2_BITS const code=sha256:ef595821db3ceaf48b6036e3416a8ba6bc0af44adc746c3410420f40b366a709 spec=sha256:b3286a98c283ffe5e8fc79b75c83599b324678821b2ebaf2ddb33d6975948703
+  def zstd::X2_MIN const code=sha256:73b622b11c3b51a1a8342116c266ec90d20c50976ea6dc2ac344eda4e754de37 spec=sha256:b3286a98c283ffe5e8fc79b75c83599b324678821b2ebaf2ddb33d6975948703
+  def zstd::XXH_P1 const code=sha256:cb2e73c8202025154e834a094233b4fce149c6476b526571ba9b1d3903f0cbe4 spec=sha256:b3286a98c283ffe5e8fc79b75c83599b324678821b2ebaf2ddb33d6975948703
+  def zstd::XXH_P2 const code=sha256:6bdaf35c530529d68777d992604d622bfa92eeaeb5ad9af276007bed898f02f7 spec=sha256:b3286a98c283ffe5e8fc79b75c83599b324678821b2ebaf2ddb33d6975948703
+  def zstd::XXH_P3 const code=sha256:70030cc68aa41ef5faac0489f1e301809d24c042705a5e313261a4e2dd4bd3bc spec=sha256:b3286a98c283ffe5e8fc79b75c83599b324678821b2ebaf2ddb33d6975948703
+  def zstd::XXH_P4 const code=sha256:aeaff6281ec5c8d78ebc0ce046ed792f7ca0d26a2508ebf7fcbe36b412df496e spec=sha256:b3286a98c283ffe5e8fc79b75c83599b324678821b2ebaf2ddb33d6975948703
+  def zstd::XXH_P5 const code=sha256:9eb9cfce66dc9e7d4147ed5cc1112c9e14147684fcb1ae575711c6a797f62e32 spec=sha256:b3286a98c283ffe5e8fc79b75c83599b324678821b2ebaf2ddb33d6975948703
+  def zstd::ZSTD_MAGIC const code=sha256:0cf924d7d5d7791d713a4424e01e87c8985a5263e27d1db2bde34d34641b296c spec=sha256:b3286a98c283ffe5e8fc79b75c83599b324678821b2ebaf2ddb33d6975948703
+  def zstd::bitAlign fun code=sha256:0fe737fbd12cf713f5bd7e555ba511c615a1b4243219a06b4ca936e8d3aa1a94 spec=sha256:84a4586f705b253c53a0334c51814c2b2475bfaa415bb7d1f722338581d40f53 sig=(U64, U64): U64
+  def zstd::bitDone fun code=sha256:9f8c5dd884c0f8c52a31ddf0b5660d9c5b3f9450d04f86625916547a3ec078a0 spec=sha256:3b72eb78da2d892127d42b0e61245d2d00184a3280dea3321874eae174caea3a sig=(U64, U64, U64): Bool
+  def zstd::bitInit fun code=sha256:7c94b0a3991f024d161a78c5477fb719dc8152be4b9c644ad5b45c8912f02725 spec=sha256:3b72eb78da2d892127d42b0e61245d2d00184a3280dea3321874eae174caea3a sig=(&Slice<U8>, U64, U64): (U64, U64, U64)
+  def zstd::bitLook fun code=sha256:48c6fb4d98d7e1168e78babe7cf88ee1537b0e928f7e58777ab42bc68b8c83a8 spec=sha256:3b72eb78da2d892127d42b0e61245d2d00184a3280dea3321874eae174caea3a sig=(U64, U64, U64): U64
+  def zstd::bitLookFast fun code=sha256:4cd3442e7be32579d33cb84e020656c5f6ca61d4cb8c09a4c560be5bb37248e8 spec=sha256:3b72eb78da2d892127d42b0e61245d2d00184a3280dea3321874eae174caea3a sig=(U64, U64, U64): U64
+  def zstd::bitReload fun code=sha256:31e1e0457196db26ada1c6f51ef559758659506b2e9f3de5d4f06fddf4a72108 spec=sha256:3cac3bf629b824e4a854010f97bcef2dc967db03365ee24b3dde6995536a8b1f sig=(&Slice<U8>, U64, U64, U64, U64): (U64, U64, U64)
+  def zstd::bitShortWord fun code=sha256:e0e5c51d9cd9c80de596f4cc0aad8acd35eb1ae4a5aea68e487b6a3c2ec569af spec=sha256:3b72eb78da2d892127d42b0e61245d2d00184a3280dea3321874eae174caea3a sig=(&Slice<U8>, U64, U64): U64
+  def zstd::bitTop fun code=sha256:da07ab2b03180ecd93a64bc92baf2618309afb70f8a51e2455ffc3fed0d38dee spec=sha256:84a4586f705b253c53a0334c51814c2b2475bfaa415bb7d1f722338581d40f53 sig=(U64, U64): U64
+  def zstd::bitTopFast fun code=sha256:58782eb15af99ea16c42951885774c5effbd01b5287d0f0418bc317199b4d839 spec=sha256:84a4586f705b253c53a0334c51814c2b2475bfaa415bb7d1f722338581d40f53 sig=(U64, U64): U64
+  def zstd::buildFseTable fun code=sha256:8c085e8408c4b81060a8c4d1858fd566a6b8a6de791f389916128c230205653c spec=sha256:3cac3bf629b824e4a854010f97bcef2dc967db03365ee24b3dde6995536a8b1f sig=(&mut Slice<U8>, U64, U64, U64, U64): Unit
+  def zstd::buildHufX2 fun code=sha256:c6137ced8ef10ca463c7fdd568b7ad47c67e4e302580d72dc286beaba17c4882 spec=sha256:84a4586f705b253c53a0334c51814c2b2475bfaa415bb7d1f722338581d40f53 sig=(&mut Slice<U8>, U64): Unit
+  def zstd::buildRleTable fun code=sha256:5097682eada88c2311eaf8dc9280a9de0e61ac65fce1e034b0666fcad9010f27 spec=sha256:ba2d689e7bbcf4f8900fc78f4ab032cf4b6104dee7e60cd6a13a70f452a33273 sig=(&mut Slice<U8>, U64, U64, U64): Unit
+  def zstd::copyMatchExact fun code=sha256:19a00c4aa1c772112bd4f87a5e372efcaa0e8a46f22669b710fede6283fc43fc spec=sha256:ba2d689e7bbcf4f8900fc78f4ab032cf4b6104dee7e60cd6a13a70f452a33273 sig=(&mut Slice<U8>, U64, U64, U64): U64
+  def zstd::copyMatchShort fun code=sha256:43b0ebe13ad370d70ec7fa17d31175f81a845b5dcae1eb54bd31544ed8685003 spec=sha256:ba2d689e7bbcf4f8900fc78f4ab032cf4b6104dee7e60cd6a13a70f452a33273 sig=(&mut Slice<U8>, U64, U64, U64): U64
+  def zstd::copyPredefTable fun code=sha256:9961ee9f922f566cea587dafbf8d5f099709aa8b3c262132cc86659360c53f46 spec=sha256:3b72eb78da2d892127d42b0e61245d2d00184a3280dea3321874eae174caea3a sig=(&mut Slice<U8>, U64, U64): Unit
+  def zstd::copyToLit fun code=sha256:8ab01cac8dd11312e8def42e8996b55e5aec8ee07f7de095aac3cda4cbefc8fe spec=sha256:ba2d689e7bbcf4f8900fc78f4ab032cf4b6104dee7e60cd6a13a70f452a33273 sig=(&mut Slice<U8>, &Slice<U8>, U64, U64): Unit
+  def zstd::decodeCompressedBlock fun code=sha256:f1467a3416a2bff74586de5a6c5252fec25a07ac5717999d8db147a842d492eb spec=sha256:5b01df545298e708aa5ec9d9ea26aef3c229d951594192ae8b1977ec9095311d sig=(&mut Slice<U8>, U64, U64, &mut Slice<U8>, &Slice<U8>, U64, U64, U64): U64
+  def zstd::decodeFrame fun code=sha256:bc1b8cd3f34305999d0308e9d64c20c9a83a49d94f05ba6a9be2dd2b49d38d20 spec=sha256:3cac3bf629b824e4a854010f97bcef2dc967db03365ee24b3dde6995536a8b1f sig=(&mut Slice<U8>, U64, &mut Slice<U8>, &Slice<U8>, U64): (U64, U64)
+  def zstd::decodeFseWeights fun code=sha256:30f768be1abba440a29d789f9e86546588eec23d22a2c067ff4771108d01137d spec=sha256:ba2d689e7bbcf4f8900fc78f4ab032cf4b6104dee7e60cd6a13a70f452a33273 sig=(&mut Slice<U8>, &Slice<U8>, U64, U64): U64
+  def zstd::decodeHuf4 fun code=sha256:fed0bef280c3852066a6ad3e8a8f6cf05188b5b907b4d5135d566a02ec4ce80e spec=sha256:3aa89590b4c670fc4bf054cdbfb5548deca3e7946bcfe7167048d5213303a4b0 sig=(&mut Slice<U8>, &Slice<U8>, U64, U64, U64, U64): U64
+  def zstd::decodeHuf4X2 fun code=sha256:91cb1173668c94d09f0f8be003c6663e1f8aecc17e49c716f42909e28e610075 spec=sha256:3aa89590b4c670fc4bf054cdbfb5548deca3e7946bcfe7167048d5213303a4b0 sig=(&mut Slice<U8>, &Slice<U8>, U64, U64, U64, U64): U64
+  def zstd::decodeHuf4X2_11 fun code=sha256:45cd238ad645351d5438285d6133442371f31019e5ed9eb0164a3ab8aca37ad6 spec=sha256:3cac3bf629b824e4a854010f97bcef2dc967db03365ee24b3dde6995536a8b1f sig=(&mut Slice<U8>, &Slice<U8>, U64, U64, U64): U64
+  def zstd::decodeHuf4_11 fun code=sha256:5bbe2abce5379040df3b16f3d5733e04f2b6048dfd810df5d670a043fde286b4 spec=sha256:3cac3bf629b824e4a854010f97bcef2dc967db03365ee24b3dde6995536a8b1f sig=(&mut Slice<U8>, &Slice<U8>, U64, U64, U64): U64
+  def zstd::decodeHufStream fun code=sha256:b342595878b2cd6eeed50311638d1720a8e0b1840116d070e0007c0c895fa1f4 spec=sha256:47d15f6b6e71e79f0c6e282c409da8fd5831a11b54cd18891bd465cb04958578 sig=(&mut Slice<U8>, &Slice<U8>, U64, U64, U64, U64, U64): U64
+  def zstd::decodeLiterals fun code=sha256:ecb4a77cc7d2d0c642d1d230ae2ecfe36dede816d5a8508a52df807931a2d1a9 spec=sha256:3aa89590b4c670fc4bf054cdbfb5548deca3e7946bcfe7167048d5213303a4b0 sig=(&mut Slice<U8>, &Slice<U8>, U64, U64, U64, U64): (U64, U64)
+  def zstd::decodeSeqBatch fun code=sha256:26e56dc1ef70a8874f896d72615a4b0a1dd797548f8ae357b0debf865671748b spec=sha256:3aa89590b4c670fc4bf054cdbfb5548deca3e7946bcfe7167048d5213303a4b0 sig=(&mut Slice<U8>, &Slice<U8>, U64, U64, U64, Bool): U64
+  def zstd::decodeSeqHeader fun code=sha256:4767f72a40ee14b881493ae801e28f210e571c88742312c93f30701401cf72fb spec=sha256:ba2d689e7bbcf4f8900fc78f4ab032cf4b6104dee7e60cd6a13a70f452a33273 sig=(&mut Slice<U8>, &Slice<U8>, U64, U64): (U64, U64)
+  def zstd::decompressWs fun code=sha256:c6ef0f1cb263cb3bd7b8d7361510fe8a2e87c8833dc8d189c2c1fe5b61d9407b spec=sha256:3b72eb78da2d892127d42b0e61245d2d00184a3280dea3321874eae174caea3a sig=(&mut Slice<U8>, &Slice<U8>, &mut Slice<U8>): U64
+  def zstd::errorCode fun code=sha256:f688163cecb6e7aeb4ebcd19bc917794724266844a8732b8ed31b89e1467233b spec=sha256:6e1c9dafe4e4f6e67b3587c7b369b1e0b1b8de84d1c4153da24254d521cfbefd sig=(U64): U64
+  def zstd::execSeq fun code=sha256:4eea89ac938d5ed9de497297761a012d32c08740cdcbd71c22fe982a7d028724 spec=sha256:bc7f38b06957a2092bc07bb781f80373feb54c7439a48eeff4e4b77f9ad6ce0a sig=(&mut Slice<U8>, &Slice<U8>, U64, U64, U64, U64, U64, U64, U64): U64
+  def zstd::execSeqBatch fun code=sha256:23ac5f7279947b6b306ef88e01c62fe23d1b277e13ca98ea629aa38ee912cf8c spec=sha256:47d15f6b6e71e79f0c6e282c409da8fd5831a11b54cd18891bd465cb04958578 sig=(&mut Slice<U8>, &Slice<U8>, U64, U64, U64, U64, U64): (U64, U64)
+  def zstd::execSeqFast fun code=sha256:fbc84d592829e2db4b64d4a12cbcb6df72cd8deecbb98edfdf9a44a731ea12dd spec=sha256:ec58f5e8c100e5db9c51fbda044b9ba51a910cf0c77621aa92982ad4e7db725f sig=(&mut Slice<U8>, &mut Slice<U8>, &Slice<U8>, U64, U64, U64, U64, U64, U64, U64): (U64, U64, U64)
+  def zstd::execSequences fun code=sha256:30afea1a5911ff44d26716534435044faa1e142df41fcb93bbc615130b315b74 spec=sha256:bc7f38b06957a2092bc07bb781f80373feb54c7439a48eeff4e4b77f9ad6ce0a sig=(&mut Slice<U8>, U64, U64, &mut Slice<U8>, &Slice<U8>, U64, U64, U64, U64): U64
+  def zstd::frameHeader fun code=sha256:71c1adebe3b0f0340da2428cdab473bf06e3a99cb3eb8eb3f388dbcc55c5aa28 spec=sha256:84a4586f705b253c53a0334c51814c2b2475bfaa415bb7d1f722338581d40f53 sig=(&Slice<U8>, U64): (U64, U64, U64, U64, Bool)
+  def zstd::fseBase fun code=sha256:33a775a05c40f89c401b0e940c156c03d61bad9673256aeb5ffbeccfd5779054 spec=sha256:84a4586f705b253c53a0334c51814c2b2475bfaa415bb7d1f722338581d40f53 sig=(U16, U16): U16
+  def zstd::fseEntry fun code=sha256:f679865c9cf6766f4ab5945e1905a949fadf6c40369db194cfbfad1f16c05658 spec=sha256:ba2d689e7bbcf4f8900fc78f4ab032cf4b6104dee7e60cd6a13a70f452a33273 sig=(U64, U64, U64, U64): U64
+  def zstd::fseNb fun code=sha256:a38cce0f6711928f399cf047ef8630fc13c92a0d78e016a82e0403f4185bed7e spec=sha256:84a4586f705b253c53a0334c51814c2b2475bfaa415bb7d1f722338581d40f53 sig=(U16, U16): U16
+  def zstd::fwdBits fun code=sha256:5dcad7a6f2247e9aa624725db6202db682bda80742088d7bfca92b125c5b3bd8 spec=sha256:ba2d689e7bbcf4f8900fc78f4ab032cf4b6104dee7e60cd6a13a70f452a33273 sig=(&Slice<U8>, U64, U64, U64): U64
+  def zstd::highbit fun code=sha256:211d5d3d5247c19154f8fedd965b02fad29585422431fca02d7810891b7e14d7 spec=sha256:6e1c9dafe4e4f6e67b3587c7b369b1e0b1b8de84d1c4153da24254d521cfbefd sig=(U64): U64
+  def zstd::highbit32 fun code=sha256:a5e46b81ecd9e86a8ae2fb25ddc9e871aa305574412c1b0983b6ab68737be087 spec=sha256:6e1c9dafe4e4f6e67b3587c7b369b1e0b1b8de84d1c4153da24254d521cfbefd sig=(U32): U32
+  def zstd::huf4 fun code=sha256:c83144be36dce274be40fb1c992ecc332ea608b68800a5002b1b8025fcdc517c spec=sha256:3b72eb78da2d892127d42b0e61245d2d00184a3280dea3321874eae174caea3a sig=(&Slice<U8>, U64, U64): (U64, U64)
+  def zstd::huf5X2 fun code=sha256:fcc75e75a2be1ea063ed9dac9ec4c47378b55f0e39c6b65d723e686901f89f25 spec=sha256:3b72eb78da2d892127d42b0e61245d2d00184a3280dea3321874eae174caea3a sig=(&mut Slice<U8>, U64, U64): (U64, U64)
+  def zstd::huf5x11 fun code=sha256:3e5a0039a366eb3cde431339ce6a99c4b545e6d93ba96daaa5210b285d43a43a spec=sha256:84a4586f705b253c53a0334c51814c2b2475bfaa415bb7d1f722338581d40f53 sig=(&Slice<U8>, U64): (U64, U64)
+  def zstd::hufEntry fun code=sha256:16b1895f37c3bb18df9d0c64ab0500374ae57f2a7110800d22e2e146e7e23f9c spec=sha256:ba2d689e7bbcf4f8900fc78f4ab032cf4b6104dee7e60cd6a13a70f452a33273 sig=(&Slice<U8>, U64, U64, U64): U64
+  def zstd::hufIx fun code=sha256:e34687a88c2703a05cf7719266d5c82e64471b163821c04d791fbcb3b3f01f71 spec=sha256:6e1c9dafe4e4f6e67b3587c7b369b1e0b1b8de84d1c4153da24254d521cfbefd sig=(U64): U64
+  def zstd::hufIx11 fun code=sha256:c6251af3237328409c934be3232a29d823b02d180a03cf15f126dbbc0a0589db spec=sha256:6e1c9dafe4e4f6e67b3587c7b369b1e0b1b8de84d1c4153da24254d521cfbefd sig=(U64): U64
+  def zstd::hufIxTl fun code=sha256:ad6b949d1cd1f4ccd50f5012d5c6ddce19a2850bc8bb219ade2cbd3074505407 spec=sha256:84a4586f705b253c53a0334c51814c2b2475bfaa415bb7d1f722338581d40f53 sig=(U64, U64): U64
+  def zstd::hufJump fun code=sha256:1f099fd55b45e430aa52a6a800c54e03775fd4ceda92a3ea96681e6c4491b36b spec=sha256:ba2d689e7bbcf4f8900fc78f4ab032cf4b6104dee7e60cd6a13a70f452a33273 sig=(&Slice<U8>, U64, U64, U64): (U64, U64, U64)
+  def zstd::hufStep2 fun code=sha256:60457e1693dbe9ebf2519e1223146251843fad449d454c9d3e171e22544a2f1f spec=sha256:ba2d689e7bbcf4f8900fc78f4ab032cf4b6104dee7e60cd6a13a70f452a33273 sig=(&mut Slice<U8>, U64, U64, U64): (U64, U64, U64)
+  def zstd::hufTail fun code=sha256:d51dac826ba844974d922e36e336b02ba6f490ca564de3c5c9a693f481262427 spec=sha256:bc7f38b06957a2092bc07bb781f80373feb54c7439a48eeff4e4b77f9ad6ce0a sig=(&mut Slice<U8>, &Slice<U8>, U64, U64, U64, U64, U64, U64, U64): U64
+  def zstd::hufTailX2 fun code=sha256:d4b3d79efac0f9dc4205f6b7f3b2faa1d2787546123d00bdea4adfa0db2fc46b spec=sha256:5b01df545298e708aa5ec9d9ea26aef3c229d951594192ae8b1977ec9095311d sig=(&mut Slice<U8>, &Slice<U8>, U64, U64, U64, U64, U64, U64): U64
+  def zstd::isError fun code=sha256:8665f6a70c358b9dc873d24187345bb6b138f3c2fd4976bd39683781c0235907 spec=sha256:6e1c9dafe4e4f6e67b3587c7b369b1e0b1b8de84d1c4153da24254d521cfbefd sig=(U64): Bool
+  def zstd::readHuffmanTree fun code=sha256:4230e34abf35887f3c9a76d1fa9cf7f1536c8e612f36560b006c63ea34b26c15 spec=sha256:ba2d689e7bbcf4f8900fc78f4ab032cf4b6104dee7e60cd6a13a70f452a33273 sig=(&mut Slice<U8>, &Slice<U8>, U64, U64): (U64, U64)
+  def zstd::readLe fun code=sha256:ff29fa53d6677ad286794986059e29f5a889e763ed26c268f0e700fdb9951b82 spec=sha256:ba2d689e7bbcf4f8900fc78f4ab032cf4b6104dee7e60cd6a13a70f452a33273 sig=(&Slice<U8>, U64, U64, U64): U64
+  def zstd::readNCount fun code=sha256:e4939843653a1aace88f27d2036ab405d08e201a9bc62ad6cf32d33eca362332 spec=sha256:3aa89590b4c670fc4bf054cdbfb5548deca3e7946bcfe7167048d5213303a4b0 sig=(&mut Slice<U8>, &Slice<U8>, U64, U64, U64, U64): (U64, U64, U64)
+  def zstd::seqTable fun code=sha256:de65dca934f9ae01f75dcdd97ca8d8bb5c11709af4667b1f7c069292b75d487c spec=sha256:3aa89590b4c670fc4bf054cdbfb5548deca3e7946bcfe7167048d5213303a4b0 sig=(&mut Slice<U8>, &Slice<U8>, U64, U64, U64, U64): U64
+  def zstd::seqTableAt fun code=sha256:d0006ffd8223199459f18c9033ee4ee195dffa9fff42fc434a0dc4d56007e2d2 spec=sha256:6e1c9dafe4e4f6e67b3587c7b369b1e0b1b8de84d1c4153da24254d521cfbefd sig=(U64): U64
+  def zstd::sequences::SPREAD const code=sha256:b7d8fcbcc9a8bf73ecd734f1f746cf75cefd8f751d680bb7f7f0a05794ea1171 spec=sha256:b3286a98c283ffe5e8fc79b75c83599b324678821b2ebaf2ddb33d6975948703
+  def zstd::stGet fun code=sha256:78d2b71d61cb7e04ef08cc2959ac8c641d1ec73d3686cdba55f4c4bbc80cf576 spec=sha256:84a4586f705b253c53a0334c51814c2b2475bfaa415bb7d1f722338581d40f53 sig=(&Slice<U8>, U64): U64
+  def zstd::stSet fun code=sha256:3eba76320fb4f6c0f4092c3db25a02038dac6602a6762daeb34761c9313a0e69 spec=sha256:3b72eb78da2d892127d42b0e61245d2d00184a3280dea3321874eae174caea3a sig=(&mut Slice<U8>, U64, U64): Unit
+  def zstd::wildLits fun code=sha256:90c97f4f5304d6041d0375169fbced3889cf140bad69a1bde97f22303a53ba8e spec=sha256:3cac3bf629b824e4a854010f97bcef2dc967db03365ee24b3dde6995536a8b1f sig=(&mut Slice<U8>, &Slice<U8>, U64, U64, U64): Unit
+  def zstd::wildMatch16 fun code=sha256:a5deabf96fc120a7f7d6f141308999ef6d17dbd34ee394026cb14dfde654e0bc spec=sha256:ba2d689e7bbcf4f8900fc78f4ab032cf4b6104dee7e60cd6a13a70f452a33273 sig=(&mut Slice<U8>, U64, U64, U64): Unit
+  def zstd::wildMatch8 fun code=sha256:c91688f8f38776d91c94b7946bd10e478b3d0ea53364ad72a458229bd7144b8f spec=sha256:ba2d689e7bbcf4f8900fc78f4ab032cf4b6104dee7e60cd6a13a70f452a33273 sig=(&mut Slice<U8>, U64, U64, U64): Unit
+  def zstd::wsLoad16 fun code=sha256:81a9f8abeac7456384873388090f95b45d261d4609a4df15d8e92375ba3b9bbe spec=sha256:84a4586f705b253c53a0334c51814c2b2475bfaa415bb7d1f722338581d40f53 sig=(&Slice<U8>, U64): U64
+  def zstd::wsLoad32 fun code=sha256:c3d8dbad66e8555b984a2f7bdbdcf7334a69c44d42e37c4cf4a06e17afac22fa spec=sha256:84a4586f705b253c53a0334c51814c2b2475bfaa415bb7d1f722338581d40f53 sig=(&Slice<U8>, U64): U64
+  def zstd::wsLoad64 fun code=sha256:e169588c332dcf6b12f4d736a8f20c9d34a187f2ce893f0b3f1eea880bd5bbf8 spec=sha256:84a4586f705b253c53a0334c51814c2b2475bfaa415bb7d1f722338581d40f53 sig=(&Slice<U8>, U64): U64
+  def zstd::xxhAvalanche fun code=sha256:8349c613bf3ace14185b47af0d6bb7b08af1710a3b008deb8698de3a3c8d131c spec=sha256:6e1c9dafe4e4f6e67b3587c7b369b1e0b1b8de84d1c4153da24254d521cfbefd sig=(U64): U64
+  def zstd::xxhFinish fun code=sha256:eb42e02c7491d00524576a61a7a737af7164bdc226c0b37bc8d76af80eacf9da spec=sha256:47d15f6b6e71e79f0c6e282c409da8fd5831a11b54cd18891bd465cb04958578 sig=(U64, U64, U64, U64, U64, &Slice<U8>, U64): U64
+  def zstd::xxhMerge fun code=sha256:8ddabf7c2a6f5f5c58d6dc97c1ee1aac84cc8441643fc15dbb80e28f8ae255ae spec=sha256:84a4586f705b253c53a0334c51814c2b2475bfaa415bb7d1f722338581d40f53 sig=(U64, U64): U64
+  def zstd::xxhMix29 fun code=sha256:1a0fce6532509f6c9822aca075c088dbe40bcbe93a0c90fe626ae1fc2b2218cb spec=sha256:6e1c9dafe4e4f6e67b3587c7b369b1e0b1b8de84d1c4153da24254d521cfbefd sig=(U64): U64
+  def zstd::xxhMix32 fun code=sha256:bc08b92e7a36bb02ff19de5af0d1fb7422811cbb25eacc58b7fac9c068f69dda spec=sha256:6e1c9dafe4e4f6e67b3587c7b369b1e0b1b8de84d1c4153da24254d521cfbefd sig=(U64): U64
+  def zstd::xxhMix33 fun code=sha256:b9a2cebe35762329ed2a2900768696be3894e719a1dd246ff8d5c12accbf1024 spec=sha256:6e1c9dafe4e4f6e67b3587c7b369b1e0b1b8de84d1c4153da24254d521cfbefd sig=(U64): U64
+  def zstd::xxhRound fun code=sha256:56d5838a1de6a18921cff8888462ddfff7a4db6b9f563840b2ad948b6c351014 spec=sha256:84a4586f705b253c53a0334c51814c2b2475bfaa415bb7d1f722338581d40f53 sig=(U64, U64): U64
+  def zstd::xxhStart fun code=sha256:1fd86c34ae713bf824287dab151fa25f5c0f8bb0f7e08e570a1b36892ede95a9 spec=sha256:6e1c9dafe4e4f6e67b3587c7b369b1e0b1b8de84d1c4153da24254d521cfbefd sig=(U64): (U64, U64, U64, U64)
+  def zstd::xxhStripes fun code=sha256:e756830750f50419ecf707fd331afcf3370429349c63a7711627370e8426df61 spec=sha256:3cac3bf629b824e4a854010f97bcef2dc967db03365ee24b3dde6995536a8b1f sig=(&Slice<U8>, U64, U64, U64, U64): (U64, U64, U64, U64)
+  def zstd::zerr fun code=sha256:b82bb1083d7f71e325e11651534257f28758a39f948d89dd901f2cfc741e3938 spec=sha256:6e1c9dafe4e4f6e67b3587c7b369b1e0b1b8de84d1c4153da24254d521cfbefd sig=(U64): U64
+  intrinsic prim.scalar
+  intrinsic rotl
+  law zstd::bit_top_bounded claimed law bit_top_bounded(y: U64, nb: U64): nb > 63u64 || bitTop(y, nb) < (1u64 << nb)
+  law zstd::bit_top_fast claimed law bit_top_fast(y: U64, nb: U64): !(nb >= 1u64 && nb <= 63u64) || bitTopFast(y, nb) == bitTop(y, nb)
+  law zstd::bit_top_zero claimed law bit_top_zero(y: U64): bitTop(y, 0u64) == 0u64
+  law zstd::error_code_roundtrip claimed law error_code_roundtrip(code: U64): !(code >= 1u64 && code < ERR_MAX_CODE) || errorCode(zerr(code)) == code
+  law zstd::highbit_spec claimed law highbit_spec(x: U32): x == 0u32 || (x >> highbit32(x)) == 1u32
+  law zstd::zerr_is_error claimed law zerr_is_error(code: U64): !(code >= 1u64 && code < ERR_MAX_CODE) || isError(zerr(code))

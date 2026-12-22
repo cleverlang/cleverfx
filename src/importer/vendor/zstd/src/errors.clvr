@@ -1,0 +1,37 @@
+package zstd
+
+// Results and errors. Every function that can fail returns a U64 that is either a value
+// or an error code, encoded as libzstd encodes them (zstd_errors.h, stable since 1.3): the
+// error `e` is `0 - e` (`(size_t)-e`), so `isError(r)` is `r > 0 - ERR_MAX_CODE`, exactly
+// `ZSTD_isError`, and a C caller of the exports can treat the results as libzstd's.
+
+const ERR_GENERIC: U64 = 1u64
+const ERR_PREFIX_UNKNOWN: U64 = 10u64
+const ERR_FRAME_PARAMETER_UNSUPPORTED: U64 = 14u64
+const ERR_WINDOW_TOO_LARGE: U64 = 16u64
+const ERR_CORRUPTION: U64 = 20u64
+const ERR_CHECKSUM: U64 = 22u64
+const ERR_LITERALS_HEADER: U64 = 24u64
+const ERR_DICTIONARY_CORRUPTED: U64 = 30u64
+const ERR_DICTIONARY_WRONG: U64 = 32u64
+const ERR_PARAMETER_OUT_OF_BOUND: U64 = 42u64
+const ERR_TABLELOG_TOO_LARGE: U64 = 44u64
+const ERR_WORKSPACE_TOO_SMALL: U64 = 66u64
+const ERR_DST_TOO_SMALL: U64 = 70u64
+const ERR_SRC_SIZE_WRONG: U64 = 72u64
+const ERR_MAX_CODE: U64 = 120u64
+
+// the result that reports error `code`
+inline fun zerr(code: U64): U64 = 0u64 -% code
+
+// ZSTD_isError
+inline fun isError(r: U64): Bool = r > 0u64 -% ERR_MAX_CODE
+
+// ZSTD_getErrorCode: the code of an error result, 0 for a value
+fun errorCode(r: U64): U64 = if (isError(r)) { 0u64 -% r } else { 0u64 }
+
+law zerr_is_error(code: U64): !(code >= 1u64 && code < ERR_MAX_CODE) || isError(zerr(code))
+  proof by bv
+
+law error_code_roundtrip(code: U64): !(code >= 1u64 && code < ERR_MAX_CODE) || errorCode(zerr(code)) == code
+  proof by bv

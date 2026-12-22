@@ -1,0 +1,98 @@
+package zstd
+
+// The literals section of a compressed block (RFC 8878 §3.1.1.3.1): raw, RLE, Huffman
+// with a new tree, or Huffman reusing the previous tree ("treeless"). The literals go to
+// ws[WS_LIT, WS_LIT + size); a new tree is kept at WS_HUF for later blocks of the frame.
+//
+// Returns (bytes of the section, or an error; the number of literals). `dstCap` is the room
+// left in the output, `blockMax` the frame's Block_Maximum_Size. The checks, their order
+// and their error codes are ZSTD_decodeLiteralsBlock's.
+fun decodeLiterals(ws: &mut Bytes, src: &Bytes, start: U64, end: U64, dstCap: U64, blockMax: U64): (U64, U64) {
+  if (ws.len < WS_SIZE || start > end || end > src.len) { return (zerr(ERR_CORRUPTION), 0u64) }
+  val size = end - start
+  if (size < 2u64) { return (zerr(ERR_CORRUPTION), 0u64) }
+  val b0 = src[start].toU64()
+  val kind = b0 & 3u64
+  val sf = (b0 >> 2) & 3u64
+  val room = if (blockMax < dstCap) { blockMax } else { dstCap }
+  if (kind <= 1u64) {
+    // raw (0) or RLE (1): the size in 5, 12 or 20 bits
+    var lh = 1u64
+    var n = b0 >> 3
+    if (sf == 1u64) {
+      lh = 2u64
+      n = src.loadLe16(start).toU64() >> 4
+    } else if (sf == 3u64) {
+      lh = 3u64
+      if (size < 3u64 + kind) { return (zerr(ERR_CORRUPTION), 0u64) }
+      n = (src.loadLe16(start).toU64() | (src[start + 2u64].toU64() << 16)) >> 4
+    }
+    if (kind == 1u64 && sf == 1u64 && size < 3u64) { return (zerr(ERR_CORRUPTION), 0u64) }
+    if (n > blockMax || n > LIT_CAP) { return (zerr(ERR_CORRUPTION), 0u64) }
+    if (room < n) { return (zerr(ERR_DST_TOO_SMALL), 0u64) }
+    if (kind == 0u64) {
+      if (lh > size || n > size - lh) { return (zerr(ERR_CORRUPTION), 0u64) }
+      copyToLit(ws, src, start + lh, n)
+      return (lh + n, n)
+    }
+    if (lh >= size) { return (zerr(ERR_CORRUPTION), 0u64) }
+    ws.sub(WS_LIT, n).fill(src[start + lh])
+    return (lh + 1u64, n)
+  }
+  // Huffman: kind 2 has a tree description, kind 3 reuses the last one
+  val hufLog = stGet(ws, ST_HUFLOG)
+  if (kind == 3u64 && hufLog == 0u64) { return (zerr(ERR_DICTIONARY_CORRUPTED), 0u64) }
+  if (size < 5u64) { return (zerr(ERR_CORRUPTION), 0u64) }
+  val lhc = src.loadLe32(start).toU64()
+  var lh = 3u64
+  var n = (lhc >> 4) & 0x3FFu64
+  var cn = (lhc >> 14) & 0x3FFu64
+  if (sf == 2u64) {
+    lh = 4u64
+    n = (lhc >> 4) & 0x3FFFu64
+    cn = lhc >> 18
+  } else if (sf == 3u64) {
+    lh = 5u64
+    n = (lhc >> 4) & 0x3FFFFu64
+    cn = (lhc >> 22) + (src[start + 4u64].toU64() << 10)
+  }
+  val single = sf == 0u64
+  if (n > blockMax || n > LIT_CAP) { return (zerr(ERR_CORRUPTION), 0u64) }
+  if (!single && n < 6u64) { return (zerr(ERR_LITERALS_HEADER), 0u64) }
+  if (lh > size || cn > size - lh) { return (zerr(ERR_CORRUPTION), 0u64) }
+  if (room < n) { return (zerr(ERR_DST_TOO_SMALL), 0u64) }
+  var hs = start + lh
+  val he = hs + cn
+  var tl = hufLog
+  if (kind == 2u64) {
+    val (used, t) = readHuffmanTree(ws, src, hs, he)
+    if (isError(used) || used >= cn) { return (zerr(ERR_CORRUPTION), 0u64) }
+    hs = hs + used
+    tl = t
+    stSet(ws, ST_HUF2, 0u64)
+  }
+  // many literals at under X2_BITS bits each: the two-symbol table pays for its building
+  val x2 = !single && n >= X2_MIN && cn < n * X2_BITS / 8u64
+  if (x2 && stGet(ws, ST_HUF2) != 1u64) {
+    buildHufX2(ws, tl)
+    stSet(ws, ST_HUF2, 1u64)
+  }
+  val r = if (single) { decodeHufStream(ws, src, hs, he, WS_LIT, n, tl) }
+          else if (x2) {
+            if (tl == 11u64) { decodeHuf4X2_11(ws, src, hs, he, n) }
+            else { decodeHuf4X2(ws, src, hs, he, n, tl) }
+          } else {
+            if (tl == 11u64) { decodeHuf4_11(ws, src, hs, he, n) }
+            else { decodeHuf4(ws, src, hs, he, n, tl) }
+          }
+  if (isError(r)) { return (zerr(ERR_CORRUPTION), 0u64) }
+  stSet(ws, ST_HUFLOG, tl)
+  (lh + cn, n)
+}
+
+// ws[WS_LIT, WS_LIT + n) = src[from, from + n), when both are there.
+fun copyToLit(ws: &mut Bytes, src: &Bytes, from: U64, n: U64) {
+  if (n <= LIT_CAP && ws.len >= WS_SIZE && from <= src.len && n <= src.len - from) {
+    ws.sub(WS_LIT, n).copyFrom(src.sub(from, n))
+  }
+}
