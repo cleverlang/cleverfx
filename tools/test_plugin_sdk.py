@@ -485,8 +485,7 @@ def test_mcp_discovery(work):
             listing = client.request("tools/list")
             size = len(json.dumps(listing, separators=(",", ":")).encode())
             assert size < 5600, f"tool schema is over its budget (see tools/test_mcp.py): {size}"
-            assert [tool["name"] for tool in listing["tools"]] == [
-                "spec", "inspect", "preview", "render", "render_view", "pick", "ask", "live"]
+            assert {"spec", "inspect", "ask"} <= {tool["name"] for tool in listing["tools"]}  # all of them: tools/test_mcp.py
             base = (ROOT / "SPEC.md").read_text(encoding="utf-8")
             assert client.call("spec")["content"][0]["text"] == base
             with_plugins = client.call("spec", {"path": scene})

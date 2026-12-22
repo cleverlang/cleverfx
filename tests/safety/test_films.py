@@ -140,7 +140,8 @@ def test_directory_that_appears_late():
     def check(writer):
         with scratch() as t:
             target = Path(t).resolve() / "late.mp4"; p = start(writer, target, frames=400)
-            time.sleep(.5 if writer != "classic" else 1.5)
+            end = time.time() + 60  # it looks at the target first and then makes its own folder, however busy the machine is
+            while not list(Path(t).glob(".cleverfx-*")) and p.poll() is None and time.time() < end: time.sleep(.005)
             if p.poll() is not None or target.exists(): p.kill(); p.communicate(); raise AssertionError(f"{writer}: the film took its place before it was whole")
             target.mkdir(); (target / "a.txt").write_text("mine"); p.communicate(timeout=90)
             assert (target / "a.txt").read_text() == "mine" and p.returncode > 0, f"{writer}: exit {p.returncode}"
