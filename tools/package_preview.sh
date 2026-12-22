@@ -47,7 +47,7 @@ clang -O2 -fobjc-arc -Wall -Wno-deprecated-declarations -Iruntime runtime/clever
 # Rebuild release cleverfx-cli
 echo "[2/5] Building release cleverfx-cli..."
 mkdir -p out/build/cli
-"$CLEVER" build cli --target exe --release --no-lock -o out/build/cli >/dev/null
+CLEVER_TV=off "$CLEVER" build cli --target exe --release --no-lock -o out/build/cli >/dev/null
 cp out/build/cli/cleverfx_cli out/cleverfx-cli
 
 # Locate OIDN Metal dylibs

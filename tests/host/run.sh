@@ -12,7 +12,7 @@ cd "$ROOT"
 CLEVER=${CLEVER_BIN:-$(command -v clever || true)}
 [[ -n "$CLEVER" && -x "$CLEVER" ]] || { echo "tests/host/run.sh: clever not found (set CLEVER_BIN or install clever on PATH)" >&2; exit 1; }
 mkdir -p out/build/cli
-"$CLEVER" build cli --target exe --release --no-lock -o out/build/cli
+CLEVER_TV=off "$CLEVER" build cli --target exe --release --no-lock -o out/build/cli
 cp out/build/cli/cleverfx_cli out/cleverfx-cli
 FIX="$ROOT/out/host-fixtures"
 python3 tests/host/make_fixtures.py "$FIX" 2>/dev/null
