@@ -55,7 +55,7 @@ fun overlay(canvas: &mut Canvas2D, t: &Buf<String>, q: Shot, time: F64, length: 
     if (speed > local) { text = strRange(
       text.utf8,
       0,
-      (local / speed * text.utf8.len.toF64()).ceil().truncU64()
+      whole((local / speed * text.utf8.len.toF64()).ceil())
     ) }
     val weight = arg(t, "weight")
     val face =

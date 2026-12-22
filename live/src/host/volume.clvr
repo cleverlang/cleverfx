@@ -102,6 +102,7 @@ fun ramp(x: F64): F64 {
   t * t * (3.0f64 - 2.0f64 * t)
 }
 fun noise(p: V3): F64 {
+  if (!(p.x.abs() < 1.0e15f64 && p.y.abs() < 1.0e15f64 && p.z.abs() < 1.0e15f64)) { return 0.0f64 }
   val x = p.x.floor(); val y = p.y.floor(); val z = p.z.floor()
   val a = ramp(p.x - x); val b = ramp(p.y - y); val c = ramp(p.z - z)
   var total = 0.0f64
@@ -267,7 +268,7 @@ fun bake(
   u(vol, at + 21, t.shade.len / 32); u(vol, at + 22, n)
   if (peak > 0.0f64) {
     for (i in 0u64 until g.values.len) {
-      val q = (g.values[i].toF64() * 65535.0f64 / peak + 0.5f64).truncU64()
+      val q = smaller(whole(g.values[i].toF64() * 65535.0f64 / peak + 0.5f64), 65535)
       if (q > 0) {
         heap.storeLe16(start * 4 + i * 2, q.truncU16())
         val x = i % g.dims[0]; val y = i / g.dims[0] % g.dims[1]; val z = i / g.dims[0] / g.dims[1]

@@ -136,7 +136,7 @@ fun glbSurface(cache: &mut Cache, b: &Bytes, doc: &GlbDoc, id: U32): Result<Surf
           b,
           doc,
           color,
-          3 + 256 * (255.0f64 * cutoff / opacity).ceil().truncU64()
+          3 + 256 * whole((255.0f64 * cutoff / opacity).ceil())
         )? }
         opacity = 1.0f64
       }

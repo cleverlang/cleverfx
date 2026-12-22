@@ -241,7 +241,7 @@ fun animate(a: &Session, s: &Scene, c: &mut Cache, d: &mut Device, h: &mut GpuDe
     film.file.utf8,
     q.w.truncU32(),
     q.h.truncU32(),
-    (fps + 0.5f64).truncU32(),
+    whole(fps + 0.5f64).truncU32(),
     flags
   )
   if (video == 0) { film.drop(fs); return Err(failure(h)) }
