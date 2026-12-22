@@ -76,17 +76,33 @@ private fun nodeInstances(proto: &TriMesh, points: &Buf<ScatterPoint>, align: Bo
 
 fun evaluateGeo(nodes: &Buf<GeoNode>, root: U64): Result<TriMesh, String> {
   if (root >= nodes.len) { return Err("Missing graph output") }
+  // Evaluate only the ancestors of this output. An unfinished branch
+  // elsewhere in the graph must not change the value of a valid branch.
+  var needed = Buf<Bool>()
+  for (i in 0u64 until root + 1u64) { needed.push(i == root) }
+  for (j in 0u64 until root + 1u64) {
+    val i = root - j
+    if (needed[i]) {
+      val kind = nodes[i].kind
+      if (kind >= SCATTER) {
+        if (nodes[i].a >= i) { return Err("Node input must precede its consumer") }
+        needed[nodes[i].a] = true
+      }
+      if (kind == SCATTER || kind == BOOLEAN_CSG) {
+        if (nodes[i].b >= i) { return Err("Second input must precede its consumer") }
+        needed[nodes[i].b] = true
+      }
+    }
+  }
   var meshes = Buf<TriMesh>()
   var clouds = Buf<Buf<ScatterPoint>>()
   for (i in 0u64 until root + 1u64) {
     val op = nodes[i].share()
     val kind = op.kind
-    if ((kind >= SCATTER && op.a >= i) || ((kind == SCATTER || kind == BOOLEAN_CSG) && op.b >= i)) {
-      return Err("Node input must precede its consumer")
-    }
     var cloud = Buf<ScatterPoint>()
     var out = TriMesh()
-    if (kind == GEO_BOX) { out = boxMesh(op.origin, op.vector) }
+    if (!needed[i]) {}
+    else if (kind == GEO_BOX) { out = boxMesh(op.origin, op.vector) }
     else if (kind == GEO_CYLINDER) { out = cylinderMesh(op.origin, op.amount, op.vector.z, op.count) }
     else if (kind == GEO_MESH) { out = op.source.share() }
     else if (kind == GEO_FIELD) { out = sdfMesh(op.field, op.origin, op.vector, op.count) }

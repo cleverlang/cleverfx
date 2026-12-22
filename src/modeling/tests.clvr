@@ -57,6 +57,8 @@ private fun main(io: Io): U8 {
   if (!fractureChecks()) { io.out.println(b"FAIL fracture"); return 2u8 }
   if (!fieldChecks()) { io.out.println(b"FAIL field"); return 3u8 }
   if (!graphChecks()) { io.out.println(b"FAIL nodes"); return 4u8 }
+  if (!solidNodes(io.out)) { io.out.println(b"FAIL solid nodes"); return 5u8 }
+  io.out.println(b"PASS nonconvex fracture, Boolean, bevel and capped sweep")
   io.out.println(b"PASS closed CSG, shell, gyroid and geometry graph replay")
   io.out.println(b"PASS ocean replay, seams, foam and shard topology, volume, mass, inertia")
   0u8
@@ -97,5 +99,46 @@ private fun graphChecks(): Bool {
           repeat.value.vx[5u64] == r.value.vx[5u64] && nodes[0u64].origin.x == 1.5f32
       }
     }
+  }
+}
+private fun solidNodes(out: &mut Out): Bool {
+  var nodes = Buf<GeoNode>()
+  nodes.push(geoNode(GEO_BOX))
+  nodes.push(geoNode(GEO_CYLINDER, origin = Vec3(0.13f32, 0.12f32, -1.3f32),
+    vector = Vec3(0.0f32, 0.0f32, 2.6f32), amount = 0.32f32, count = 12u32))
+  nodes.push(geoNode(BOOLEAN_CSG, a = 0u64, b = 1u64, mode = CSG_DIFF))
+  val hole = evaluateGeo(nodes, 2u64)
+  when (hole) {
+    is Err -> { return false }
+    is Ok -> {
+      if (!hole.value.validate(true).watertight || isConvex(hole.value)) { return false }
+      var sites = Buf<Vec3>()
+      sites.push(Vec3(-0.6f32, 0.11f32, 0.2f32)); sites.push(Vec3(0.45f32, 0.05f32, -0.1f32))
+      val shards = fracture(hole.value, sites, 2.0f32)
+      when (shards) {
+        is Err -> { out.println(shards.error.utf8); return false }
+        is Ok -> {
+          if (shards.value.len != 2u64 || (shards.value[0u64].mass + shards.value[1u64].mass -
+              2.0f64 * meshVolume(hole.value)).abs() >= 0.000001f64) { return false }
+        }
+      }
+    }
+  }
+  nodes.push(geoNode(BEVEL, a = 0u64, amount = 0.1f32, count = 2u32))
+  val rounded = evaluateGeo(nodes, 3u64)
+  when (rounded) {
+    is Err -> { return false }
+    is Ok -> { if (rounded.value.triangleCount() <= 12u64 || !rounded.value.validate().watertight) { return false } }
+  }
+  var path = Buf<Vec3>()
+  path.push(Vec3()); path.push(Vec3(0.0f32, 0.0f32, 2.0f32))
+  var profile = Buf<Vec2>()
+  profile.push(Vec2(-1.0f32,-1.0f32)); profile.push(Vec2(1.0f32,-1.0f32))
+  profile.push(Vec2(1.0f32,1.0f32)); profile.push(Vec2(-1.0f32,1.0f32))
+  nodes.push(geoNode(CURVE_SWEEP, path = path, profile = profile))
+  val tube = evaluateGeo(nodes, 4u64)
+  when (tube) {
+    is Err -> false
+    is Ok -> tube.value.validate(true).watertight && meshVolume(tube.value).abs() == 8.0f64
   }
 }

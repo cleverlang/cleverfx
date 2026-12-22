@@ -28,6 +28,30 @@ private fun cutSurface(a: Vec3, b: Vec3, c: Vec3, sites: &Buf<Vec3>, eps: F32): 
   false
 }
 
+// A symmetric enclosing box often puts a triangulation diagonal through
+// an input edge. Vary just the exterior padding, keeping the bisectors
+// fixed, before accepting any tolerance-based CAD fallback.
+private fun fractureParts(mesh: &TriMesh, sites: &Buf<Vec3>, scale: F32): MeshParts {
+  if (sites.len < 2u64 || isConvex(mesh)) { return voronoiFracture(mesh, sites) }
+  val bounds = mesh.bounds()
+  val center = (bounds.min + bounds.max).scale(0.5f32)
+  for (attempt in 0u32 until 4u32) {
+    val pad = scale * (0.08f32 + 0.031f32 * attempt.toF32())
+    val shifted = center + Vec3(0.17f32, -0.38f32, 0.23f32).scale(pad)
+    val hull = boxMesh(shifted, bounds.size().scale(0.5f32) + gray(pad))
+    val cells = voronoiFracture(hull, sites)
+    var parts = newMeshParts()
+    var complete = true
+    for (i in 0u64 until cells.partCount()) {
+      val cut = csgBoolean(mesh, cells.part(i), CSG_INTERSECT)
+      if (!cut.ok || cut.epsilon > 0.0f32) { complete = false; break }
+      parts.add(cut.mesh)
+    }
+    if (complete && parts.partCount() > 0u64) { return parts }
+  }
+  voronoiFracture(mesh, sites)
+}
+
 // Reuse CAD's double precision bisector clipping and closed-solid intersection.
 // Split UV seams on the render mesh only. Validate topology by position.
 fun fracture(mesh: &TriMesh, seeds: &Buf<Vec3>, density: F32, uvSize: F32 = 1.0f32): Result<Buf<Shard>, String> {
@@ -44,7 +68,7 @@ fun fracture(mesh: &TriMesh, seeds: &Buf<Vec3>, density: F32, uvSize: F32 = 1.0f
     }
     if (unique) { sites.push(seeds[i]) }
   }
-  val parts = voronoiFracture(mesh, sites)
+  val parts = fractureParts(mesh, sites, scale)
   var result = Buf<Shard>()
   var total = 0.0f64
   for (i in 0u64 until parts.partCount()) {

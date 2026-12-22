@@ -90,6 +90,17 @@ fun sdfMesh(field: &Sdf, lo: Vec3, hi: Vec3, cells: U32): TriMesh {
   val step = (hi - lo).scale(1.0f32 / cells.toF32())
   var samples = Buf<F32>()
   for (i in 0u64 until n * n * n) { samples.push(field.distance(lattice(lo, step, n, i))) }
+  contourField(field, lo, hi, cells, samples)
+}
+
+// Also accepts a sampleField readback. The same analytic expression
+// supplies gradients at the interpolated surface vertices.
+fun contourField(field: &Sdf, lo: Vec3, hi: Vec3, cells: U32, samples: &Buf<F32>): TriMesh {
+  var mesh = TriMesh()
+  if (cells < 2u32 || cells > 512u32 || lo.x >= hi.x || lo.y >= hi.y || lo.z >= hi.z) { return mesh }
+  val n = cells.toU64() + 1u64
+  if (samples.len != n * n * n) { return mesh }
+  val step = (hi - lo).scale(1.0f32 / cells.toF32())
   val sides = [0u64,2u64,3u64,1u64, 4u64,5u64,7u64,6u64, 0u64,4u64,6u64,2u64,
     1u64,3u64,7u64,5u64, 0u64,1u64,5u64,4u64, 2u64,6u64,7u64,3u64]
   val delta = [0u64,1u64,n,n+1u64,n*n,n*n+1u64,n*n+n,n*n+n+1u64]
