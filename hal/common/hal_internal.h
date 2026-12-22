@@ -3,6 +3,7 @@
 #ifndef CFX_HAL_INTERNAL_H
 #define CFX_HAL_INTERNAL_H
 #include "cfx_hal.h"
+#include "film_file.h"
 #include <stddef.h>
 #include <stdio.h>
 
@@ -57,6 +58,8 @@ typedef struct {
   Obj o;
   FILE *pipe;
   uint32_t w, h;
+  bool broken; /* a frame is missing */
+  FilmFile film;
 } VideoBase;
 
 #define H(p) ((uint64_t)(uintptr_t)(p))
