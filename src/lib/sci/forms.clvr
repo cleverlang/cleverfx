@@ -1,0 +1,188 @@
+package cleverfx
+import std.*
+import self.math.*
+import self.types.*
+import self.scene.*
+import self.modeling.*
+import self.geo.spatial.*
+import self.geo.ops.*
+import self.geo.mesh.*
+import self.lib.arch.detail.*
+
+// Default 2,3 trefoil. Whole turns keep non-circular sections aligned at closure.
+fun Scene.torusKnot(&mut this, p: U32 = 2u32, q: U32 = 3u32, twist: U32 = 2u32,
+    radius: F32 = 0.11f32, aspect: F32 = 0.61f32, mat: Mat? = null, scale: F32 = 1.0f32) {
+  var path = Buf<Vec3>()
+  var bank = Buf<F32>()
+  val finish = if (mat != null) { mat } else { alloy(rgb(0.93f32, 0.41f32, 0.21f32), 0.19f32) }
+  for (i in 0u32 until 480u32) {
+    val a = phase(i, 480u32)
+    val r = 0.91f32 + 0.361f32 * (a * q.toF32()).cos()
+    val x = polar(r, a * p.toF32(), 0.361f32 * (a * q.toF32()).sin())
+    path.push(v3(x.x, -x.z, x.y).scale(scale))
+    bank.push(a * twist.toF32())
+  }
+  val shape = profileRoundedRect(radius * 2.0f32 * scale, radius * 2.0f32 * aspect * scale, radius * scale * 0.41f32, 5u32)
+  triMesh(sweep(path, bank, shape, true, true), finish)
+}
+
+fun Scene.dnaDoubleHelix(&mut this, t: F32 = 0.0f32, pairs: U32 = 27u32) {
+  val back = alloy(rgb(0.24f32, 0.77f32, 0.81f32), 0.22f32)
+  val phosphate = enamel(rgb(0.83f32, 0.95f32, 1.0f32))
+  val colors = [enamel(rgb(0.97f32, 0.27f32, 0.073f32)), enamel(rgb(0.19f32, 0.31f32, 0.96f32)),
+    enamel(rgb(0.19f32, 0.72f32, 0.41f32)), enamel(rgb(0.94f32, 0.61f32, 0.13f32))]
+  val n = if (pairs < 2u32) { 2u32 } else { pairs }
+  for (s in 0u32 until 2u32) {
+    var points = Buf<Vec3>()
+    for (k in 0u32 until (n - 1u32) * 8u32 + 1u32) {
+      val f = k.toF32() * 0.125f32
+      val a = t + TAU * f / 10.5f32 + PI * s.toF32()
+      val p = polar(0.345f32, a, 0.107f32 * f + 0.061f32)
+      points.push(p)
+      if (k % 8u32 == 0u32) {
+        val i = k / 8u32
+        val code = ((i *% 15731u32) ^ (i >> 1)) % 4u32
+        val paint = colors[(code ^ s).toU64()]
+        bead(phosphate, p, 0.05f32)
+        rod(paint, p, polar(0.008f32, a, p.z), 0.028f32)
+      }
+    }
+    triMesh(sweep(points, Buf<F32>(), profileRoundedRect(0.085f32, 0.042f32, 0.015f32, 3u32),
+      true, false, true, Vec3(z = 1.0f32)), back)
+  }
+}
+
+// 0 = FCC, 1 = diamond (two offset FCC sublattices), 2 = graphene.
+fun Scene.crystalLattice(&mut this, kind: U32 = 1u32) {
+  val bond = alloy(gray(0.62f32))
+  val atom = enamel(rgb(0.11f32, 0.37f32, 0.61f32))
+  val second = enamel(rgb(0.86f32, 0.33f32, 0.11f32))
+  var sites = Buf<Vec3>()
+  if (kind == 2u32) {
+    for (i in 0u32 until 25u32) {
+      val x = (i % 5u32).toF32() - 2.0f32
+      val y = (i / 5u32).toF32() - 2.0f32
+      val p = v3(0.78f32 * (x + 0.5f32 * y), 0.6755f32 * y, 0.12f32)
+      sites.push(p); sites.push(p + Vec3(y = 0.45033f32))
+    }
+  } else {
+    for (i in 0u32 until 125u32) {
+      val x = i % 5u32
+      val y = (i / 5u32) % 5u32
+      val z = i / 25u32
+      if ((x + y + z) % 2u32 == 0u32) {
+        val p = v3(x.toF32() * 0.5f32 - 1.0f32, y.toF32() * 0.5f32 - 1.0f32, z.toF32() * 0.5f32 + 0.12f32)
+        sites.push(p)
+        if (kind == 1u32) { sites.push(p + gray(0.25f32)) }
+      }
+    }
+  }
+  val cutoff = if (kind == 0u32) { 0.71f32 } else { 0.46f32 }
+  for (i in 0u64 until sites.len) {
+    bead(if (i % 2u64 == 0u64 || kind == 0u32) { atom } else { second }, sites[i], 0.112f32)
+    for (j in 0u64 until i) {
+      if ((sites[i] - sites[j]).len() < cutoff) { rod(bond, sites[i], sites[j], 0.024f32) }
+    }
+  }
+}
+
+private fun flow(p: Vec3): Vec3 = v3(10.0f32 * (p.y - p.x), p.x * (28.0f32 - p.z) - p.y, p.x * p.y - (8.0f32 / 3.0f32) * p.z)
+
+// RK4 integration. Share each station between successive segments even when
+// a speed threshold switches the material. The ribbon faces the local orbit.
+fun Scene.lorenzAttractor(&mut this, steps: U32 = 4200u32) {
+  var strips = Buf<TriMesh>()
+  for (i in 0u32 until 16u32) { strips.push(TriMesh()) }
+  var p = v3(0.1f32, 0.0f32, 1.0f32)
+  val dt = 0.007f32
+  var left = Vec3()
+  var right = Vec3()
+  var up = Vec3(z = 1.0f32)
+  for (i in 0u32 until steps) {
+    val a = flow(p)
+    val b = flow(p + a.scale(dt * 0.5f32))
+    val c = flow(p + b.scale(dt * 0.5f32))
+    val d = flow(p + c.scale(dt))
+    p = p + (a + (b + c).scale(2.0f32) + d).scale(dt / 6.0f32)
+    val speed = clampf(a.len() / 270.0f32, 0.0f32, 1.0f32)
+    val index = (15.0f32 * speed).truncU64()
+    val axis = d.norm()
+    up = (up - axis.scale(up.dot(axis))).norm()
+    val center = v3(p.x, -p.y, p.z).scale(0.074f32)
+    val width = v3(up.x, -up.y, up.z).scale(0.0045f32 + 0.024f32 * speed)
+    val l = center + width
+    val r = center - width
+    if (i > 0u32) {
+      val j = strips[index].addVertex(left)
+      strips[index].addVertex(right)
+      strips[index].addVertex(l)
+      strips[index].addVertex(r)
+      strips[index].addTriangle(j, j + 1u32, j + 2u32)
+      strips[index].addTriangle(j + 1u32, j + 3u32, j + 2u32)
+    }
+    left = l
+    right = r
+  }
+  for (i in 0u64 until strips.len) {
+    if (strips[i].triangleCount() > 0u64) {
+      strips[i].recomputeSmoothNormals()
+      val paint = alloy(hsv(0.59f32 - 0.039f32 * i.toF32(), 0.83f32, 1.0f32))
+      triMesh(strips[i], paint)
+    }
+  }
+}
+
+fun Scene.magneticFieldLines(&mut this, t: F32 = 0.0f32) {
+  val poleN = enamel(rgb(0.75f32, 0.08f32, 0.04f32))
+  val poleS = enamel(rgb(0.024f32, 0.21f32, 0.68f32))
+  val field = alloy(rgb(0.21f32, 0.62f32, 0.68f32))
+  val flux = emit(Emit(rad = rgb(0.32f32, 3.7f32, 4.65f32)))
+  disc(poleN, Vec3(), 0.236f32, 0.72f32)
+  disc(poleS, Vec3(z = -0.72f32), 0.236f32, 0.72f32)
+  for (i in 0u32 until 24u32) {
+    val az = phase(i, 24u32)
+    val span = 1.05f32 + (i % 3u32).toF32() * 0.48f32
+    var curve = Buf<Vec3>()
+    for (j in 0u32 until 97u32) {
+      val a = PI * j.toF32() / 96.0f32
+      val r = span * a.sin() * a.sin()
+      curve.push(polar(r * a.sin(), az, r * a.cos()))
+    }
+    pipe(field, curve, 0.012f32)
+    val u = t * 0.29f32 + i.toF32() * 0.372f32
+    val a = 0.49f32 + (PI - 0.98f32) * (u - u.floor())
+    val r = span * a.sin() * a.sin()
+    bead(flux, polar(r * a.sin(), az, r * a.cos()), 0.041f32)
+  }
+}
+
+// Breadth-first recursion keeps stack use constant. Batch the 20^level
+// chamfered cells into one mesh, rather than 8000 independent instances.
+fun Scene.mengerSponge(&mut this, level: U32 = 2u32, size: F32 = 2.4f32, mat: Mat? = null, yaw: F32 = 0.0f32) {
+  val levels = if (level < 1u32) { 1u32 } else if (level > 3u32) { 3u32 } else { level }
+  var centers = Buf<Vec3>()
+  centers.push(Vec3(z = size * 0.5f32))
+  var pitch = size
+  for (i in 0u32 until levels) {
+    pitch = pitch / 3.0f32
+    var next = Buf<Vec3>()
+    for (k in 0u32 until 27u32) {
+      val offset = v3((k % 3u32).toF32(), ((k / 3u32) % 3u32).toF32(), (k / 9u32).toF32()) - gray(1.0f32)
+      if (offset.dot(offset) >= 2.0f32) {
+        for (j in 0u64 until centers.len) { next.push(centers[j] + offset.scale(pitch)) }
+      }
+    }
+    centers = next
+  }
+  val w = pitch * 0.996f32
+  val cell = extrude(profileRoundedRect(w, w, 0.026f32 * w, 1u32), w, 0.021f32 * w, 1u32)
+  var mesh = TriMesh()
+  for (j in 0u64 until centers.len) {
+    var part = TriMesh()
+    part.merge(cell)
+    part.translate(centers[j] - Vec3(z = w * 0.5f32))
+    mesh.merge(part)
+  }
+  val basalt = if (mat != null) { mat } else { masonry(rgb(0.26f32, 0.245f32, 0.23f32)) }
+  triMesh(mesh, basalt, rot = Vec3(z = yaw))
+}
