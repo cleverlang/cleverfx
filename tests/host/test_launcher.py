@@ -10,6 +10,7 @@ kind of scene argument (IR file, package directory, src/main.clvr path, standalo
 import json
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 from common import ROOT, diff
@@ -69,6 +70,36 @@ def test_sandbox_check():
         check(f"sandbox check refuses {name}", all(g[0] == 1 and words in g[2] for g in got), got[0])
 
 
+def render_failures():
+    """A live renderer that dies must fail the render; one that says what it cannot do may hand over to classic."""
+    with tempfile.TemporaryDirectory() as d:
+        d = Path(d)
+        copy, png = d / "cleverfx", d / "still.png"
+        (d / "out").mkdir()
+        for item in ROOT.iterdir():  # this checkout, but with a stand-in for out/cleverfx-live
+            if item.name not in ("out", "cleverfx", ".git"):
+                (d / item.name).symlink_to(item)
+        for item in (ROOT / "out").iterdir():
+            if item.name != "cleverfx-live":
+                (d / "out" / item.name).symlink_to(item)
+        copy.write_bytes((ROOT / "cleverfx").read_bytes())
+        copy.chmod(0o755)
+        live = d / "out" / "cleverfx-live"
+        render = [copy, "render", ROOT / "benchmarks/door7_shot.cfx", "--w", 64, "--h", 36, "--spp", 1, "--frames", 1, "--out", png]
+        loaded = 'read -r a; echo \'{"ok":true}\'; read -r b; '
+        for name, body in (("dies while loading", "echo boom >&2; exit 7"), ("dies while rendering", loaded + "echo boom >&2; exit 7"),
+                           ("reports failure without a reason", loaded + 'echo \'{"ok":false}\'; echo boom >&2; exit 7')):
+            live.write_text("#!/bin/bash\n" + body + "\n")
+            live.chmod(0o755)
+            code, _, err = run(*render)
+            check(f"live {name}: fails, says why", code != 0 and "exit status 7" in err and "boom" in err
+                  and "classic renderer (" not in err and not png.exists(), f"exit {code}\n{err}")
+        live.write_text("#!/bin/bash\n" + loaded + 'echo \'{"ok":false,"error":"no such feature","ms":1}\'\n')
+        code, _, err = run(*render)
+        check("live refuses with a reason: classic takes over", code == 0 and "classic renderer (" in err
+              and "no such feature" in err and png.exists(), f"exit {code}\n{err}")
+
+
 def main():
     test_sandbox_check()
     for scene in SCENES:
@@ -94,6 +125,7 @@ def main():
               run(sys.executable, TOOLS / "lint.py", scene, "--stream", stream, "--json"))
     new, old = run(ROOT / "cleverfx", "lint", "no/such/scene.cfx"), run(sys.executable, TOOLS / "lint.py", "no/such/scene.cfx")
     check("missing scene fails", new[0] != 0 and old[0] != 0, f"python {old}\ncli {new}")
+    render_failures()
     print(f"launcher: {failures} failure(s) in {checks} checks")
     return 1 if failures else 0
 

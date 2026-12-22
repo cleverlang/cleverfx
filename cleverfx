@@ -435,26 +435,32 @@ live_request() {
 json_string() { local s=${1//\\/\\\\}; printf '"%s"' "${s//\"/\\\"}"; }
 
 # Renders with cleverfx-live. Status 1: it cannot (live_why says what), and nothing was written.
+# live_broke=1 when it gave no reason: it crashed or answered nonsense, which another renderer must not hide.
 render_live() {
-  local cfx=$1 asset=$2 stream=$3 frames=$4 request=$5 line work ok=0 pid
+  local cfx=$1 asset=$2 stream=$3 frames=$4 request=$5 line work ok=0 pid status=0
   work=$(mktemp -d "$scene_work/live.XXXXXX"); mkfifo "$work/in" "$work/out"
   CLEVER_ROOT=/ CFX_CWD="$PWD" CFX_SANDBOX=$sandbox CFX_SANDBOX_WORK=$(physical "$scene_work") "$LIVE" --serve < "$work/in" > "$work/out" 2> "$work/err" & pid=$!
   exec 7> "$work/in" 8< "$work/out"
-  printf '{"op":"load","scene":%s,"asset_dir":%s}\n' "$(json_string "$cfx")" "$(json_string "$asset")" >&7
+  trap '' PIPE  # a renderer that has already died is reported below; writing to it must not end the launcher
+  printf '{"op":"load","scene":%s,"asset_dir":%s}\n' "$(json_string "$cfx")" "$(json_string "$asset")" >&7 2>/dev/null || true
   line=""; IFS= read -r line <&8 || true
-  if [[ "$line" != *'"ok":true'* ]]; then live_why=$(sed -n 's/.*"error":"\(.*\)","ms".*/\1/p' <<< "$line"); live_why=${live_why:-it stopped}
+  if [[ "$line" != *'"ok":true'* ]]; then live_why=$(sed -n 's/.*"error":"\(.*\)","ms".*/\1/p' <<< "$line"); [[ -n "$live_why" ]] || { live_broke=1; live_why="it stopped while loading the scene"; }
   elif [[ "$line" == *'"not_rendered"'* ]]; then live_why=$(sed -n 's/.*"not_rendered":"\([^"]*\)".*/\1/p' <<< "$line")
   else
     if [[ -n "$stream" ]]; then
       request="${request%\}},\"stream\":$(json_string "$stream")}"
       [[ -n "$frames" ]] || request=$(sed 's/"to":-1/"to":4000000000/' <<< "$request")
     elif [[ -z "$frames" ]]; then request=$(sed 's/"to":-1/"to":71/' <<< "$request"); fi
-    printf '%s\n' "$request" >&7
+    printf '%s\n' "$request" >&7 2>/dev/null || true
     line=""; IFS= read -r line <&8 || true
     if [[ "$line" == *'"ok":true'* && "$line" != *'"not_rendered"'* ]]; then ok=1; echo "cleverfx-live: $line" >&2
-    else live_why=$(sed -n 's/.*"\(error\|not_rendered\)":"\(.*\)".*/\2/p' <<< "$line"); [[ -n "$live_why" ]] || live_why="it stopped: $(tail -c 300 "$work/err")"; fi
+    else live_why=$(sed -nE 's/.*"(error|not_rendered)":"(([^"\\]|\\.)*)".*/\2/p' <<< "$line"); [[ -n "$live_why" ]] || { live_broke=1; live_why="it stopped while rendering"; }; fi
   fi
-  exec 7>&- 8<&-; wait "$pid" 2>/dev/null || true
+  exec 7>&- 8<&-; trap - PIPE; wait "$pid" 2>/dev/null || status=$?
+  if [[ "$live_broke" == 1 ]]; then
+    live_why+=" (exit status $status; it answered: ${line:-nothing})"
+    [[ ! -s "$work/err" ]] || live_why+=$'\n'"$(tail -c 600 "$work/err")"
+  fi
   [[ "$ok" == 1 ]]
 }
 
@@ -467,7 +473,7 @@ cmd_render() {
 
   # Pre-scan flags so we know sandbox / strict / output / frames before preparing IR.
   local args=() convert_to=() convert_from=() a frames_limit="" strict=0 show_help=0 conversions=0
-  local sandbox=1 output="" explicit_asset="" engine=${CLEVERFX_ENGINE:-auto} live_why=""
+  local sandbox=1 output="" explicit_asset="" engine=${CLEVERFX_ENGINE:-auto} live_why="" live_broke=0
   local raw_args=("$@")
   while [[ $# -gt 0 ]]; do
     a=$1; shift
@@ -617,6 +623,8 @@ cmd_render() {
     elif ! request=$(live_request "$rt_out" "$still_out" ${final_args[@]+"${final_args[@]}"}); then live_why=$request
     elif render_live "$(physical "$cfx")" "$asset_dir" "$ndj" "$frames_limit" "$request"; then rendered=1; fi
     if [[ "$rendered" == 0 ]]; then
+      [[ "$live_broke" == 0 ]] || die "the live renderer failed: $live_why
+  This is a fault in CleverFX, not in your scene. --engine classic renders it with the older renderer meanwhile."
       [[ "$engine" == auto ]] || die "the live renderer cannot do this: $live_why"
       echo "cleverfx: using the classic renderer (the live one does not take: $live_why)" >&2
     fi
