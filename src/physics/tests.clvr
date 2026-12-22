@@ -94,6 +94,8 @@ private fun main(io: Io): U8 {
   if (!replay()) { io.out.println(b"FAIL take"); return 3u8 }
   if (!contacts()) { io.out.println(b"FAIL contact"); return 4u8 }
   if (!flowChecks()) { io.out.println(b"FAIL flow"); return 5u8 }
+  if (!batchChecks()) { io.out.println(b"FAIL batches"); return 6u8 }
+  io.out.println(b"PASS shard import, packed records and disjoint constraints")
   io.out.println(b"PASS transport, projection, combustion and CFXV0001")
   io.out.println(b"PASS energy, cloth, hair, tetrahedron, contacts, breakage, deterministic BodyPose48")
   0u8
@@ -138,5 +140,53 @@ private fun flowChecks(): Bool {
       for (i in 1u64 until s.cells.len) { residual += flowDivergence(s,i).abs() }
       residual < 0.0001f32
     }
+  }
+}
+private fun batchChecks(): Bool {
+  var seeds = Buf<Vec3>()
+  seeds.push(Vec3(-0.5f32)); seeds.push(Vec3(0.5f32))
+  val shards = fracture(boxMesh(Vec3(), gray(1.0f32)), seeds, 3.0f32)
+  var s = xpbd()
+  when (shards) {
+    is Err -> { return false }
+    is Ok -> {
+      for (j in 0u64 until shards.value.len) { s.shard(shards.value[j]) }
+    }
+  }
+  if (s.bodies.len != 2u64 || s.w[0u64] != 1.0f32 / 12.0f32 || s.invI[0u64].x != 0.125f32) { return false }
+  val sheet = polyGrid(2u32, 2u32, 1.0f32, 1.0f32).toTriMesh()
+  s.cloth(sheet,1.0f32,0.01f32,0.01f32,0.001f32)
+  val buffers = s.upload()
+  when (buffers) {
+    is Err -> { return false }
+    is Ok -> {
+      if (buffers.value.frames.len != s.p.len * 32u64 || buffers.value.positions.len != s.p.len * 16u64 ||
+        leF32(buffers.value.frames,16u64) != 0.125f32) { return false }
+      var count = 0u64
+      for (g in 0u64 until buffers.value.constraints.len) {
+        val batch = buffers.value.constraints[g].share()
+        val stride = if (batch.kind == XP_LINK) { 64u64 } else { 48u64 }
+        val arity = if (batch.kind == XP_LINK) { 2u64 } else { 4u64 }
+        if (batch.records.len != stride * batch.source.len) { return false }
+        var seen = hashMapOf<U32,Bool>()
+        for (i in 0u64 until batch.source.len) {
+          for (k in 0u64 until arity) {
+            val id = leU32(batch.records, stride * i + 4u64 * k)
+            if (seen.get(id) ?: false) { return false }
+            seen.set(id,true)
+          }
+          count += 1u64
+        }
+      }
+      if (count != s.links.len + s.hinges.len) { return false }
+    }
+  }
+  var pairs = Buf<Array<U64,2>>()
+  pairs.push([0u64,1u64]); pairs.push([1u64,0xffffffffffffffffu64])
+  val batches = s.contactBatches(pairs, sdfSphere(Vec3(),0.1f32), 0.4f32, 0.0f32)
+  when (batches) {
+    is Err -> false
+    is Ok -> batches.value.len == 2u64 && batches.value[0u64].records.len == 48u64 &&
+      leU32(batches.value[1u64].records,4u64) == 0xffffffffu32
   }
 }
