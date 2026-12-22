@@ -484,7 +484,7 @@ def test_mcp_discovery(work):
                                           "clientInfo": {"name": "plugin-sdk-test", "version": "1"}})
             listing = client.request("tools/list")
             size = len(json.dumps(listing, separators=(",", ":")).encode())
-            assert size < 2400, f"tool schema exceeds the byte-level token bound: {size}"
+            assert size < 5600, f"tool schema is over its budget (see tools/test_mcp.py): {size}"
             assert [tool["name"] for tool in listing["tools"]] == [
                 "spec", "inspect", "preview", "render", "render_view", "pick", "ask", "live"]
             base = (ROOT / "SPEC.md").read_text(encoding="utf-8")

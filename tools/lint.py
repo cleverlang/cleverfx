@@ -715,7 +715,7 @@ def main():
     else:
         print(f"{result['primitives']} primitives, {result['materials']} materials, {result['lights']} sampled lights, "
               f"{result['gpu_words_est']} GPU words est. ({result['headroom']} free), {result['frames']} frames, "
-              f"{result['camera_unsafe']} unsafe camera frames, {result['contacts']} contacts, {result['overlaps']} overlaps")
+              f"{result['camera_unsafe']} camera frames at risk, {result['contacts']} contacts, {result['overlaps']} overlaps")
         for item in result["issues"]:
             print(f"{item['code']} ({item['count']}): {item['fix']}")
         for item in result.get("notes", []):

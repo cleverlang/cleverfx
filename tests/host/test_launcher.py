@@ -18,6 +18,7 @@ from common import ROOT, diff
 TOOLS = ROOT / "tools"
 SCENES = ["benchmarks/door7_shot.cfx", "examples/kinetic_vault", "examples/kinetic_vault/src/main.clvr",
           "examples/spectral_prism_studio.clvr", "examples/take_bench_rocks1000.clvr"]
+OUTSIDE = SCENES[-1]  # reads ../out/takes, outside its own folder: refused unless the sandbox is off
 failures = checks = 0
 
 
@@ -102,14 +103,18 @@ def render_failures():
 
 def main():
     test_sandbox_check()
+    for command in (["lint", OUTSIDE, "--json"], ["ask", OUTSIDE, "bounds all"]):
+        code, out, err = run(ROOT / "cleverfx", *command)
+        check(f"{command[0]} refuses assets outside the scene's folder", code == 2 and not out and "sandbox:" in err, (code, out, err))
     for scene in SCENES:
-        same_json(f"lint --json {scene}", run(ROOT / "cleverfx", "lint", scene, "--json"),
+        free = ["--no-sandbox"] if scene == OUTSIDE else []
+        same_json(f"lint --json {scene}", run(ROOT / "cleverfx", "lint", scene, "--json", *free),
                   run(sys.executable, TOOLS / "lint.py", scene, "--json"))
-        new, old = run(ROOT / "cleverfx", "lint", scene), run(sys.executable, TOOLS / "lint.py", scene)
+        new, old = run(ROOT / "cleverfx", "lint", scene, *free), run(sys.executable, TOOLS / "lint.py", scene)
         check(f"lint text {scene}", new[:2] == old[:2], f"python {old}\ncli {new}")
-        new, old = (run(ROOT / "cleverfx", "inspect", scene), run(sys.executable, TOOLS / "lint.py", scene))
+        new, old = (run(ROOT / "cleverfx", "inspect", scene, *free), run(sys.executable, TOOLS / "lint.py", scene))
         check(f"inspect {scene}", new[:2] == old[:2], f"python {old}\ncli {new}")
-        same_json(f"ask {scene} 'bounds all' 'objects'", run(ROOT / "cleverfx", "ask", scene, "bounds all", "objects"),
+        same_json(f"ask {scene} 'bounds all' 'objects'", run(ROOT / "cleverfx", "ask", scene, "bounds all", "objects", *free),
                   run(sys.executable, TOOLS / "ask.py", scene, "bounds all", "objects"))
 
     scene = "benchmarks/door7_shot.cfx"

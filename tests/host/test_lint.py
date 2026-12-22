@@ -5,6 +5,8 @@ Both read the same raw IR fixture (tests/host/make_fixtures.py); the JSON report
 equal: counts, GPU word estimate, issue codes, counts and the first fix message of each code.
 
   python3 tests/host/test_lint.py FIXTURE_DIR
+A few scenes read assets outside their folder, which only `--no-sandbox` allows; test_launcher.py checks
+that the sandbox, on by default, refuses them.
 """
 import json
 import sys
@@ -44,7 +46,7 @@ def main():
             want, py_ms = timed(lambda: python_lint(text, item["asset_dir"]))
         except ValueError as error:
             want, py_ms = {"error": str(error)}, 0.0
-        done, ms = timed(lambda: run_cli("lint", item["fixture"], "--json", "--asset-dir", item["asset_dir"]))
+        done, ms = timed(lambda: run_cli("lint", item["fixture"], "--json", "--asset-dir", item["asset_dir"], "--no-sandbox"))
         if done.returncode == 2:
             got = {"error": done.stderr.decode().strip().removeprefix("cleverfx: ")}
         else:

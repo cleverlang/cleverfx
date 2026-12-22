@@ -14,7 +14,7 @@
 #   cleverfx live                                         warm renderer: load, edit, render, vary, animate (JSON lines)
 #   cleverfx export <scene>                               compile and prepare a scene once; prints its directory
 #   cleverfx session                                      warm GPU daemon: JSON lines on stdin
-#   cleverfx mcp                                          serve eight agent tools over stdio (JSON-RPC 2.0)
+#   cleverfx mcp                                          serve the agent tools over stdio (JSON-RPC 2.0)
 #   cleverfx viewport <scene> [--port N]                  live viewport at http://127.0.0.1:8765
 #   cleverfx plugin init|list|validate|fetch ...          create, inspect and verify CleverFX plugins
 #   cleverfx warm [--engines N]                           compile common kernels ahead (after install or a driver update)

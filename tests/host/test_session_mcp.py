@@ -236,9 +236,11 @@ def test_mcp(work):
     check(old["result"]["protocolVersion"] == "2025-11-25", old)
     m.send({"jsonrpc": "2.0", "method": "notifications/initialized"})  # no response
     listing, _ = request("tools/list")
-    check(listing["result"] == {"tools": cleverfx_mcp.TOOLS}, "tools/list differs from tools/cleverfx_mcp.py")
+    tools = {tool["name"]: tool["inputSchema"]["properties"] for tool in listing["result"]["tools"]}
+    for tool in cleverfx_mcp.TOOLS:  # the first server's tools keep their names and arguments
+        check(set(tool["inputSchema"]["properties"]) <= set(tools.get(tool["name"], {})), f"{tool['name']} lost an argument")
     size = len(json.dumps(listing["result"], separators=(",", ":")))
-    check(size < 1800, size)
+    check(size < 5600, size)  # why: tools/test_mcp.py
     check(request("ping")[0]["result"] == {}, "ping")
     for raw, code in (("{nope", -32700), ("[1,2]", -32600), ('{"jsonrpc":"1.0","id":1,"method":"ping"}', -32600),
                       ('{"jsonrpc":"2.0","id":1.5,"method":"ping"}', -32600), ('{"jsonrpc":"2.0","id":7,"method":"nope"}', -32601),
