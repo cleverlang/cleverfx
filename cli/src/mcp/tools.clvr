@@ -20,7 +20,7 @@ fun toolList(): Buf<Tool> {
   tools.push(Tool("animate","Write an MP4 over an inclusive frame range or stream.","${scene} ${image} from to fps frames stream codec bitrate"))
   tools.push(Tool("import","Import a mesh or convert a Blender file into a scene package.","file dir animate frame bake force"))
   tools.push(Tool("spec","DSL reference with optional scene plugin signatures.",scene.share()))
-  tools.push(Tool("preview","Fast 720p preview.","${scene} ${image} frames strict"))
+  tools.push(Tool("preview","Fast 720p preview. Refuses a black, empty or overexposed picture unless strict is false.","${scene} ${image} frames strict"))
   tools.push(Tool("render_view","Warm still with optional camera override.","${scene} out w h spp view profile continue"))
   tools.push(Tool("pick","Pick a pixel of the last render_view.","x y"))
   tools.push(Tool("live","Batch native live requests. Set show to include the last PNG.","requests show"))

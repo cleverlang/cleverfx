@@ -100,6 +100,24 @@ def check_tools(client):
     oracle = shot.get("oracle")  # judged last, so that it hides nothing
     print(f"preview PASS ({shot['ms']} ms)")
 
+    # Strict, the default of `preview`, refuses what is beyond doubt. Dark is not black: one bright dot, or dusk, passes.
+    scene = "camera pos 0 -4 1 target {to} lens 50\nsky zenith {sky} nadir {sky}\nmaterial m plastic col 0.5 0.3 0.2\nmaterial e emit emit 5 5 5\nsphere c 0 0 0 r {r} mat {m}\n"
+    dark, inside = dict(sky="0 0 0", to="0 0 0", r=1, m="m"), dict(w=640, h=360, spp=4)
+    with tempfile.TemporaryDirectory(prefix="cfx-mcp-test-") as work:
+        work = Path(work).resolve()
+        for name, change, args, fault in (("unlit", {}, {}, "is black"), ("night", {"sky": ".002 .002 .002"}, {}, "is black"),
+                                          ("dusk", {"sky": ".02 .02 .03"}, {}, None), ("one bright dot", {"m": "e", "r": .02}, {}, None),
+                                          ("nothing in view", {"sky": ".3 .3 .3", "to": "0 -9 1"}, {}, "is empty"),
+                                          ("overexposed", {"m": "e"}, {"exposure": 4}, "is overexposed"),
+                                          ("unlit, not strict", {}, {"strict": False}, None), ("unlit film", {}, {"out": str(work / "f.mp4"), "frames": 3}, "is black")):
+            (work / "s.cfx").write_text(scene.format(**{**dark, **change}))
+            got = client.call("preview", {"path": str(work / "s.cfx"), "out": str(work / "o.png"), **inside, **args})
+            said = got["structuredContent"].get("error", "")
+            assert got["isError"] == bool(fault) and (fault or "") in said and ('"strict": false' in said) == bool(fault), (name, got)
+            assert set(got["structuredContent"]["oracle"]) >= {"ok", "issues", "luma", "edge"}, (name, got)
+        assert not list((ROOT / "out/mcp").glob("*-middle.png"))
+    print("strict PASS (black, empty and overexposed refused; dusk and one bright dot pass)")
+
     # v2: warm session tools
     first = client.call("render_view", {**VAULT, "profile": "fast"})
     assert not first["isError"], first

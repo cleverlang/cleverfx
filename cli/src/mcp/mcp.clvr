@@ -5,6 +5,7 @@ import self.ir.*
 import self.lint.*
 import self.session.*
 import self.host.*
+import self.oracle.*
 import self.plugin_cmd.*
 
 // JSON-RPC 2.0, one message per line. State belongs to this connection.
@@ -400,7 +401,11 @@ partial fun Mcp.agentTool(&mut this, name: &String, args: &JsonValue, clock: &mu
       if (!jIsObj(variant)) { return Err("each variant must be an object") }
     }
   }
+  // `preview` looks at its picture unless it is told not to, `render` when it is asked to.
+  val strict = jBool(args,"strict") ?: preview
+  val looks = !see && name != "vary" && (preview || strict)
   if (see) { request = request.with("see",args.get("limit") ?: jsonNum(16.0f64)) }
+  else if (looks && !film && !jHas(args,"see")) { request = request.with("see",jsonNum(1.0f64)) }
   if (preview || see) {
     if (!jHas(args,"w")) { request = request.with("w",jsonNum(if (see) 320.0f64 else 1280.0f64)) }
     if (!jHas(args,"h")) { request = request.with("h",jsonNum(if (see) 180.0f64 else 720.0f64)) }
@@ -414,19 +419,41 @@ partial fun Mcp.agentTool(&mut this, name: &String, args: &JsonValue, clock: &mu
       request = request.with("to",jsonNum(last))
     }
   }
+  // Of a film, the frame in the middle is looked at.
+  val still = if (looks && film) "${paths.work}/mcp/${name}-${clock.wallNow()}-middle.png" else ""
+  if (still != "") {
+    val room = pathJoin(paths.work,"mcp")
+    makeDirs(fs,paths,room)
+    val middle = (((jNum(args,"from") ?: 0.0f64) + (jNum(request,"to") ?: 0.0f64)) / 2.0f64).floor()
+    request = request.with("stills",jsonArray().plus(jsonObject().with("frame",jsonNum(middle)).with("out",jsonStr(still.share()))))
+  }
   val reply = if ((see || preview) && !this.session.live.available() && !this.session.bridge.available()) {
     val current = this.session.n[0u64]-1u64
     this.session.geometry(current,request,fs,paths)?
   } else this.session.liveCall(net,request)?
   requireOk(reply)?
-  var result = reply.with("path",jsonStr(path))
+  var result = reply.with("path",jsonStr(path.share()))
   val clipped = jNum(reply,"clipped") ?: 0.0f64
   if (clipped > 0.02f64) { result = result.with("hint",jsonStr("Lower exposure or reduce the brightest light.")) }
   val visible = reply.get("visible")
-  if (visible != null && visible.size() == 0u64 && clipped <= 0.02f64) {
+  val nothing = visible != null && visible.size() == 0u64
+  if (nothing && clipped <= 0.02f64) {
     result = result.with("hint",jsonStr("Use ask auto_frame to bring the subject into view."))
   }
-  Ok(jsonResult(result.stringify(),(jBool(args,"strict") ?: false) && clipped > 0.02f64))
+  var fault = if (clipped > 0.02f64) "is overexposed: ${pyRepr(pyRound(clipped * 100.0f64,1u32))} % of it is clipped" else ""
+  if (looks) {
+    val seen = lookAt(readFile(fs,paths,if (film) still.share() else path.share())?,nothing)
+    val verdict = parseJson(seen.verdict)
+    when (verdict) { is Ok -> { result = result.with("oracle",verdict.value.share()) }; is Err -> {} }
+    if (seen.fault != "") { fault = seen.fault.share() }
+    if (film) { val _ = fs.remove(paths.fs(still) ?: Bytes()) }
+  }
+  val refused = strict && fault != ""
+  if (refused) {
+    val what = if (film) "middle frame" else "picture"
+    result = result.with("error",jsonStr("the ${what} ${fault}. If that is intended, pass \"strict\": false"))
+  }
+  Ok(jsonResult(result.stringify(),refused))
 }
 
 partial fun Mcp.callTool(&mut this, name: &String, args: &JsonValue, clock: &mut Clock, net: &mut Net, fs: &mut Fs, paths: &Paths, env: &Args): String {
