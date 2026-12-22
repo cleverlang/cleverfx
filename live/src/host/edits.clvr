@@ -4,77 +4,87 @@ import cleverfx_cli.util.*
 import cleverfx.hal.*
 import cleverfx.host.loaders.*
 
-fun jv(j: &JsonValue,key: &String,def: V3): V3 {
+fun jv(j: &JsonValue, key: &String, def: V3): V3 {
   val a = j.get(key) ?: return def
   jVec3(a) ?: def
 }
-fun uint(j: &JsonValue,key: &String,def: U64): U64 {
-  val a = jNum(j,key) ?: return def
+fun uint(j: &JsonValue, key: &String, def: U64): U64 {
+  val a = jNum(j, key) ?: return def
   if (a >= 0.0f64 && a <= 4294967295.0f64) a.truncU64() else 4294967295u64
 }
-fun named(s: &Scene,name: &String): Result<U64,String> {
+fun named(s: &Scene, name: &String): Result<U64, String> {
   for (i in 0u64 until s.mats.len) { if (s.mats[i].name == name) { return Ok(i) } }
   Err("no material named ${name}")
 }
-fun edit(s: &mut Scene,j: &JsonValue): Result<Bool,String> {
-  val name = jStr(j,"material")
+fun edit(s: &mut Scene, j: &JsonValue): Result<Bool, String> {
+  val name = jStr(j, "material")
   var id = 0u64
-  if (name != null) { id = named(s,name)? }
+  if (name != null) { id = named(s, name)? }
   else {
-    val i = jNum(j,"obj") ?: jNum(j,"i") ?: -1.0f64
+    val i = jNum(j, "obj") ?: jNum(j, "i") ?: -1.0f64
     if (i < 0.0f64 || i >= s.objects.len.toF64() || i != i.floor()) { return Err("edit needs a material name or valid obj") }
     val k = i.truncU64()
     val p = s.objects[k].pose
-    val scale = jv(j,"scale",p.scale)
-    if (scale.x*scale.y*scale.z == 0.0f64) { return Err("scale must be nonzero") }
-    s.objects[k].pose = Pose(jv(j,"pos",p.pos),jv(j,"rot",p.rot),scale,jBool(j,"visible") ?: jBool(j,"vis") ?: p.visible)
+    val scale = jv(j, "scale", p.scale)
+    if (scale.x * scale.y * scale.z == 0.0f64) { return Err("scale must be nonzero") }
+    s.objects[k].pose = Pose(
+      jv(j, "pos", p.pos),
+      jv(j, "rot", p.rot),
+      scale,
+      jBool(j, "visible") ?: jBool(j, "vis") ?: p.visible
+    )
+    val o = s.objects[k]
+    if (s.retained.ins.len > 0 && o.pose.visible && p.visible && o.light >= s.lights.len / 96 && (!s.stale || s.pending.len > 0)) {
+      s.pending.push(k)
+    } else { s.pending.clear() }
     s.stale = true
-    val use = jStr(j,"use")
-    if (use == null && !jHas(j,"col") && !jHas(j,"rough") && !jHas(j,"em") && !jHas(j,"aux") &&
-        !jHas(j,"ior") && !jHas(j,"filmnm")) { return Ok(true) }
-    id = if (use != null) named(s,use)? else s.objects[k].mat
+    val use = jStr(j, "use")
+    if (use == null && !jHas(j, "col") && !jHas(j, "rough") && !jHas(j, "em") && !jHas(j, "aux") &&
+        !jHas(j, "ior") && !jHas(j, "filmnm")) { return Ok(true) }
+    id = if (use != null) named(s, use)? else s.objects[k].mat
     if (id >= s.mats.len) { return Err("object has no material") }
     if (id < s.original || use != null) {
       if (s.mats.len >= 2048) { return Err("too many material edits, send reset") }
       val mat = s.mats[id].share()
       id = s.mats.len
-      s.mats.push(mat.copy(name="")); s.objects[k].mat = id
+      s.mats.push(mat.copy(name = "")); s.objects[k].mat = id
     }
   }
   var g = s.mats[id].g.share()
-  vec(g,4,jv(j,"col",vector(g,4))); f(g,7,jNum(j,"rough") ?: real(g,7))
-  f(g,11,jNum(j,"ior") ?: real(g,11)); f(g,18,jNum(j,"filmnm") ?: real(g,18))
-  if (jHas(j,"em") || jHas(j,"aux")) {
-    val rad = jv(j,"em",jv(j,"aux",vector(g,8)))
-    vec(g,8,rad)
+  vec(g, 4, jv(j, "col", vector(g, 4))); f(g, 7, jNum(j, "rough") ?: real(g, 7))
+  f(g, 11, jNum(j, "ior") ?: real(g, 11)); f(g, 18, jNum(j, "filmnm") ?: real(g, 18))
+  if (jHas(j, "em") || jHas(j, "aux")) {
+    val rad = jv(j, "em", jv(j, "aux", vector(g, 8)))
+    vec(g, 8, rad)
     for (i in 0u64 until s.objects.len) {
       val o = s.objects[i]
-      if (o.mat == id && o.light < s.lights.len/96) { vec(s.lights,o.light*24+4,rad) }
+      if (o.mat == id && o.light < s.lights.len / 96) { vec(s.lights, o.light * 24 + 4, rad) }
     }
   }
-  s.mats[id].g = g; s.stale = true
+  s.mats[id].g = g; s.pending.clear(); s.stale = true
   Ok(true)
 }
-fun edits(s: &mut Scene,r: &JsonValue,key: &String): Result<Bool,String> {
+fun edits(s: &mut Scene, r: &JsonValue, key: &String): Result<Bool, String> {
   val list = r.get(key) ?: return Ok(true)
   if (!jIsArr(list)) { return Err("edits must be a list") }
   for (i in 0u64 until list.size()) {
     val j = list.at(i) ?: return Err("missing edit")
-    edit(s,j)?
+    edit(s, j)?
   }
   Ok(true)
 }
-fun look(s: &Scene,c: &Cache,v: View,j: &JsonValue,aspect: F64): Result<View,String> {
+fun look(s: &Scene, c: &Cache, v: View, j: &JsonValue, aspect: F64): Result<View, String> {
   var o = v
-  o.lens = jNum(j,"lens") ?: o.lens
+  o.lens = jNum(j, "lens") ?: o.lens
   val frame = j.get("frame")
   if (frame != null) {
-    var lo = vmul(vone(),INF); var hi = vmul(vone(),-INF)
+    var lo = vmul(vone(), INF); var hi = vmul(vone(), -INF)
     val target = frame.asStr() ?: ""
     for (i in 0u64 until s.objects.len) {
       val obj = s.objects[i]
       val name = if (obj.mat < s.mats.len) s.mats[obj.mat].name.share() else ""
-      var hit = if (target == "all") obj.pose.visible && obj.kind != 5 && obj.light >= s.lights.len/96 else target != "" && target == name
+      var hit = if (target == "all") obj.pose.visible && obj.kind != 5 &&
+        obj.light >= s.lights.len / 96 else target != "" && target == name
       if (jIsArr(frame)) {
         for (k in 0u64 until frame.size()) {
           val x = frame.at(k) ?: break
@@ -82,33 +92,47 @@ fun look(s: &Scene,c: &Cache,v: View,j: &JsonValue,aspect: F64): Result<View,Str
         }
       }
       if (hit) {
-        val (a,b) = bounds(s,c,obj)
-        if (target != "all" || obj.take != 0 || fmax(b.x-a.x,b.y-a.y) <= 40.0f64) { lo = vmin(lo,a); hi = vmax(hi,b) }
+        val (a, b) = bounds(s, c, obj)
+        if (target != "all" || obj.take != 0 || fmax(
+          b.x - a.x,
+          b.y - a.y
+        ) <= 40.0f64) { lo = vmin(lo, a); hi = vmax(hi, b) }
       }
     }
     if (lo.x > hi.x) { return Err("view.frame matches no object") }
-    val dir = vnorm(vsub(v.pos,v.target))
-    val az = (jNum(j,"az") ?: (dir.x.atan2(-dir.y)*180.0f64/PI))*PI/180.0f64
-    val el = (jNum(j,"el") ?: (dir.z.atan2(hypot2(dir.x,dir.y))*180.0f64/PI))*PI/180.0f64
-    val n = V3(az.sin()*el.cos(),-az.cos()*el.cos(),el.sin())
-    val right = vnorm(vcross(if (n.z.abs() > 0.9999f64) axis(1) else axis(2),n))
-    val up = vcross(n,right)
-    val fill = jNum(j,"fill") ?: 0.8f64
+    val dir = vnorm(vsub(v.pos, v.target))
+    val az = (jNum(j, "az") ?: (dir.x.atan2(-dir.y) * 180.0f64 / PI)) * PI / 180.0f64
+    val el = (jNum(j, "el") ?: (dir.z.atan2(hypot2(dir.x, dir.y)) * 180.0f64 / PI)) * PI / 180.0f64
+    val n = V3(az.sin() * el.cos(), -az.cos() * el.cos(), el.sin())
+    val right = vnorm(vcross(if (n.z.abs() > 0.9999f64) axis(1) else axis(2), n))
+    val up = vcross(n, right)
+    val fill = jNum(j, "fill") ?: 0.8f64
     if (fill <= 0.01f64) { return Err("view.fill must be positive") }
     var dist = 0.0f64
     for (i in 0u64 until 8u64) {
-      val corner = product(vsub(hi,lo),V3((i%2).toF64()-0.5f64,(i/2%2).toF64()-0.5f64,(i/4).toF64()-0.5f64))
-      dist = fmax(dist,fmax(vdot(corner,right).abs(),vdot(corner,up).abs()*aspect)*o.lens/(18.0f64*fill)+vdot(corner,n))
+      val corner = product(
+        vsub(hi, lo),
+        V3((i % 2).toF64() - 0.5f64, (i / 2 % 2).toF64() - 0.5f64, (i / 4).toF64() - 0.5f64)
+      )
+      dist = fmax(
+        dist,
+        fmax(vdot(corner, right).abs(), vdot(corner, up).abs() * aspect) * o.lens /
+          (18.0f64 * fill) + vdot(corner, n)
+      )
     }
-    o.target = vmul(vadd(lo,hi),0.5f64); o.pos = vadd(o.target,vmul(n,dist)); o.focus = dist; o.sx = 0.0f64; o.sy = 0.0f64
+    o.target = vmul(vadd(lo, hi), 0.5f64); o.pos = vadd(
+      o.target,
+      vmul(n, dist)
+    ); o.focus = dist; o.sx = 0.0f64; o.sy = 0.0f64
   }
-  o.pos = jv(j,"pos",o.pos); o.target = jv(j,"target",o.target); o.roll = jNum(j,"roll") ?: o.roll
-  val diff = vsub(o.target,o.pos)
+  o.pos =
+    jv(j, "pos", o.pos); o.target = jv(j, "target", o.target); o.roll = jNum(j, "roll") ?: o.roll
+  val diff = vsub(o.target, o.pos)
   if (vlen(diff) == 0.0f64 || o.lens <= 0.0f64) { return Err("view needs distinct pos and target and a positive lens") }
-  if (jHas(j,"pos") || jHas(j,"target")) { o.focus = vlen(diff) }
-  if (jHas(j,"focus")) { o.focus = vdot(vsub(jv(j,"focus",o.target),o.pos),vnorm(diff)) }
-  val stop = jNum(j,"fstop") ?: -1.0f64
-  if (stop >= 0.0f64) { o.radius = if (stop == 0.0f64) 0.0f64 else o.lens*0.0005f64/stop }
+  if (jHas(j, "pos") || jHas(j, "target")) { o.focus = vlen(diff) }
+  if (jHas(j, "focus")) { o.focus = vdot(vsub(jv(j, "focus", o.target), o.pos), vnorm(diff)) }
+  val stop = jNum(j, "fstop") ?: -1.0f64
+  if (stop >= 0.0f64) { o.radius = if (stop == 0.0f64) 0.0f64 else o.lens * 0.0005f64 / stop }
   val shift = j.get("shift")
   if (shift != null) {
     val x = shift.at(0); val y = shift.at(1)
@@ -116,15 +140,19 @@ fun look(s: &Scene,c: &Cache,v: View,j: &JsonValue,aspect: F64): Result<View,Str
   }
   Ok(o)
 }
-fun shot(s: &Scene,c: &Cache,r: &JsonValue,width: U64,height: U64): Result<Shot,String> {
-  val w = uint(r,"w",width); val h = uint(r,"h",height)
-  val grade = jStr(r,"grade") ?: "aces"
+fun shot(s: &Scene, c: &Cache, r: &JsonValue, width: U64, height: U64): Result<Shot, String> {
+  val w = uint(r, "w", width); val h = uint(r, "h", height)
+  val grade = jStr(r, "grade") ?: "aces"
   if (grade != "aces" && grade != "agx" && grade != "none" && grade != "film" && grade != "film-agx") { return Err("invalid grade") }
-  if (w == 0 || h == 0 || w > 8388608 || h > 8388608 || w*h > 8388608) { return Err("invalid dimensions") }
+  if (w == 0 || h == 0 || w > 8388608 || h > 8388608 || w * h > 8388608) { return Err("invalid dimensions") }
   val view = r.get("view")
-  val v = if (view != null) look(s,c,s.view,view,w.toF64()/h.toF64())? else s.view
-  val exposure = if ((jStr(r,"exposure") ?: "") == "auto") 0.0f64 else jNum(r,"exposure") ?: 1.0f64
-  Ok(Shot(w,h,uint(r,"spp",16),jBool(r,"denoise") ?: true,grade.startsWith("film"),grade.endsWith("agx"),
-    exposure,uint(r,"seed",0),v,jNum(r,"temporal") ?: 0.0f64,uint(r,"see",0)))
+  val v = if (view != null) look(s, c, s.view, view, w.toF64() / h.toF64())? else s.view
+  val exposure =
+    if ((jStr(r, "exposure") ?: "") == "auto") 0.0f64 else jNum(r, "exposure") ?: 1.0f64
+  Ok(Shot(w, h, uint(
+    r,
+    "spp",
+    16
+  ), jBool(r, "denoise") ?: true, grade.startsWith("film"), grade.endsWith("agx"),
+    exposure, uint(r, "seed", 0), v, jNum(r, "temporal") ?: 0.0f64, uint(r, "see", 0)))
 }
-

@@ -4,121 +4,146 @@ import cleverfx_cli.util.*
 import cleverfx.hal.*
 import cleverfx.host.loaders.*
 
-fun resident(c: &mut Cache, d: &mut Device, h: &mut GpuDevice, e: &mut GpuEncoder): Result<Bool,String> {
+fun resident(
+  c: &mut Cache,
+  d: &mut Device,
+  h: &mut GpuDevice,
+  e: &mut GpuEncoder
+): Result<Bool, String> {
   if (c.heap.len != c.textures) {
-    if (!upload(d,h,R_TEXELS,c.heap)) { return Err(failure(h)) }
+    if (!upload(d, h, R_TEXELS, c.heap)) { return Err(failure(h)) }
     c.textures = c.heap.len
   }
   if (c.ready == c.parts.len) { return Ok(true) }
-  if (!upload(d,h,R_VERTS,c.geo.v) || !upload(d,h,R_TRIS,c.geo.t)) { return Err(failure(h)) }
+  if (!upload(d, h, R_VERTS, c.geo.v) || !upload(d, h, R_TRIS, c.geo.t)) { return Err(failure(h)) }
   for (i in c.ready until c.parts.len) {
     val p = c.parts[i]
-    var ix = Bytes.zeros(p.tris*12)
+    var ix = Bytes.zeros(p.tris * 12)
     for (k in 0u64 until p.tris) {
-      for (j in 0u64 until 3u64) { u(ix,k*3+j,word(c.geo.t,(p.tri+k)*4+j)) }
+      for (j in 0u64 until 3u64) { u(ix, k * 3 + j, word(c.geo.t, (p.tri + k) * 4 + j)) }
     }
     var moves = false
     for (k in 0u64 until c.shapes.len) {
       val s = c.shapes[k]
-      if (i >= s.first && i < s.first+s.count && s.motion > 0) { moves = true }
+      if (i >= s.first && i < s.first + s.count && s.motion > 0) { moves = true }
     }
-    val vb = h.bufferCreate(d.dev,p.count*48)
-    val ib = h.bufferCreate(d.dev,ix.len)
-    if (vb == 0 || ib == 0 || !h.bufferWrite(vb,0,c.geo.v.sub(p.first*48,p.count*48)) || !h.bufferWrite(ib,0,ix)) {
+    val vb = h.bufferCreate(d.dev, p.count * 48)
+    val ib = h.bufferCreate(d.dev, ix.len)
+    if (vb == 0 || ib == 0 || !h.bufferWrite(
+      vb,
+      0,
+      c.geo.v.sub(p.first * 48, p.count * 48)
+    ) || !h.bufferWrite(ib, 0, ix)) {
       h.release(vb); h.release(ib); return Err(failure(h))
     }
     val cmd = e.begin(d.dev)
-    val blas = e.blasBuild(cmd,vb,p.count.truncU32(),48,ib,p.tris.truncU32(),if (moves) 1 else 0)
+    val blas =
+      e.blasBuild(cmd, vb, p.count.truncU32(), 48, ib, p.tris.truncU32(), if (moves) 1 else 0)
     val ok = e.submitWait(cmd)
     if (!ok || blas == 0 || !moves) { h.release(vb); h.release(ib) }
     if (!ok || blas == 0) { h.release(blas); return Err(failure(h)) }
-    c.parts[i] = p.copy(blas=blas,vertex=if (moves) vb else 0,index=if (moves) ib else 0)
-    c.ready = i+1
-    d.builds = d.builds+1
+    c.parts[i] = p.copy(blas = blas, vertex = if (moves) vb else 0, index = if (moves) ib else 0)
+    c.ready = i + 1
+    d.builds = d.builds + 1
   }
   Ok(true)
 }
 fun clothPose(g: &mut Geo, p: Part, m: &Motion, t: F64) {
-  val frames = word(m.film,6)
-  val x = fclamp(t*word(m.film,7).toF64()/word(m.film,8).toF64(),0.0f64,(frames-1).toF64())
+  val frames = word(m.film, 6)
+  val x =
+    fclamp(t * word(m.film, 7).toF64() / word(m.film, 8).toF64(), 0.0f64, (frames - 1).toF64())
   val frame = x.truncU64()
-  val base = 16+p.tris*3+p.count*2+frame*p.count*3
-  val next = if (frame+1 < frames) base+p.count*3 else base
+  val base = 16 + p.tris * 3 + p.count * 2 + frame * p.count * 3
+  val next = if (frame + 1 < frames) base + p.count * 3 else base
   var pos = Buf<F32>()
   var nrm = Buf<F32>()
   var uv = Buf<F32>()
-  var tan = Buf<F32>.zeros(4*p.count)
+  var tan = Buf<F32>.zeros(4 * p.count)
   var idx = Buf<U32>()
   var sums = Buf<V3>.zeros(p.count)
   for (i in 0u64 until p.count) {
-    val a = vector(m.film,base+i*3)
-    val b = vector(m.film,next+i*3)
-    val v = vadd(a,vmul(vsub(b,a),x-frame.toF64()))
-    val at = (p.first+i)*12
-    vec(g.v,at,v)
-    for (j in 0u64 until 3u64) { pos.push(vget(v,j.truncU32()).toF32()) }
-    uv.push(real(g.v,at+6).toF32()); uv.push(real(g.v,at+7).toF32())
+    val a = vector(m.film, base + i * 3)
+    val b = vector(m.film, next + i * 3)
+    val v = vadd(a, vmul(vsub(b, a), x - frame.toF64()))
+    val at = (p.first + i) * 12
+    vec(g.v, at, v)
+    for (j in 0u64 until 3u64) { pos.push(vget(v, j.truncU32()).toF32()) }
+    uv.push(real(g.v, at + 6).toF32()); uv.push(real(g.v, at + 7).toF32())
   }
   for (i in 0u64 until p.tris) {
-    val k = (p.tri+i)*4
-    val a = word(g.t,k)
-    val b = word(g.t,k+1)
-    val z = word(g.t,k+2)
-    val pa = fromFloats(pos,a*3)
-    val normal = vcross(vsub(fromFloats(pos,b*3),pa),vsub(fromFloats(pos,z*3),pa))
-    for (j in k until k+3) {
-      val v = word(g.t,j)
+    val k = (p.tri + i) * 4
+    val a = word(g.t, k)
+    val b = word(g.t, k + 1)
+    val z = word(g.t, k + 2)
+    val pa = fromFloats(pos, a * 3)
+    val normal = vcross(vsub(fromFloats(pos, b * 3), pa), vsub(fromFloats(pos, z * 3), pa))
+    for (j in k until k + 3) {
+      val v = word(g.t, j)
       idx.push(v.truncU32())
       val w = m.weld[v]
-      sums[w] = vadd(sums[w],normal)
+      sums[w] = vadd(sums[w], normal)
     }
   }
   for (i in 0u64 until p.count) {
     val n = vnorm(sums[m.weld[i]])
-    vec(g.v,(p.first+i)*12+3,n)
+    vec(g.v, (p.first + i) * 12 + 3, n)
     nrm.push(n.x.toF32()); nrm.push(n.y.toF32()); nrm.push(n.z.toF32())
   }
-  meshTangents(pos,nrm,uv,idx,tan)
+  meshTangents(pos, nrm, uv, idx, tan)
   for (i in 0u64 until p.count) {
-    vec(g.v,(p.first+i)*12+8,fromFloats(tan,i*4))
-    f(g.v,(p.first+i)*12+11,-tan[i*4+3].toF64())
+    vec(g.v, (p.first + i) * 12 + 8, fromFloats(tan, i * 4))
+    f(g.v, (p.first + i) * 12 + 11, -tan[i * 4 + 3].toF64())
   }
 }
-fun refit(c: &mut Cache, d: &Device, h: &mut GpuDevice, e: &mut GpuEncoder, cmd: U64, s: Shape, time: F64): Bool {
-  if (s.motion == 0 || c.motions[s.motion-1].time == time) { return true }
-  val m = c.motions[s.motion-1].share()
-  val t = time*m.speed+m.offset
-  if (m.film.len > 0) { clothPose(c.geo,c.parts[s.first],m,t) }
+fun refit(
+  c: &mut Cache,
+  d: &Device,
+  h: &mut GpuDevice,
+  e: &mut GpuEncoder,
+  cmd: U64,
+  s: Shape,
+  time: F64
+): Bool {
+  if (s.motion == 0 || c.motions[s.motion - 1].time == time) { return true }
+  val m = c.motions[s.motion - 1].share()
+  val t = time * m.speed + m.offset
+  if (m.film.len > 0) { clothPose(c.geo, c.parts[s.first], m, t) }
   else {
     val rig = m.rig.share() ?: return false
-    val at = rigClipTime(rig,m.clip,t.toF32(),0.0f32,1.0f32,m.loop)
+    val at = rigClipTime(rig, m.clip, t.toF32(), 0.0f32, 1.0f32, m.loop)
     var palette = Buf<F32>()
     var weights = Buf<F32>()
     var pos = Buf<F32>()
     var nrm = Buf<F32>()
     var tan = Buf<F32>()
-    rigPoseWith(rig,m.clip,at,m.curves,time.toF32(),palette,weights)
-    if (!skinDeform(rig,palette,weights,pos,nrm,tan)) { return false }
+    rigPoseWith(rig, m.clip, at, m.curves, time.toF32(), palette, weights)
+    if (!skinDeform(rig, palette, weights, pos, nrm, tan)) { return false }
     for (i in 0u64 until s.count) {
-      val p = c.parts[s.first+i]
+      val p = c.parts[s.first + i]
       val first = rig.mesh.prims[i].firstVertex.toU64()
       for (j in 0u64 until p.count) {
-        val k = (p.first+j)*12
-        vec(c.geo.v,k,fromFloats(pos,(first+j)*3))
-        vec(c.geo.v,k+3,fromFloats(nrm,(first+j)*3))
-        vec(c.geo.v,k+8,fromFloats(tan,(first+j)*4))
-        f(c.geo.v,k+11,-tan[(first+j)*4+3].toF64())
+        val k = (p.first + j) * 12
+        vec(c.geo.v, k, fromFloats(pos, (first + j) * 3))
+        vec(c.geo.v, k + 3, fromFloats(nrm, (first + j) * 3))
+        vec(c.geo.v, k + 8, fromFloats(tan, (first + j) * 4))
+        f(c.geo.v, k + 11, -tan[(first + j) * 4 + 3].toF64())
       }
     }
   }
-  for (i in s.first until s.first+s.count) {
+  for (i in s.first until s.first + s.count) {
     val p = c.parts[i]
-    if (!h.bufferWrite(p.vertex,0,c.geo.v.sub(p.first*48,p.count*48)) ||
-        !e.copyBuffer(cmd,p.vertex,0,d.ids[R_VERTS],p.first*48,p.count*48)) { return false }
+    if (!h.bufferWrite(p.vertex, 0, c.geo.v.sub(p.first * 48, p.count * 48)) ||
+        !e.copyBuffer(
+          cmd,
+          p.vertex,
+          0,
+          d.ids[R_VERTS],
+          p.first * 48,
+          p.count * 48
+        )) { return false }
     e.barrier(cmd)
-    if (!e.blasRefit(cmd,p.blas)) { return false }
+    if (!e.blasRefit(cmd, p.blas)) { return false }
   }
-  c.motions[s.motion-1].time = time
+  c.motions[s.motion - 1].time = time
   true
 }
-

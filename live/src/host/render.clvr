@@ -4,206 +4,329 @@ import cleverfx_cli.util.*
 import cleverfx.hal.*
 import cleverfx.host.loaders.*
 
-data Shot(val w: U64,val h: U64,val spp: U64,val denoise: Bool,val film: Bool,val agx: Bool,
-  val exposure: F64,val seed: U64,val view: View,val keep: F64,val see: U64)
-data Times(val trace: U64,val denoise: U64,val gpu: U64,val exposure: F64)
-fun camera(b: &mut Buf<U8>,q: Shot) {
+data Shot(val w: U64, val h: U64, val spp: U64, val denoise: Bool, val film: Bool, val agx: Bool,
+  val exposure: F64, val seed: U64, val view: View, val keep: F64, val see: U64)
+data Times(val trace: U64, val denoise: U64, val gpu: U64, val exposure: F64)
+fun camera(b: &mut Buf<U8>, q: Shot) {
   val v = q.view
-  val n = vnorm(vsub(v.target,v.pos))
-  val r = vnorm(vcross(n,if (n.z.abs() > 0.99999f64) axis(1) else axis(2)))
-  val up = vcross(r,n)
+  val n = vnorm(vsub(v.target, v.pos))
+  val r = vnorm(vcross(n, if (n.z.abs() > 0.99999f64) axis(1) else axis(2)))
+  val up = vcross(r, n)
   val c = v.roll.cos(); val z = v.roll.sin()
-  val x = q.w.toF64()/word(b,0).toF64()
-  val y = q.h.toF64()/word(b,1).toF64()
+  val x = q.w.toF64() / word(b, 0).toF64()
+  val y = q.h.toF64() / word(b, 1).toF64()
   for (i in 0u64 until 2u64) {
-    val k = 16+i*20
-    vec(b,k,v.pos); f(b,k+3,v.radius); vec(b,k+4,vsub(vmul(r,c),vmul(up,z))); f(b,k+7,v.focus)
-    vec(b,k+8,vadd(vmul(up,c),vmul(r,z))); f(b,k+11,18.0f64/v.lens/x); vec(b,k+12,n)
-    f(b,k+15,18.0f64/v.lens*q.h.toF64()/q.w.toF64()/y); f(b,k+16,1.0f64-(1.0f64-v.sx)*x)
-    f(b,k+17,(1.0f64+v.sy)*y-1.0f64); f(b,k+18,v.aspect)
+    val k = 16 + i * 20
+    vec(b, k, v.pos); f(b, k + 3, v.radius); vec(
+      b,
+      k + 4,
+      vsub(vmul(r, c), vmul(up, z))
+    ); f(b, k + 7, v.focus)
+    vec(
+      b,
+      k + 8,
+      vadd(vmul(up, c), vmul(r, z))
+    ); f(b, k + 11, 18.0f64 / v.lens / x); vec(b, k + 12, n)
+    f(
+      b,
+      k + 15,
+      18.0f64 / v.lens * q.h.toF64() / q.w.toF64() / y
+    ); f(b, k + 16, 1.0f64 - (1.0f64 - v.sx) * x)
+    f(b, k + 17, (1.0f64 + v.sy) * y - 1.0f64); f(b, k + 18, v.aspect)
   }
 }
-fun launch(d: &Device,e: &mut GpuEncoder,cmd: U64,k: U64,w: U64,height: U64): Bool {
-  val ok = e.dispatch(cmd,d.pipes[k],w.truncU32(),height.truncU32(),1)
+fun launch(d: &Device, e: &mut GpuEncoder, cmd: U64, k: U64, w: U64, height: U64): Bool {
+  val ok = e.dispatch(cmd, d.pipes[k], w.truncU32(), height.truncU32(), 1)
   e.barrier(cmd)
   ok
 }
-fun indirect(d: &Device,e: &mut GpuEncoder,cmd: U64,k: U64,offset: U64): Bool {
-  val ok = e.dispatchIndirect(cmd,d.pipes[k],d.ids[R_CONTROL],offset)
+fun indirect(d: &Device, e: &mut GpuEncoder, cmd: U64, k: U64, offset: U64): Bool {
+  val ok = e.dispatchIndirect(cmd, d.pipes[k], d.ids[R_CONTROL], offset)
   e.barrier(cmd)
   ok
 }
-fun frameAt(d: &Device,h: &mut GpuDevice,k: U64,i: U64): Bool = bindAt(d,h,k,b"frame",R_FRAME,i*256)
-fun wave(d: &Device,h: &mut GpuDevice,e: &mut GpuEncoder,cmd: U64,i: U64,depth: U64): Bool {
-  if (!frameAt(d,h,BEGIN,i) || !frameAt(d,h,FIRST,i) || !frameAt(d,h,EVEN,i) ||
-      !frameAt(d,h,ODD,i) || !frameAt(d,h,GATHER,i) || !launch(d,e,cmd,BEGIN,1,1)) { return false }
+fun frameAt(d: &Device, h: &mut GpuDevice, k: U64, i: U64): Bool =
+  bindAt(d, h, k, b"frame", R_FRAME, i * 256)
+fun wave(d: &Device, h: &mut GpuDevice, e: &mut GpuEncoder, cmd: U64, i: U64, depth: U64): Bool {
+  if (!frameAt(d, h, BEGIN, i) || !frameAt(d, h, FIRST, i) || !frameAt(d, h, EVEN, i) ||
+      !frameAt(d, h, ODD, i) || !frameAt(d, h, GATHER, i) ||
+      !launch(d, e, cmd, BEGIN, 1, 1)) { return false }
   for (j in 0u64 until depth) {
-    val k = if (j == 0) FIRST else if (j%2 == 1) ODD else EVEN
-    if (!indirect(d,e,cmd,k,16) || !launch(d,e,cmd,ADVANCE,1,1)) { return false }
+    val k = if (j == 0) FIRST else if (j % 2 == 1) ODD else EVEN
+    if (!indirect(d, e, cmd, k, 16) || !launch(d, e, cmd, ADVANCE, 1, 1)) { return false }
   }
-  indirect(d,e,cmd,GATHER,48)
+  indirect(d, e, cmd, GATHER, 48)
 }
-fun volley(d: &Device,h: &mut GpuDevice,e: &mut GpuEncoder,cmd: U64,i: U64,count: U64,px: U64): Bool =
-  frameAt(d,h,PHOTON,i) && frameAt(d,h,LAND,i) && frameAt(d,h,SPLAT,i) && frameAt(d,h,DEPOSIT,i) &&
-  launch(d,e,cmd,PHOTON,count,1) && launch(d,e,cmd,ADVANCE,1,1) && indirect(d,e,cmd,LAND,16) &&
-  indirect(d,e,cmd,SPLAT,16) && launch(d,e,cmd,DEPOSIT,px,1)
-fun buffers(d: &mut Device,h: &mut GpuDevice,n: U64,px: U64,frames: U64,small: U64,caustic: Bool): Bool {
-  reserve(d,h,R_PATHS,n*104,false) && reserve(d,h,R_RADIANCE,n*12,false) &&
-  reserve(d,h,R_QUEUE,n*4,false) && reserve(d,h,R_SORTEDQUEUE,n*4,false) &&
-  reserve(d,h,R_ACCUM,px*12,false) && reserve(d,h,R_GBUF,px*64,false) &&
-  reserve(d,h,R_COLOR,px*16,true) && reserve(d,h,R_ALBEDO,px*16,true) && reserve(d,h,R_NORMAL,px*16,true) &&
-  reserve(d,h,R_DEN,px*16,true) && reserve(d,h,R_OUT,px*4,true) && reserve(d,h,R_FRAME,frames*256,true) &&
-  reserve(d,h,R_BLOOM,small*16,false) && reserve(d,h,R_STREAK,small*16,false) && reserve(d,h,R_SCRATCH,small*16,false) &&
-  (!caustic || reserve(d,h,R_SPLAT,px*12,false))
+fun volley(
+  d: &Device,
+  h: &mut GpuDevice,
+  e: &mut GpuEncoder,
+  cmd: U64,
+  i: U64,
+  count: U64,
+  px: U64
+): Bool =
+  frameAt(d, h, PHOTON, i) && frameAt(d, h, LAND, i) && frameAt(d, h, SPLAT, i) &&
+  frameAt(d, h, DEPOSIT, i) &&
+  launch(d, e, cmd, PHOTON, count, 1) && launch(d, e, cmd, ADVANCE, 1, 1) &&
+  indirect(d, e, cmd, LAND, 16) &&
+  indirect(d, e, cmd, SPLAT, 16) && launch(d, e, cmd, DEPOSIT, px, 1)
+fun buffers(
+  d: &mut Device,
+  h: &mut GpuDevice,
+  n: U64,
+  px: U64,
+  frames: U64,
+  small: U64,
+  caustic: Bool
+): Bool {
+  reserve(d, h, R_PATHS, n * 104, false) && reserve(d, h, R_RADIANCE, n * 12, false) &&
+    reserve(d, h, R_QUEUE, n * 4, false) && reserve(d, h, R_SORTEDQUEUE, n * 4, false) &&
+    reserve(d, h, R_ACCUM, px * 12, false) && reserve(d, h, R_GBUF, px * 64, false) &&
+    reserve(d, h, R_COLOR, px * 16, true) && reserve(d, h, R_ALBEDO, px * 16, true) &&
+    reserve(d, h, R_NORMAL, px * 16, true) &&
+    reserve(d, h, R_DEN, px * 16, true) && reserve(d, h, R_OUT, px * 4, true) &&
+    reserve(d, h, R_FRAME, frames * 256, true) &&
+    reserve(d, h, R_BLOOM, small * 16, false) && reserve(d, h, R_STREAK, small * 16, false) &&
+    reserve(d, h, R_SCRATCH, small * 16, false) &&
+    (!caustic || reserve(d, h, R_SPLAT, px * 12, false))
 }
-fun present(d: &mut Device,h: &mut GpuDevice,e: &mut GpuEncoder,cmd: U64,q: Shot,params: &mut Buf<U8>,w: U64,height: U64): Bool {
+fun present(
+  d: &mut Device,
+  h: &mut GpuDevice,
+  e: &mut GpuEncoder,
+  cmd: U64,
+  q: Shot,
+  params: &mut Buf<U8>,
+  w: U64,
+  height: U64
+): Bool {
   var src = if (q.denoise) R_DEN else R_COLOR
-  if (word(params,6) != 0 && !launch(d,e,cmd,RGB,q.w,q.h)) { return false }
+  if (word(params, 6) != 0 && !launch(d, e, cmd, RGB, q.w, q.h)) { return false }
   if (q.keep > 0.0f64 && q.denoise) {
-    val past = if (d.history%2 == 0) R_STABLEA else R_STABLEB
+    val past = if (d.history % 2 == 0) R_STABLEA else R_STABLEB
     val next = if (past == R_STABLEA) R_STABLEB else R_STABLEA
-    val size = q.w*q.h*16
-    val valid = d.history/2 == q.w*8388609+q.h
-    f(params,73,if (valid) q.keep else 0.0f64)
-    if (!reserve(d,h,past,size,false) || !reserve(d,h,next,size,false) ||
-        !h.bufferWrite(d.ids[R_PARAMS],512,params.sub(256,64)) ||
-        !bindAt(d,h,STABLE,b"color",src,0) || !bindAt(d,h,STABLE,b"past",past,0) ||
-        !bindAt(d,h,STABLE,b"stable",next,0) || !launch(d,e,cmd,STABLE,q.w,q.h)) { return false }
-    d.history = (q.w*8388609+q.h)*2+(if (next == R_STABLEA) 0u64 else 1u64)
+    val size = q.w * q.h * 16
+    val valid = d.history / 2 == q.w * 8388609 + q.h
+    f(params, 73, if (valid) q.keep else 0.0f64)
+    if (!reserve(d, h, past, size, false) || !reserve(d, h, next, size, false) ||
+        !h.bufferWrite(d.ids[R_PARAMS], 512, params.sub(256, 64)) ||
+        !bindAt(d, h, STABLE, b"color", src, 0) || !bindAt(d, h, STABLE, b"past", past, 0) ||
+        !bindAt(d, h, STABLE, b"stable", next, 0) ||
+        !launch(d, e, cmd, STABLE, q.w, q.h)) { return false }
+    d.history = (q.w * 8388609 + q.h) * 2 + (if (next == R_STABLEA) 0u64 else 1u64)
     src = next
   } else { d.history = 0 }
   if (q.film) {
-    val r = larger(2,(w+30)/60)
-    val inputs = [src,R_BLOOM,R_SCRATCH,R_STREAK,R_SCRATCH]
-    val outputs = [R_BLOOM,R_SCRATCH,R_STREAK,R_SCRATCH,R_STREAK]
-    val radii = [0u64,9*r,5*r,2u64,2u64]
+    val r = larger(2, (w + 30) / 60)
+    val inputs = [src, R_BLOOM, R_SCRATCH, R_STREAK, R_SCRATCH]
+    val outputs = [R_BLOOM, R_SCRATCH, R_STREAK, R_SCRATCH, R_STREAK]
+    val radii = [0u64, 9 * r, 5 * r, 2u64, 2u64]
     for (i in 0u64 until 13u64) {
       val k = if (i == 0) GLARE else BLUR
-      val a = if (i < 5) inputs[i] else if (i%2 == 1) R_BLOOM else R_SCRATCH
-      val b = if (i < 5) outputs[i] else if (i%2 == 1) R_SCRATCH else R_BLOOM
-      val off = (3+i)*256
-      u(params,69,if (i < 5) radii[i] else if (i == 7 || i == 8) 2*r else r)
-      u(params,70,if (i == 1 || i == 2 || (i >= 5 && i%2 == 1)) 1 else 0)
-      if (!h.bufferWrite(d.ids[R_PARAMS],off,params.sub(256,64)) ||
-          !h.bind(d.pipes[k],if (k == GLARE) b"color" else b"src",d.ids[a],0) ||
-          !bindAt(d,h,k,b"dst",b,0) || !bindAt(d,h,k,b"p",R_PARAMS,off) || !launch(d,e,cmd,k,w,height)) { return false }
+      val a = if (i < 5) inputs[i] else if (i % 2 == 1) R_BLOOM else R_SCRATCH
+      val b = if (i < 5) outputs[i] else if (i % 2 == 1) R_SCRATCH else R_BLOOM
+      val off = (3 + i) * 256
+      u(params, 69, if (i < 5) radii[i] else if (i == 7 || i == 8) 2 * r else r)
+      u(params, 70, if (i == 1 || i == 2 || (i >= 5 && i % 2 == 1)) 1 else 0)
+      if (!h.bufferWrite(d.ids[R_PARAMS], off, params.sub(256, 64)) ||
+          !h.bind(d.pipes[k], if (k == GLARE) b"color" else b"src", d.ids[a], 0) ||
+          !bindAt(d, h, k, b"dst", b, 0) || !bindAt(d, h, k, b"p", R_PARAMS, off) ||
+          !launch(d, e, cmd, k, w, height)) { return false }
     }
   }
-  bindAt(d,h,GRADE,b"color",src,0) && launch(d,e,cmd,GRADE,q.w,q.h)
+  bindAt(d, h, GRADE, b"color", src, 0) && launch(d, e, cmd, GRADE, q.w, q.h)
 }
-fun render(s: &mut Scene,c: &mut Cache,d: &mut Device,h: &mut GpuDevice,e: &mut GpuEncoder,clock: &mut Clock,q: Shot): Result<Times,String> {
+fun render(
+  s: &mut Scene,
+  c: &mut Cache,
+  d: &mut Device,
+  h: &mut GpuDevice,
+  e: &mut GpuEncoder,
+  clock: &mut Clock,
+  q: Shot
+): Result<Times, String> {
   val start = clock.now()
   d.gpuNs = 0
-  val w = (q.w+7)/8*8; val height = (q.h+3)/4*4
-  val px = w*height
+  val w = (q.w + 7) / 8 * 8; val height = (q.h + 3) / 4 * 4
+  val px = w * height
   if (px == 0 || px > 8388608 || q.spp == 0 || q.spp > 65536) { return Err("invalid picture size or sample count") }
-  val sw = larger(1,q.w/4); val sh = larger(1,q.h/4)
-  val per = smaller(if (s.shutter > 0.0f64) (q.spp+15)/16 else q.spp,larger(1,d.limit/px))
-  val tpw = smaller(px/32,d.limit/32/per)
-  val slices = (px/32+tpw-1)/tpw
-  val rounds = (q.spp+per-1)/per
-  val waves = rounds*slices
-  val instants = if (s.shutter > 0.0f64) smaller(16,rounds) else 1u64
+  val sw = larger(1, q.w / 4); val sh = larger(1, q.h / 4)
+  val per = smaller(if (s.shutter > 0.0f64)(q.spp + 15) / 16 else q.spp, larger(1, d.limit / px))
+  val tpw = smaller(px / 32, d.limit / 32 / per)
+  val slices = (px / 32 + tpw - 1) / tpw
+  val rounds = (q.spp + per - 1) / per
+  val waves = rounds * slices
+  val instants = if (s.shutter > 0.0f64) smaller(16, rounds) else 1u64
   val time = s.time
   var cmd = e.begin(d.dev)
   for (instant in 0u64 until instants) {
-  val firstRound = rounds*instant/instants
-  val endRound = rounds*(instant+1)/instants
-  val at = if (instants == 1) 1.0f64 else 1.0f64-s.shutter*(1.0f64-(instant.toF64()+0.5f64)/instants.toF64())
-  s.fraction = at
-  s.time = time-s.delta*(1.0f64-at)
-  if (instants > 1) { s.stale = true }
-  val refreshed = refresh(s,c,d,h,e,cmd)
-  s.time = time; s.fraction = 1.0f64
-  when (refreshed) {
-    is Err -> { h.release(cmd); return Err(refreshed.error.share()) }
-    is Ok -> {}
-  }
-  val caustic = (s.features & CAUSTICS) != 0u32
-  val shots = smaller(d.limit,px*q.spp)
-  val photonStart = px*firstRound*per
-  val photonEnd = px*smaller(q.spp,endRound*per)
-  val volleys = if (caustic) (photonEnd-photonStart+shots-1)/shots else 0u64
-  val wipe = caustic && d.capacity[R_SPLAT] < px*12
-  if (!buffers(d,h,if (caustic) shots else per*tpw*32,px,waves+volleys+2,sw*sh,caustic) ||
-      !choose(d,h,s.features) || !bindResources(d,h)) { h.release(cmd); return Err(failure(h)) }
-  var b = s.frame.share()
-  u(b,0,w); u(b,1,height); u(b,4,q.seed); u(b,6,tpw); u(b,7,w/8); f(b,56,s.time)
-  camera(b,q.copy(view=blendView(s.lastView ?: q.view,q.view,at)))
-  val depth = smaller(32,word(b,8)+2)
-  e.barrier(cmd)
-  if ((q.denoise || q.see > 0) && instant == instants/2) {
-    val i = waves+volleys+1
-    u(b,11,0)
-    if (q.keep > 0.0f64 && !moves(d,h,s,b)) { h.release(cmd); return Err(failure(h)) }
-    if (!h.bufferWrite(d.ids[R_FRAME],i*256,b) || !frameAt(d,h,PRIMARY,i) || !launch(d,e,cmd,PRIMARY,w,height)) {
-      h.release(cmd); return Err(failure(h))
+    val firstRound = rounds * instant / instants
+    val endRound = rounds * (instant + 1) / instants
+    val at = if (instants == 1) 1.0f64 else 1.0f64 - s.shutter *
+      (1.0f64 - (instant.toF64() + 0.5f64) / instants.toF64())
+    s.fraction = at
+    s.time = time - s.delta * (1.0f64 - at)
+    if (instants > 1) { s.stale = true }
+    val refreshed = refresh(s, c, d, h, e, cmd)
+    s.time = time; s.fraction = 1.0f64
+    when (refreshed) {
+      is Err -> { h.release(cmd); return Err(refreshed.error.share()) }
+      is Ok -> {}
     }
-  }
-  for (i in firstRound*slices until endRound*slices) {
-    val first = i/slices*per
-    u(b,2,smaller(per,q.spp-first)); u(b,3,first); u(b,5,i%slices*tpw)
-    u(b,11,s.flags+(if (first == 0) 2u64 else 0u64))
-    if (!h.bufferWrite(d.ids[R_FRAME],i*256,b) || !wave(d,h,e,cmd,i,depth)) { h.release(cmd); return Err(failure(h)) }
-    if (i%16 == 15 && i+1 < endRound*slices) {
-      if (!submit(d,h,e,cmd)) { return Err(failure(h)) }
+    val caustic = (s.features & CAUSTICS) != 0u32
+    val shots = smaller(d.limit, px * q.spp)
+    val photonStart = px * firstRound * per
+    val photonEnd = px * smaller(q.spp, endRound * per)
+    val volleys = if (caustic)(photonEnd - photonStart + shots - 1) / shots else 0u64
+    val wipe = caustic && d.capacity[R_SPLAT] < px * 12
+    if (!buffers(
+      d,
+      h,
+      if (caustic) shots else per * tpw * 32,
+      px,
+      waves + volleys + 2,
+      sw * sh,
+      caustic
+    ) ||
+        !choose(d, h, s.features) ||
+        !bindResources(d, h)) { h.release(cmd); return Err(failure(h)) }
+    var b = s.frame.share()
+    u(b, 0, w); u(b, 1, height); u(b, 4, q.seed); u(b, 6, tpw); u(b, 7, w / 8); f(b, 56, s.time)
+    camera(b, q.copy(view = blendView(s.lastView ?: q.view, q.view, at)))
+    val depth = smaller(32, word(b, 8) + 2)
+    e.barrier(cmd)
+    if ((q.denoise || q.see > 0) && instant == instants / 2) {
+      val i = waves + volleys + 1
+      u(b, 11, 0)
+      if (q.keep > 0.0f64 && !moves(d, h, s, b)) { h.release(cmd); return Err(failure(h)) }
+      if (!h.bufferWrite(
+        d.ids[R_FRAME],
+        i * 256,
+        b
+      ) || !frameAt(d, h, PRIMARY, i) || !launch(d, e, cmd, PRIMARY, w, height)) {
+        h.release(cmd); return Err(failure(h))
+      }
+    }
+    for (i in firstRound * slices until endRound * slices) {
+      val first = i / slices * per
+      u(b, 2, smaller(per, q.spp - first)); u(b, 3, first); u(b, 5, i % slices * tpw)
+      u(b, 11, s.flags + (if (first == 0) 2u64 else 0u64))
+      if (!h.bufferWrite(
+        d.ids[R_FRAME],
+        i * 256,
+        b
+      ) || !wave(d, h, e, cmd, i, depth)) { h.release(cmd); return Err(failure(h)) }
+      if (i % 16 == 15 && i + 1 < endRound * slices) {
+        if (!submit(d, h, e, cmd)) { return Err(failure(h)) }
+        cmd = e.begin(d.dev)
+      }
+    }
+    if (wipe) {
+      u(b, 11, 16)
+      if (!h.bufferWrite(
+        d.ids[R_FRAME],
+        waves * 256,
+        b
+      ) || !frameAt(d, h, DEPOSIT, waves) || !launch(d, e, cmd, DEPOSIT, px, 1)) {
+        h.release(cmd); return Err(failure(h))
+      }
+    }
+    for (j in 0u64 until volleys) {
+      val i = waves + j + 1
+      val count = smaller(shots, photonEnd - photonStart - j * shots)
+      u(b, 2, 1); u(b, 3, 0); u(b, 5, photonStart + j * shots); u(b, 6, count); u(b, 11, 0)
+      if (!h.bufferWrite(d.ids[R_FRAME], i * 256, b) || !volley(
+        d,
+        h,
+        e,
+        cmd,
+        i,
+        count,
+        px
+      )) { h.release(cmd); return Err(failure(h)) }
+      if (j % 8 == 7) {
+        if (!submit(d, h, e, cmd)) { return Err(failure(h)) }
+        cmd = e.begin(d.dev)
+      }
+    }
+    if (instant + 1 < instants) {
+      if (!submit(d, h, e, cmd)) { return Err(failure(h)) }
       cmd = e.begin(d.dev)
     }
-  }
-  if (wipe) {
-    u(b,11,16)
-    if (!h.bufferWrite(d.ids[R_FRAME],waves*256,b) || !frameAt(d,h,DEPOSIT,waves) || !launch(d,e,cmd,DEPOSIT,px,1)) {
-      h.release(cmd); return Err(failure(h))
-    }
-  }
-  for (j in 0u64 until volleys) {
-    val i = waves+j+1
-    val count = smaller(shots,photonEnd-photonStart-j*shots)
-    u(b,2,1); u(b,3,0); u(b,5,photonStart+j*shots); u(b,6,count); u(b,11,0)
-    if (!h.bufferWrite(d.ids[R_FRAME],i*256,b) || !volley(d,h,e,cmd,i,count,px)) { h.release(cmd); return Err(failure(h)) }
-    if (j%8 == 7) {
-      if (!submit(d,h,e,cmd)) { return Err(failure(h)) }
-      cmd = e.begin(d.dev)
-    }
-  }
-  if (instant+1 < instants) {
-    if (!submit(d,h,e,cmd)) { return Err(failure(h)) }
-    cmd = e.begin(d.dev)
-  }
   }
   if (instants > 1) { s.stale = true }
   var params = Bytes.zeros(320)
-  u(params,0,q.w); u(params,1,q.h); f(params,2,1.0f64/q.spp.toF64()); f(params,3,0.05f64); f(params,4,1.0f64); u(params,5,1)
-  if (q.denoise && (s.features & 32u32) != 0u32) { u(params,6,1) }
-  u(params,64,q.w); u(params,65,q.h); u(params,66,sw); u(params,67,sh); f(params,68,q.exposure)
-  u(params,71,q.seed*33+7); u(params,72,if (q.agx) 1 else 0); f(params,76,1.0f64)
-  if (q.film) { f(params,73,0.22f64); f(params,74,0.14f64); f(params,75,0.42f64); f(params,76,1.06f64); f(params,77,0.022f64) }
-  if (!h.bufferWrite(d.ids[R_PARAMS],0,params) || !launch(d,e,cmd,PACK,q.w,q.h)) { h.release(cmd); return Err(failure(h)) }
+  u(params, 0, q.w); u(params, 1, q.h); f(
+    params,
+    2,
+    1.0f64 / q.spp.toF64()
+  ); f(params, 3, 0.05f64); f(params, 4, 1.0f64); u(params, 5, 1)
+  if (q.denoise && (s.features & 32u32) != 0u32) { u(params, 6, 1) }
+  u(
+    params,
+    64,
+    q.w
+  ); u(params, 65, q.h); u(params, 66, sw); u(params, 67, sh); f(params, 68, q.exposure)
+  u(params, 71, q.seed * 33 + 7); u(params, 72, if (q.agx) 1 else 0); f(params, 76, 1.0f64)
+  if (q.film) { f(
+    params,
+    73,
+    0.22f64
+  ); f(
+    params,
+    74,
+    0.14f64
+  ); f(params, 75, 0.42f64); f(params, 76, 1.06f64); f(params, 77, 0.022f64) }
+  if (!h.bufferWrite(d.ids[R_PARAMS], 0, params) || !launch(
+    d,
+    e,
+    cmd,
+    PACK,
+    q.w,
+    q.h
+  )) { h.release(cmd); return Err(failure(h)) }
   var cost = 0u64
   if (q.denoise || q.exposure <= 0.0f64) {
-    if (!submit(d,h,e,cmd)) { return Err(failure(h)) }
+    if (!submit(d, h, e, cmd)) { return Err(failure(h)) }
     val before = clock.now()
-    if (q.denoise && !h.denoise(d.dev,d.ids[R_COLOR],d.ids[R_ALBEDO],d.ids[R_NORMAL],d.ids[R_DEN],q.w.truncU32(),q.h.truncU32(),3)) { return Err(failure(h)) }
-    cost = clock.now()-before
+    if (q.denoise && !h.denoise(
+      d.dev,
+      d.ids[R_COLOR],
+      d.ids[R_ALBEDO],
+      d.ids[R_NORMAL],
+      d.ids[R_DEN],
+      q.w.truncU32(),
+      q.h.truncU32(),
+      3
+    )) { return Err(failure(h)) }
+    cost = clock.now() - before
     cmd = e.begin(d.dev)
   }
   var exposure = q.exposure
   if (exposure <= 0.0f64) {
-    var rgb = Bytes.zeros(q.w*q.h*16)
-    if (!h.bufferRead(d.ids[if (q.denoise) R_DEN else R_COLOR],0,rgb)) { h.release(cmd); return Err(failure(h)) }
+    var rgb = Bytes.zeros(q.w * q.h * 16)
+    if (!h.bufferRead(
+      d.ids[if (q.denoise) R_DEN else R_COLOR],
+      0,
+      rgb
+    )) { h.release(cmd); return Err(failure(h)) }
     var sum = 0.0f64
-    val n = (q.w*q.h+6)/7
+    val n = (q.w * q.h + 6) / 7
     for (i in 0u64 until n) {
-      val v = vector(rgb,i*28)
-      sum = sum+fmax(0.0001f64,if (word(params,6) == 1) v.y else luminance(v)).log()
+      val v = vector(rgb, i * 28)
+      sum = sum + fmax(0.0001f64, if (word(params, 6) == 1) v.y else luminance(v)).log()
     }
-    exposure = fclamp(0.18f64/(sum/n.toF64()).exp(),0.01f64,100.0f64)
-    f(params,68,exposure)
-    if (!h.bufferWrite(d.ids[R_PARAMS],256,params.sub(256,64))) { h.release(cmd); return Err(failure(h)) }
+    exposure = fclamp(0.18f64 / (sum / n.toF64()).exp(), 0.01f64, 100.0f64)
+    f(params, 68, exposure)
+    if (!h.bufferWrite(
+      d.ids[R_PARAMS],
+      256,
+      params.sub(256, 64)
+    )) { h.release(cmd); return Err(failure(h)) }
   }
-  if (!present(d,h,e,cmd,q,params,sw,sh)) { h.release(cmd); return Err(failure(h)) }
-  if (!submit(d,h,e,cmd)) { return Err(failure(h)) }
-  d.renders = d.renders+1
-  Ok(Times(clock.now()-start-cost,cost,d.gpuNs,exposure))
+  if (!present(d, h, e, cmd, q, params, sw, sh)) { h.release(cmd); return Err(failure(h)) }
+  if (!submit(d, h, e, cmd)) { return Err(failure(h)) }
+  d.renders = d.renders + 1
+  Ok(Times(clock.now() - start - cost, cost, d.gpuNs, exposure))
 }
-

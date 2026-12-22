@@ -564,34 +564,59 @@ private fun pngChunk(out: &mut Buf<U8>, table: &Buf<U32>, kind: &Bytes, payload:
 // `img` as an 8-bit PNG appended to `out`: how many bytes. One, two, three or four channels
 // are grey, grey+alpha, RGB and RGBA. `compress` false stores the rows uncompressed.
 fun pngEncodeWith(out: &mut Buf<U8>, img: &Image8, compress: Bool): Result<U64, String> {
-  val w = img.w.toU64()
-  val h = img.h.toU64()
-  val ch = img.channels.toU64()
+  var raw = Bytes()
+  var z = Bytes()
+  pngPixels(out, raw, z, img.px, img.w.toU64(), img.h.toU64(), img.channels.toU64(), false, compress)
+}
+
+// Opaque display frames are already RGBA. Drop alpha during Sub filtering
+// and let the caller keep both work buffers for the next frame.
+fun pngEncodeDisplay(out: &mut Buf<U8>, raw: &mut Buf<U8>, z: &mut Buf<U8>, rgba: &Bytes,
+    w: U64, h: U64): Result<U64, String> = pngPixels(out, raw, z, rgba, w, h, 3, true, true)
+
+private fun pngPixels(out: &mut Buf<U8>, raw: &mut Buf<U8>, z: &mut Buf<U8>, pixels: &Bytes,
+    w: U64, h: U64, ch: U64, dropAlpha: Bool, compress: Bool): Result<U64, String> {
   if (w == 0u64 || h == 0u64 || ch == 0u64 || ch > 4u64) { return Err("image needs a size and 1 to 4 channels") }
   if (w > IMG_MAX_PIXELS / h) { return Err("image is over the 268 megapixel limit") }
-  if (img.px.len != w * h * ch) { return Err("pixel data does not match the image size") }
+  val step = if (dropAlpha) 4u64 else ch
+  if (pixels.len != w * h * step) { return Err("pixel data does not match the image size") }
   val start = out.len
   val table = crcTable()
   out.append(x"89504e470d0a1a0a")
   var head = Bytes()
-  putBeU32(head, img.w)
-  putBeU32(head, img.h)
+  putBeU32(head, w.truncU32())
+  putBeU32(head, h.truncU32())
   head.push(8u8)
   head.push(if (ch == 1u64) 0u8 else if (ch == 2u64) 4u8 else if (ch == 3u64) 2u8 else 6u8)
   putZeros(head, 3u64)
   pngChunk(out, table, b"IHDR", head)
   // Sub filter: each byte minus the same channel of the pixel to its left
   val stride = w * ch
-  var raw = Bytes.withCapacity(h * (stride + 1u64))
+  if (raw.len < h * (stride + 1u64)) { raw = Bytes.withCapacity(h * (stride + 1u64)) } else { raw.clear() }
   for (y in 0u64 until h) {
     raw.push(1u8)
-    val row = y * stride
-    for (i in 0u64 until stride) {
-      val left = if (i >= ch) img.px[row + i - ch] else 0u8
-      raw.push(img.px[row + i] -% left)
+    val row = y * w * step
+    if (dropAlpha) {
+      var r = 0u8
+      var g = 0u8
+      var b = 0u8
+      for (x in 0u64 until w) {
+        val i = row + x * 4
+        raw.push(pixels[i] -% r)
+        raw.push(pixels[i + 1] -% g)
+        raw.push(pixels[i + 2] -% b)
+        r = pixels[i]
+        g = pixels[i + 1]
+        b = pixels[i + 2]
+      }
+    } else {
+      for (i in 0u64 until stride) {
+        val left = if (i >= ch) pixels[row + i - ch] else 0u8
+        raw.push(pixels[row + i] -% left)
+      }
     }
   }
-  var z = Bytes.withCapacity(raw.len / 4u64 + 64u64)
+  if (z.len == 0) { z = Bytes.withCapacity(raw.len / 4u64 + 64u64) } else { z.clear() }
   if (compress) { zlibDeflate(z, raw, 0u64, raw.len) } else { zlibStore(z, raw, 0u64, raw.len) }
   if (z.len > 0x7fffffffu64) { return Err("compressed image is over 2 GiB") }
   pngChunk(out, table, b"IDAT", z)

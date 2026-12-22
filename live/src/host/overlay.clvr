@@ -7,130 +7,182 @@ import cleverfx.canvas2d.*
 import cleverfx.math.*
 import cleverfx.font.*
 
-fun color3(v: V3): Vec3 = Vec3(v.x.toF32(),v.y.toF32(),v.z.toF32())
-fun overlay(canvas: &mut Canvas2D,t: &Buf<String>,q: Shot,time: F64,length: F64) {
+fun color3(v: V3): Vec3 = Vec3(v.x.toF32(), v.y.toF32(), v.z.toF32())
+fun overlay(canvas: &mut Canvas2D, t: &Buf<String>, q: Shot, time: F64, length: F64) {
   if (t.len < 2) { return }
   val k = t[1].share()
-  val start = number(t,"start",0.0f64); val end = number(t,"end",0.0f64)
-  val local = time-start
+  val start = number(t, "start", 0.0f64); val end = number(t, "end", 0.0f64)
+  val local = time - start
   if (local < 0.0f64 || (end > 0.0f64 && time > end)) { return }
-  val fade = number(t,"fadein",0.0f64); val tail = number(t,"fadeout",0.0f64)
+  val fade = number(t, "fadein", 0.0f64); val tail = number(t, "fadeout", 0.0f64)
   val stop = if (end > 0.0f64) end else length
-  val alpha = (number(t,"alpha",1.0f64)*(if (fade > 0.0f64) ramp(local/fade) else 1.0f64)*
-    (if (tail > 0.0f64 && stop > 0.0f64) ramp((stop-time)/tail) else 1.0f64)).toF32()
-  val width = 1080.0f64*q.w.toF64()/q.h.toF64()
-  val rest = 1.0f64-fclamp(local/fmax(0.45f64,fade),0.0f64,1.0f64)
-  val x = (960.0f64+width*(number(t,"x",0.0f64)-0.5f64+number(t,"slide",0.0f64)*rest*rest*rest)).toF32()
-  val y = (1080.0f64*number(t,"y",0.0f64)).toF32()
-  val col = color3(triple(t,"color",if (k == "panel") V3(0.04f64,0.045f64,0.06f64) else vone()))
+  val alpha = (number(t, "alpha", 1.0f64) * (if (fade > 0.0f64) ramp(local / fade) else 1.0f64) *
+      (if (tail > 0.0f64 && stop > 0.0f64) ramp((stop - time) / tail) else 1.0f64)).toF32()
+  val width = 1080.0f64 * q.w.toF64() / q.h.toF64()
+  val rest = 1.0f64 - fclamp(local / fmax(0.45f64, fade), 0.0f64, 1.0f64)
+  val x = (960.0f64 + width * (number(
+    t,
+    "x",
+    0.0f64
+  ) - 0.5f64 + number(t, "slide", 0.0f64) * rest * rest * rest)).toF32()
+  val y = (1080.0f64 * number(t, "y", 0.0f64)).toF32()
+  val col = color3(triple(t, "color", if (k == "panel") V3(0.04f64, 0.045f64, 0.06f64) else vone()))
   if (k == "panel") {
-    canvas.rect(x,y,(number(t,"w",0.36f64)*width).toF32(),(number(t,"h",0.12f64)*1080.0f64).toF32(),col,alpha,number(t,"radius",14.0f64).toF32())
+    canvas.rect(
+      x,
+      y,
+      (number(t, "w", 0.36f64) * width).toF32(),
+      (number(t, "h", 0.12f64) * 1080.0f64).toF32(),
+      col,
+      alpha,
+      number(t, "radius", 14.0f64).toF32()
+    )
   } else if (k == "bar") {
-    val w = (number(t,"w",0.3f64)*width).toF32()
-    val h = fmax(number(t,"h",0.012f64)*1080.0f64,1080.0f64/q.h.toF64()).toF32()
-    val p = number(t,"progress",-1.0f64)
-    val done = fclamp(if (p >= 0.0f64) p else if (length > 0.0f64) time/length else 0.0f64,0.0f64,1.0f64).toF32()
-    canvas.rect(x,y,w,h,color3(vone()),alpha*number(t,"track",0.22f64).toF32(),h*0.5f32)
-    if (done > 0.0f32) { canvas.rect(x,y,w*done,h,col,alpha,h*0.5f32) }
+    val w = (number(t, "w", 0.3f64) * width).toF32()
+    val h = fmax(number(t, "h", 0.012f64) * 1080.0f64, 1080.0f64 / q.h.toF64()).toF32()
+    val p = number(t, "progress", -1.0f64)
+    val done = fclamp(
+      if (p >= 0.0f64) p else if (length > 0.0f64) time / length else 0.0f64,
+      0.0f64,
+      1.0f64
+    ).toF32()
+    canvas.rect(x, y, w, h, color3(vone()), alpha * number(t, "track", 0.22f64).toF32(), h * 0.5f32)
+    if (done > 0.0f32) { canvas.rect(x, y, w * done, h, col, alpha, h * 0.5f32) }
   } else {
     var text = ""
-    for (i in 2u64 until t.len) { if (t[i] == "text" && i+1 < t.len) { text = t[i+1].share(); break } }
-    val speed = number(t,"typeon",0.0f64)
-    if (speed > local) { text = strRange(text.utf8,0,(local/speed*text.utf8.len.toF64()).ceil().truncU64()) }
-    val weight = arg(t,"weight")
-    val face = if (weight == "bold" || weight == "heavy") FACE_SANS_BOLD else if (weight == "mono") FACE_MONO else if (weight == "regular") FACE_SANS_REGULAR else FACE_SANS
-    val size = number(t,"size",32.0f64).toF32()
-    val tracking = number(t,"tracking",0.0f64).toF32()
-    val align = arg(t,"align")
+    for (i in 2u64 until t.len) { if (t[i] == "text" && i + 1 < t.len) { text = t[i + 1].share(); break } }
+    val speed = number(t, "typeon", 0.0f64)
+    if (speed > local) { text = strRange(
+      text.utf8,
+      0,
+      (local / speed * text.utf8.len.toF64()).ceil().truncU64()
+    ) }
+    val weight = arg(t, "weight")
+    val face =
+      if (weight == "bold" || weight == "heavy") FACE_SANS_BOLD else if (weight == "mono") FACE_MONO else if (weight == "regular") FACE_SANS_REGULAR else FACE_SANS
+    val size = number(t, "size", 32.0f64).toF32()
+    val tracking = number(t, "tracking", 0.0f64).toF32()
+    val align = arg(t, "align")
     val mode = if (align == "center") 1u8 else if (align == "right") 2u8 else 0u8
     if (k == "badge") {
-      val pad = size*0.62f32
-      canvas.panel(x,y-size*0.86f32,canvas.textWidth(text,size,tracking,face)+pad*2.0f32,size*1.72f32,
-        color3(triple(t,"bg",V3(0.95f64,0.35f64,0.15f64))),alpha,size*0.86f32)
-      canvas.text(text,x+pad,y-size*0.36f32,size,col,alpha,0,tracking,0.0f32,face)
+      val pad = size * 0.62f32
+      canvas.panel(x, y - size * 0.86f32, canvas.textWidth(
+        text,
+        size,
+        tracking,
+        face
+      ) + pad * 2.0f32, size * 1.72f32,
+        color3(triple(t, "bg", V3(0.95f64, 0.35f64, 0.15f64))), alpha, size * 0.86f32)
+      canvas.text(text, x + pad, y - size * 0.36f32, size, col, alpha, 0, tracking, 0.0f32, face)
     } else {
-      canvas.text(text,x,y,size,col,alpha,mode,tracking,number(t,"shadow",0.55f64).toF32(),face)
+      canvas.text(
+        text,
+        x,
+        y,
+        size,
+        col,
+        alpha,
+        mode,
+        tracking,
+        number(t, "shadow", 0.55f64).toF32(),
+        face
+      )
     }
   }
 }
-data Picture(val at: U64,val w: U64,val h: U64)
-fun addPicture(ink: &mut Buf<U8>,base: U64,b: &Bytes): Result<Picture,String> {
+data Picture(val at: U64, val w: U64, val h: U64)
+fun addPicture(ink: &mut Buf<U8>, base: U64, b: &Bytes): Result<Picture, String> {
   val img = pngDecode(b)?
-  val p = Picture(base+ink.len/4,img.w.toU64(),img.h.toU64())
-  if (p.at+p.w*p.h > 16777216) { return Err("canvas atlas too large") }
-  for (i in 0u64 until p.w*p.h) {
-    val alpha = channel(img,i,3).toU64()
-    for (j in 0u64 until 3u64) { ink.push(((channel(img,i,2-j).toU64()*alpha+127)/255).truncU8()) }
+  val p = Picture(base + ink.len / 4, img.w.toU64(), img.h.toU64())
+  if (p.at + p.w * p.h > 16777216) { return Err("canvas atlas too large") }
+  for (i in 0u64 until p.w * p.h) {
+    val alpha = channel(img, i, 3).toU64()
+    for (j in 0u64 until 3u64) { ink.push(((channel(
+      img,
+      i,
+      2 - j
+    ).toU64() * alpha + 127) / 255).truncU8()) }
     ink.push(alpha.truncU8())
   }
   Ok(p)
 }
-fun canvasWords(items: &mut Buf<U8>,pics: &mut Buf<Picture>,hex: &Bytes): Result<Bool,String> {
-  if (hex.len%128 != 0) { return Err("incomplete canvas item") }
-  val first = items.len/4
-  for (i in 0u64 until hex.len/8) {
+fun canvasWords(items: &mut Buf<U8>, pics: &mut Buf<Picture>, hex: &Bytes): Result<Bool, String> {
+  if (hex.len % 128 != 0) { return Err("incomplete canvas item") }
+  val first = items.len / 4
+  for (i in 0u64 until hex.len / 8) {
     var w = 0u32
     for (j in 0u64 until 8u64) {
-      val c = hex[i*8+j].toU32()
-      val v = if (c >= 48u32 && c <= 57u32) c-48u32 else if (c >= 97u32 && c <= 102u32) c-87u32 else return Err("invalid canvas hex")
-      w = (w << 4u32)|v
+      val c = hex[i * 8 + j].toU32()
+      val v =
+        if (c >= 48u32 && c <= 57u32) c - 48u32 else if (c >= 97u32 && c <= 102u32) c - 87u32 else return Err("invalid canvas hex")
+      w = (w << 4u32) | v
     }
-    putU32(items,w)
+    putU32(items, w)
   }
-  for (i in 0u64 until hex.len/128) {
-    val k = first+i*16
-    if (word(items,k) == 6 && real(items,k+11) < 1.0f64) {
-      val id = real(items,k+10).truncU64()
+  for (i in 0u64 until hex.len / 128) {
+    val k = first + i * 16
+    if (word(items, k) == 6 && real(items, k + 11) < 1.0f64) {
+      val id = real(items, k + 10).truncU64()
       if (id >= pics.len) { return Err("missing canvas picture") }
       val p = pics[id]
-      if (real(items,k+8) <= 0.0f64) {
-        val height = real(items,k+7)*p.h.toF64()/p.w.toF64()
-        f(items,k+8,height); f(items,k+4,real(items,k+2)+height)
+      if (real(items, k + 8) <= 0.0f64) {
+        val height = real(items, k + 7) * p.h.toF64() / p.w.toF64()
+        f(items, k + 8, height); f(items, k + 4, real(items, k + 2) + height)
       }
-      f(items,k+10,p.at.toF64()); f(items,k+11,p.w.toF64()); f(items,k+12,p.h.toF64())
+      f(items, k + 10, p.at.toF64()); f(items, k + 11, p.w.toF64()); f(items, k + 12, p.h.toF64())
     }
   }
   pics.clear()
   Ok(true)
 }
-fun draw(s: &Scene,d: &mut Device,h: &mut GpuDevice,e: &mut GpuEncoder,fs: &mut Fs,paths: &Paths,
-    shaders: &String,jail: Bool,q: Shot,length: F64,extra: &Buf<Layer>): Result<Bool,String> {
-  if (s.layers.len+extra.len == 0) { return Ok(true) }
+fun draw(s: &Scene, d: &mut Device, h: &mut GpuDevice, e: &mut GpuEncoder, fs: &mut Fs, paths: &Paths,
+  shaders: &String, jail: Bool, q: Shot, length: F64, extra: &Buf<Layer>): Result<Bool, String> {
+  if (s.layers.len + extra.len == 0) { return Ok(true) }
   if (d.atlas.len == 0) {
-    val atlas = readFile(fs,paths,"${shaders}/canvas2d_atlas.bin")?
-    if (atlas.len < 16 || word(atlas,0)*word(atlas,1) != atlas.len/4-4) { return Err("invalid font atlas") }
+    val atlas = readFile(fs, paths, "${shaders}/canvas2d_atlas.bin")?
+    if (atlas.len < 16 || word(
+      atlas,
+      0
+    ) * word(atlas, 1) != atlas.len / 4 - 4) { return Err("invalid font atlas") }
     d.atlas = atlas
   }
-  val base = d.atlas.len/4-4
+  val base = d.atlas.len / 4 - 4
   var canvas = newCanvas2D()
   var ink = Bytes(); var items = Bytes(); var pics = Buf<Picture>()
-  for (i in 0u64 until s.layers.len+extra.len) {
-    val t = if (i < s.layers.len) s.layers[i].tokens.share() else extra[i-s.layers.len].tokens.share()
+  for (i in 0u64 until s.layers.len + extra.len) {
+    val t =
+      if (i < s.layers.len) s.layers[i].tokens.share() else extra[i - s.layers.len].tokens.share()
     if (t.len >= 2) {
-      if (t[0] == "overlay") { overlay(canvas,t,q,s.time,length) }
+      if (t[0] == "overlay") { overlay(canvas, t, q, s.time, length) }
       if (t[0] == "#@picture") {
-        val b = readFile(fs,paths,assetPath(s.dir,t[1],jail)?)?
-        val pic = addPicture(ink,base,b)?
+        val b = readFile(fs, paths, assetPath(s.dir, t[1], jail)?)?
+        val pic = addPicture(ink, base, b)?
         pics.push(pic)
       }
-      if (t[0] == "#@canvas2d") { canvasWords(items,pics,t[1].utf8)? }
+      if (t[0] == "#@canvas2d") { canvasWords(items, pics, t[1].utf8)? }
     }
   }
-  var all = Bytes.withCapacity(canvas.items.len*4+items.len)
-  for (i in 0u64 until canvas.items.len) { putU32(all,canvas.items[i]) }
+  var all = Bytes.withCapacity(canvas.items.len * 4 + items.len)
+  for (i in 0u64 until canvas.items.len) { putU32(all, canvas.items[i]) }
   all.append(items)
   if (all.len == 0) { return Ok(true) }
-  if (all.len/64 > 65536) { return Err("too many canvas items") }
+  if (all.len / 64 > 65536) { return Err("too many canvas items") }
   var head = Bytes.zeros(32)
-  u(head,0,all.len/64); u(head,1,q.w); u(head,2,q.h)
-  for (i in 0u64 until 3u64) { u(head,i+3,word(d.atlas,i)) }
-  val refill = d.capacity[R_ATLAS] < base*4+ink.len
-  if (!reserve(d,h,R_ATLAS,base*4+ink.len,true) || (refill && !h.bufferWrite(d.ids[R_ATLAS],0,d.atlas.sub(16,base*4))) ||
-      (ink.len > 0 && !h.bufferWrite(d.ids[R_ATLAS],base*4,ink)) || !upload(d,h,R_HEAD,head) || !upload(d,h,R_ITEMS,all) ||
-      !bindAt(d,h,CANVAS,b"head",R_HEAD,0) || !bindAt(d,h,CANVAS,b"items",R_ITEMS,0) ||
-      !bindAt(d,h,CANVAS,b"atlas",R_ATLAS,0) || !bindAt(d,h,CANVAS,b"out",R_OUT,0)) { return Err(failure(h)) }
+  u(head, 0, all.len / 64); u(head, 1, q.w); u(head, 2, q.h)
+  for (i in 0u64 until 3u64) { u(head, i + 3, word(d.atlas, i)) }
+  val refill = d.capacity[R_ATLAS] < base * 4 + ink.len
+  if (!reserve(d, h, R_ATLAS, base * 4 + ink.len, true) || (refill && !h.bufferWrite(
+    d.ids[R_ATLAS],
+    0,
+    d.atlas.sub(16, base * 4)
+  )) ||
+      (ink.len > 0 && !h.bufferWrite(d.ids[R_ATLAS], base * 4, ink)) ||
+      !upload(d, h, R_HEAD, head) || !upload(d, h, R_ITEMS, all) ||
+      !bindAt(d, h, CANVAS, b"head", R_HEAD, 0) || !bindAt(d, h, CANVAS, b"items", R_ITEMS, 0) ||
+      !bindAt(d, h, CANVAS, b"atlas", R_ATLAS, 0) ||
+      !bindAt(d, h, CANVAS, b"out", R_OUT, 0)) { return Err(failure(h)) }
   val cmd = e.begin(d.dev)
-  if (!launch(d,e,cmd,CANVAS,q.w,q.h)) { h.release(cmd); return Err(failure(h)) }
-  if (!submit(d,h,e,cmd)) { return Err(failure(h)) }
+  if (!launch(d, e, cmd, CANVAS, q.w, q.h)) { h.release(cmd); return Err(failure(h)) }
+  if (!submit(d, h, e, cmd)) { return Err(failure(h)) }
   Ok(true)
 }

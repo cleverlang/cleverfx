@@ -4,56 +4,61 @@ import cleverfx_cli.util.*
 import cleverfx.hal.*
 import cleverfx.host.loaders.*
 
-data Session(val paths: Paths,val jail: Bool,val shaders: String)
-fun total(a: Times,b: Times): Times = Times(a.trace+b.trace,a.denoise+b.denoise,a.gpu+b.gpu,b.exposure)
-fun cell(r: &JsonValue,i: U64,def: U64): U64 {
+data Session(val paths: Paths, val jail: Bool, val shaders: String)
+fun total(a: Times, b: Times): Times =
+  Times(a.trace + b.trace, a.denoise + b.denoise, a.gpu + b.gpu, b.exposure)
+fun cell(r: &JsonValue, i: U64, def: U64): U64 {
   val a = r.get("cell") ?: return def
   val b = a.at(i) ?: return def
-  fclamp(b.asF64() ?: def.toF64(),0.0f64,8388608.0f64).truncU64()
+  fclamp(b.asF64() ?: def.toF64(), 0.0f64, 8388608.0f64).truncU64()
 }
-fun vary(a: &Session,s: &Scene,c: &mut Cache,d: &mut Device,h: &mut GpuDevice,e: &mut GpuEncoder,
-    fs: &mut Fs,clock: &mut Clock,r: &JsonValue,j: &mut Json): Result<Bool,String> {
-  val out = jStr(r,"out") ?: return Err("vary needs out")
+fun vary(a: &Session, s: &Scene, c: &mut Cache, d: &mut Device, h: &mut GpuDevice, e: &mut GpuEncoder,
+  fs: &mut Fs, clock: &mut Clock, r: &JsonValue, j: &mut Json): Result<Bool, String> {
+  val out = jStr(r, "out") ?: return Err("vary needs out")
   val list = r.get("variants") ?: return Err("vary needs variants")
   val n = list.size()
   if (!jIsArr(list) || n == 0 || n > 1024) { return Err("vary needs 1 to 1024 variants") }
-  val q = shot(s,c,r,cell(r,0,480),cell(r,1,272))?
-  val cols = smaller(n,larger(1,uint(r,"cols",n.toF64().sqrt().ceil().truncU64())))
-  val rows = (n+cols-1)/cols
-  val width = q.w*cols
-  if (width*q.h*rows > 268435456) { return Err("the sheet is too large") }
-  var sheet = Bytes.zeros(width*q.h*rows*4)
-  var sum = Times(0,0,0,1.0f64)
+  val q = shot(s, c, r, cell(r, 0, 480), cell(r, 1, 272))?
+  val cols = smaller(n, larger(1, uint(r, "cols", n.toF64().sqrt().ceil().truncU64())))
+  val rows = (n + cols - 1) / cols
+  val width = q.w * cols
+  if (width * q.h * rows > 268435456) { return Err("the sheet is too large") }
+  var sheet = Bytes.zeros(width * q.h * rows * 4)
+  var sum = Times(0, 0, 0, 1.0f64)
   for (i in 0u64 until n) {
     var scene = s.share()
     scene.stale = true; scene.instances = Bytes()
-    scene.time = jNum(r,"time") ?: 0.0f64
+    scene.time = jNum(r, "time") ?: 0.0f64
     val variant = list.at(i) ?: return Err("missing variant")
-    edits(scene,variant,"edits")?
+    edits(scene, variant, "edits")?
     val v = variant.get("view")
-    val view = if (v != null) look(scene,c,q.view,v,q.w.toF64()/q.h.toF64())? else q.view
-    val t = render(scene,c,d,h,e,clock,q.copy(view=view))?
-    sum = total(sum,t)
-    val rgba = readPixels(d,h,q)?
+    val view = if (v != null) look(scene, c, q.view, v, q.w.toF64() / q.h.toF64())? else q.view
+    val t = render(scene, c, d, h, e, clock, q.copy(view = view))?
+    sum = total(sum, t)
+    readPixels(d, h, q)?
     for (y in 0u64 until q.h) {
-      val at = ((i/cols*q.h+y)*width+i%cols*q.w)*4
-      for (x in 0u64 until q.w*4) { sheet[at+x] = rgba[y*q.w*4+x] }
+      val at = ((i / cols * q.h + y) * width + i % cols * q.w) * 4
+      for (x in 0u64 until q.w * 4) { sheet[at + x] = d.rgba[y * q.w * 4 + x] }
     }
   }
-  picture(fs,a.paths,out,sheet,width,q.h*rows)?
-  j.kUint("variants",n); j.kUint("w",width); j.kUint("h",q.h*rows); j.kUint("cols",cols); timing(j,sum)
+  savePicture(fs, a.paths, d, out, sheet, width, q.h * rows)?
+  j.kUint("variants", n); j.kUint("w", width); j.kUint(
+    "h",
+    q.h * rows
+  ); j.kUint("cols", cols); timing(j, sum)
   Ok(true)
 }
-fun sequence(path: &String,n: U64): Result<String,String> {
-  val parts = splitAtChar(path,37)
+fun sequence(path: &String, n: U64): Result<String, String> {
+  val parts = splitAtChar(path, 37)
   if (parts.len != 2) { return Err("out takes one %04d") }
   val b = parts[1].utf8
-  val pos = bytesFind(b,b"d",0) ?: return Err("out takes one %04d")
+  val pos = bytesFind(b, b"d", 0) ?: return Err("out takes one %04d")
   if (pos > 2) { return Err("out takes one %04d") }
-  val width = if (pos == 0) 0u64 else toUint(strRange(b,0,pos)) ?: return Err("invalid sequence padding")
+  val width =
+    if (pos == 0) 0u64 else toUint(strRange(b, 0, pos)) ?: return Err("invalid sequence padding")
   var num = "${n}"
   for (i in num.utf8.len until width) { num = "0${num}" }
-  val suffix = strRange(b,pos+1,b.len)
+  val suffix = strRange(b, pos + 1, b.len)
   Ok("${parts[0]}${num}${suffix}")
 }
 fun streamLayers(frame: &JsonValue): Buf<Layer> {
@@ -62,7 +67,7 @@ fun streamLayers(frame: &JsonValue): Buf<Layer> {
   for (i in 0u64 until list.size()) {
     val item = list.at(i) ?: break
     var t = Buf<String>()
-    val kind = jStr(item,"k") ?: ""
+    val kind = jStr(item, "k") ?: ""
     if (kind == "canvas") {
       val files = item.get("pictures")
       if (files != null) {
@@ -72,33 +77,36 @@ fun streamLayers(frame: &JsonValue): Buf<Layer> {
           layers.push(Layer(pair))
         }
       }
-      t.push("#@canvas2d"); t.push(jStr(item,"words") ?: "")
+      t.push("#@canvas2d"); t.push(jStr(item, "words") ?: "")
     } else {
       t.push("overlay"); t.push(kind)
       for (k in 0u64 until item.size()) {
         val key = item.keyAt(k) ?: break
         val x = item.get(key) ?: break
-        t.push(key)
-        if (jIsArr(x)) {
-          for (p in 0u64 until x.size()) { val el = x.at(p) ?: break; t.push(el.stringify()) }
-        } else { t.push(x.asStr() ?: x.stringify()) }
+        if (key != "k") {
+          t.push(key)
+          if (jIsArr(x)) {
+            for (p in 0u64 until x.size()) { val el = x.at(p) ?: break; t.push(el.stringify()) }
+          } else { t.push(x.asStr() ?: x.stringify()) }
+        }
       }
     }
     layers.push(Layer(t))
   }
   layers
 }
-fun filmFrames(a: &Session,s: &mut Scene,c: &mut Cache,d: &mut Device,h: &mut GpuDevice,e: &mut GpuEncoder,
-    fs: &mut Fs,clock: &mut Clock,r: &JsonValue,j: &mut Json,video: U64,q: Shot,out: &String,fps: F64): Result<Bool,String> {
-  val defaultPath = pathJoin(pathParent(s.path) ?: s.dir.share(),"stream.jsonl")
-  val path = jStr(r,"stream") ?: if (isFile(fs,a.paths,defaultPath)) defaultPath else ""
-  val lines = if (path != "") splitLines(readFile(fs,a.paths,a.paths.abs(path))?) else Buf<String>()
-  if (path == "" && !jHas(r,"to")) { return Err("animate needs to or stream") }
-  val from = uint(r,"from",0)
-  val untilFrame = uint(r,"to",4000000000)
-  val limit = if (path == "") untilFrame+1 else lines.len
-  val length = smaller(limit,untilFrame+1).toF64()/fps
-  var sum = Times(0,0,0,1.0f64)
+fun filmFrames(a: &Session, s: &mut Scene, c: &mut Cache, d: &mut Device, h: &mut GpuDevice, e: &mut GpuEncoder,
+  fs: &mut Fs, clock: &mut Clock, r: &JsonValue, j: &mut Json, video: U64, q: Shot, out: &String, fps: F64): Result<Bool, String> {
+  val defaultPath = pathJoin(pathParent(s.path) ?: s.dir.share(), "stream.jsonl")
+  val path = jStr(r, "stream") ?: if (isFile(fs, a.paths, defaultPath)) defaultPath else ""
+  val lines =
+    if (path != "") splitLines(readFile(fs, a.paths, a.paths.abs(path))?) else Buf<String>()
+  if (path == "" && !jHas(r, "to")) { return Err("animate needs to or stream") }
+  val from = uint(r, "from", 0)
+  val untilFrame = uint(r, "to", 4000000000)
+  val limit = if (path == "") untilFrame + 1 else lines.len
+  val length = smaller(limit, untilFrame + 1).toF64() / fps
+  var sum = Times(0, 0, 0, 1.0f64)
   var n = 0u64; var done = 0u64
   var view = q.view; var exposure = 1.0f64; var aperture = 0.0f64
   val stills = r.get("stills")
@@ -114,54 +122,93 @@ fun filmFrames(a: &Session,s: &mut Scene,c: &mut Cache,d: &mut Device,h: &mut Gp
       s.previous.clear()
       for (k in 0u64 until s.objects.len) { s.previous.push(s.objects[k].pose) }
       val cam = frame.get("cam")
-      if (cam != null) { aperture = jNum(cam,"shutter") ?: aperture }
-      s.shutter = if (n == 0) 0.0f64 else fclamp(jNum(r,"shutter") ?: aperture,0.0f64,1.0f64)
-      if (cam != null) { view = look(s,c,view,cam,q.w.toF64()/q.h.toF64())?; view.aspect = jNum(cam,"bokeh") ?: view.aspect }
-      exposure = jNum(frame,"exposure") ?: exposure
-      val time = jNum(frame,"time") ?: n.toF64()/fps
-      s.delta = if (n == 0) 0.0f64 else time-s.time
+      if (cam != null) { aperture = jNum(cam, "shutter") ?: aperture }
+      s.shutter = if (n == 0) 0.0f64 else fclamp(jNum(r, "shutter") ?: aperture, 0.0f64, 1.0f64)
+      if (cam != null) { view = look(
+        s,
+        c,
+        view,
+        cam,
+        q.w.toF64() / q.h.toF64()
+      )?; view.aspect = jNum(cam, "bokeh") ?: view.aspect }
+      exposure = jNum(frame, "exposure") ?: exposure
+      val time = jNum(frame, "time") ?: n.toF64() / fps
+      s.delta = if (n == 0) 0.0f64 else time - s.time
       s.time = time
       s.stale = true
-      edits(s,frame,"objs")?
+      edits(s, frame, "objs")?
       if (n >= from) {
-        val t = render(s,c,d,h,e,clock,q.copy(seed=n,view=view,exposure=q.exposure*exposure))?
-        if (jBool(r,"overlay") ?: true) { draw(s,d,h,e,fs,a.paths,a.shaders,a.jail,q,length,streamLayers(frame))? }
-        if (out != "" && video == 0) { deliver(fs,a.paths,d,h,q,sequence(out,n)?,"")? }
+        val t = render(
+          s,
+          c,
+          d,
+          h,
+          e,
+          clock,
+          q.copy(seed = n, view = view, exposure = q.exposure * exposure)
+        )?
+        if (jBool(r, "overlay") ?: true) { draw(
+          s,
+          d,
+          h,
+          e,
+          fs,
+          a.paths,
+          a.shaders,
+          a.jail,
+          q,
+          length,
+          streamLayers(frame)
+        )? }
+        if (out != "" && video == 0) { deliver(fs, a.paths, d, h, q, sequence(out, n)?, "")? }
         if (stills != null) {
           for (k in 0u64 until stills.size()) {
             val still = stills.at(k) ?: break
-            if (uint(still,"frame",0) == n) { deliver(fs,a.paths,d,h,q,jStr(still,"out") ?: "",jStr(still,"linear") ?: "")? }
+            if (uint(still, "frame", 0) == n) { deliver(
+              fs,
+              a.paths,
+              d,
+              h,
+              q,
+              jStr(still, "out") ?: "",
+              jStr(still, "linear") ?: ""
+            )? }
           }
         }
-        if (video != 0 && !h.videoWriteFrame(video,d.ids[R_OUT])) { return Err(failure(h)) }
-        done = done+1; sum = total(sum,t)
+        if (video != 0 && !h.videoWriteFrame(video, d.ids[R_OUT])) { return Err(failure(h)) }
+        done = done + 1; sum = total(sum, t)
       }
-      n = n+1
+      n = n + 1
     }
   }
   if (done == 0) { return Err("no frames in that range") }
-  j.kUint("frames",done); timing(j,sum)
+  j.kUint("frames", done); timing(j, sum)
   Ok(true)
 }
-fun animate(a: &Session,s: &Scene,c: &mut Cache,d: &mut Device,h: &mut GpuDevice,e: &mut GpuEncoder,
-    fs: &mut Fs,clock: &mut Clock,r: &JsonValue,j: &mut Json): Result<Bool,String> {
-  val out = jStr(r,"out") ?: ""
-  if (out == "" && !jHas(r,"stills")) { return Err("animate needs out") }
-  val q = shot(s,c,r,1280,720)?
-  val fps = jNum(r,"fps") ?: 24.0f64
+fun animate(a: &Session, s: &Scene, c: &mut Cache, d: &mut Device, h: &mut GpuDevice, e: &mut GpuEncoder,
+  fs: &mut Fs, clock: &mut Clock, r: &JsonValue, j: &mut Json): Result<Bool, String> {
+  val out = jStr(r, "out") ?: ""
+  if (out == "" && !jHas(r, "stills")) { return Err("animate needs out") }
+  val q = shot(s, c, r, 1280, 720)?
+  val fps = jNum(r, "fps") ?: 24.0f64
   if (!(fps > 0.0f64 && fps <= 1000.0f64)) { return Err("invalid fps") }
   var video = 0u64
-  if (out != "" && bytesFind(out.utf8,b"%",0) == null) {
+  if (out != "" && bytesFind(out.utf8, b"%", 0) == null) {
     val name = a.paths.abs(out)
     if (a.paths.fs(name) == null) { return Err("video outside filesystem root") }
-    val flags = if ((jStr(r,"codec") ?: "") == "hevc") 2u32 else 0u32
-    video = h.videoOpen(d.dev,name.utf8,q.w.truncU32(),q.h.truncU32(),(fps+0.5f64).truncU32(),flags)
+    val flags = if ((jStr(r, "codec") ?: "") == "hevc") 2u32 else 0u32
+    video = h.videoOpen(
+      d.dev,
+      name.utf8,
+      q.w.truncU32(),
+      q.h.truncU32(),
+      (fps + 0.5f64).truncU32(),
+      flags
+    )
     if (video == 0) { return Err(failure(h)) }
   }
   var scene = s.share()
-  val result = filmFrames(a,scene,c,d,h,e,fs,clock,r,j,video,q,out,fps)
+  val result = filmFrames(a, scene, c, d, h, e, fs, clock, r, j, video, q, out, fps)
   if (video != 0 && !h.videoClose(video)) { return Err(failure(h)) }
   result
 }
-
-

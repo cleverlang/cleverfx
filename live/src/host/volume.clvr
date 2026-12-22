@@ -4,159 +4,219 @@ import cleverfx_cli.util.*
 import cleverfx.hal.*
 import cleverfx.host.loaders.*
 
-data Grid(val dims: Array<U64,3>, val lo: V3, val hi: V3, val zup: Bool, val values: Buf<F32>)
-fun density(b: &Bytes,t: &Buf<String>,time: F64): Result<Grid,String> {
+data Grid(val dims: Array<U64, 3>, val lo: V3, val hi: V3, val zup: Bool, val values: Buf<F32>)
+fun density(b: &Bytes, t: &Buf<String>, time: F64): Result<Grid, String> {
   val doc = cfxvOpen(b)?
-  val last = doc.frameCount.toU64()-1
-  val x = fclamp((time-number(t,"start",0.0f64))*number(t,"speed",1.0f64)*doc.fps(),0.0f64,last.toF64())
+  val last = doc.frameCount.toU64() - 1
+  val x = fclamp(
+    (time - number(t, "start", 0.0f64)) * number(t, "speed", 1.0f64) * doc.fps(),
+    0.0f64,
+    last.toF64()
+  )
   val frame = x.truncU64()
-  val a = cfxvFrameOffset(doc,frame.truncU32())
-  val z = cfxvFrameOffset(doc,smaller(frame+1,last).truncU32())
+  val a = cfxvFrameOffset(doc, frame.truncU32())
+  val z = cfxvFrameOffset(doc, smaller(frame + 1, last).truncU32())
   var values = Buf<F32>.zeros(doc.voxels())
   for (i in 0u64 until values.len) {
-    val p = leF16(b,a+i*doc.voxelBytes)
-    val q = leF16(b,z+i*doc.voxelBytes)
-    val v = p+(q-p)*(x-frame.toF64()).toF32()
+    val p = leF16(b, a + i * doc.voxelBytes)
+    val q = leF16(b, z + i * doc.voxelBytes)
+    val v = p + (q - p) * (x - frame.toF64()).toF32()
     if (finite32(v) && v > 0.0f32) { values[i] = v }
   }
-  val up = arg(t,"up")
-  Ok(Grid([doc.nx.toU64(),doc.ny.toU64(),doc.nz.toU64()],toVec(doc.aabbMin),toVec(doc.aabbMax),
-    if (up == "") doc.zUp() else up == "z",values))
+  val up = arg(t, "up")
+  Ok(Grid([doc.nx.toU64(), doc.ny.toU64(), doc.nz.toU64()], toVec(doc.aabbMin), toVec(doc.aabbMax),
+    if (up == "") doc.zUp() else up == "z", values))
 }
 fun ramp(x: F64): F64 {
-  val t = fclamp(x,0.0f64,1.0f64)
-  t*t*(3.0f64-2.0f64*t)
+  val t = fclamp(x, 0.0f64, 1.0f64)
+  t * t * (3.0f64 - 2.0f64 * t)
 }
 fun noise(p: V3): F64 {
   val x = p.x.floor(); val y = p.y.floor(); val z = p.z.floor()
-  val a = ramp(p.x-x); val b = ramp(p.y-y); val c = ramp(p.z-z)
+  val a = ramp(p.x - x); val b = ramp(p.y - y); val c = ramp(p.z - z)
   var total = 0.0f64
   for (i in 0u64 until 8u64) {
-    val dx = i%2; val dy = i/2%2; val dz = i/4
-    var hash = ((x+dx.toF64()).truncI64().truncU32() *% 0x8da6b343u32) ^
-      ((y+dy.toF64()).truncI64().truncU32() *% 0xd8163841u32) ^ ((z+dz.toF64()).truncI64().truncU32() *% 0xcb1ab31fu32)
+    val dx = i % 2; val dy = i / 2 % 2; val dz = i / 4
+    var hash = ((x + dx.toF64()).truncI64().truncU32() *% 0x8da6b343u32) ^
+      ((y + dy.toF64()).truncI64().truncU32() *% 0xd8163841u32) ^
+      ((z + dz.toF64()).truncI64().truncU32() *% 0xcb1ab31fu32)
     hash = (hash ^ (hash >> 16u32)) *% 0x7feb352du32
     hash = (hash ^ (hash >> 15u32)) *% 0x846ca68bu32
     hash = hash ^ (hash >> 16u32)
-    total = total+(hash >> 8u32).toF64()/16777216.0f64*(if (dx == 0) 1.0f64-a else a)*
-      (if (dy == 0) 1.0f64-b else b)*(if (dz == 0) 1.0f64-c else c)
+    total = total + (hash >> 8u32).toF64() / 16777216.0f64 * (if (dx == 0) 1.0f64 - a else a) *
+      (if (dy == 0) 1.0f64 - b else b) * (if (dz == 0) 1.0f64 - c else c)
   }
   total
 }
-data Puff(val center: V3,val radius: F64,val age: F64,val scale: F64,val amount: F64,val seed: V3)
-fun dust(s: &Scene,t: &Buf<String>): Result<Grid,String> {
-  var lo = vmul(vone(),INF); var hi = vmul(vone(),-INF)
+data Puff(
+  val center: V3,
+  val radius: F64,
+  val age: F64,
+  val scale: F64,
+  val amount: F64,
+  val seed: V3
+)
+fun dust(s: &Scene, t: &Buf<String>): Result<Grid, String> {
+  var lo = vmul(vone(), INF); var hi = vmul(vone(), -INF)
   var ground = INF
   var puffs = Buf<Puff>()
   var id = 0u32
   for (i in 0u64 until s.media.len) {
     val tok = s.media[i].tokens.share()
     if (tok[0] == "dustpuff") {
-      val p = triple(tok,"pos",vzero())
-      val r = number(tok,"radius",1.2f64)
-      val life = fmax(0.05f64,number(tok,"life",3.5f64))
-      val drift = field(tok,"drift")
-      val velocity = if (drift+1 < tok.len) V3(pyFloat(tok[drift]) ?: 0.0f64,pyFloat(tok[drift+1]) ?: 0.0f64,0.0f64) else vzero()
-      ground = fmin(ground,p.z)
-      id = id+1u32
+      val p = triple(tok, "pos", vzero())
+      val r = number(tok, "radius", 1.2f64)
+      val life = fmax(0.05f64, number(tok, "life", 3.5f64))
+      val drift = field(tok, "drift")
+      val velocity = if (drift + 1 < tok.len) V3(
+        pyFloat(tok[drift]) ?: 0.0f64,
+        pyFloat(tok[drift + 1]) ?: 0.0f64,
+        0.0f64
+      ) else vzero()
+      ground = fmin(ground, p.z)
+      id = id + 1u32
       var hash = id *% 0x9e3779b9u32
       var seed = vzero()
       for (j in 0u64 until 3u64) {
         hash = (hash ^ (hash >> 15u32)) *% 0x2c1b3c6du32
         hash = hash ^ (hash >> 12u32)
-        seed = vset(seed,j.truncU32(),(hash & 65535u32).toF64()*97.0f64/65536.0f64)
+        seed = vset(seed, j.truncU32(), (hash & 65535u32).toF64() * 97.0f64 / 65536.0f64)
       }
       for (j in 0u64 until 10u64) {
-        val age = if (j == 9) fmax(0.0f64,s.time-number(tok,"time",0.0f64)) else life*j.toF64()*0.5f64
-        val size = r*(1.0f64-0.7f64*(-age*4.0f64).exp())*(1.0f64+number(tok,"growth",1.6f64)*fmin(age/life,3.0f64))
-        val center = vadd(vadd(p,vmul(velocity,age)),vmul(axis(2),number(tok,"rise",0.5f64)*life*(1.0f64-(-age/life).exp())+0.45f64*size))
+        val age = if (j == 9) fmax(0.0f64, s.time - number(tok, "time", 0.0f64)) else life *
+          j.toF64() * 0.5f64
+        val size = r * (1.0f64 - 0.7f64 * (-age * 4.0f64).exp()) *
+          (1.0f64 + number(tok, "growth", 1.6f64) * fmin(age / life, 3.0f64))
+        val center = vadd(
+          vadd(p, vmul(velocity, age)),
+          vmul(
+            axis(2),
+            number(tok, "rise", 0.5f64) * life * (1.0f64 - (-age / life).exp()) + 0.45f64 * size
+          )
+        )
         if (j < 9) {
-          lo = vmin(lo,vsub(center,vmul(vone(),1.84f64*size))); hi = vmax(hi,vadd(center,vmul(vone(),1.84f64*size)))
-        } else if (age > 0.0f64 && age <= 5.0f64*life && size > 0.0f64) {
-          val amount = number(tok,"density",1.0f64)*(1.0f64-(-age*9.0f64).exp())*(-age/life).exp()*(r/size).pow(1.5f64)
-          puffs.push(Puff(center,size,age,number(t,"freq",1.1f64)/fmax(r,0.05f64),amount,seed))
+          lo = vmin(
+            lo,
+            vsub(center, vmul(vone(), 1.84f64 * size))
+          ); hi = vmax(hi, vadd(center, vmul(vone(), 1.84f64 * size)))
+        } else if (age > 0.0f64 && age <= 5.0f64 * life && size > 0.0f64) {
+          val amount = number(tok, "density", 1.0f64) * (1.0f64 - (-age * 9.0f64).exp()) *
+            (-age / life).exp() * (r / size).pow(1.5f64)
+          puffs.push(Puff(
+            center,
+            size,
+            age,
+            number(t, "freq", 1.1f64) / fmax(r, 0.05f64),
+            amount,
+            seed
+          ))
         }
       }
     }
   }
   if (id == 0u32) { return Err("dustpuffs has no puffs") }
-  lo = vset(lo,2,fmax(lo.z,ground-0.5f64))
-  val extent = vsub(hi,lo)
-  val step = vmaxc(extent)/fclamp(number(t,"res",128.0f64),16.0f64,256.0f64)
+  lo = vset(lo, 2, fmax(lo.z, ground - 0.5f64))
+  val extent = vsub(hi, lo)
+  val step = vmaxc(extent) / fclamp(number(t, "res", 128.0f64), 16.0f64, 256.0f64)
   if (!(step > 0.0f64)) { return Err("invalid puff dimensions") }
   var dims = [0u64; 3]
   for (i in 0u64 until 3u64) {
-    dims[i] = fclamp((vget(extent,i.truncU32())/step).ceil(),8.0f64,256.0f64).truncU64()
-    hi = vset(hi,i.truncU32(),vget(lo,i.truncU32())+dims[i].toF64()*step)
+    dims[i] = fclamp((vget(extent, i.truncU32()) / step).ceil(), 8.0f64, 256.0f64).truncU64()
+    hi = vset(hi, i.truncU32(), vget(lo, i.truncU32()) + dims[i].toF64() * step)
   }
-  var values = Buf<F32>.zeros(dims[0]*dims[1]*dims[2])
+  var values = Buf<F32>.zeros(dims[0] * dims[1] * dims[2])
   for (j in 0u64 until puffs.len) {
     val p = puffs[j]
     for (i in 0u64 until values.len) {
-      val cell = V3((i%dims[0]).toF64(),(i/dims[0]%dims[1]).toF64(),(i/dims[0]/dims[1]).toF64())
-      val w = vadd(lo,vmul(vadd(cell,vmul(vone(),0.5f64)),step))
-      val dist = vlen(product(vsub(w,p.center),V3(1.0f64,1.0f64,1.35f64)))/p.radius
+      val cell =
+        V3((i % dims[0]).toF64(), (i / dims[0] % dims[1]).toF64(), (i / dims[0] / dims[1]).toF64())
+      val w = vadd(lo, vmul(vadd(cell, vmul(vone(), 0.5f64)), step))
+      val dist = vlen(product(vsub(w, p.center), V3(1.0f64, 1.0f64, 1.35f64))) / p.radius
       if (dist < 1.6f64) {
-        var q = vadd(vmul(w,p.scale),vsub(p.seed,vmul(axis(2),0.35f64*p.age)))
+        var q = vadd(vmul(w, p.scale), vsub(p.seed, vmul(axis(2), 0.35f64 * p.age)))
         var sum = 0.0f64; var amp = 0.5f64
         for (o in 0u64 until 4u64) {
-          sum = sum+amp*(1.0f64-(2.0f64*noise(q)-1.0f64).abs()); amp = amp*0.5f64
-          q = vadd(vmul(q,2.03f64),V3(17.1f64,-9.3f64,5.7f64))
+          sum = sum + amp * (1.0f64 - (2.0f64 * noise(q) - 1.0f64).abs()); amp = amp * 0.5f64
+          q = vadd(vmul(q, 2.03f64), V3(17.1f64, -9.3f64, 5.7f64))
         }
-        val billow = sum/0.9375f64
-        val body = 1.0f64-ramp((dist+0.75f64*(0.55f64-billow)-0.35f64)/0.65f64)
-        values[i] = values[i]+(p.amount*body*(0.35f64+0.9f64*billow)).toF32()
+        val billow = sum / 0.9375f64
+        val body = 1.0f64 - ramp((dist + 0.75f64 * (0.55f64 - billow) - 0.35f64) / 0.65f64)
+        values[i] = values[i] + (p.amount * body * (0.35f64 + 0.9f64 * billow)).toF32()
       }
     }
   }
-  Ok(Grid(dims,lo,hi,true,values))
+  Ok(Grid(dims, lo, hi, true, values))
 }
-fun bake(t: &mut Tables,vol: &mut Buf<U8>,heap: &mut Buf<U8>,index: U64,n: U64,g: &Grid,tok: &Buf<String>) {
-  val at = index*24
-  val pos = triple(tok,"pos",vzero())
+fun bake(
+  t: &mut Tables,
+  vol: &mut Buf<U8>,
+  heap: &mut Buf<U8>,
+  index: U64,
+  n: U64,
+  g: &Grid,
+  tok: &Buf<String>
+) {
+  val at = index * 24
+  val pos = triple(tok, "pos", vzero())
   var cells = [0u64; 3]
-  val rows = [axis(0),axis(2),vmul(axis(1),-1.0f64)]
+  val rows = [axis(0), axis(2), vmul(axis(1), -1.0f64)]
   for (i in 0u64 until 3u64) {
     val a = i.truncU32()
     val row = if (g.zup) axis(i) else rows[i]
-    val scale = g.dims[i].toF64()/vget(vsub(g.hi,g.lo),a)
-    vec(vol,at+i*4,vmul(row,scale)); f(vol,at+i*4+3,(-vget(g.lo,a)-vdot(row,pos))*scale)
-    cells[i] = (g.dims[i]+7)/8
-    u(vol,at+12+i,g.dims[i]); u(vol,at+15+i,cells[i])
+    val scale = g.dims[i].toF64() / vget(vsub(g.hi, g.lo), a)
+    vec(vol, at + i * 4, vmul(row, scale)); f(
+      vol,
+      at + i * 4 + 3,
+      (-vget(g.lo, a) - vdot(row, pos)) * scale
+    )
+    cells[i] = (g.dims[i] + 7) / 8
+    u(vol, at + 12 + i, g.dims[i]); u(vol, at + 15 + i, cells[i])
   }
   var peak = 0.0f64
-  for (i in 0u64 until g.values.len) { peak = fmax(peak,g.values[i].toF64()) }
-  val start = heap.len/4
-  val major = start+(g.values.len+1)/2
-  putZeros(heap,4*(major-start+cells[0]*cells[1]*cells[2]))
-  u(vol,at+18,start); u(vol,at+19,major); f(vol,at+20,peak*number(tok,"density",1.0f64)/65535.0f64)
-  u(vol,at+21,t.shade.len/32); u(vol,at+22,n)
+  for (i in 0u64 until g.values.len) { peak = fmax(peak, g.values[i].toF64()) }
+  val start = heap.len / 4
+  val major = start + (g.values.len + 1) / 2
+  putZeros(heap, 4 * (major - start + cells[0] * cells[1] * cells[2]))
+  u(vol, at + 18, start); u(vol, at + 19, major); f(
+    vol,
+    at + 20,
+    peak * number(tok, "density", 1.0f64) / 65535.0f64
+  )
+  u(vol, at + 21, t.shade.len / 32); u(vol, at + 22, n)
   if (peak > 0.0f64) {
     for (i in 0u64 until g.values.len) {
-      val q = (g.values[i].toF64()*65535.0f64/peak+0.5f64).truncU64()
+      val q = (g.values[i].toF64() * 65535.0f64 / peak + 0.5f64).truncU64()
       if (q > 0) {
-        heap.storeLe16(start*4+i*2,q.truncU16())
-        val x = i%g.dims[0]; val y = i/g.dims[0]%g.dims[1]; val z = i/g.dims[0]/g.dims[1]
-        for (a in (larger(z,1)-1)/8 until smaller(cells[2],(z+1)/8+1)) {
-          for (b in (larger(y,1)-1)/8 until smaller(cells[1],(y+1)/8+1)) {
-            for (r in (larger(x,1)-1)/8 until smaller(cells[0],(x+1)/8+1)) {
-              val k = major+r+cells[0]*(b+cells[1]*a)
-              if (q > word(heap,k)) { u(heap,k,q) }
+        heap.storeLe16(start * 4 + i * 2, q.truncU16())
+        val x = i % g.dims[0]; val y = i / g.dims[0] % g.dims[1]; val z = i / g.dims[0] / g.dims[1]
+        for (a in (larger(z, 1) - 1) / 8 until smaller(cells[2], (z + 1) / 8 + 1)) {
+          for (b in (larger(y, 1) - 1) / 8 until smaller(cells[1], (y + 1) / 8 + 1)) {
+            for (r in (larger(x, 1) - 1) / 8 until smaller(cells[0], (x + 1) / 8 + 1)) {
+              val k = major + r + cells[0] * (b + cells[1] * a)
+              if (q > word(heap, k)) { u(heap, k, q) }
             }
           }
         }
       }
     }
   }
-  val m = t.mat.len/4; val k = t.shade.len/4; val xf = t.xf.len/4
-  putZeros(t.mat,160); putZeros(t.opt,144); putZeros(t.shade,32); putZeros(t.xf,208)
-  u(t.mat,m,10); vec(t.mat,m+4,triple(tok,"albedo",V3(0.78f64,0.7f64,0.6f64)))
-  f(t.mat,m+7,1.0f64); f(t.mat,m+11,1.0f64); f(t.mat,m+16,number(tok,"g",0.55f64)); f(t.mat,m+38,1.0f64)
-  u(t.shade,k+2,m/40); u(t.shade,k+6,16777215)
-  for (i in 0u64 until 3u64) { f(t.xf,xf+i*5,1.0f64); f(t.xf,xf+16+i*5,1.0f64); f(t.xf,xf+28+i*5,1.0f64) }
-  t.bits = t.bits|524288
+  val m = t.mat.len / 4; val k = t.shade.len / 4; val xf = t.xf.len / 4
+  putZeros(t.mat, 160); putZeros(t.opt, 144); putZeros(t.shade, 32); putZeros(t.xf, 208)
+  u(t.mat, m, 10); vec(t.mat, m + 4, triple(tok, "albedo", V3(0.78f64, 0.7f64, 0.6f64)))
+  f(t.mat, m + 7, 1.0f64); f(t.mat, m + 11, 1.0f64); f(
+    t.mat,
+    m + 16,
+    number(tok, "g", 0.55f64)
+  ); f(t.mat, m + 38, 1.0f64)
+  u(t.shade, k + 2, m / 40); u(t.shade, k + 6, 16777215)
+  for (i in 0u64 until 3u64) { f(t.xf, xf + i * 5, 1.0f64); f(
+    t.xf,
+    xf + 16 + i * 5,
+    1.0f64
+  ); f(t.xf, xf + 28 + i * 5, 1.0f64) }
+  t.bits = t.bits | 524288
 }
-fun volumes(t: &mut Tables,s: &Scene,d: &mut Device,h: &mut GpuDevice): Result<Bool,String> {
+fun volumes(t: &mut Tables, s: &Scene, d: &mut Device, h: &mut GpuDevice): Result<Bool, String> {
   var vol = Bytes.zeros(384); var heap = Bytes()
   var index = 0u64
   var settings = Buf<String>()
@@ -164,16 +224,16 @@ fun volumes(t: &mut Tables,s: &Scene,d: &mut Device,h: &mut GpuDevice): Result<B
     if (s.media[i].tokens[0] == "dustpuffs") { settings = s.media[i].tokens.share() }
   }
   var n = s.archives.len
-  if (s.media.len > n) { n = n+1 }
+  if (s.media.len > n) { n = n + 1 }
   if (n > 4) { return Err("more than four volumes") }
   for (i in 0u64 until s.media.len) {
     val tok = s.media[i].tokens.share()
     if (tok[0] == "volume") {
-      val g = density(s.archives[index],tok,s.time)?
-      bake(t,vol,heap,index,n,g,tok); index = index+1
+      val g = density(s.archives[index], tok, s.time)?
+      bake(t, vol, heap, index, n, g, tok); index = index + 1
     }
   }
-  if (index < n) { val g = dust(s,settings)?; bake(t,vol,heap,index,n,g,settings) }
-  if (!upload(d,h,R_VOLUMES,vol) || !upload(d,h,R_VOXELS,heap)) { return Err(failure(h)) }
+  if (index < n) { val g = dust(s, settings)?; bake(t, vol, heap, index, n, g, settings) }
+  if (!upload(d, h, R_VOLUMES, vol) || !upload(d, h, R_VOXELS, heap)) { return Err(failure(h)) }
   Ok(true)
 }

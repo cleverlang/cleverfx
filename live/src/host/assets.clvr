@@ -11,31 +11,41 @@ data Motion(val film: Bytes, val weld: Buf<U64>, val rig: Rig?, val curves: RigC
   val clip: U64, val speed: F64, val offset: F64, val loop: Bool, val time: F64)
 data Cache(val keys: Buf<String>, val shapes: Buf<Shape>, val parts: Buf<Part>, val motions: Buf<Motion>,
   val geo: Geo, val heap: Bytes, val ready: U64, val textures: U64)
-fun cache(): Cache = Cache(Buf<String>(),Buf<Shape>(),Buf<Part>(),Buf<Motion>(),geometry(),Bytes.zeros(64),0,0)
+fun cache(): Cache =
+  Cache(Buf<String>(), Buf<Shape>(), Buf<Part>(), Buf<Motion>(), geometry(), Bytes.zeros(64), 0, 0)
 fun splitAtChar(text: &String, code: U8): Buf<String> {
   var out = Buf<String>()
   val b = text.utf8
   var first = 0u64
-  for (i in 0u64 until b.len+1) {
-    if (i == b.len || b[i] == code) { out.push(strRange(b,first,i)); first = i+1 }
+  for (i in 0u64 until b.len + 1) {
+    if (i == b.len || b[i] == code) { out.push(strRange(b, first, i)); first = i + 1 }
   }
   out
 }
 fun setting(query: &String, key: &String): String {
-  val pairs = splitAtChar(query,38)
+  val pairs = splitAtChar(query, 38)
   for (i in 0u64 until pairs.len) {
-    val pair = splitAtChar(pairs[i],61)
+    val pair = splitAtChar(pairs[i], 61)
     if (pair.len == 2 && pair[0] == key) { return pair[1].share() }
   }
   ""
 }
-fun assetPath(dir: &String, path: &String, jail: Bool): Result<String,String> {
-  val abs = absFrom(dir,path)
-  if (jail && !isWithinDir(dir,abs)) { return Err("asset outside scene directory: ${path}") }
+fun assetPath(dir: &String, path: &String, jail: Bool): Result<String, String> {
+  val abs = absFrom(dir, path)
+  if (jail && !isWithinDir(dir, abs)) { return Err("asset outside scene directory: ${path}") }
   Ok(abs)
 }
 fun addPart(c: &mut Cache, g: &Geo, surface: Surface) {
-  c.parts.push(Part(c.geo.v.len/48,g.v.len/48,c.geo.t.len/16,g.t.len/16,surface,0,0,0))
+  c.parts.push(Part(
+    c.geo.v.len / 48,
+    g.v.len / 48,
+    c.geo.t.len / 16,
+    g.t.len / 16,
+    surface,
+    0,
+    0,
+    0
+  ))
   c.geo.v.append(g.v); c.geo.t.append(g.t)
 }
 fun cached(c: &Cache, key: &String): Shape? {
@@ -43,178 +53,216 @@ fun cached(c: &Cache, key: &String): Shape? {
   null
 }
 fun remember(c: &mut Cache, key: &String, start: U64, motion: U64): Shape {
-  val shape = Shape(start,c.parts.len-start,motion)
+  val shape = Shape(start, c.parts.len - start, motion)
   c.keys.push(key.share()); c.shapes.push(shape)
   shape
 }
 fun solid(c: &mut Cache, kind: U64, size: V3, r: F64, flip: Bool): Shape {
-  val key = "solid ${kind} ${size.x.toBits()} ${size.y.toBits()} ${size.z.toBits()} ${r.toBits()} ${flip}"
-  val prev = cached(c,key)
+  val key =
+    "solid ${kind} ${size.x.toBits()} ${size.y.toBits()} ${size.z.toBits()} ${r.toBits()} ${flip}"
+  val prev = cached(c, key)
   if (prev != null) { return prev }
   val start = c.parts.len
-  addPart(c,primitive(kind,size,r,flip),plain())
-  remember(c,key,start,0)
+  addPart(c, primitive(kind, size, r, flip), plain())
+  remember(c, key, start, 0)
 }
-fun cloth(c: &mut Cache, b: &Bytes): Result<Buf<U64>,String> {
-  if (b.len < 64 || !hasMagic(b,0,b"CFXD0001") || word(b,2) != 1 || word(b,3)%2 != 1) { return Err("invalid deform cache") }
-  val nv = word(b,4)
-  val nt = word(b,5)
-  val frames = word(b,6)
-  val uv = 16+nt*3
-  val pos = uv+nv*2
-  if (nv == 0 || nv > 67108864 || nt == 0 || frames == 0 || word(b,7) == 0 || word(b,8) == 0 ||
-      pos*4 > b.len || frames > b.len/12/nv || pos*4+frames*nv*12 != b.len) { return Err("invalid deform dimensions") }
+fun cloth(c: &mut Cache, b: &Bytes): Result<Buf<U64>, String> {
+  if (b.len < 64 || !hasMagic(
+    b,
+    0,
+    b"CFXD0001"
+  ) || word(b, 2) != 1 || word(b, 3) % 2 != 1) { return Err("invalid deform cache") }
+  val nv = word(b, 4)
+  val nt = word(b, 5)
+  val frames = word(b, 6)
+  val uv = 16 + nt * 3
+  val pos = uv + nv * 2
+  if (nv == 0 || nv > 67108864 || nt == 0 || frames == 0 || word(b, 7) == 0 || word(b, 8) == 0 ||
+      pos * 4 > b.len || frames > b.len / 12 / nv ||
+      pos * 4 + frames * nv * 12 != b.len) { return Err("invalid deform dimensions") }
   var g = geometry()
   var weld = Buf<U64>()
-  var slots = Buf<U64>.zeros(2*nv+1)
+  var slots = Buf<U64>.zeros(2 * nv + 1)
   for (i in 0u64 until nv) {
-    val at = pos+3*i
-    val p = vector(b,at)
-    vertex(g,p,vzero(),real(b,uv+2*i),real(b,uv+2*i+1))
-    val hash = (word(b,at)*%73856093) ^ (word(b,at+1)*%19349663) ^ (word(b,at+2)*%83492791)
+    val at = pos + 3 * i
+    val p = vector(b, at)
+    vertex(g, p, vzero(), real(b, uv + 2 * i), real(b, uv + 2 * i + 1))
+    val hash =
+      (word(b, at) *% 73856093) ^ (word(b, at + 1) *% 19349663) ^ (word(b, at + 2) *% 83492791)
     for (k in 0u64 until slots.len) {
-      val j = (hash+k)%slots.len
-      if (slots[j] == 0) { slots[j] = i+1; weld.push(i); break }
-      val other = slots[j]-1
-      if (veq(vector(g.v,other*12),p)) { weld.push(other); break }
+      val j = (hash + k) % slots.len
+      if (slots[j] == 0) { slots[j] = i + 1; weld.push(i); break }
+      val other = slots[j] - 1
+      if (veq(vector(g.v, other * 12), p)) { weld.push(other); break }
     }
   }
   for (i in 0u64 until nt) {
-    val a = 16+3*i
-    if (word(b,a) >= nv || word(b,a+1) >= nv || word(b,a+2) >= nv) { return Err("invalid deform triangle") }
-    triangle(g,word(b,a),word(b,a+1),word(b,a+2),false,0)
+    val a = 16 + 3 * i
+    if (word(b, a) >= nv || word(
+      b,
+      a + 1
+    ) >= nv || word(b, a + 2) >= nv) { return Err("invalid deform triangle") }
+    triangle(g, word(b, a), word(b, a + 1), word(b, a + 2), false, 0)
   }
-  addPart(c,g,plain())
+  addPart(c, g, plain())
   Ok(weld)
 }
-fun strands(b: &Bytes): Result<Geo,String> {
+fun strands(b: &Bytes): Result<Geo, String> {
   val lines = splitLines(b)
   var g = geometry()
   var pts = Buf<V3>()
   var radii = Buf<F64>()
   var key = 0u32
   for (line in 0u64 until lines.len) {
-    val t = shlexSplit(lines[line],true)?
+    val t = shlexSplit(lines[line], true)?
     if (t.len >= 3) {
-    if (t[0] == "v" && t.len >= 4) {
-      pts.push(V3(pyFloat(t[1]) ?: 0.0f64,pyFloat(t[2]) ?: 0.0f64,pyFloat(t[3]) ?: 0.0f64))
-      radii.push(if (t.len > 4) pyFloat(t[4]) ?: 0.001f64 else 0.001f64)
-    }
-    if (t[0] == "l") {
-    var ids = Buf<U64>()
-    for (i in 1u64 until t.len) {
-      val k = toUint(t[i]) ?: 0u64
-      if (k == 0 || k > pts.len) { return Err("invalid strand point") }
-      ids.push(k-1)
-    }
-    key = key+1u32
-    var hash = key *% 2654435769u32
-    hash = (hash ^ (hash >> 15u32)) *% 2246822519u32
-    hash = hash ^ (hash >> 13u32)
-    var side = vzero()
-    for (i in 0u64 until ids.len) {
-      val a = pts[ids[larger(i,1)-1]]
-      val z = pts[ids[smaller(i+1,ids.len-1)]]
-      val tangent = vnorm(vsub(z,a))
-      if (i == 0) {
-        val cross = vnorm(vcross(tangent,if (tangent.x.abs() < 0.6f64) axis(0) else axis(2)))
-        val angle = (hash & 65535u32).toF64()*2.0f64*PI/65536.0f64
-        side = vadd(vmul(cross,angle.cos()),vmul(vcross(tangent,cross),angle.sin()))
+      if (t[0] == "v" && t.len >= 4) {
+        pts.push(V3(pyFloat(t[1]) ?: 0.0f64, pyFloat(t[2]) ?: 0.0f64, pyFloat(t[3]) ?: 0.0f64))
+        radii.push(if (t.len > 4) pyFloat(t[4]) ?: 0.001f64 else 0.001f64)
       }
-      side = vnorm(vsub(side,vmul(tangent,vdot(side,tangent))))
-      val start = g.v.len/48
-      val r = radii[ids[i]]
-      for (k in 0u64 until 3u64) {
-        val angle = k.toF64()*2.0f64*PI/3.0f64
-        val normal = vadd(vmul(side,angle.cos()),vmul(vcross(tangent,side),angle.sin()))
-        vertex(g,vadd(pts[ids[i]],vmul(normal,r*1.2092f64)),normal,r,i.toF64()/(ids.len-1).toF64())
-        vec(g.v,(start+k)*12+8,tangent)
-        if (i > 0) {
-          val next = start+(k+1)%3
-          triangle(g,start+k-3,next-3,next,false,hash & 0xffff0000u32)
-          triangle(g,start+k-3,next,start+k,false,hash & 0xffff0000u32)
+      if (t[0] == "l") {
+        var ids = Buf<U64>()
+        for (i in 1u64 until t.len) {
+          val k = toUint(t[i]) ?: 0u64
+          if (k == 0 || k > pts.len) { return Err("invalid strand point") }
+          ids.push(k - 1)
+        }
+        key = key + 1u32
+        var hash = key *% 2654435769u32
+        hash = (hash ^ (hash >> 15u32)) *% 2246822519u32
+        hash = hash ^ (hash >> 13u32)
+        var side = vzero()
+        for (i in 0u64 until ids.len) {
+          val a = pts[ids[larger(i, 1) - 1]]
+          val z = pts[ids[smaller(i + 1, ids.len - 1)]]
+          val tangent = vnorm(vsub(z, a))
+          if (i == 0) {
+            val cross = vnorm(vcross(tangent, if (tangent.x.abs() < 0.6f64) axis(0) else axis(2)))
+            val angle = (hash & 65535u32).toF64() * 2.0f64 * PI / 65536.0f64
+            side = vadd(vmul(cross, angle.cos()), vmul(vcross(tangent, cross), angle.sin()))
+          }
+          side = vnorm(vsub(side, vmul(tangent, vdot(side, tangent))))
+          val start = g.v.len / 48
+          val r = radii[ids[i]]
+          for (k in 0u64 until 3u64) {
+            val angle = k.toF64() * 2.0f64 * PI / 3.0f64
+            val normal = vadd(vmul(side, angle.cos()), vmul(vcross(tangent, side), angle.sin()))
+            vertex(
+              g,
+              vadd(pts[ids[i]], vmul(normal, r * 1.2092f64)),
+              normal,
+              r,
+              i.toF64() / (ids.len - 1).toF64()
+            )
+            vec(g.v, (start + k) * 12 + 8, tangent)
+            if (i > 0) {
+              val next = start + (k + 1) % 3
+              triangle(g, start + k - 3, next - 3, next, false, hash & 0xffff0000u32)
+              triangle(g, start + k - 3, next, start + k, false, hash & 0xffff0000u32)
+            }
+          }
         }
       }
-    }
-  }
     }
   }
   if (g.t.len == 0) { return Err("OBJ has no triangles or strands") }
   Ok(g)
 }
-fun asset(c: &mut Cache, fs: &mut Fs, paths: &Paths, dir: &String, name: &String, jail: Bool): Result<Shape,String> {
-  if (name == "box" || name == "domino_box") { return Ok(solid(c,1,vone(),0.0f64,false)) }
-  val spec = splitAtChar(name,63)
-  val file = splitAtChar(spec[0],35)
+fun asset(
+  c: &mut Cache,
+  fs: &mut Fs,
+  paths: &Paths,
+  dir: &String,
+  name: &String,
+  jail: Bool
+): Result<Shape, String> {
+  if (name == "box" || name == "domino_box") { return Ok(solid(c, 1, vone(), 0.0f64, false)) }
+  val spec = splitAtChar(name, 63)
+  val file = splitAtChar(spec[0], 35)
   val query = if (spec.len > 1) spec[1].share() else ""
   val selector = if (file.len > 1) file[1].share() else ""
-  val path = assetPath(dir,file[0],jail)?
-  val b = readFile(fs,paths,path)?
+  val path = assetPath(dir, file[0], jail)?
+  val b = readFile(fs, paths, path)?
   var hash = 0u64
   for (i in 0u64 until b.len) { hash = (hash ^ b[i].toU64()) *% 1099511628211u64 }
   val key = "${name} ${hash}"
-  val found = cached(c,key)
+  val found = cached(c, key)
   if (found != null) { return Ok(found) }
   val start = c.parts.len
   var motion = 0u64
-  val speed = pyFloat(setting(query,"speed")) ?: 1.0f64
-  val offset = pyFloat(setting(query,"t")) ?: 0.0f64
-  if (hasMagic(b,0,b"CFXD0001")) {
-    val weld = cloth(c,b)?
-    c.motions.push(Motion(b,weld,null,rigCurvesNone(),0,speed,offset,false,INF))
+  val speed = pyFloat(setting(query, "speed")) ?: 1.0f64
+  val offset = pyFloat(setting(query, "t")) ?: 0.0f64
+  if (hasMagic(b, 0, b"CFXD0001")) {
+    val weld = cloth(c, b)?
+    c.motions.push(Motion(b, weld, null, rigCurvesNone(), 0, speed, offset, false, INF))
     motion = c.motions.len
-  } else if (hasMagic(b,0,b"glTF")) {
+  } else if (hasMagic(b, 0, b"glTF")) {
     val doc = glbOpen(b)?
-    var mesh = if (query == "") glbLoad(b,"")? else {
+    var mesh = if (query == "") glbLoad(b, "")? else {
       val rig = glbRigLoad(b)?
-      val clip = rigClipIndex(rig,setting(query,"clip"))?
-      val lip = setting(query,"lipsync")
+      val clip = rigClipIndex(rig, setting(query, "clip"))?
+      val lip = setting(query, "lipsync")
       var curves = rigCurvesNone()
       if (lip != "" && lip != "0" && lip != "1") {
-        val curveBytes = readFile(fs,paths,assetPath(dir,lip,jail)?)?
-        curves = rigCurvesLoad(rig,curveBytes)?
+        val curveBytes = readFile(fs, paths, assetPath(dir, lip, jail)?)?
+        curves = rigCurvesLoad(rig, curveBytes)?
       }
       val rest = rig.mesh.share()
-      c.motions.push(Motion(Bytes(),Buf<U64>(),rig,curves,clip,speed,offset,setting(query,"loop") != "0",INF))
+      c.motions.push(Motion(
+        Bytes(),
+        Buf<U64>(),
+        rig,
+        curves,
+        clip,
+        speed,
+        offset,
+        setting(query, "loop") != "0",
+        INF
+      ))
       motion = c.motions.len
       rest
     }
     for (i in 0u64 until mesh.prims.len) {
       val p = mesh.prims[i]
-      val mat = glbMaterialName(doc,p.material)
-      if (selector == "" || glbPartMatches(mat.share() ?: "",mat != null,selector)?) {
-      val surf = glbSurface(c.heap,b,doc,p.material)?
-      val g = meshGeo(mesh,p.firstVertex.toU64(),p.vertexCount.toU64(),p.firstTri.toU64(),p.triCount.toU64())
-      addPart(c,g,surf)
+      val mat = glbMaterialName(doc, p.material)
+      if (selector == "" || glbPartMatches(mat.share() ?: "", mat != null, selector)?) {
+        val surf = glbSurface(c.heap, b, doc, p.material)?
+        val g = meshGeo(
+          mesh,
+          p.firstVertex.toU64(),
+          p.vertexCount.toU64(),
+          p.firstTri.toU64(),
+          p.triCount.toU64()
+        )
+        addPart(c, g, surf)
       }
     }
-  } else if (hasMagic(b,0,b"CGEO0001")) {
+  } else if (hasMagic(b, 0, b"CGEO0001")) {
     val doc = cgeoOpen(b)?
     for (i in 0u64 until doc.partCount.toU64()) {
-      val p = cgeoPart(b,doc,i.truncU32())
+      val p = cgeoPart(b, doc, i.truncU32())
       var g = geometry()
       for (k in 0u64 until p.vertCount.toU64()) {
-        val v = cgeoVertex(b,doc,p.vertOffset+k.truncU32())
-        vertex(g,toVec(v.p),toVec(v.n),v.u.toF64(),v.v.toF64())
+        val v = cgeoVertex(b, doc, p.vertOffset + k.truncU32())
+        vertex(g, toVec(v.p), toVec(v.n), v.u.toF64(), v.v.toF64())
       }
       for (k in 0u64 until p.triCount.toU64()) {
-        for (j in 0u64 until 3u64) { putU32(g.t,cgeoPartVertex(b,doc,p,k.truncU32(),j.truncU32())-p.vertOffset) }
-        putU32(g.t,0)
+        for (j in 0u64 until 3u64) { putU32(
+          g.t,
+          cgeoPartVertex(b, doc, p, k.truncU32(), j.truncU32()) - p.vertOffset
+        ) }
+        putU32(g.t, 0)
       }
-      addPart(c,g,plain())
+      addPart(c, g, plain())
     }
   } else {
     val obj = objLoad(b)
     val g = when (obj) {
-      is Ok -> meshGeo(obj.value,0,obj.value.vertexCount(),0,obj.value.triCount())
+      is Ok -> meshGeo(obj.value, 0, obj.value.vertexCount(), 0, obj.value.triCount())
       is Err -> strands(b)?
     }
-    addPart(c,g,plain())
+    addPart(c, g, plain())
   }
   if (start == c.parts.len) { return Err("empty mesh: ${name}") }
-  Ok(remember(c,key,start,motion))
+  Ok(remember(c, key, start, motion))
 }
-
-
-
-

@@ -77,7 +77,7 @@ data Device(val dev: U64, val name: String, val binary: Bytes, val reflection: B
   val pipes: Array<U64, 18>, val variants: Buf<Variant>, val bits: U32,
   val ids: Array<U64, 46>, val capacity: Array<U64, 46>,
   val dirty: Bool, val builds: U64, val topBuilds: U64, val renders: U64,
-  val history: U64, val gpuNs: U64, val limit: U64, val atlas: Bytes, val previous: Bytes, val camera: Bytes)
+  val history: U64, val gpuNs: U64, val limit: U64, val atlas: Bytes, val previous: Bytes, val camera: Bytes, val rgba: Bytes, val png: Bytes, val rows: Bytes, val compressed: Bytes)
 
 fun smaller(a: U64, b: U64): U64 = if (a < b) a else b
 fun larger(a: U64, b: U64): U64 = if (a > b) a else b
@@ -102,7 +102,15 @@ fun upload(d: &mut Device, h: &mut GpuDevice, slot: U64, b: &Bytes): Bool {
   if (b.len == 0) { return h.bufferWrite(d.ids[slot], 0, Bytes.zeros(16)) }
   h.bufferWrite(d.ids[slot], 0, b)
 }
-fun texture(d: &mut Device, h: &mut GpuDevice, slot: U64, w: U32, height: U32, fmt: U32, b: &Bytes): Bool {
+fun texture(
+  d: &mut Device,
+  h: &mut GpuDevice,
+  slot: U64,
+  w: U32,
+  height: U32,
+  fmt: U32,
+  b: &Bytes
+): Bool {
   val t = h.texCreate(d.dev, w, height, 1, fmt, GPU_TEX_SAMPLED)
   if (t == 0) { return false }
   if (!h.texUpload(t, b)) { h.release(t); return false }
@@ -111,7 +119,13 @@ fun texture(d: &mut Device, h: &mut GpuDevice, slot: U64, w: U32, height: U32, f
   d.dirty = true
   true
 }
-fun startup(h: &mut GpuDevice, dev: U64, fs: &mut Fs, paths: &Paths, dir: &String): Result<Device, String> {
+fun startup(
+  h: &mut GpuDevice,
+  dev: U64,
+  fs: &mut Fs,
+  paths: &Paths,
+  dir: &String
+): Result<Device, String> {
   if (dev == 0) { return Err(failure(h)) }
   val metal = h.info(dev, GPU_INFO_BACKEND) == GPU_BACKEND_METAL.toU64()
   val ext = if (metal) "metallib" else "spv"
@@ -123,7 +137,7 @@ fun startup(h: &mut GpuDevice, dev: U64, fs: &mut Fs, paths: &Paths, dir: &Strin
   var desc = Bytes.zeros(256)
   val n = h.describe(dev, desc)
   var d = Device(dev, strRange(desc, 0, smaller(n, desc.len)), wf, wj, [0u64; 18], Buf<Variant>(),
-    0xffffffffu32, [0u64; 46], [0u64; 46], true, 0, 0, 0, 0, 0, 4194304, Bytes(), Bytes(), Bytes.zeros(76))
+    0xffffffffu32, [0u64; 46], [0u64; 46], true, 0, 0, 0, 0, 0, 4194304, Bytes(), Bytes(), Bytes.zeros(76), Bytes(), Bytes(), Bytes(), Bytes())
   d.pipes[BEGIN] = h.pipelineLoad(dev, d.binary, d.reflection, b"wfBegin")
   if (d.pipes[BEGIN] == 0) { return Err(failure(h)) }
   d.pipes[ADVANCE] = h.pipelineLoad(dev, d.binary, d.reflection, b"wfAdvance")
@@ -161,7 +175,8 @@ fun startup(h: &mut GpuDevice, dev: U64, fs: &mut Fs, paths: &Paths, dir: &Strin
       !texture(d, h, R_ALBEDOATLAS, 1, 1, GPU_FMT_RGBA8, x"ffffffff") ||
       !texture(d, h, R_HDRI, 1, 1, GPU_FMT_RGBA32F, Bytes.zeros(16)) ||
       !reserve(d, h, R_CONTROL, 256, false) || !reserve(d, h, R_ADAPTIVEARGS, 16, false) ||
-      !reserve(d, h, R_PARAMS, 8192, true) || !upload(d, h, R_HDRICDF, Bytes.zeros(16))) { return Err(failure(h)) }
+      !reserve(d, h, R_PARAMS, 8192, true) ||
+      !upload(d, h, R_HDRICDF, Bytes.zeros(16))) { return Err(failure(h)) }
   Ok(d)
 }
 fun choose(d: &mut Device, h: &mut GpuDevice, bits: U32): Bool {
@@ -200,59 +215,205 @@ fun bindResources(d: &mut Device, h: &mut GpuDevice): Bool {
   if (!d.dirty) { return true }
   for (k in 0u64 until GRADE + 1) {
     if (k < PHOTON || k > DEPOSIT || (d.bits & CAUSTICS) != 0u32) {
-    val p = d.pipes[k]
-    val swap = k == ODD || k == LAND || k == SPLAT
-    if ((k == BEGIN || k == FIRST || k == EVEN || k == ODD || k == ADVANCE || k == GATHER || k == PHOTON || k == LAND || k == SPLAT) && !h.bind(p, b"control", d.ids[R_CONTROL], 0)) { return false }
-    if ((k == BEGIN) && !h.bind(p, b"adaptiveArgs", d.ids[R_ADAPTIVEARGS], 0)) { return false }
-    if ((k == FIRST || k == EVEN || k == ODD || k == PHOTON || k == LAND) && !h.bind(p, b"sky", d.ids[R_SKY], 0)) { return false }
-    if ((k == FIRST || k == EVEN || k == ODD || k == PHOTON || k == LAND || k == SPLAT) && !h.bind(p, b"paths", d.ids[R_PATHS], 0)) { return false }
-    if ((k == FIRST || k == EVEN || k == ODD || k == LAND || k == SPLAT) && !h.bind(p, b"queue", d.ids[if (swap) R_SORTEDQUEUE else R_QUEUE], 0)) { return false }
-    if ((k == FIRST || k == EVEN || k == ODD || k == PHOTON || k == LAND) && !h.bind(p, b"sortedQueue", d.ids[if (swap) R_QUEUE else R_SORTEDQUEUE], 0)) { return false }
-    if ((k == FIRST || k == EVEN || k == ODD || k == PRIMARY || k == PHOTON || k == LAND) && !h.bind(p, b"accel", d.ids[R_ACCEL], 0)) { return false }
-    if ((k == FIRST || k == EVEN || k == ODD || k == PRIMARY || k == PHOTON || k == LAND) && !h.bind(p, b"instances", d.ids[R_INSTANCES], 0)) { return false }
-    if ((k == FIRST || k == EVEN || k == ODD || k == PRIMARY || k == PHOTON || k == LAND) && !h.bind(p, b"xforms", d.ids[R_XFORMS], 0)) { return false }
-    if ((k == FIRST || k == EVEN || k == ODD || k == PRIMARY || k == PHOTON || k == LAND) && !h.bind(p, b"tris", d.ids[R_TRIS], 0)) { return false }
-    if ((k == FIRST || k == EVEN || k == ODD || k == PRIMARY || k == PHOTON || k == LAND) && !h.bind(p, b"materials", d.ids[R_MATERIALS], 0)) { return false }
-    if ((k == FIRST || k == EVEN || k == ODD || k == PHOTON || k == LAND) && !h.bind(p, b"lights", d.ids[R_LIGHTS], 0)) { return false }
-    if ((k == FIRST || k == EVEN || k == ODD || k == PHOTON || k == LAND) && !h.bind(p, b"blueNoise", d.ids[R_BLUENOISE], 0)) { return false }
-    if ((k == FIRST || k == EVEN || k == ODD || k == PRIMARY || k == LAND) && !h.bind(p, b"albedoAtlas", d.ids[R_ALBEDOATLAS], 0)) { return false }
-    if ((k == FIRST || k == EVEN || k == ODD || k == PRIMARY || k == LAND) && !h.bind(p, b"normalAtlas", d.ids[R_ALBEDOATLAS], 0)) { return false }
-    if ((k == FIRST || k == EVEN || k == ODD || k == PRIMARY || k == LAND) && !h.bind(p, b"ormAtlas", d.ids[R_ALBEDOATLAS], 0)) { return false }
-    if ((k == FIRST || k == EVEN || k == ODD || k == LAND) && !h.bind(p, b"hdri", d.ids[R_HDRI], 0)) { return false }
-    if ((k == FIRST || k == EVEN || k == ODD || k == PRIMARY || k == PHOTON || k == LAND) && !h.bind(p, b"verts", d.ids[R_VERTS], 0)) { return false }
-    if ((k == FIRST || k == EVEN || k == ODD || k == LAND) && !h.bind(p, b"hdriCdf", d.ids[R_HDRICDF], 0)) { return false }
-    if ((k == FIRST || k == EVEN || k == ODD || k == PRIMARY || k == PHOTON || k == LAND) && !h.bind(p, b"optics", d.ids[R_OPTICS], 0)) { return false }
-    if ((k == FIRST || k == EVEN || k == ODD || k == PRIMARY || k == LAND) && !h.bind(p, b"texels", d.ids[R_TEXELS], 0)) { return false }
-    if ((k == FIRST || k == EVEN || k == ODD || k == GATHER || k == LAND || k == SPLAT) && !h.bind(p, b"radiance", d.ids[R_RADIANCE], 0)) { return false }
-    if ((k == FIRST || k == EVEN || k == ODD || k == LAND) && !h.bind(p, b"volumes", d.ids[R_VOLUMES], 0)) { return false }
-    if ((k == FIRST || k == EVEN || k == ODD || k == LAND) && !h.bind(p, b"voxels", d.ids[R_VOXELS], 0)) { return false }
-    if ((k == FIRST || k == EVEN || k == ODD || k == LAND) && !h.bind(p, b"ltNodes", d.ids[R_LTNODES], 0)) { return false }
-    if ((k == FIRST || k == EVEN || k == ODD || k == LAND) && !h.bind(p, b"ltEmitters", d.ids[R_LTEMITTERS], 0)) { return false }
-    if ((k == GATHER || k == DEPOSIT || k == PACK) && !h.bind(p, b"accum", d.ids[R_ACCUM], 0)) { return false }
-    if ((k == PRIMARY || k == PACK || k == STABLE) && !h.bind(p, b"gbuf", d.ids[R_GBUF], 0)) { return false }
-    if ((k == PRIMARY) && !h.bind(p, b"moved", d.ids[R_MOVED], 0)) { return false }
-    if ((k == PHOTON) && !h.bind(p, b"photons", d.ids[R_PHOTONS], 0)) { return false }
-    if ((k == SPLAT || k == DEPOSIT) && !h.bind(p, b"splat", d.ids[R_SPLAT], 0)) { return false }
-    if ((k == PACK) && !h.bind(p, b"color", d.ids[R_COLOR], 0)) { return false }
-    if ((k == PACK) && !h.bind(p, b"albedo", d.ids[R_ALBEDO], 0)) { return false }
-    if ((k == PACK) && !h.bind(p, b"normal", d.ids[R_NORMAL], 0)) { return false }
-    if ((k == RGB) && !h.bind(p, b"den", d.ids[R_DEN], 0)) { return false }
-    if ((k == GRADE) && !h.bind(p, b"out", d.ids[R_OUT], 0)) { return false }
-    if ((k == GRADE) && !h.bind(p, b"bloom", d.ids[R_BLOOM], 0)) { return false }
-    if ((k == GRADE) && !h.bind(p, b"streak", d.ids[R_STREAK], 0)) { return false }
+      val p = d.pipes[k]
+      val swap = k == ODD || k == LAND || k == SPLAT
+      if ((k == BEGIN || k == FIRST || k == EVEN || k == ODD || k == ADVANCE || k == GATHER || k == PHOTON || k == LAND || k == SPLAT) && !h.bind(
+        p,
+        b"control",
+        d.ids[R_CONTROL],
+        0
+      )) { return false }
+      if ((k == BEGIN) && !h.bind(p, b"adaptiveArgs", d.ids[R_ADAPTIVEARGS], 0)) { return false }
+      if ((k == FIRST || k == EVEN || k == ODD || k == PHOTON || k == LAND) && !h.bind(
+        p,
+        b"sky",
+        d.ids[R_SKY],
+        0
+      )) { return false }
+      if ((k == FIRST || k == EVEN || k == ODD || k == PHOTON || k == LAND || k == SPLAT) && !h.bind(
+        p,
+        b"paths",
+        d.ids[R_PATHS],
+        0
+      )) { return false }
+      if ((k == FIRST || k == EVEN || k == ODD || k == LAND || k == SPLAT) && !h.bind(
+        p,
+        b"queue",
+        d.ids[if (swap) R_SORTEDQUEUE else R_QUEUE],
+        0
+      )) { return false }
+      if ((k == FIRST || k == EVEN || k == ODD || k == PHOTON || k == LAND) && !h.bind(
+        p,
+        b"sortedQueue",
+        d.ids[if (swap) R_QUEUE else R_SORTEDQUEUE],
+        0
+      )) { return false }
+      if ((k == FIRST || k == EVEN || k == ODD || k == PRIMARY || k == PHOTON || k == LAND) && !h.bind(
+        p,
+        b"accel",
+        d.ids[R_ACCEL],
+        0
+      )) { return false }
+      if ((k == FIRST || k == EVEN || k == ODD || k == PRIMARY || k == PHOTON || k == LAND) && !h.bind(
+        p,
+        b"instances",
+        d.ids[R_INSTANCES],
+        0
+      )) { return false }
+      if ((k == FIRST || k == EVEN || k == ODD || k == PRIMARY || k == PHOTON || k == LAND) && !h.bind(
+        p,
+        b"xforms",
+        d.ids[R_XFORMS],
+        0
+      )) { return false }
+      if ((k == FIRST || k == EVEN || k == ODD || k == PRIMARY || k == PHOTON || k == LAND) && !h.bind(
+        p,
+        b"tris",
+        d.ids[R_TRIS],
+        0
+      )) { return false }
+      if ((k == FIRST || k == EVEN || k == ODD || k == PRIMARY || k == PHOTON || k == LAND) && !h.bind(
+        p,
+        b"materials",
+        d.ids[R_MATERIALS],
+        0
+      )) { return false }
+      if ((k == FIRST || k == EVEN || k == ODD || k == PHOTON || k == LAND) && !h.bind(
+        p,
+        b"lights",
+        d.ids[R_LIGHTS],
+        0
+      )) { return false }
+      if ((k == FIRST || k == EVEN || k == ODD || k == PHOTON || k == LAND) && !h.bind(
+        p,
+        b"blueNoise",
+        d.ids[R_BLUENOISE],
+        0
+      )) { return false }
+      if ((k == FIRST || k == EVEN || k == ODD || k == PRIMARY || k == LAND) && !h.bind(
+        p,
+        b"albedoAtlas",
+        d.ids[R_ALBEDOATLAS],
+        0
+      )) { return false }
+      if ((k == FIRST || k == EVEN || k == ODD || k == PRIMARY || k == LAND) && !h.bind(
+        p,
+        b"normalAtlas",
+        d.ids[R_ALBEDOATLAS],
+        0
+      )) { return false }
+      if ((k == FIRST || k == EVEN || k == ODD || k == PRIMARY || k == LAND) && !h.bind(
+        p,
+        b"ormAtlas",
+        d.ids[R_ALBEDOATLAS],
+        0
+      )) { return false }
+      if ((k == FIRST || k == EVEN || k == ODD || k == LAND) && !h.bind(
+        p,
+        b"hdri",
+        d.ids[R_HDRI],
+        0
+      )) { return false }
+      if ((k == FIRST || k == EVEN || k == ODD || k == PRIMARY || k == PHOTON || k == LAND) && !h.bind(
+        p,
+        b"verts",
+        d.ids[R_VERTS],
+        0
+      )) { return false }
+      if ((k == FIRST || k == EVEN || k == ODD || k == LAND) && !h.bind(
+        p,
+        b"hdriCdf",
+        d.ids[R_HDRICDF],
+        0
+      )) { return false }
+      if ((k == FIRST || k == EVEN || k == ODD || k == PRIMARY || k == PHOTON || k == LAND) && !h.bind(
+        p,
+        b"optics",
+        d.ids[R_OPTICS],
+        0
+      )) { return false }
+      if ((k == FIRST || k == EVEN || k == ODD || k == PRIMARY || k == LAND) && !h.bind(
+        p,
+        b"texels",
+        d.ids[R_TEXELS],
+        0
+      )) { return false }
+      if ((k == FIRST || k == EVEN || k == ODD || k == GATHER || k == LAND || k == SPLAT) && !h.bind(
+        p,
+        b"radiance",
+        d.ids[R_RADIANCE],
+        0
+      )) { return false }
+      if ((k == FIRST || k == EVEN || k == ODD || k == LAND) && !h.bind(
+        p,
+        b"volumes",
+        d.ids[R_VOLUMES],
+        0
+      )) { return false }
+      if ((k == FIRST || k == EVEN || k == ODD || k == LAND) && !h.bind(
+        p,
+        b"voxels",
+        d.ids[R_VOXELS],
+        0
+      )) { return false }
+      if ((k == FIRST || k == EVEN || k == ODD || k == LAND) && !h.bind(
+        p,
+        b"ltNodes",
+        d.ids[R_LTNODES],
+        0
+      )) { return false }
+      if ((k == FIRST || k == EVEN || k == ODD || k == LAND) && !h.bind(
+        p,
+        b"ltEmitters",
+        d.ids[R_LTEMITTERS],
+        0
+      )) { return false }
+      if ((k == GATHER || k == DEPOSIT || k == PACK) && !h.bind(
+        p,
+        b"accum",
+        d.ids[R_ACCUM],
+        0
+      )) { return false }
+      if ((k == PRIMARY || k == PACK || k == STABLE) && !h.bind(
+        p,
+        b"gbuf",
+        d.ids[R_GBUF],
+        0
+      )) { return false }
+      if ((k == PRIMARY) && !h.bind(p, b"moved", d.ids[R_MOVED], 0)) { return false }
+      if ((k == PHOTON) && !h.bind(p, b"photons", d.ids[R_PHOTONS], 0)) { return false }
+      if ((k == SPLAT || k == DEPOSIT) && !h.bind(p, b"splat", d.ids[R_SPLAT], 0)) { return false }
+      if ((k == PACK) && !h.bind(p, b"color", d.ids[R_COLOR], 0)) { return false }
+      if ((k == PACK) && !h.bind(p, b"albedo", d.ids[R_ALBEDO], 0)) { return false }
+      if ((k == PACK) && !h.bind(p, b"normal", d.ids[R_NORMAL], 0)) { return false }
+      if ((k == RGB) && !h.bind(p, b"den", d.ids[R_DEN], 0)) { return false }
+      if ((k == GRADE) && !h.bind(p, b"out", d.ids[R_OUT], 0)) { return false }
+      if ((k == GRADE) && !h.bind(p, b"bloom", d.ids[R_BLOOM], 0)) { return false }
+      if ((k == GRADE) && !h.bind(p, b"streak", d.ids[R_STREAK], 0)) { return false }
+    }
   }
-  }
-  if (!bindAt(d,h,PACK,b"p",R_PARAMS,0) || !bindAt(d,h,RGB,b"p",R_PARAMS,256) ||
-      !bindAt(d,h,GRADE,b"p",R_PARAMS,256) || !bindAt(d,h,STABLE,b"p",R_PARAMS,512)) { return false }
+  if (!bindAt(d, h, PACK, b"p", R_PARAMS, 0) || !bindAt(d, h, RGB, b"p", R_PARAMS, 256) ||
+      !bindAt(d, h, GRADE, b"p", R_PARAMS, 256) ||
+      !bindAt(d, h, STABLE, b"p", R_PARAMS, 512)) { return false }
   d.dirty = false
   true
+}
+// Variant pipelines are aliased by the active slots. Release their owners once.
+fun dispose(d: &Device, c: &Cache, h: &mut GpuDevice) {
+  for (k in 0u64 until 18u64) {
+    if (k != FIRST && k != EVEN && k != ODD && k != PHOTON && k != LAND) { h.release(d.pipes[k]) }
+  }
+  for (i in 0u64 until d.variants.len) {
+    for (k in 0u64 until 5u64) { h.release(d.variants[i].pipes[k]) }
+  }
+  for (k in 0u64 until 46u64) { h.release(d.ids[k]) }
+  for (k in 0u64 until c.ready) {
+    val p = c.parts[k]
+    h.release(p.blas); h.release(p.vertex); h.release(p.index)
+  }
 }
 fun submit(d: &mut Device, h: &GpuDevice, e: &mut GpuEncoder, cmd: U64): Bool {
   if (!e.submitWait(cmd)) { return false }
   d.gpuNs = d.gpuNs + h.info(d.dev, GPU_INFO_LAST_GPU_NS)
   true
 }
-
-
-
-

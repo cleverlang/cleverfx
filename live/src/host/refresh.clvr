@@ -4,54 +4,108 @@ import cleverfx_cli.util.*
 import cleverfx.hal.*
 import cleverfx.host.loaders.*
 
-fun refresh(s: &mut Scene,c: &mut Cache,d: &mut Device,h: &mut GpuDevice,e: &mut GpuEncoder,cmd: U64): Result<Bool,String> {
+// Ordinary rigid edits leave all shading and geometry tables intact. Only the
+// changed transform ranges and the compact HAL instance list need submitting.
+fun patchTransforms(t: &mut Tables, objects: &Buf<Object3>, pending: &Buf<U64>,
+  d: &Device, h: &mut GpuDevice): Bool {
+  for (i in 0u64 until pending.len) {
+    val k = pending[i]
+    val o = objects[k]
+    val r = rotation(o.pose.rot)
+    val m =
+      M3(matvec(r, product(o.local.c0, o.pose.scale)), matvec(r, product(o.local.c1, o.pose.scale)),
+        matvec(r, product(o.local.c2, o.pose.scale)))
+    val det = vdot(m.c0, vcross(m.c1, m.c2))
+    if (!(det.abs() > 1.0e-30f64)) { return false }
+    val x = Placement(m, vadd(o.origin, o.pose.pos), o.shape.first, 0, o.pose.scale)
+    writeTransform(t, o, x, k, true, 1.0f64 / det)
+    if (!h.bufferWrite(d.ids[R_XFORMS], k * 208, t.xf.sub(k * 208, 208))) { return false }
+  }
+  true
+}
+fun rebuild(d: &mut Device, h: &mut GpuDevice, e: &mut GpuEncoder, cmd: U64, ins: &Bytes): Bool {
+  val top = e.tlasBuild(cmd, ins, 0)
+  if (top == 0) { return false }
+  if (d.ids[R_ACCEL] != 0) { h.release(d.ids[R_ACCEL]) }
+  d.ids[R_ACCEL] = top
+  d.dirty = true
+  d.topBuilds = d.topBuilds + 1
+  true
+}
+fun refresh(
+  s: &mut Scene,
+  c: &mut Cache,
+  d: &mut Device,
+  h: &mut GpuDevice,
+  e: &mut GpuEncoder,
+  cmd: U64
+): Result<Bool, String> {
   if (!s.stale) { return Ok(true) }
+  if (s.pending.len > 0 && s.retained.ins.len > 0 && s.instances.len > 0 && s.shutter == 0.0f64 && s.previous.len == 0) {
+    val pending = s.pending.share()
+    val objects = s.objects.share()
+    s.pending.clear()
+    s.instances = Bytes()
+    if (patchTransforms(s.retained, objects, pending, d, h)) {
+      if (!rebuild(d, h, e, cmd, s.retained.ins)) { return Err(failure(h)) }
+      val placed = s.retained.ins.share()
+      s.instances = placed
+      s.stale = false
+      return Ok(true)
+    }
+  }
+  s.pending.clear()
   var t = tables(s)
+  var simple = s.takes.len == 0 && s.media.len == 0 && s.previous.len == 0
   var moving = false
   for (i in 0u64 until s.objects.len) {
     val o = s.objects[i]
+    if (o.shape.count != 1 || !o.pose.visible) { simple = false }
     if (o.shape.motion != 0) {
       moving = true
-      if (!refit(c,d,h,e,cmd,o.shape,s.time)) { return Err(failure(h)) }
+      if (!refit(c, d, h, e, cmd, o.shape, s.time)) { return Err(failure(h)) }
     }
     var previous = GLB_NONE
     var id = 0u64
-    for (j in 0u64 until copies(s,o)) {
-      val placed = placement(s,o,j)
+    for (j in 0u64 until copies(s, o)) {
+      val placed = placement(s, o, j)
       if (placed != null) {
-        val x = atShutter(s,o,i,j,placed)
-        if (o.light < s.lights.len/96) { light(t.lights,i,o,x) }
+        val x = atShutter(s, o, i, j, placed)
+        if (o.light < s.lights.len / 96) { light(t.lights, i, o, x) }
         val p = c.parts[x.part]
         if (previous != x.part) {
-          id = shade(t,s.mats[if (o.mat < s.mats.len) o.mat else 0],o,p)
+          id = shade(t, s.mats[if (o.mat < s.mats.len) o.mat else 0], o, p)
           previous = x.part
         }
-        instance(t,o,i,p,x,id)
-        if (o.pose.visible) { emitTriangles(t,c,p,x,id) }
+        instance(t, o, i, p, x, id)
+        if (o.pose.visible) { emitTriangles(t, c, p, x, id) }
       }
     }
   }
-  if (t.ins.len == 0 || t.ins.len/112 > 65536) { return Err("scene needs 1 to 65536 visible instances") }
-  val q = photons(t,s,c)
+  if (t.ins.len == 0 || t.ins.len / 112 > 65536) { return Err("scene needs 1 to 65536 visible instances") }
+  val q = photons(t, s, c)
   val nodes = lightTree(t)
-  volumes(t,s,d,h)?
-  if (t.mat.len/160 > 4096) { return Err("too many distinct materials") }
-  if (!upload(d,h,R_PHOTONS,q) || !upload(d,h,R_LTNODES,nodes) || !upload(d,h,R_LTEMITTERS,t.emit) ||
-      !upload(d,h,R_LIGHTS,t.lights) || !upload(d,h,R_SKY,s.sky) || !upload(d,h,R_INSTANCES,t.shade) ||
-      !upload(d,h,R_XFORMS,t.xf) || !upload(d,h,R_MATERIALS,t.mat) || !upload(d,h,R_OPTICS,t.opt) ||
-      !reserve(d,h,R_MOVED,t.ins.len/112*48,true)) { return Err(failure(h)) }
+  volumes(t, s, d, h)?
+  if (t.mat.len / 160 > 4096) { return Err("too many distinct materials") }
+  if (!upload(d, h, R_PHOTONS, q) || !upload(d, h, R_LTNODES, nodes) || !upload(
+    d,
+    h,
+    R_LTEMITTERS,
+    t.emit
+  ) ||
+      !upload(d, h, R_LIGHTS, t.lights) || !upload(d, h, R_SKY, s.sky) ||
+      !upload(d, h, R_INSTANCES, t.shade) ||
+      !upload(d, h, R_XFORMS, t.xf) || !upload(d, h, R_MATERIALS, t.mat) ||
+      !upload(d, h, R_OPTICS, t.opt) ||
+      !reserve(d, h, R_MOVED, t.ins.len / 112 * 48, true)) { return Err(failure(h)) }
   if (moving || s.instances != t.ins || d.ids[R_ACCEL] == 0) {
-    val top = e.tlasBuild(cmd,t.ins,0)
-    if (top == 0) { return Err(failure(h)) }
-    if (d.ids[R_ACCEL] != 0) { h.release(d.ids[R_ACCEL]) }
-    d.ids[R_ACCEL] = top
-    d.dirty = true
-    d.topBuilds = d.topBuilds+1
+    if (!rebuild(d, h, e, cmd, t.ins)) { return Err(failure(h)) }
     s.instances = t.ins.share()
   }
   s.flags = t.mask
   s.features = t.bits.truncU32()
+  if (simple && !moving && (t.bits & (8 | CAUSTICS.toU64())) == 0) { s.retained = t }
+  else { s.retained.ins = Bytes() }
   s.stale = false
   Ok(true)
 }
-
