@@ -17,6 +17,7 @@
 #   cleverfx mcp                                          serve eight agent tools over stdio (JSON-RPC 2.0)
 #   cleverfx viewport <scene> [--port N]                  live viewport at http://127.0.0.1:8765
 #   cleverfx plugin init|list|validate|fetch ...          create, inspect and verify CleverFX plugins
+#   cleverfx warm [--engines N]                           compile common kernels ahead (after install or a driver update)
 #   cleverfx version                                      print version
 #
 # Sandboxing is ON by default: scenes compile with CleverLang's kernel Seatbelt sandbox (`--sandbox`),
@@ -343,6 +344,28 @@ cmd_doctor() {
   echo "  python:      not required"
   echo "  sandbox:     default ON (Seatbelt kernel sandbox + Fs/Net ban + realpath asset jail)"
   [[ "$ok" == 1 ]] || return 1
+}
+
+# Compiles the kernels of common scenes once, so that later first pictures find them in the driver's cache.
+# On NVIDIA a running engine holds one cache file until it exits, and the next engine uses another file, so
+# --engines N fills one for each of N engines that will run at the same time. Metal shares one cache.
+# Exit codes: 0 done, 1 not possible here (the reason is on stderr), 130 interrupted. Nothing needs undoing
+# after a failure: what was compiled stays usable, and the next run goes on from there.
+cmd_warm() {
+  need_live
+  local n=1 i status=0 pids=()
+  [[ "$(uname -s)" == "Darwin" ]] || n=2
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --engines) [[ $# -ge 2 && "$2" =~ ^[1-9][0-9]?$ ]] || die "--engines takes 1 to 99"; n=$2; shift 2 ;;
+      *) die "usage: cleverfx warm [--engines N]" ;;
+    esac
+  done
+  echo "cleverfx: compiling kernels for the GPU driver's cache, once. This can take two minutes..." >&2
+  trap 'kill "${pids[@]}" 2>/dev/null; exit 130' INT TERM
+  for ((i = 0; i < n; i++)); do CLEVER_ROOT=/ "$LIVE" --warm & pids+=($!); done
+  for i in "${pids[@]}"; do wait "$i" || status=1; done
+  return $status
 }
 
 cmd_install_skill() {
@@ -983,6 +1006,7 @@ case "$sub" in
   init)    cmd_init "$@" ;;
   import)  cmd_import "$@" ;;
   install-skill) cmd_install_skill "$@" ;;
+  warm)    cmd_warm "$@" ;;
   build)   [[ "$LAYOUT" == "repo" ]] || die "build is only available in a source checkout"; exec "$ROOT/tools/build.sh" "$@" ;;
   check)   [[ "$LAYOUT" == "repo" ]] || die "check is only available in a source checkout"; cmd_check ;;
   spec)    cmd_spec "$@" ;;

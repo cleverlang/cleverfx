@@ -162,6 +162,12 @@ case ":$PATH:" in
 esac
 echo "Install agent skill:  cleverfx install-skill"
 echo "Create your first shot:  cleverfx init my-shot && cleverfx preview my-shot --strict --out my-shot/preview.png"
+# Optional, and last: CleverFX is installed whatever happens here, Ctrl-C included.
+if [[ -z "${CLEVERFX_NO_WARM:-}" ]]; then
+  trap : INT
+  "$PREFIX/bin/cleverfx" warm || echo "Kernels were not compiled ahead, so each kind of scene starts slower the first time. Try again with: cleverfx warm"
+fi
+exit 0
 EOF
 chmod +x "$STAGE/install.sh"
 
