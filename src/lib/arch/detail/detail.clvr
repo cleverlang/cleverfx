@@ -1,0 +1,71 @@
+package cleverfx
+import std.*
+import self.math.*
+import self.types.*
+import self.scene.*
+import self.modeling.*
+import self.geo.spatial.*
+import self.geo.ops.*
+import self.geo.mesh.*
+
+// Shared shop operations. Positions are local to Scene.at, lengths are full extents.
+internal fun polar(r: F32, a: F32, z: F32 = 0.0f32): Vec3 = v3(r * a.cos(), r * a.sin(), z)
+internal fun phase(i: U32, count: U32): F32 = TAU * i.toF32() / count.toF32()
+internal fun side(i: U32): F32 = if (i == 0u32) { -1.0f32 } else { 1.0f32 }
+
+fun Scene.slab(&mut this, mat: Mat, p: Vec3, w: F32, d: F32, h: F32, bevel: F32 = 0.018f32) {
+  val half = v3(w, d, h).scale(0.5f32)
+  val edge = clampf(bevel, 0.0f32, clampf(half.x, 0.0f32, clampf(half.y, 0.0f32, half.z)) * 0.95f32)
+  rbox(RBox(c = p, half = half, r = edge, mat = mat))
+}
+
+fun Scene.rod(&mut this, mat: Mat, a: Vec3, b: Vec3, r: F32) {
+  cyl(Cyl(a = a, b = b, r = r, mat = mat))
+}
+
+fun Scene.disc(&mut this, mat: Mat, p: Vec3, r: F32, h: F32) {
+  rod(mat, p, p + Vec3(z = h), r)
+}
+
+fun Scene.bead(&mut this, mat: Mat, p: Vec3, r: F32) {
+  sphere(Sphere(c = p, r = r, mat = mat))
+}
+
+fun Scene.rim(&mut this, mat: Mat, p: Vec3, r: F32, wire: F32, axis: U8 = 122u8) {
+  torus(Torus(c = p, axis = axis, major = r, minor = wire, mat = mat))
+}
+
+fun Scene.pipe(&mut this, mat: Mat, points: &Buf<Vec3>, r: F32, closed: Bool = false) {
+  triMesh(sweep(points, Buf<F32>(), profileCircle(r, 12u32), true, closed, !closed), mat)
+}
+
+// Return the section to its starting point so the bore is open and the metal is closed.
+internal fun washer(inner: F32, outer: F32, h: F32, bevel: F32, n: U32 = 80u32): TriMesh {
+  var section = Buf<Vec2>()
+  val b = clampf(bevel, 0.0f32, clampf(h, 0.0f32, outer - inner) * 0.45f32)
+  section.push(Vec2(outer - b, 0.0f32))
+  section.push(Vec2(outer, b))
+  section.push(Vec2(outer, h - b))
+  section.push(Vec2(outer - b, h))
+  section.push(Vec2(inner + b, h))
+  section.push(Vec2(inner, h - b))
+  section.push(Vec2(inner, b))
+  section.push(Vec2(inner + b, 0.0f32))
+  section.push(section[0u64])
+  lathe(section, n)
+}
+
+fun Scene.alloy(&mut this, color: Vec3, rough: F32 = 0.24f32): Mat =
+  metal(Metal(col = color, rough = rough))
+
+fun Scene.brassFinish(&mut this): Mat = alloy(rgb(0.91f32, 0.56f32, 0.21f32))
+
+fun Scene.enamel(&mut this, color: Vec3, rough: F32 = 0.32f32): Mat =
+  plastic(Plastic(col = color, rough = rough, coat = 0.35f32, coatRough = 0.08f32))
+
+fun Scene.timber(&mut this, color: Vec3): Mat =
+  plastic(Plastic(col = color, patCol2 = color.scale(0.38f32), pattern = PAT_WOOD, patScale = 4.5f32, rough = 0.42f32))
+
+fun Scene.masonry(&mut this, color: Vec3): Mat =
+  clay(Clay(col = color, patCol2 = color.scale(0.68f32), pattern = PAT_CONCRETE,
+    sss = 0.0f32, bump = 0.085f32, bumpScale = 24.0f32, patScale = 1.8f32))

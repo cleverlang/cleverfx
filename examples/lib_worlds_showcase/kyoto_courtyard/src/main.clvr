@@ -1,0 +1,98 @@
+package kyoto_courtyard
+import std.*
+import cleverfx.*
+import cleverfx.lib.arch.*
+
+
+private fun lantern(sc: &mut Scene, pos: Vec3, frame: Mat, silk: Mat) {
+  sc.at(pos) {
+    cyl(Cyl(a = Vec3(), b = Vec3(z = 0.64f32), r = 0.086f32, mat = frame))
+    for (i in 0u32 until 2u32) {
+      rbox(RBox(c = Vec3(z = 0.62f32 + i.toF32() * 0.54f32), half = v3(0.277f32, 0.277f32, 0.052f32), mat = frame))
+    }
+    cyl(Cyl(a = Vec3(z = 0.65f32), b = Vec3(z = 1.13f32), r = 0.207f32, mat = silk))
+    for (i in 0u32 until 8u32) {
+      torus(Torus(c = Vec3(z = 0.69f32 + 0.058f32 * i.toF32()), major = 0.208f32, minor = 0.009f32, mat = frame))
+    }
+    for (i in 0u32 until 4u32) {
+      val p = orbit(Vec3(), 0.23f32, i.toF32() * HALF_PI + 0.785f32, 0.64f32)
+      cyl(Cyl(a = p, b = p + Vec3(z = 0.53f32), r = 0.021f32, mat = frame))
+    }
+    sphere(Sphere(c = Vec3(z = 0.87f32), r = 0.24f32, lightRad = rgb(9.0f32, 3.16f32, 0.68f32), nocam = true, soft = true))
+  }
+}
+
+@limits(heap = 768 MiB)
+fun main(io: Io): U8 {
+  val (sout, _, _, _, _, _, _, _) = io
+  var out = sout
+  runScene(out) {
+    sky(Sky(zenith = rgb(0.155f32, 0.225f32, 0.41f32), nadir = rgb(0.086f32, 0.114f32, 0.19f32)))
+    camera(Cam(pos = v3(2.13f32, -16.36f32, 5.24f32), target = v3(0.15f32, 1.86f32, 1.79f32), lens = 36.5f32))
+    softbox(Softbox(pos = v3(-6.0f32, -1.5f32, 8.7f32), size = 3.9f32, rad = rgb(4.6f32, 3.15f32, 2.19f32)))
+    softbox(Softbox(pos = v3(4.0f32, 7.2f32, 8.0f32), size = 3.3f32, rad = rgb(1.21f32, 2.47f32, 4.33f32)))
+    val ground = clay(Clay(col = rgb(0.082f32, 0.095f32, 0.064f32), pattern = PAT_CONCRETE, sss = 0.0f32))
+    val frame = metal(Metal(col = rgb(0.14f32, 0.076f32, 0.043f32)))
+    val silk = emit(Emit(rad = rgb(6.0f32, 2.6f32, 0.64f32)))
+    val wall = clay(Clay(col = rgb(0.43f32, 0.345f32, 0.25f32), pattern = PAT_CONCRETE, sss = 0.0f32))
+    for (s in 0u32 until 2u32) {
+      val sign = 2.0f32 * s.toF32() - 1.0f32
+      rbox(RBox(c = Vec3(y = sign * 10.8f32, z = -0.4f32), half = v3(21.0f32, 6.75f32, 0.39f32), mat = ground))
+      rbox(RBox(c = Vec3(x = sign * 12.9f32, z = -0.4f32), half = v3(6.3f32, 4.1f32, 0.39f32), mat = ground))
+    }
+    softbox(Softbox(pos = v3(6.5f32, -5.0f32, 4.2f32), aim = v3(3.5f32, 0.4f32, 2.6f32), size = 1.8f32, rad = rgb(5.1f32, 2.3f32, 1.06f32)))
+    courtyardPool()
+    for (i in 0u32 until 2u32) {
+      val x = if (i == 0u32) { -6.04f32 } else { 0.83f32 }
+      rbox(RBox(c = v3(x, -1.32f32, -0.239f32), half = v3(0.76f32, 1.26f32, 0.29f32), r = 0.115f32, mat = wall))
+    }
+    at(v3(-2.11f32, 7.16f32, 0.0f32)) { japanesePavilion() }
+    at(v3(3.7f32, 0.4f32, -0.29f32)) { toriiGate() }
+    at(v3(-2.64f32, -1.32f32, -0.08f32)) { stoneArchBridge() }
+    for (i in 0u32 until 7u32) {
+      val x = i.toF32() * 2.05f32 - 6.15f32
+      if (i != 5u32) { lantern(this, v3(x, 4.59f32, 0.11f32), frame, silk) }
+    }
+    lantern(this, v3(-5.35f32, -4.49f32, 0.11f32), frame, silk)
+    lantern(this, v3(5.76f32, -4.49f32, 0.11f32), frame, silk)
+    // Plaster garden wall and staggered grove of jointed bamboo.
+    rbox(RBox(c = Vec3(y = 11.0f32, z = 1.15f32), half = v3(26.0f32, 0.23f32, 1.15f32), mat = wall))
+    rbox(RBox(c = Vec3(y = 11.0f32, z = 2.36f32), half = v3(26.0f32, 0.35f32, 0.11f32), mat = frame))
+    val bamboo = plastic(Plastic(col = rgb(0.105f32, 0.149f32, 0.074f32), pattern = PAT_WOOD))
+    var leaves = TriMesh()
+    for (i in 0u32 until 74u32) {
+      val a = i.toF32()
+      val p = v3(a * 0.41f32 - 15.0f32, 12.0f32 + 1.5f32 * (a * 7.2f32).sin().abs(), 0.0f32)
+      val d = v3(0.87f32 * (a * 0.76f32).cos(), 0.0f32, 12.0f32 + 1.7f32 * a.sin())
+      cyl(Cyl(a = p, b = p + d, r = 0.083f32 + 0.03f32 * a.cos(), mat = bamboo))
+      for (j in 2u32 until 6u32) {
+        val q = p + d.scale(j.toF32() * 0.108f32)
+        cyl(Cyl(a = q, b = q + Vec3(z = 0.034f32), r = 0.12f32, mat = ground))
+        // Paired sprays, folded blades with drooping tips.
+        for (k in 0u32 until 2u32) {
+          val angle = a * 7.1f32 + j.toF32() * 1.7f32 + k.toF32() * PI
+          val dir = v3(angle.cos(), angle.sin(), 0.45f32)
+          val across = v3(-dir.y, dir.x, 0.0f32)
+          var stem = Buf<Vec3>()
+          stem.push(q)
+          stem.push(q + dir.scale(1.21f32))
+          leaves.merge(sweep(stem, Buf<F32>(), profileCircle(0.016f32, 5u32), true, false))
+          for (l in 0u32 until 14u32) {
+            val f = l.toF32() / 14.0f32
+            val start = q + dir.scale(0.18f32 + f)
+            val axis = dir.scale(0.28f32) + across.scale(0.34f32 * (l.toF32() * 2.9f32).cos())
+            val mid = start + axis.scale(0.58f32)
+            val b = leaves.addVertex(start)
+            leaves.addVertex(mid + across.scale(0.07f32))
+            leaves.addVertex(start + axis - Vec3(z = 0.32f32 * f))
+            leaves.addVertex(mid - across.scale(0.07f32))
+            leaves.addTriangle(b, b + 2u32, b + 1u32)
+            leaves.addTriangle(b, b + 3u32, b + 2u32)
+          }
+        }
+      }
+    }
+    leaves.recomputeFlatNormals()
+    triMesh(leaves, bamboo)
+  }
+}

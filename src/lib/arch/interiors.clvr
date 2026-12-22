@@ -1,0 +1,200 @@
+package cleverfx
+import std.*
+import self.math.*
+import self.types.*
+import self.scene.*
+import self.modeling.*
+import self.geo.spatial.*
+import self.geo.ops.*
+import self.geo.mesh.*
+import self.lib.arch.detail.*
+
+// The nave runs along Y. The open central bay admits a diagonal shaft onto the dais.
+fun Scene.brutalistHall(&mut this, bays: U32 = 7u32) {
+  val count = if (bays < 3u32) { 3u32 } else { bays }
+  val length = count.toF32() * 3.6f32
+  val stone = masonry(rgb(0.43f32, 0.39f32, 0.34f32))
+  val board = masonry(rgb(0.26f32, 0.26f32, 0.25f32))
+  val basalt = plastic(Plastic(col = rgb(0.097f32, 0.113f32, 0.125f32), rough = 0.24f32, pattern = PAT_CONCRETE))
+  val bronze = alloy(rgb(0.38f32, 0.22f32, 0.11f32))
+  slab(board, Vec3(z = -0.25f32), 16.0f32, length, 0.36f32)
+  for (i in 0u32 until count) {
+    val y = (i.toF32() + 0.5f32) * 3.6f32 - length * 0.5f32
+    for (j in 0u32 until 8u32) {
+      val x = j.toF32() * 2.0f32 - 7.0f32
+      for (k in 0u32 until 2u32) {
+        slab(basalt, v3(x, y + side(k) * 0.9f32, -0.04f32), 1.993f32, 1.792f32, 0.08f32, 0.004f32)
+      }
+      if (x.abs() > 1.5f32 || y.abs() > 1.81f32) {
+        slab(board, v3(x, y, 8.41f32), 2.0f32, 3.6f32, 0.24f32)
+        slab(stone, v3(x, y, 8.27f32), 1.65f32, 3.24f32, 0.12f32)
+      }
+      if (x > -7.0f32 && (x != 1.0f32 || y.abs() > 1.81f32)) {
+        slab(stone, v3(x - 1.0f32, y, 7.96f32), 0.24f32, 3.6f32, 0.69f32)
+      }
+    }
+    slab(stone, v3(0.0f32, y + 1.8f32, 7.86f32), 16.0f32, 0.32f32, 0.91f32)
+    for (s in 0u32 until 2u32) {
+      val sign = side(s)
+      val foot = v3(sign * 4.46f32, y + 1.8f32, 0.0f32)
+      slab(board, foot + Vec3(z = 3.8f32), 1.16f32, 1.05f32, 7.6f32)
+      for (j in 0u32 until 6u32) {
+        slab(stone, foot + v3(-sign * 0.62f32, (j.toF32() - 2.5f32) * 0.174f32, 3.81f32), 0.26f32, 0.112f32, 7.46f32)
+      }
+      for (j in 0u32 until 3u32) {
+        val step = j.toF32()
+        slab(stone, foot + Vec3(z = 7.04f32 + step * 0.21f32), 1.7f32 + step * 0.54f32, 1.32f32 + step * 0.32f32, 0.22f32)
+      }
+      slab(board, v3(sign * 7.8f32, y, 4.1f32), 0.4f32, 3.28f32, 8.2f32)
+      slab(bronze, v3(sign * 3.3f32, y, 0.001f32), 0.035f32, 3.598f32, 0.006f32)
+    }
+  }
+  for (j in 0u32 until 12u32) {
+    slab(stone, v3((j.toF32() - 5.5f32) * 1.31f32, length * 0.5f32, 4.0f32), 1.22f32, 0.65f32, 8.0f32)
+  }
+}
+
+fun Scene.spiralStaircase(&mut this, steps: U32 = 36u32, start: F32 = -1.5707963f32) {
+  val black = alloy(gray(0.11f32), 0.36f32)
+  val rail = brassFinish()
+  val oak = timber(rgb(0.49f32, 0.23f32, 0.095f32))
+  val pitch = TAU / 22.0f32
+  val rise = 0.185f32
+  disc(black, Vec3(), 0.16f32, steps.toF32() * rise + 1.0f32)
+  var fan = Buf<Vec2>()
+  fan.push(Vec2(0.105f32, -0.022f32))
+  for (k in 0u32 until 9u32) {
+    val a = pitch * (k.toF32() / 8.0f32 - 0.5f32)
+    fan.push(Vec2(1.52f32 * a.cos(), 1.52f32 * a.sin()))
+  }
+  fan.push(Vec2(0.105f32, 0.022f32))
+  val tread = extrude(fan, 0.089f32, 0.011f32)
+  var path = Buf<Vec3>()
+  for (i in 0u32 until steps) {
+    val a = start + pitch * i.toF32()
+    val z = (i.toF32() + 1.0f32) * rise
+    triMesh(tread, oak, Vec3(z = z - 0.089f32), Vec3(z = a))
+    rod(black, Vec3(z = z - 0.117f32), polar(1.42f32, a, z - 0.117f32), 0.045f32)
+    rim(rail, Vec3(z = z), 0.165f32, 0.012f32)
+    for (k in 0u32 until 5u32) {
+      val u = k.toF32() / 5.0f32 - 0.4f32
+      val end = polar(1.455f32, a + pitch * u, z + 0.96f32 + u * rise)
+      path.push(end)
+      if (k % 2u32 == 0u32) { rod(black, Vec3(end.x, end.y, z), end, 0.014f32) }
+    }
+  }
+  if (steps > 0u32) { pipe(rail, path, 0.039f32) }
+}
+
+fun Scene.classicalColonnade(&mut this, columns: U32 = 6u32) {
+  val marble = masonry(rgb(0.84f32, 0.745f32, 0.61f32))
+  val width = columns.toF32() * 2.25f32
+  var section = Buf<Vec2>()
+  section.push(Vec2(0.61f32, 0.16f32)); section.push(Vec2(0.61f32, 0.24f32))
+  section.push(Vec2(0.48f32, 0.31f32)); section.push(Vec2(0.46f32, 0.41f32))
+  section.push(Vec2(0.41f32, 0.46f32))
+  val base = polyLathe(section, 64u32)
+  // Concave channels with narrow fillets, slight entasis, taper towards the neck.
+  var rows = Buf<Vec3>()
+  for (j in 0u32 until 13u32) {
+    val t = j.toF32() / 12.0f32
+    for (k in 0u32 until 160u32) {
+      val a = phase(k, 160u32)
+      val r = 0.415f32 - 0.075f32 * t + 0.022f32 * (t * PI).sin() - 0.038f32 * (PI * (k % 8u32).toF32() / 8.0f32).sin()
+      rows.push(polar(r, a, 0.445f32 + 4.19f32 * t))
+    }
+  }
+  val shaft = loft(rows, 13u32, 160u32, true)
+  for (i in 0u32 until columns) {
+    val p = Vec3(x = (i.toF32() + 0.5f32) * 2.25f32 - width * 0.5f32)
+    slab(marble, p + Vec3(z = 0.09f32), 1.32f32, 1.32f32, 0.18f32)
+    poly(base, marble, p)
+    rim(marble, p + Vec3(z = 0.3f32), 0.49f32, 0.079f32)
+    triMesh(shaft, marble, p)
+    poly(base, marble, p + Vec3(z = 5.0f32), Vec3(x = PI))
+    for (j in 0u32 until 3u32) { rim(marble, p + Vec3(z = 4.53f32 + 0.054f32 * j.toF32()), 0.359f32, 0.027f32) }
+    slab(marble, p + Vec3(z = 4.92f32), 1.32f32, 1.32f32, 0.18f32)
+  }
+  for (j in 0u32 until 5u32) {
+    val lip = (j % 2u32).toF32() * 0.26f32 + j.toF32() * 0.065f32
+    slab(marble, Vec3(z = 5.1f32 + 0.185f32 * j.toF32()), width + lip, 1.3f32 + lip, 0.185f32)
+  }
+  for (i in 0u32 until columns * 9u32) {
+    slab(marble, v3(0.125f32 + 0.25f32 * i.toF32() - width * 0.5f32, -0.755f32, 5.46f32), 0.14f32, 0.16f32, 0.17f32)
+  }
+}
+
+fun Scene.modernLoft(&mut this, bays: U32 = 6u32) {
+  val frame = alloy(gray(0.054f32))
+  val concrete = masonry(gray(0.49f32))
+  val pane = glass(Glass(col = rgb(0.87f32, 0.96f32, 0.99f32), clear = 0.52f32))
+  val oak = timber(rgb(0.55f32, 0.29f32, 0.14f32))
+  val width = bays.toF32() * 1.6f32
+  for (i in 0u32 until bays * 8u32) {
+    val x = 0.1f32 + 0.2f32 * i.toF32() - width * 0.5f32
+    val offset = (i % 3u32).toF32() * 0.5f32
+    for (j in 0u32 until 5u32) {
+      val y = j.toF32() * 2.0f32 - 4.0f32 + offset
+      val lo = clampf(y - 1.0f32, -4.0f32, 4.0f32)
+      val hi = clampf(y + 1.0f32, -4.0f32, 4.0f32)
+      if (hi > lo) { slab(oak, v3(x, (lo + hi) * 0.5f32, -0.04f32), 0.199f32, hi - lo - 0.002f32, 0.08f32, 0.003f32) }
+    }
+  }
+  slab(concrete, Vec3(z = 4.5f32), width, 8.0f32, 0.25f32)
+  for (i in 0u32 until bays + 1u32) {
+    val x = i.toF32() * 1.6f32 - width * 0.5f32
+    slab(frame, v3(x, 4.0f32, 2.2f32), 0.072f32, 0.17f32, 4.4f32)
+    if (i < bays) { slab(pane, v3(x + 0.8f32, 4.0f32, 2.2f32), 1.56f32, 0.016f32, 4.4f32) }
+    if (i % 2u32 == 0u32) { slab(concrete, v3(x, 0.0f32, 4.16f32), 0.38f32, 8.0f32, 0.48f32) }
+  }
+  for (j in 0u32 until 5u32) { slab(frame, Vec3(y = 4.0f32, z = j.toF32() * 1.09f32), width, 0.14f32, 0.08f32) }
+}
+
+fun Scene.subwayTunnel(&mut this, bays: U32 = 10u32) {
+  val soot = masonry(gray(0.17f32))
+  val iron = alloy(gray(0.25f32))
+  val steel = alloy(gray(0.62f32))
+  val sleeper = timber(rgb(0.19f32, 0.12f32, 0.08f32))
+  val light = emit(Emit(rad = rgb(4.2f32, 6.5f32, 7.1f32)))
+  val half = bays.toF32() * 1.5f32
+  triMesh(washer(3.4f32, 3.65f32, half * 2.0f32, 0.045f32), soot, Vec3(y = half, z = 2.0f32), Vec3(x = HALF_PI))
+  slab(soot, Vec3(z = -0.15f32), 5.6f32, half * 2.0f32, 0.3f32)
+  for (i in 0u32 until bays) {
+    val y = 1.5f32 + 3.0f32 * i.toF32() - half
+    rim(iron, Vec3(y = y, z = 2.0f32), 3.34f32, 0.115f32, 121u8)
+    for (j in 0u32 until 5u32) {
+      slab(sleeper, Vec3(y = y + 0.6f32 * j.toF32() - 1.2f32, z = 0.074f32), 2.55f32, 0.22f32, 0.15f32)
+    }
+    for (j in 0u32 until 2u32) {
+      val x = side(j) * 2.51f32
+      slab(iron, v3(x, y, 4.08f32), 0.31f32, 2.97f32, 0.23f32)
+      slab(light, v3(x, y, 3.98f32), 0.19f32, 2.73f32, 0.04f32)
+      rectLight(v3(x, y, 3.95f32), Vec3(y = 1.31f32), Vec3(x = 0.09f32), rgb(8.0f32, 11.0f32, 14.0f32))
+    }
+  }
+  for (j in 0u32 until 2u32) {
+    val x = side(j) * 0.75f32
+    slab(iron, Vec3(x = x, z = 0.17f32), 0.17f32, half * 2.0f32, 0.041f32)
+    slab(iron, Vec3(x = x, z = 0.24f32), 0.044f32, half * 2.0f32, 0.14f32)
+    slab(steel, Vec3(x = x, z = 0.32f32), 0.086f32, half * 2.0f32, 0.06f32)
+    for (k in 0u32 until 3u32) {
+      val a = 0.09f32 * k.toF32()
+      val p = v3(side(j) * 3.19f32 * a.cos(), 0.0f32, 2.0f32 + 3.19f32 * a.sin())
+      rod(iron, p - Vec3(y = half), p + Vec3(y = half), 0.06f32)
+    }
+  }
+}
+
+fun Scene.monolithPedestal(&mut this, radius: F32 = 2.65f32) {
+  val stone = masonry(gray(0.22f32))
+  val gold = brassFinish()
+  for (j in 0u32 until 4u32) {
+    val r = radius * (1.0f32 - 0.137f32 * j.toF32())
+    val z = j.toF32() * 0.125f32
+    disc(stone, Vec3(z = z), r, 0.125f32)
+    rim(gold, Vec3(z = z + 0.095f32), r, 0.012f32)
+  }
+  slab(gold, Vec3(z = 0.545f32), radius * 0.74f32, radius * 0.74f32, 0.09f32)
+  triMesh(extrude(profileRoundedRect(radius * 0.82f32, radius * 0.82f32, 0.09f32, 6u32), 0.41f32, 0.036f32),
+    stone, Vec3(z = 0.59f32))
+}
