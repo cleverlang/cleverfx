@@ -77,7 +77,7 @@ data Device(val dev: U64, val name: String, val binary: Bytes, val reflection: B
   val pipes: Array<U64, 18>, val variants: Buf<Variant>, val bits: U32,
   val ids: Array<U64, 46>, val capacity: Array<U64, 46>,
   val dirty: Bool, val builds: U64, val topBuilds: U64, val renders: U64,
-  val history: U64, val gpuNs: U64, val limit: U64, val atlas: Bytes, val previous: Bytes, val camera: Bytes, val rgba: Bytes, val png: Bytes, val rows: Bytes, val compressed: Bytes, val tree: LightTree, val caustic: Bool)
+  val history: U64, val gpuNs: U64, val limit: U64, val atlas: Bytes, val previous: Bytes, val camera: Bytes, val rgba: Bytes, val png: Bytes, val rows: Bytes, val compressed: Bytes, val deflate: DeflateWork, val tree: LightTree, val caustic: Bool)
 
 fun smaller(a: U64, b: U64): U64 = if (a < b) a else b
 fun larger(a: U64, b: U64): U64 = if (a > b) a else b
@@ -137,7 +137,7 @@ fun startup(
   var desc = Bytes.zeros(256)
   val n = h.describe(dev, desc)
   var d = Device(dev, strRange(desc, 0, smaller(n, desc.len)), wf, wj, [0u64; 18], Buf<Variant>(),
-    0xffffffffu32, [0u64; 46], [0u64; 46], true, 0, 0, 0, 0, 0, 4194304, Bytes(), Bytes(), Bytes.zeros(76), Bytes(), Bytes(), Bytes(), Bytes(), emptyTree(), true)
+    0xffffffffu32, [0u64; 46], [0u64; 46], true, 0, 0, 0, 0, 0, 4194304, Bytes(), Bytes(), Bytes.zeros(76), Bytes(), Bytes(), Bytes(), Bytes(), deflateWork(), emptyTree(), true)
   d.pipes[BEGIN] = h.pipelineLoad(dev, d.binary, d.reflection, b"wfBegin")
   if (d.pipes[BEGIN] == 0) { return Err(failure(h)) }
   d.pipes[ADVANCE] = h.pipelineLoad(dev, d.binary, d.reflection, b"wfAdvance")

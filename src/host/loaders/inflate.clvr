@@ -382,9 +382,26 @@ private fun deflHash(b: &Bytes, i: U64): U64 {
 
 // Bytes [from, to) of `src` as one final fixed-Huffman DEFLATE block appended to `out`.
 fun deflateFixed(out: &mut Buf<U8>, src: &Bytes, from: U64, to: U64) {
-  val t = deflTables()
-  var head = Buf<U32>()
-  for (i in 0u64 until 32768u64) { head.push(0u32) }
+  var head = Buf<U32>.zeros(32768)
+  deflateBlock(out, src, from, to, deflTables(), head)
+}
+
+// The renderer encodes consecutive independent PNG frames. Keep the fixed
+// codes and hash storage across frames, but never a previous frame's matches.
+data DeflateWork(val codes: Buf<U32>, val head: Buf<U32>)
+fun deflateWork(): DeflateWork = DeflateWork(deflTables(), Buf<U32>.zeros(32768))
+fun zlibFrame(out: &mut Buf<U8>, src: &Bytes, work: &mut DeflateWork) {
+  if (work.codes.len != 1059 || work.head.len != 32768) { work = deflateWork() }
+  val codes = work.codes.share()
+  work.head.fill(0u32)
+  out.push(0x78u8)
+  out.push(0x01u8)
+  deflateBlock(out, src, 0, src.len, codes, work.head)
+  putBeU32(out, zlibAdler(1u32, src, 0, src.len))
+}
+
+private fun deflateBlock(out: &mut Buf<U8>, src: &Bytes, from: U64, to: U64,
+    t: &Buf<U32>, head: &mut Buf<U32>) {
   var acc = 0u64
   var cnt = 0u64
   deflPut(out, acc, cnt, 3u64, 3u64) // BFINAL = 1, BTYPE = 01
@@ -403,6 +420,9 @@ fun deflateFixed(out: &mut Buf<U8>, src: &Bytes, from: U64, to: U64) {
           var max = to - i
           if (max > 258u64) { max = 258u64 }
           var l = 0u64
+          while (l + 8u64 <= max && src.loadLe64(c + l) == src.loadLe64(i + l)) decreases (max - l) {
+            l = l + 8u64
+          }
           while (l < max && src[c + l] == src[i + l]) decreases (max - l) { l = l + 1u64 }
           if (l >= 4u64 || (l == 3u64 && d < 4096u64)) {
             len = l

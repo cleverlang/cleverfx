@@ -566,15 +566,16 @@ private fun pngChunk(out: &mut Buf<U8>, table: &Buf<U32>, kind: &Bytes, payload:
 fun pngEncodeWith(out: &mut Buf<U8>, img: &Image8, compress: Bool): Result<U64, String> {
   var raw = Bytes()
   var z = Bytes()
-  pngPixels(out, raw, z, img.px, img.w.toU64(), img.h.toU64(), img.channels.toU64(), false, compress)
+  var work = DeflateWork(Buf<U32>(), Buf<U32>())
+  pngPixels(out, raw, z, work, img.px, img.w.toU64(), img.h.toU64(), img.channels.toU64(), false, compress)
 }
 
 // Opaque display frames are already RGBA. Drop alpha during Sub filtering
 // and let the caller keep both work buffers for the next frame.
-fun pngEncodeDisplay(out: &mut Buf<U8>, raw: &mut Buf<U8>, z: &mut Buf<U8>, rgba: &Bytes,
-    w: U64, h: U64): Result<U64, String> = pngPixels(out, raw, z, rgba, w, h, 3, true, true)
+fun pngEncodeDisplay(out: &mut Buf<U8>, raw: &mut Buf<U8>, z: &mut Buf<U8>, work: &mut DeflateWork,
+    rgba: &Bytes, w: U64, h: U64): Result<U64, String> = pngPixels(out, raw, z, work, rgba, w, h, 3, true, true)
 
-private fun pngPixels(out: &mut Buf<U8>, raw: &mut Buf<U8>, z: &mut Buf<U8>, pixels: &Bytes,
+private fun pngPixels(out: &mut Buf<U8>, raw: &mut Buf<U8>, z: &mut Buf<U8>, work: &mut DeflateWork, pixels: &Bytes,
     w: U64, h: U64, ch: U64, dropAlpha: Bool, compress: Bool): Result<U64, String> {
   if (w == 0u64 || h == 0u64 || ch == 0u64 || ch > 4u64) { return Err("image needs a size and 1 to 4 channels") }
   if (w > IMG_MAX_PIXELS / h) { return Err("image is over the 268 megapixel limit") }
@@ -592,9 +593,10 @@ private fun pngPixels(out: &mut Buf<U8>, raw: &mut Buf<U8>, z: &mut Buf<U8>, pix
   pngChunk(out, table, b"IHDR", head)
   // Sub filter: each byte minus the same channel of the pixel to its left
   val stride = w * ch
-  if (raw.len < h * (stride + 1u64)) { raw = Bytes.withCapacity(h * (stride + 1u64)) } else { raw.clear() }
+  if (raw.len != h * (stride + 1u64)) { raw = Bytes.zeros(h * (stride + 1u64)) }
   for (y in 0u64 until h) {
-    raw.push(1u8)
+    val at = y * (stride + 1u64)
+    raw[at] = 1u8
     val row = y * w * step
     if (dropAlpha) {
       var r = 0u8
@@ -602,9 +604,10 @@ private fun pngPixels(out: &mut Buf<U8>, raw: &mut Buf<U8>, z: &mut Buf<U8>, pix
       var b = 0u8
       for (x in 0u64 until w) {
         val i = row + x * 4
-        raw.push(pixels[i] -% r)
-        raw.push(pixels[i + 1] -% g)
-        raw.push(pixels[i + 2] -% b)
+        val dst = at + 1 + x * 3
+        raw[dst] = pixels[i] -% r
+        raw[dst + 1] = pixels[i + 1] -% g
+        raw[dst + 2] = pixels[i + 2] -% b
         r = pixels[i]
         g = pixels[i + 1]
         b = pixels[i + 2]
@@ -612,12 +615,14 @@ private fun pngPixels(out: &mut Buf<U8>, raw: &mut Buf<U8>, z: &mut Buf<U8>, pix
     } else {
       for (i in 0u64 until stride) {
         val left = if (i >= ch) pixels[row + i - ch] else 0u8
-        raw.push(pixels[row + i] -% left)
+        raw[at + 1 + i] = pixels[row + i] -% left
       }
     }
   }
   if (z.len == 0) { z = Bytes.withCapacity(raw.len / 4u64 + 64u64) } else { z.clear() }
-  if (compress) { zlibDeflate(z, raw, 0u64, raw.len) } else { zlibStore(z, raw, 0u64, raw.len) }
+  if (dropAlpha) { zlibFrame(z, raw, work) }
+  else if (compress) { zlibDeflate(z, raw, 0u64, raw.len) }
+  else { zlibStore(z, raw, 0u64, raw.len) }
   if (z.len > 0x7fffffffu64) { return Err("compressed image is over 2 GiB") }
   pngChunk(out, table, b"IDAT", z)
   pngChunk(out, table, b"IEND", b"")
