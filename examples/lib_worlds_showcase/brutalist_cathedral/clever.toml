@@ -1,0 +1,5 @@
+[package]
+name = "brutalist_cathedral"
+
+[deps]
+cleverfx = { path = "../../.." }

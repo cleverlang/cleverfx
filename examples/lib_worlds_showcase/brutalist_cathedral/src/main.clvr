@@ -1,0 +1,36 @@
+package brutalist_cathedral
+import std.*
+import cleverfx.*
+import cleverfx.lib.arch.*
+import cleverfx.lib.sci.*
+
+@limits(heap = 768 MiB)
+fun main(io: Io): U8 {
+  val (sout, _, _, _, _, _, _, _) = io
+  var out = sout
+  runScene(out) {
+    camera(Cam(pos = v3(-1.59f32, -11.7f32, 1.61f32), target = v3(0.0f32, 0.36f32, 3.57f32), lens = 29.0f32))
+    sunSky(SunSky(sunDir = v3(0.397f32, 0.1f32, 1.0f32).norm(), sunColor = rgb(1.0f32, 0.76f32, 0.45f32),
+      sunRadius = 0.021f32, clouds = 0.04f32, exposure = 0.78f32))
+    haze(Haze(density = 0.002f32, color = rgb(0.39f32, 0.44f32, 0.52f32), heightFalloff = 0.022f32))
+    bounces(Bounces(diffuse = 5u32, total = 9u32, clamp = 16.0f32))
+    brutalistHall()
+    at(v3(2.14f32, 1.6f32, 0.0f32)) { spiralStaircase(34u32, -1.85f32) }
+    val relic = metal(Metal(col = rgb(0.73f32, 0.365f32, 0.094f32), rough = 0.32f32, pattern = PAT_CONCRETE))
+    at(v3(-1.04f32, -0.63f32, 0.0f32)) {
+      monolithPedestal(2.38f32)
+      at(Vec3(z = 1.14f32)) { mengerSponge(2u32, 2.33f32, relic, 0.51f32) }
+      rectLight(Vec3(z = 1.021f32), Vec3(x = 0.87f32), Vec3(y = 0.87f32), rgb(4.5f32, 1.79f32, 0.42f32))
+    }
+    rectLight(v3(2.17f32, 4.0f32, 3.42f32), Vec3(x = 1.36f32), Vec3(z = 3.0f32), rgb(4.1f32, 2.95f32, 1.93f32))
+    rectLight(v3(-2.75f32, -5.4f32, 3.4f32), Vec3(z = 2.6f32), Vec3(x = 1.27f32), rgb(2.1f32, 2.11f32, 2.23f32))
+    // Sunlit airborne dust, localized to the opening instead of uniform fog.
+    dustPuffs(DustPuffs(density = 0.34f32, albedo = rgb(0.95f32, 0.91f32, 0.78f32), g = 0.23f32, noiseFreq = 0.56f32))
+    for (j in 0u32 until 9u32) {
+      val z = j.toF32() + 0.46f32
+      dustPuff(DustPuff(pos = v3((z - 8.0f32) * 0.397f32 + 0.93f32, (z - 8.0f32) * 0.1f32, z),
+        time = -0.65f32, radius = 1.41f32, growth = 0.02f32, rise = 0.0f32, life = 9.0f32))
+    }
+    softbox(Softbox(pos = v3(3.21f32, -3.2f32, 5.2f32), aim = v3(-1.0f32, 0.0f32, 1.8f32), size = 1.88f32, rad = rgb(1.4f32, 2.1f32, 3.1f32)))
+  }
+}

@@ -1,0 +1,5 @@
+[package]
+name = "orbital_science_lab"
+
+[deps]
+cleverfx = { path = "../../.." }

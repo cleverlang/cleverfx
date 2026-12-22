@@ -1,0 +1,117 @@
+package cleverfx
+import std.*
+import self.math.*
+import self.types.*
+import self.scene.*
+import self.modeling.*
+import self.geo.spatial.*
+import self.geo.ops.*
+import self.geo.mesh.*
+import self.lib.arch.detail.*
+import self.lib.sci.gearing.*
+
+// For two external gears the weighted phases about the line of centres sum
+// to half a tooth. All three have even tooth counts, so adding pi is periodic.
+fun Scene.gearTrain(&mut this, t: F32 = 0.0f32, pitchUnit: F32 = 0.041f32) {
+  val gold = brassFinish()
+  val iron = alloy(rgb(0.23f32, 0.29f32, 0.36f32))
+  val copper = alloy(rgb(0.87f32, 0.39f32, 0.174f32))
+  val a = 0.73f32 * t
+  val b = (PI - 32.0f32 * a) / 20.0f32
+  val turn = 1.16f32
+  val c = turn + (PI - 20.0f32 * (b - turn)) / 26.0f32
+  val middle = Vec3(x = 26.0f32 * pitchUnit)
+  wheel(this, Vec3(), 32u32, pitchUnit, a, gold, iron)
+  wheel(this, middle, 20u32, pitchUnit, b, iron, gold)
+  wheel(this, middle + polar(23.0f32 * pitchUnit, turn), 26u32, pitchUnit, c, copper, iron)
+}
+
+fun Scene.planetaryOrrery(&mut this, t: F32 = 0.0f32) {
+  val gold = brassFinish()
+  val steel = alloy(rgb(0.16f32, 0.25f32, 0.32f32))
+  val dark = enamel(rgb(0.013f32, 0.036f32, 0.065f32))
+  val sun = emit(Emit(rad = rgb(8.0f32, 3.71f32, 0.85f32)))
+  val colors = [rgb(0.64f32, 0.22f32, 0.09f32), rgb(0.08f32, 0.42f32, 0.63f32), rgb(0.75f32, 0.5f32, 0.21f32),
+    rgb(0.35f32, 0.71f32, 0.63f32), rgb(0.32f32, 0.25f32, 0.58f32)]
+  disc(dark, Vec3(), 0.72f32, 0.19f32)
+  rim(gold, Vec3(z = 0.143f32), 0.72f32, 0.022f32)
+  disc(steel, Vec3(z = 0.18f32), 0.39f32, 0.2f32)
+  disc(gold, Vec3(z = 0.34f32), 0.071f32, 0.96f32)
+  bead(sun, Vec3(z = 1.32f32), 0.231f32)
+  sphere(Sphere(c = Vec3(z = 1.32f32), r = 0.245f32, lightRad = rgb(6.0f32, 2.58f32, 0.6f32), nocam = true))
+  for (i in 0u32 until 5u32) {
+    val f = i.toF32()
+    val n = 20u32 + i * 4u32
+    val r = 0.52f32 + f * 0.329f32
+    val a = f * 2.42f32 + t * 0.48f32 / (r * r.sqrt())
+    val z = 0.92f32 - f * 0.122f32
+    val p = polar(r, a, z)
+    val body = enamel(colors[i.toU64()], 0.23f32)
+    triMesh(spur(n, 0.015f32, 0.056f32), gold, Vec3(z = z - 0.028f32), Vec3(z = a))
+    disc(steel, Vec3(z = z - 0.026f32), 0.006f32 * n.toF32(), 0.052f32)
+    rim(gold, Vec3(z = z), r, 0.016f32)
+    rim(steel, Vec3(z = z), r - 0.045f32, 0.008f32)
+    rod(gold, Vec3(z = z), p, 0.021f32)
+    val planet = p + Vec3(z = 0.32f32 + f * 0.124f32)
+    rod(gold, p, planet, 0.017f32)
+    bead(steel, p, 0.058f32)
+    bead(body, planet, 0.078f32 + 0.021f32 * f)
+    if (i == 3u32) { triMesh(washer(0.168f32, 0.26f32, 0.014f32, 0.004f32), gold, planet, Vec3(x = 0.57f32)) }
+    if (i == 1u32) {
+      val moon = planet + polar(0.191f32, t * 2.0f32, 0.044f32)
+      rod(steel, planet, moon, 0.007f32)
+      bead(gold, moon, 0.034f32)
+    }
+  }
+  // Inclined meridians give the mechanism an armillary silhouette.
+  for (s in 0u32 until 2u32) {
+    triMesh(washer(1.22f32, 1.267f32, 0.042f32, 0.008f32), gold, Vec3(z = 1.31f32),
+      v3(HALF_PI, 0.0f32, side(s) * 0.63f32 + t * 0.082f32))
+  }
+  bead(gold, Vec3(z = 2.563f32), 0.065f32)
+}
+
+fun Scene.pendulumWave(&mut this, t: F32 = 0.0f32) {
+  val brass = brassFinish()
+  val frame = alloy(gray(0.13f32))
+  val cord = alloy(gray(0.46f32))
+  for (s in 0u32 until 2u32) {
+    val x = side(s) * 2.12f32
+    slab(frame, Vec3(x = x, z = 0.056f32), 0.29f32, 2.06f32, 0.112f32)
+    for (k in 0u32 until 2u32) {
+      rod(frame, v3(x, side(k) * 0.92f32, 0.06f32), v3(x, side(k) * 0.24f32, 2.23f32), 0.048f32)
+    }
+    rod(brass, v3(-2.19f32, side(s) * 0.24f32, 2.23f32), v3(2.19f32, side(s) * 0.24f32, 2.23f32), 0.039f32)
+  }
+  for (i in 0u32 until 15u32) {
+    val x = (i.toF32() - 7.0f32) * 0.261f32
+    // Integer cycle counts rephase after a minute. L = g / omega².
+    val omega = TAU * (22.0f32 + i.toF32()) / 60.0f32
+    val length = 9.81f32 / (omega * omega)
+    val a = 0.48f32 * (omega * t).cos()
+    val p = v3(x, length * a.sin(), 2.23f32 - length * a.cos())
+    for (j in 0u32 until 2u32) { rod(cord, v3(x, side(j) * 0.24f32, 2.23f32), p, 0.006f32) }
+    bead(brass, p, 0.11f32)
+    rim(frame, p, 0.109f32, 0.006f32)
+  }
+}
+
+fun Scene.acousticWaveGrid(&mut this, t: F32 = 0.0f32) {
+  val body = alloy(rgb(0.11f32, 0.19f32, 0.23f32))
+  slab(body, Vec3(z = -0.07f32), 4.12f32, 4.12f32, 0.14f32, 0.05f32)
+  var caps = Buf<Mat>()
+  for (i in 0u32 until 12u32) {
+    val u = i.toF32() / 11.0f32
+    caps.push(emit(Emit(rad = hsv(0.61f32 - 0.54f32 * u, 0.81f32, 0.29f32 + u))))
+  }
+  for (i in 0u32 until 400u32) {
+    val x = ((i % 20u32).toF32() - 9.5f32) * 0.2f32
+    val y = ((i / 20u32).toF32() - 9.5f32) * 0.2f32
+    val a = v3(x - 0.86f32, y, 0.0f32).len()
+    val b = v3(x + 0.86f32, y, 0.0f32).len()
+    val u = 0.5f32 + 0.25f32 * ((a * 6.0f32 - t * 3.0f32).sin() + (b * 6.0f32 - t * 3.0f32).sin())
+    val h = 0.1f32 + 1.32f32 * u
+    slab(body, v3(x, y, h * 0.5f32), 0.16f32, 0.16f32, h)
+    slab(caps[(clampf(u, 0.0f32, 1.0f32) * 11.0f32).truncU64()], v3(x, y, h + 0.019f32), 0.164f32, 0.164f32, 0.038f32)
+  }
+}

@@ -1,0 +1,69 @@
+package cleverfx
+import std.*
+import self.math.*
+import self.types.*
+import self.scene.*
+import self.modeling.*
+import self.geo.spatial.*
+import self.geo.ops.*
+import self.geo.mesh.*
+import self.lib.arch.detail.*
+
+// Involute of the base circle. At roll u, the unwound tangent has length rb*u,
+// hence r = rb*sqrt(1+u²) and the polar advance is u - atan(u).
+private fun unwind(u: F32): F32 = u - u.atan2(1.0f32)
+
+private fun toothPoint(path: &mut Buf<Vec2>, radius: F32, angle: F32) {
+  path.push(Vec2(radius * angle.cos(), radius * angle.sin()))
+}
+
+// Module fixes centre distance. Keep the involute untouched above the root relief.
+internal fun spur(teeth: U32, pitchUnit: F32, depth: F32): TriMesh {
+  val n = teeth.toF32()
+  val pitch = pitchUnit * n * 0.5f32
+  val pressure = PI / 9.0f32
+  val base = pitch * pressure.cos()
+  val root = pitch - 1.25f32 * pitchUnit
+  val tip = pitch + pitchUnit
+  val limit = ((tip * tip) / (base * base) - 1.0f32).sqrt()
+  val start = if (root > base) { ((root * root) / (base * base) - 1.0f32).sqrt() } else { 0.0f32 }
+  val half = HALF_PI / n + unwind(pressure.sin() / pressure.cos())
+  val relief = half - unwind(start) + 0.24f32 / n
+  var path = Buf<Vec2>()
+  for (k in 0u32 until teeth) {
+    val axis = phase(k, teeth)
+    toothPoint(path, root, axis - relief)
+    for (i in 0u32 until 7u32) {
+      val u = lerpf(start, limit, i.toF32() / 6.0f32)
+      toothPoint(path, base * (1.0f32 + u * u).sqrt(), axis - half + unwind(u))
+    }
+    toothPoint(path, tip, axis)
+    for (i in 0u32 until 7u32) {
+      val u = lerpf(limit, start, i.toF32() / 6.0f32)
+      toothPoint(path, base * (1.0f32 + u * u).sqrt(), axis + half - unwind(u))
+    }
+    toothPoint(path, root, axis + relief)
+    toothPoint(path, root, axis + PI / n)
+  }
+  var ends = Buf<U32>()
+  ends.push(path.len.truncU32())
+  for (j in 0u32 until 64u32) { toothPoint(path, root * 0.76f32, -phase(j, 64u32)) }
+  ends.push(path.len.truncU32())
+  extrudeContours(path, ends, depth, 0.055f32 * pitchUnit, 2u32)
+}
+
+internal fun wheel(sc: &mut Scene, p: Vec3, n: U32, pitchUnit: F32, angle: F32, metal: Mat, hub: Mat) {
+  val r = pitchUnit * (n.toF32() * 0.5f32 - 1.25f32)
+  val h = pitchUnit * 2.3f32
+  sc.triMesh(spur(n, pitchUnit, h), metal, p, Vec3(z = angle))
+  val spoke = extrude(profileRoundedRect(0.8f32 * r, 0.116f32 * r, 0.035f32 * r, 3u32), h * 0.78f32, 0.021f32 * r)
+  for (i in 0u32 until 6u32) {
+    val a = angle + phase(i, 6u32)
+    sc.triMesh(spoke, metal, p + polar(0.415f32 * r, a, h * 0.11f32), Vec3(z = a))
+    sc.disc(hub, p + polar(0.868f32 * r, a, h), r * 0.034f32, r * 0.012f32)
+  }
+  sc.disc(metal, p, r * 0.26f32, h)
+  sc.disc(hub, p + Vec3(z = h), r * 0.171f32, h * 0.26f32)
+  sc.rim(metal, p + Vec3(z = h * 1.25f32), r * 0.147f32, r * 0.017f32)
+  sc.rim(hub, p + Vec3(z = h), r * 0.782f32, r * 0.012f32)
+}

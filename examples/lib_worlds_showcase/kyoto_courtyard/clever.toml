@@ -1,0 +1,5 @@
+[package]
+name = "kyoto_courtyard"
+
+[deps]
+cleverfx = { path = "../../.." }
