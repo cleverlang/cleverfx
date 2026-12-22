@@ -166,6 +166,25 @@ def test_scaffolds_keep_a_source():
         assert launch("install-skill", "--dir", y.t / "new2").returncode == 0 and (y.t / "new2/SKILL.md").is_file()
 
 
+def test_plugin_fetch_stays_inside():
+    class Quiet(http.server.BaseHTTPRequestHandler):
+        def do_GET(self): self.send_response(200); self.end_headers(); self.wfile.write(b"payload")
+        def log_message(self, *a): pass
+    web = http.server.HTTPServer(("127.0.0.1", 0), Quiet); threading.Thread(target=web.serve_forever, daemon=True).start()
+    with scratch() as t:
+        y = Yard(t); home = y.t / "newplugin/clever.toml"; home.parent.mkdir()
+        for path, good in (("../newowned", False), (str(y.t / "newowned"), False), ("newdata/w.bin", True)):
+            home.write_text('[package]\nname = "probe"\n#: [cleverfx.plugin]\n#: name = "probe"\n#: version = "0.1.0"\n#: api = 1\n#: kind = ["sim"]\n#: doc = "d"\n#: gpu = []\n#: caps = []\n#:\n'
+                            f'#: [[cleverfx.plugin.assets]]\n#: path = "{path}"\n#: url = "http://127.0.0.1:{web.server_port}/w"\n#: sha256 = "{hashlib.sha256(b"payload").hexdigest()}"\n#: size = 7\n')
+            (home.parent / "newdata").mkdir(exist_ok=True); (home.parent / "newdata/w.bin.part").write_text("mine")
+            r = launch("plugin", "fetch", home.parent)
+            assert not (y.t / "newowned").exists(), f"{path}: written outside the plugin"
+            assert (home.parent / "newdata/w.bin.part").read_text() == "mine", "removed a file of the user's"
+            assert (r.returncode == 0) == good and (not good or (home.parent / "newdata/w.bin").read_bytes() == b"payload"), f"{path}: {r}"
+        y.check("fetch")
+    web.shutdown()
+
+
 def test_installer():
     """The install.sh that the packager writes, run on a bundle of empty programs."""
     text = PACKAGER.read_text(); script = text.split("<< 'EOF'\n", 1)[1].split("\nEOF\n", 1)[0] + "\n"

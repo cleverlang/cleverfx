@@ -1326,12 +1326,13 @@ partial fun pluginMain(out: &mut Out, eout: &mut Out, fs: &mut Fs, paths: &Paths
         val ps = p.pins[ai].share()
         val dest = absFrom(p.dir, ps.pin.path)
         val action = if (ps.status == "verified" && !force) "verified" else "fetch"
+        // The manifest may be a stranger's, and its hash says nothing about where the file goes.
+        if (!isPackagePath(ps.pin.path) || !isWithinDir(p.dir,dest) || !isSha256Hex(ps.pin.sha256)) {
+          puts(eout,"cleverfx: invalid asset pin in ${p.manifest.name}: ${ps.pin.path}"); return 2u8
+        }
         if (sub == "fetch") {
           if (action == "fetch") {
             val cache = args.envString("CFX_PLUGIN_CACHE") ?: pathJoin(paths.work,"plugin-cache")
-            if (!isPackagePath(ps.pin.path) || !isWithinDir(p.dir,dest) || !isSha256Hex(ps.pin.sha256)) {
-              puts(eout,"invalid asset pin"); return 2u8
-            }
             val src = pathJoin(cache,ps.pin.sha256)
             val r = readFile(fs,paths,src)
             when (r) {
