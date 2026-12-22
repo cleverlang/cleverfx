@@ -804,6 +804,13 @@ private fun specText(fs: &mut Fs, paths: &Paths): Result<String, String> {
   Err("SPEC.md not found in ${paths.repo}")
 }
 
+partial fun sceneSpec(fs: &mut Fs, paths: &Paths, args: &Args, scene: &String): Result<String,String> {
+  val base = specText(fs,paths)?
+  if (scene == "") { return Ok(base) }
+  val rep = discoverPlugins(fs,paths,args,scene,true,true)?
+  Ok("${base}${buildSpecSection(rep)}")
+}
+
 partial fun specMain(out: &mut Out, eout: &mut Out, fs: &mut Fs, paths: &Paths, args: &Args, rest: &Buf<String>): U8 {
   var scene = ""
   var asJson = false
@@ -1279,7 +1286,7 @@ partial fun pluginMain(out: &mut Out, eout: &mut Out, fs: &mut Fs, paths: &Paths
     return if (bad) 1u8 else 0u8
   }
 
-  if (sub == "fetch-plan") {
+  if (sub == "fetch-plan" || sub == "fetch") {
     var target = ""
     var force = false
     for (i in 1u64 until rest.len) {
@@ -1319,7 +1326,30 @@ partial fun pluginMain(out: &mut Out, eout: &mut Out, fs: &mut Fs, paths: &Paths
         val ps = p.pins[ai].share()
         val dest = absFrom(p.dir, ps.pin.path)
         val action = if (ps.status == "verified" && !force) "verified" else "fetch"
-        puts(out, "${action}\t${p.manifest.name}\t${ps.pin.path}\t${dest}\t${ps.pin.url}\t${ps.pin.sha256}\t${ps.pin.size}")
+        if (sub == "fetch") {
+          if (action == "fetch") {
+            val cache = args.envString("CFX_PLUGIN_CACHE") ?: pathJoin(paths.work,"plugin-cache")
+            if (!isPackagePath(ps.pin.path) || !isWithinDir(p.dir,dest) || !isSha256Hex(ps.pin.sha256)) {
+              puts(eout,"invalid asset pin"); return 2u8
+            }
+            val src = pathJoin(cache,ps.pin.sha256)
+            val r = readFile(fs,paths,src)
+            when (r) {
+              is Err -> { puts(eout,"pinned asset missing: place ${ps.pin.url} at ${src}"); return 1u8 }
+              is Ok -> {
+                if ((ps.pin.size != 0u64 && ps.pin.size != r.value.len) || sha256Hex(r.value) != ps.pin.sha256) {
+                  puts(eout,"asset pin mismatch: ${ps.pin.path}"); return 2u8
+                }
+                val written = writeFile(fs,paths,dest,r.value)
+                when (written) {
+                  is Err -> { puts(eout,written.error); return 1u8 }
+                  is Ok -> {}
+                }
+              }
+            }
+          }
+          puts(out,"${p.manifest.name}: ${ps.pin.path} verified")
+        } else { puts(out, "${action}\t${p.manifest.name}\t${ps.pin.path}\t${dest}\t${ps.pin.url}\t${ps.pin.sha256}\t${ps.pin.size}") }
       }
     }
     return 0u8

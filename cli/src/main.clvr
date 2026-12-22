@@ -17,6 +17,7 @@ import self.host.*
 fun usage(o: &mut Out) {
   o.write(b"cleverfx-cli: CleverFX host tools in CleverLang\n\n")
   o.write(b"  version | doctor | install-skill [--dir DIR]\n")
+  o.write(b"  import FILE.blend|FILE.glb|FILE.obj DIR [--animate|--frame N] [--bake N] [--force]\n")
   o.write(b"  init DIR [--template studio|optics|anim] [--name NAME]\n")
   o.write(b"  spec [SCENE] [--json]\n")
   o.write(b"  plugin list|validate|init|fetch|fetch-plan|verify-pin ...\n")
@@ -53,6 +54,13 @@ partial fun main(io: Io): U8 {
   if (cmd == "help" || cmd == "-h" || cmd == "--help") { usage(out); return 0u8 }
   if (cmd == "version" || cmd == "-v" || cmd == "--version") { puts(out, versionText()); return 0u8 }
   if (cmd == "doctor") { return doctor(out, fs, paths, args) }
+  if (cmd == "import") {
+    val result = importCommand(fs,paths,net,args,rest)
+    when (result) {
+      is Ok -> { puts(out,result.value.stringify()); return if (jBool(result.value,"ok") ?: false) 0u8 else 1u8 }
+      is Err -> { puts(eout,result.error); return 1u8 }
+    }
+  }
   if (cmd == "install-skill") {
     val result = installSkill(out, fs, paths, args, rest)
     when (result) {
