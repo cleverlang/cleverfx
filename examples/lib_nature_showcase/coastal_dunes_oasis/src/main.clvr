@@ -1,0 +1,51 @@
+package coastal_dunes_oasis
+import std.*
+import cleverfx.*
+import cleverfx.lib.nature.*
+
+@limits(heap = 1024 MiB)
+fun main(io: Io): U8 {
+  val (sout, _, _, _, _, _, _, _) = io
+  var out = sout
+  runScene(out) {
+    twilightNeonSky(this, scale = 1.41f32, azimuth = 1.487f32)
+    camera(Cam(
+      pos = v3(0.0f32, -10.4f32, 1.91f32),
+      target = v3(0.0f32, 0.7f32, 2.81f32),
+      lens = 29.0f32
+    ))
+    alpineMountain(this, v3(-24.0f32, 48.0f32, -5.6f32), 61u32, 0.76f32, 1u32, 26.0f32)
+    alpineMountain(this, v3(29.0f32, 51.0f32, -6.2f32), 81u32, 0.74f32, 1u32, 26.0f32)
+    val reef = clay(Clay(col = rgb(0.045f32, 0.15f32, 0.161f32), sss = 0.0f32))
+    floor(z = -3.04f32, half = 128.0f32, mat = reef)
+    oceanSwell(this, v3(0.0f32, 6.9f32, -0.52f32))
+    sandDunes(this, v3(-12.75f32, -6.8f32, -0.26f32), 51u32, 0.47f32)
+    sandDunes(this, v3(12.75f32, -7.7f32, -0.26f32), 18u32, 0.46f32)
+    val beach = heightfield(128u32, 128u32, 39.0f32, 28.0f32) { x, y ->
+        0.13f32 - 0.24f32 * clampf(y - 2.0f32, 0.0f32, 15.0f32) +
+        0.083f32 * noiseAt(v3(x, y, 0.0f32), 13u32)
+    }
+    triMesh(beach, clay(Clay(col = rgb(0.82f32, 0.55f32, 0.283f32), bump = 0.19f32, sss = 0.0f32)))
+    softbox(Softbox(
+      pos = v3(-3.0f32, -4.0f32, 7.0f32),
+      aim = Vec3(),
+      size = 5.0f32,
+      oneside = false,
+      rad = rgb(1.27f32, 0.62f32, 0.31f32)
+    ))
+    palmTree(this, v3(-3.49f32, 0.0f32, 0.11f32), 13u32, 0.81f32)
+    palmTree(this, v3(-2.31f32, 1.47f32, 0.09f32), 7u32, 0.64f32)
+    palmTree(this, v3(5.56f32, 1.74f32, 0.09f32), 29u32, 0.819f32)
+    for (i in 0u32 until 9u32) {
+      val x = if (i % 2u32 == 0u32) { -3.39f32 } else { 4.13f32 }
+      grassPatch(
+        this,
+        v3(x + 0.52f32 * x.sin(), 0.58f32 * i.toF32() - 2.62f32, 0.12f32),
+        i,
+        1.34f32,
+        1u32
+      )
+    }
+  }
+  0u8
+}

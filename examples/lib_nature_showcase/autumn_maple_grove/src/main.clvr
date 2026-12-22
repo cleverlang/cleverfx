@@ -1,0 +1,57 @@
+package autumn_maple_grove
+import std.*
+import cleverfx.*
+import cleverfx.lib.nature.*
+
+@limits(heap = 1024 MiB)
+fun main(io: Io): U8 {
+  val (sout, _, _, _, _, _, _, _) = io
+  var out = sout
+  runScene(out) {
+    mistyDawnSky(this, scale = 1.52f32, azimuth = 1.05f32, density = 0.012f32)
+    camera(Cam(
+      pos = v3(0.0f32, -8.4f32, 1.58f32),
+      target = v3(0.0f32, 1.0f32, 2.18f32),
+      lens = 30.0f32
+    ))
+    val ridge = heightfield(91u32, 51u32, 70.0f32, 18.0f32) { x, y ->
+        (2.3f32 + 1.2f32 * (x * 0.58f32).sin() + noiseAt(v3(x, y, 0.0f32), 12u32)) *
+        smoothstep(9.0f32, 0.0f32, y.abs()) - 0.25f32
+    }
+    triMesh(
+      ridge,
+      clay(Clay(col = rgb(0.19f32, 0.243f32, 0.091f32), sss = 0.0f32)),
+      pos = v3(0.0f32, 24.0f32, 0.0f32)
+    )
+    softbox(Softbox(
+      pos = v3(-3.0f32, -5.0f32, 7.6f32),
+      aim = v3(0.0f32, 1.0f32, 2.1f32),
+      oneside = false,
+      size = 4.5f32,
+      rad = rgb(4.1f32, 2.54f32, 1.62f32)
+    ))
+    floor(mat = clay(Clay(col = rgb(0.154f32, 0.086f32, 0.033f32), sss = 0.0f32, bump = 0.3f32)))
+    mapleTree(this, v3(-2.3f32, 0.38f32, 0.0f32), 34u32, 0.82f32)
+    mapleTree(this, v3(4.3f32, 3.2f32, 0.0f32), 58u32, 0.83f32, 1u32)
+    birchTree(this, v3(3.02f32, -1.0f32, 0.0f32), 13u32, 0.86f32)
+    for (i in 0u32 until 19u32) {
+      val x = i.toF32() * 1.39f32 - 12.51f32
+      val p = v3(x, 13.4f32 + 5.82f32 * x.sin(), 0.0f32)
+      if (i % 3u32 == 0u32) { mapleTree(this, p, i, 0.94f32, 1u32) }
+      else { birchTree(this, p, i, 1.03f32, 2u32) }
+    }
+    for (i in 0u32 until 11u32) {
+      val a = 2.4f32 * i.toF32()
+      val p = v3(4.13f32 * a.cos(), 3.6f32 * a.sin(), 0.0f32)
+      fallenLeaves(this, p, i, 1.08f32, 0u32, 3.06f32)
+      grassPatch(this, p, i, 0.79f32, 1u32)
+    }
+    for (i in 0u32 until 5u32) {
+      val p = v3(2.15f32 + 0.53f32 * i.toF32(), -2.63f32 + 1.27f32 * i.toF32(), 0.0f32)
+      rockOutcrop(this, p, i, 0.56f32)
+      mossCarpet(this, p + v3(0.0f32, 0.0f32, 0.36f32), i, 0.42f32, 1u32)
+      fernClump(this, p - v3(0.59f32, 0.25f32, 0.0f32), i, 1.29f32)
+    }
+  }
+  0u8
+}
