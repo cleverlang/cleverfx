@@ -355,7 +355,7 @@ def parse_scene(ir, assets, asset_root):
                             deform = path.lower().endswith(".cfxdeform")  # a baked simulation (deform cache)
                             if not deform and not path.lower().endswith((".glb", ".gltf")):
                                 raise ValueError(f"a rigged character must be glTF (.glb): {path!r}")
-                            allowed = ("deform", "t", "rebuild") if deform else (
+                            allowed = ("deform", "t", "loop", "rebuild") if deform else (
                                 "rig", "clip", "audio", "lipsync", "t", "speed", "loop", "rebuild")
                             for kv in query.split("&"):
                                 key, _, value = kv.partition("=")

@@ -714,11 +714,13 @@ cmd_host() {
   local sub=$1; shift
   need_cli
   local args=() a scene="" skip=0 sandbox=1
+  for a in "$@"; do # wherever it stands, it holds for the scene's program and for its assets
+    case "$a" in --sandbox) sandbox=1 ;; --no-sandbox) sandbox=0 ;; esac
+  done
   for a in "$@"; do
     if [[ $skip == 1 ]]; then skip=0; args+=("$a"); continue; fi
     case "$a" in
-      --sandbox) sandbox=1 ;;
-      --no-sandbox) sandbox=0 ;;
+      --sandbox|--no-sandbox) ;;
       --stream|--frames|--batch|--view|--w|--h|--asset-dir) skip=1; args+=("$a") ;;
       --*) args+=("$a") ;;
       *)
@@ -743,6 +745,7 @@ cmd_host() {
         fi ;;
     esac
   done
+  [[ "$sandbox" == 1 ]] || args+=(--no-sandbox)
   run_cli "$sub" ${args[@]+"${args[@]}"}
 }
 
