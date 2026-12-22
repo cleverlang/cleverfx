@@ -1,0 +1,55 @@
+package cleverfx_live
+import std.*
+import cleverfx_cli.util.*
+import cleverfx.hal.*
+import cleverfx.host.loaders.*
+
+fun mixScalar(a: F64,b: F64,t: F64): F64 = a+(b-a)*t
+fun mix3(a: V3,b: V3,t: F64): V3 = vadd(a,vmul(vsub(b,a),t))
+fun blendView(a: View,b: View,t: F64): View =
+  View(mix3(a.pos,b.pos,t),mix3(a.target,b.target,t),mixScalar(a.lens,b.lens,t),mixScalar(a.radius,b.radius,t),
+    mixScalar(a.focus,b.focus,t),mixScalar(a.sx,b.sx,t),mixScalar(a.sy,b.sy,t),mixScalar(a.aspect,b.aspect,t),mixScalar(a.roll,b.roll,t))
+fun atShutter(s: &Scene,o: Object3,index: U64,part: U64,x: Placement): Placement {
+  if (s.fraction >= 1.0f64 || o.take != 0 || index >= s.previous.len || !s.previous[index].visible) { return x }
+  val old = placement(s,o.copy(pose=s.previous[index]),part) ?: return x
+  val t = s.fraction
+  val m = M3(mix3(old.m.c0,x.m.c0,t),mix3(old.m.c1,x.m.c1,t),mix3(old.m.c2,x.m.c2,t))
+  x.copy(m=m,t=mix3(old.t,x.t,t))
+}
+fun matrixAt(b: &Bytes,k: U64): M3 {
+  val a = vector(b,k); val y = vector(b,k+4); val z = vector(b,k+8)
+  M3(V3(a.x,y.x,z.x),V3(a.y,y.y,z.y),V3(a.z,y.z,z.z))
+}
+fun translation(b: &Bytes,k: U64): V3 = V3(real(b,k+3),real(b,k+7),real(b,k+11))
+// World-space transform from the current instance into the previous frame.
+fun moves(d: &mut Device,h: &mut GpuDevice,s: &Scene,b: &mut Buf<U8>): Bool {
+  val same = d.history != 0 && d.previous.len == s.instances.len
+  if (same) {
+    var delta = Bytes.zeros(s.instances.len/112*48)
+    for (i in 0u64 until s.instances.len/112) {
+      val k = i*28+4
+      val m = matrixAt(s.instances,k)
+      val a = vcross(m.c1,m.c2); val y = vcross(m.c2,m.c0); val z = vcross(m.c0,m.c1)
+      val det = vdot(m.c0,a)
+      var transform = diag(vone())
+      var pos = vzero()
+      if (det.abs() > 1.0e-30f64 && d.previous.loadLe64(i*112) == s.instances.loadLe64(i*112) &&
+          word(d.previous,k-1) == word(s.instances,k-1)) {
+        val old = matrixAt(d.previous,k)
+        transform = M3(matvec(old,vmul(V3(a.x,y.x,z.x),1.0f64/det)),matvec(old,vmul(V3(a.y,y.y,z.y),1.0f64/det)),
+          matvec(old,vmul(V3(a.z,y.z,z.z),1.0f64/det)))
+        pos = vsub(translation(d.previous,k),matvec(transform,translation(s.instances,k)))
+      }
+      vec(delta,i*12,transform.c0); vec(delta,i*12+3,transform.c1); vec(delta,i*12+6,transform.c2); vec(delta,i*12+9,pos)
+    }
+    if (!upload(d,h,R_MOVED,delta)) { return false }
+    u(b,11,32)
+  }
+  for (i in 0u64 until 76u64) {
+    if (d.history != 0) { b[144+i] = d.camera[i] }
+    d.camera[i] = b[64+i]
+  }
+  d.previous = s.instances.share()
+  true
+}
+

@@ -17,9 +17,9 @@ data Layer(val tokens: Buf<String>)
 data Scene(val path: String, val dir: String, val objects: Buf<Object3>, val mats: Buf<Material>,
   val lights: Bytes, val sky: Bytes, val frame: Bytes, val view: View, val takes: Buf<Take>,
   val layers: Buf<Layer>, val media: Buf<Layer>, val archives: Buf<Bytes>, val time: F64,
-  val stale: Bool, val flags: U64, val features: U32, val instances: Bytes, val original: U64)
+  val stale: Bool, val flags: U64, val features: U32, val instances: Bytes, val original: U64, val previous: Buf<Pose>, val fraction: F64, val delta: F64, val shutter: F64, val lastView: View?)
 fun blank(): Scene = Scene("","",Buf<Object3>(),Buf<Material>(),Bytes(),Bytes.zeros(144),Bytes.zeros(256),
-  View(vzero(),vzero(),50.0f64,0.0f64,1.0f64,0.0f64,0.0f64,1.0f64,0.0f64),Buf<Take>(),Buf<Layer>(),Buf<Layer>(),Buf<Bytes>(),0.0f64,true,0,0,Bytes(),0)
+  View(vzero(),vzero(),50.0f64,0.0f64,1.0f64,0.0f64,0.0f64,1.0f64,0.0f64),Buf<Take>(),Buf<Layer>(),Buf<Layer>(),Buf<Bytes>(),0.0f64,true,0,0,Bytes(),0,Buf<Pose>(),1.0f64,0.0f64,0.0f64,null)
 fun mapFile(c: &mut Cache, fs: &mut Fs, paths: &Paths, dir: &String, file: &String, jail: Bool, kind: U64): Result<U64,String> {
   if (file == "") { return Ok(0) }
   val b = readFile(fs,paths,assetPath(dir,file,jail)?)?
@@ -227,4 +227,5 @@ fun load(d: &mut Device,h: &mut GpuDevice,c: &mut Cache,fs: &mut Fs,paths: &Path
   s.original = s.mats.len
   Ok(s)
 }
+
 

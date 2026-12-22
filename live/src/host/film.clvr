@@ -100,7 +100,7 @@ fun filmFrames(a: &Session,s: &mut Scene,c: &mut Cache,d: &mut Device,h: &mut Gp
   val length = smaller(limit,untilFrame+1).toF64()/fps
   var sum = Times(0,0,0,1.0f64)
   var n = 0u64; var done = 0u64
-  var view = q.view; var exposure = 1.0f64
+  var view = q.view; var exposure = 1.0f64; var aperture = 0.0f64
   val stills = r.get("stills")
   d.history = 0
   for (i in 0u64 until limit) {
@@ -110,10 +110,17 @@ fun filmFrames(a: &Session,s: &mut Scene,c: &mut Cache,d: &mut Device,h: &mut Gp
       val parsed = parseJson(line)
       val frame = when (parsed) { is Ok -> parsed.value.share()
         is Err -> return Err("invalid stream line ${i+1}") }
+      s.lastView = view
+      s.previous.clear()
+      for (k in 0u64 until s.objects.len) { s.previous.push(s.objects[k].pose) }
       val cam = frame.get("cam")
+      if (cam != null) { aperture = jNum(cam,"shutter") ?: aperture }
+      s.shutter = if (n == 0) 0.0f64 else fclamp(jNum(r,"shutter") ?: aperture,0.0f64,1.0f64)
       if (cam != null) { view = look(s,c,view,cam,q.w.toF64()/q.h.toF64())?; view.aspect = jNum(cam,"bokeh") ?: view.aspect }
       exposure = jNum(frame,"exposure") ?: exposure
-      s.time = jNum(frame,"time") ?: n.toF64()/fps
+      val time = jNum(frame,"time") ?: n.toF64()/fps
+      s.delta = if (n == 0) 0.0f64 else time-s.time
+      s.time = time
       s.stale = true
       edits(s,frame,"objs")?
       if (n >= from) {
@@ -156,4 +163,5 @@ fun animate(a: &Session,s: &Scene,c: &mut Cache,d: &mut Device,h: &mut GpuDevice
   if (video != 0 && !h.videoClose(video)) { return Err(failure(h)) }
   result
 }
+
 

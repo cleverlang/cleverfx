@@ -1,0 +1,110 @@
+package cleverfx_live
+import std.*
+import cleverfx_cli.util.*
+import cleverfx.hal.*
+import cleverfx.host.loaders.*
+
+data Seen(val count: U64,val x0: U64,val y0: U64,val x1: U64,val y1: U64)
+fun describe(j: &mut Json,s: &Scene,d: &Device,h: &mut GpuDevice,q: Shot,rgba: &Bytes): Result<Bool,String> {
+  var hist = [0u64; 256]
+  var clipped = 0u64
+  val px = q.w*q.h
+  for (i in 0u64 until px) {
+    val k = i*4
+    val lum = (rgba[k].toU64()*54+rgba[k+1].toU64()*183+rgba[k+2].toU64()*19)/256
+    hist[lum] = hist[lum]+1
+    if (lum == 255) { clipped = clipped+1 }
+  }
+  j.key("luma"); j.beginArr()
+  val levels = [5u64,50u64,95u64]
+  for (i in 0u64 until 3u64) {
+    var sum = 0u64
+    for (k in 0u64 until 256u64) { sum = sum+hist[k]; if (100*sum >= levels[i]*px) { j.uint(k); break } }
+  }
+  j.endArr(); j.kNum("clipped",clipped.toF64()/px.toF64())
+  if (q.see == 0) { return Ok(true) }
+  var buf = Bytes.zeros(px*16)
+  if (!h.bufferRead(d.ids[R_NORMAL],0,buf)) { return Err(failure(h)) }
+  var seen = Buf<Seen>()
+  for (i in 0u64 until s.objects.len) { seen.push(Seen(0,q.w,q.h,0,0)) }
+  for (i in 0u64 until px) {
+    val id = real(buf,i*4+3)
+    if (id >= 1.0f64 && id <= seen.len.toF64()) {
+      val k = id.truncU64()-1
+      val b = seen[k]
+      seen[k] = Seen(b.count+1,smaller(b.x0,i%q.w),smaller(b.y0,i/q.w),larger(b.x1,i%q.w),i/q.w)
+    }
+  }
+  j.key("visible"); j.beginArr()
+  for (i in 0u64 until smaller(q.see,seen.len)) {
+    var id = 0u64
+    for (k in 1u64 until seen.len) { if (seen[k].count > seen[id].count) { id = k } }
+    val b = seen[id]
+    if (b.count == 0) { break }
+    seen[id].count = 0
+    val o = s.objects[id]
+    j.beginObj(); j.kUint("obj",id); j.kStr("type",objectName(o.kind))
+    if (o.mat < s.mats.len && s.mats[o.mat].name != "") { j.kStr("material",s.mats[o.mat].name) }
+    j.key("px"); j.beginArr(); j.uint(b.x0); j.uint(b.y0); j.uint(b.x1); j.uint(b.y1); j.endArr()
+    j.kNum("share",b.count.toF64()/px.toF64()); j.endObj()
+  }
+  j.endArr()
+  Ok(true)
+}
+fun dump(s: &Scene,c: &Cache,fs: &mut Fs,paths: &Paths,out: &String): Result<Bool,String> {
+  var b = s.frame.share()
+  u(b,0,1600); u(b,1,900)
+  camera(b,Shot(1600,900,1,false,false,false,1.0f64,0,s.view,0.0f64,0))
+  var j = jsonWriter()
+  j.beginObj()
+  j.kUint("max_depth",word(b,8)); j.kUint("diffuse",word(b,12)); j.kUint("glossy",word(b,13))
+  j.kUint("transmission",word(b,14)); j.kNum("clamp",real(b,55))
+  j.kUint("vertices",c.geo.v.len/48); j.kUint("triangles",c.geo.t.len/16)
+  j.key("camera"); j.beginObj()
+  j.kVec("pos",vector(b,16),8); j.kVec("right",vector(b,20),8); j.kVec("up",vector(b,24),8); j.kVec("fwd",vector(b,28),8)
+  j.kNum("tan_x",real(b,27)); j.kNum("lens_radius",real(b,19)); j.kNum("focus",real(b,23))
+  j.kNum("shift_x",real(b,32)); j.kNum("shift_y",real(b,33)); j.endObj()
+  j.key("materials"); j.beginArr()
+  for (i in 0u64 until s.mats.len) {
+    val g = s.mats[i].g.share()
+    j.beginObj(); j.kUint("kind",word(g,0)); j.kVec("col",vector(g,4),8); j.kVec("aux",vector(g,8),8)
+    j.kNum("rough",real(g,7)); j.kNum("ior",real(g,11)); j.kNum("metallic",real(g,16))
+    j.kNum("coat",real(g,12)); j.kNum("bump",real(g,14)); j.endObj()
+  }
+  j.endArr(); j.key("instances"); j.beginArr()
+  for (i in 0u64 until s.objects.len) {
+    val o = s.objects[i]
+    for (k in 0u64 until copies(s,o)) {
+      val p = placement(s,o,k)
+      if (p != null && o.pose.visible) {
+        val m = c.parts[p.part]
+        var col = m.surface.col
+        if (p.tint != 0) {
+          for (a in 0u64 until 3u64) {
+            val x = ((p.tint >> (24-a*8))&255).toF64()/255.0f64
+            val linear = if (x <= 0.04045f64) x/12.92f64 else ((x+0.055f64)/1.055f64).pow(2.4f64)
+            col = vset(col,a.truncU32(),vget(col,a.truncU32())*linear)
+          }
+        }
+        j.beginObj(); j.kUint("v0",m.first); j.kUint("nv",m.count); j.kUint("t0",m.tri); j.kUint("nt",m.tris)
+        j.kUint("mat",o.mat); j.kInt("light",if (o.light < s.lights.len/96) o.light.truncI64() else -1i64)
+        j.kUint("smooth",if (o.smooth) 1 else 0); j.kUint("flags",o.flags); j.kVec("col",col,8)
+        j.kVec("x",p.m.c0,8); j.kVec("y",p.m.c1,8); j.kVec("z",p.m.c2,8); j.kVec("t",p.t,8); j.endObj()
+      }
+    }
+  }
+  j.endArr(); j.key("lights"); j.beginArr()
+  for (i in 0u64 until s.lights.len/96) {
+    j.beginObj(); j.kUint("kind",word(s.lights,i*24)); j.kVec("rad",vector(s.lights,i*24+4),8); j.endObj()
+  }
+  j.endArr(); j.key("sky"); j.beginObj()
+  j.kUint("flags",word(s.sky,0)); j.kNum("hdri_rot",real(s.sky,14)); j.kNum("hdri_strength",real(s.sky,15))
+  j.kVec("sun",vector(s.sky,4),8); j.kVec("solar",vector(s.sky,8),8); j.kNum("sun_cos",real(s.sky,7))
+  j.kNum("exposure",real(s.sky,11)); j.kNum("turbidity",real(s.sky,12))
+  j.kVec("zenith",vector(s.sky,24),8); j.kVec("nadir",vector(s.sky,28),8); j.endObj(); j.endObj()
+  writeFile(fs,paths,paths.abs("${out}.json"),j.out)?
+  var mesh = Bytes.withCapacity(c.geo.v.len+c.geo.t.len)
+  mesh.append(c.geo.v); mesh.append(c.geo.t)
+  writeFile(fs,paths,paths.abs("${out}.bin"),mesh)?
+  Ok(true)
+}

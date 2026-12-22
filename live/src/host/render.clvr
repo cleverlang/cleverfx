@@ -98,41 +98,54 @@ fun render(s: &mut Scene,c: &mut Cache,d: &mut Device,h: &mut GpuDevice,e: &mut 
   val px = w*height
   if (px == 0 || px > 8388608 || q.spp == 0 || q.spp > 65536) { return Err("invalid picture size or sample count") }
   val sw = larger(1,q.w/4); val sh = larger(1,q.h/4)
-  val per = smaller(q.spp,larger(1,d.limit/px))
+  val per = smaller(if (s.shutter > 0.0f64) (q.spp+15)/16 else q.spp,larger(1,d.limit/px))
   val tpw = smaller(px/32,d.limit/32/per)
   val slices = (px/32+tpw-1)/tpw
   val rounds = (q.spp+per-1)/per
   val waves = rounds*slices
+  val instants = if (s.shutter > 0.0f64) smaller(16,rounds) else 1u64
+  val time = s.time
   var cmd = e.begin(d.dev)
+  for (instant in 0u64 until instants) {
+  val firstRound = rounds*instant/instants
+  val endRound = rounds*(instant+1)/instants
+  val at = if (instants == 1) 1.0f64 else 1.0f64-s.shutter*(1.0f64-(instant.toF64()+0.5f64)/instants.toF64())
+  s.fraction = at
+  s.time = time-s.delta*(1.0f64-at)
+  if (instants > 1) { s.stale = true }
   val refreshed = refresh(s,c,d,h,e,cmd)
+  s.time = time; s.fraction = 1.0f64
   when (refreshed) {
     is Err -> { h.release(cmd); return Err(refreshed.error.share()) }
     is Ok -> {}
   }
   val caustic = (s.features & CAUSTICS) != 0u32
   val shots = smaller(d.limit,px*q.spp)
-  val volleys = if (caustic) (px*q.spp+shots-1)/shots else 0u64
+  val photonStart = px*firstRound*per
+  val photonEnd = px*smaller(q.spp,endRound*per)
+  val volleys = if (caustic) (photonEnd-photonStart+shots-1)/shots else 0u64
   val wipe = caustic && d.capacity[R_SPLAT] < px*12
   if (!buffers(d,h,if (caustic) shots else per*tpw*32,px,waves+volleys+2,sw*sh,caustic) ||
       !choose(d,h,s.features) || !bindResources(d,h)) { h.release(cmd); return Err(failure(h)) }
   var b = s.frame.share()
   u(b,0,w); u(b,1,height); u(b,4,q.seed); u(b,6,tpw); u(b,7,w/8); f(b,56,s.time)
-  camera(b,q)
+  camera(b,q.copy(view=blendView(s.lastView ?: q.view,q.view,at)))
   val depth = smaller(32,word(b,8)+2)
   e.barrier(cmd)
-  if (q.denoise || q.see > 0) {
+  if ((q.denoise || q.see > 0) && instant == instants/2) {
     val i = waves+volleys+1
     u(b,11,0)
+    if (q.keep > 0.0f64 && !moves(d,h,s,b)) { h.release(cmd); return Err(failure(h)) }
     if (!h.bufferWrite(d.ids[R_FRAME],i*256,b) || !frameAt(d,h,PRIMARY,i) || !launch(d,e,cmd,PRIMARY,w,height)) {
       h.release(cmd); return Err(failure(h))
     }
   }
-  for (i in 0u64 until waves) {
+  for (i in firstRound*slices until endRound*slices) {
     val first = i/slices*per
     u(b,2,smaller(per,q.spp-first)); u(b,3,first); u(b,5,i%slices*tpw)
     u(b,11,s.flags+(if (first == 0) 2u64 else 0u64))
     if (!h.bufferWrite(d.ids[R_FRAME],i*256,b) || !wave(d,h,e,cmd,i,depth)) { h.release(cmd); return Err(failure(h)) }
-    if (i%16 == 15 && i+1 < waves) {
+    if (i%16 == 15 && i+1 < endRound*slices) {
       if (!submit(d,h,e,cmd)) { return Err(failure(h)) }
       cmd = e.begin(d.dev)
     }
@@ -145,14 +158,20 @@ fun render(s: &mut Scene,c: &mut Cache,d: &mut Device,h: &mut GpuDevice,e: &mut 
   }
   for (j in 0u64 until volleys) {
     val i = waves+j+1
-    val count = smaller(shots,px*q.spp-j*shots)
-    u(b,2,1); u(b,3,0); u(b,5,j*shots); u(b,6,count); u(b,11,0)
+    val count = smaller(shots,photonEnd-photonStart-j*shots)
+    u(b,2,1); u(b,3,0); u(b,5,photonStart+j*shots); u(b,6,count); u(b,11,0)
     if (!h.bufferWrite(d.ids[R_FRAME],i*256,b) || !volley(d,h,e,cmd,i,count,px)) { h.release(cmd); return Err(failure(h)) }
     if (j%8 == 7) {
       if (!submit(d,h,e,cmd)) { return Err(failure(h)) }
       cmd = e.begin(d.dev)
     }
   }
+  if (instant+1 < instants) {
+    if (!submit(d,h,e,cmd)) { return Err(failure(h)) }
+    cmd = e.begin(d.dev)
+  }
+  }
+  if (instants > 1) { s.stale = true }
   var params = Bytes.zeros(320)
   u(params,0,q.w); u(params,1,q.h); f(params,2,1.0f64/q.spp.toF64()); f(params,3,0.05f64); f(params,4,1.0f64); u(params,5,1)
   if (q.denoise && (s.features & 32u32) != 0u32) { u(params,6,1) }
@@ -187,3 +206,4 @@ fun render(s: &mut Scene,c: &mut Cache,d: &mut Device,h: &mut GpuDevice,e: &mut 
   d.renders = d.renders+1
   Ok(Times(clock.now()-start-cost,cost,d.gpuNs,exposure))
 }
+

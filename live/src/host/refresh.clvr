@@ -17,8 +17,9 @@ fun refresh(s: &mut Scene,c: &mut Cache,d: &mut Device,h: &mut GpuDevice,e: &mut
     var previous = GLB_NONE
     var id = 0u64
     for (j in 0u64 until copies(s,o)) {
-      val x = placement(s,o,j)
-      if (x != null) {
+      val placed = placement(s,o,j)
+      if (placed != null) {
+        val x = atShutter(s,o,i,j,placed)
         if (o.light < s.lights.len/96) { light(t.lights,i,o,x) }
         val p = c.parts[x.part]
         if (previous != x.part) {
@@ -38,7 +39,7 @@ fun refresh(s: &mut Scene,c: &mut Cache,d: &mut Device,h: &mut GpuDevice,e: &mut
   if (!upload(d,h,R_PHOTONS,q) || !upload(d,h,R_LTNODES,nodes) || !upload(d,h,R_LTEMITTERS,t.emit) ||
       !upload(d,h,R_LIGHTS,t.lights) || !upload(d,h,R_SKY,s.sky) || !upload(d,h,R_INSTANCES,t.shade) ||
       !upload(d,h,R_XFORMS,t.xf) || !upload(d,h,R_MATERIALS,t.mat) || !upload(d,h,R_OPTICS,t.opt) ||
-      !reserve(d,h,R_MOVED,t.ins.len/112*48,false)) { return Err(failure(h)) }
+      !reserve(d,h,R_MOVED,t.ins.len/112*48,true)) { return Err(failure(h)) }
   if (moving || s.instances != t.ins || d.ids[R_ACCEL] == 0) {
     val top = e.tlasBuild(cmd,t.ins,0)
     if (top == 0) { return Err(failure(h)) }
@@ -53,3 +54,4 @@ fun refresh(s: &mut Scene,c: &mut Cache,d: &mut Device,h: &mut GpuDevice,e: &mut
   s.stale = false
   Ok(true)
 }
+

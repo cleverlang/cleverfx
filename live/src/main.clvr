@@ -26,6 +26,20 @@ fun request(a: &Session,s: &mut Scene,c: &mut Cache,d: &mut Device,h: &mut GpuDe
     return Ok(true)
   }
   if (s.objects.len == 0) { return Err("load a scene first") }
+  if (op == "dump" || op == "objects") {
+    if (op == "dump") {
+      val time = jNum(r,"time") ?: s.time
+      if (time != s.time) { s.stale = true; s.time = time }
+    }
+    if (s.stale && c.motions.len > 0) {
+      val cmd = e.begin(d.dev)
+      for (i in 0u64 until s.objects.len) {
+        if (!refit(c,d,h,e,cmd,s.objects[i].shape,s.time)) { h.release(cmd); return Err(failure(h)) }
+      }
+      if (!submit(d,h,e,cmd)) { return Err(failure(h)) }
+    }
+    if (op == "dump") { return dump(s,c,fs,a.paths,jStr(r,"out") ?: return Err("dump needs out")) }
+  }
   if (op == "objects") { describeObjects(j,s,c); return Ok(true) }
   if (op == "set") { return edits(s,r,"edits") }
   if (op == "animate" || op == "vary") {
@@ -45,7 +59,10 @@ fun request(a: &Session,s: &mut Scene,c: &mut Cache,d: &mut Device,h: &mut GpuDe
     val t = render(s,c,d,h,e,clock,q)?
     if (jBool(r,"overlay") ?: true) { draw(s,d,h,e,fs,a.paths,a.shaders,a.jail,q,0.0f64,Buf<Layer>())? }
     val start = clock.now()
-    deliver(fs,a.paths,d,h,q,out,linear)?
+    val rgba = readPixels(d,h,q)?
+    if (out != "") { picture(fs,a.paths,out,rgba,q.w,q.h)? }
+    if (linear != "") { deliver(fs,a.paths,d,h,q,"",linear)? }
+    describe(j,s,d,h,q,rgba)?
     timing(j,t); j.kNum("write_ms",(clock.now()-start).toF64()/1000000.0f64)
     if (q.exposure <= 0.0f64) { j.kNum("exposure",t.exposure) }
     val v = r.get("view")
@@ -130,5 +147,6 @@ partial fun main(io: Io,h: &mut GpuDevice,e: &mut GpuEncoder): U8 {
   h.shutdown(dev)
   status
 }
+
 
 
