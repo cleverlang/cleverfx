@@ -72,6 +72,7 @@ Backlit leaves glow yellow-green, sun glints catch on the cuticle, and per-leaf 
 `runScene(out)` emits a static scene plus an optional NDJSON animation stream. Render evaluates the program, resolves assets, packs the scene and builds acceleration structures. Hardware rays use the mesh hit's triangle ID and barycentrics to interpolate normals and UVs. The default hardware megakernel selects a specialized plain-glass shader when the scene uses neither mesh geometry nor water waves. Ray tracing and the denoise/grade pipeline can overlap while the encoder preserves frame order.
 
 - **Modeling** · Indexed OBJ and GLB assets, PNG base-color, normal and roughness maps, and `TriMesh` procedural geometry. `sweep`, `loft`, `lathe`, `extrude`, `heightfield`, `metaballMesh`, `text3d` and `loopSubdiv` generate meshes. `placeOn` and `alignTo` use bounds for relative placement.
+- **Polygon modelling, hair and fur** · Cages with extrude, inset, crease, mirror, array, solidify, displace and Catmull-Clark subdivision, checked against Blender's modifiers; box, round or custom texture coordinates; strands grown on any surface, groomed by rule, and shaded with the fibre model of Blender's Principled Hair.
 - **Characters** · Rigged glTF 2.0 characters (skins, morph targets, clips) skinned on the GPU each frame with an in-place BLAS refit; `character(..., audio, lipsync = true)` lipsyncs ARKit blendshapes and head nods to a speech track and muxes it into the video. `tools/gen_rigged_character.py` builds a test humanoid; `tools/test_skinning.py` checks deformation against Blender's importer. [Bench](BENCH_SKINNING.md)
 - **Lighting and materials** · Physical `sunSky` with clouds, Radiance `hdri`, analytic `haze`, softboxes, procedural tile, concrete, wood, checker and stripe patterns, and animated dielectric `water`.
 - **Camera and delivery** · Thin-lens depth of field, banked camera `roll`, `shutter` motion blur, OIDN or MetalFX, and the film grade. `inspect` and `lint` report scene and animation geometry. `--strict` runs the pixel oracle after rendering.
@@ -141,7 +142,7 @@ Add the following to a client's stdio MCP configuration, with the absolute path 
 }
 ```
 
-Run `python3 tools/test_mcp.py` to check the stdio workflow after building. Run `python3 tools/test_session.py` for the session, ask and profile tests.
+Run `python3 tools/test_mcp.py` to check the stdio workflow after building. Run `python3 tools/test_session.py` for the session, ask and profile tests, and `python3 tools/test_live.py` for the live renderer: glTF transparency and emission, smoke, dust, caustics, cloth, 2D layers and simulation takes.
 
 ## Plugins
 

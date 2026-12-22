@@ -32,7 +32,7 @@ fi
 [[ -n "$TC_ROOT" && -d "$TC_ROOT/lib/std" ]] || die "CleverLang stdlib not found (set CLEVER_TOOLCHAIN to dir containing lib/std)"
 
 # Ensure runtime binaries and metallibs are built and up-to-date
-[[ -x out/cleverfx_core && -x out/cleverfx-rt && -x out/cleverfx-cli ]] || die "missing out/ binaries; run CLEVER_BIN=... ./cleverfx build first"
+[[ -x out/cleverfx_core && -x out/cleverfx-rt && -x out/cleverfx-cli && -x out/cleverfx-live ]] || die "missing out/ binaries; run CLEVER_BIN=... ./cleverfx build first"
 mcount=$(find out/build -maxdepth 1 -name '*.metallib' | wc -l | tr -d ' ')
 (( mcount >= 17 )) || die "expected 17 metallibs in out/build, found $mcount"
 
@@ -90,6 +90,7 @@ cp "$ROOT/cleverfx" "$STAGE/bin/cleverfx"
 chmod +x "$STAGE/bin/cleverfx"
 cp "$ROOT/out/cleverfx-cli" "$STAGE/bin/cleverfx-cli"
 cp "$ROOT/out/cleverfx-rt" "$STAGE/bin/cleverfx-rt"
+cp "$ROOT/out/cleverfx-live" "$STAGE/bin/cleverfx-live"
 cp "$ROOT/out/cleverfx_core" "$STAGE/bin/cleverfx_core"
 cp "$CLEVER" "$STAGE/bin/clever"
 chmod +x "$STAGE/bin/cleverfx-cli" "$STAGE/bin/cleverfx-rt" "$STAGE/bin/cleverfx_core" "$STAGE/bin/clever"
@@ -111,6 +112,8 @@ done
 
 # Prebuilt Metal libraries, Canvas2D font atlas, and AgX LUT
 cp "$ROOT/out/build"/*.metallib "$STAGE/share/cleverfx/metallib/"
+mkdir -p "$STAGE/share/cleverfx/metallib/live"
+cp "$ROOT/out/build/live"/{*.metallib,*.json,canvas2d_atlas.bin} "$STAGE/share/cleverfx/metallib/live/"
 cp "$ROOT/out/build/canvas2d_atlas.bin" "$STAGE/share/cleverfx/canvas2d_atlas.bin"
 cp "$AGX_LUT" "$STAGE/share/cleverfx/luts/AgX_Base_sRGB.cube"
 
@@ -121,6 +124,14 @@ cp "$ROOT/vendor/clever-gpu/clever.toml" "$STAGE/share/cleverfx/vendor/clever-gp
 cp "$ROOT/vendor/clever-gpu/src"/*.clvr "$STAGE/share/cleverfx/vendor/clever-gpu/src/"
 
 # Agent docs + live viewport HTML
+mkdir -p "$STAGE/share/cleverfx/examples" # the two that SKILL.md points at; they need no other files
+for ex in poly_workshop fur_creature; do
+  mkdir -p "$STAGE/share/cleverfx/examples/$ex/src"
+  cp "$ROOT/examples/$ex/clever.toml" "$STAGE/share/cleverfx/examples/$ex/"
+  cp "$ROOT/examples/$ex/src/main.clvr" "$STAGE/share/cleverfx/examples/$ex/src/"
+done
+mkdir -p "$STAGE/share/cleverfx/tools"
+cp "$ROOT/tools/blend_import.py" "$STAGE/share/cleverfx/tools/"
 cp "$ROOT/SPEC.md" "$STAGE/share/cleverfx/SPEC.md"
 cp "$ROOT/SKILL.md" "$STAGE/share/cleverfx/SKILL.md"
 cp "$ROOT/viewport/index.html" "$STAGE/share/cleverfx/viewport/index.html"

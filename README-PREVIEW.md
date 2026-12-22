@@ -2,7 +2,7 @@
 
 Programmable GPU path tracing in CleverLang (`.clvr`) — Metal 4 + Hardware Ray Tracing + bundled OpenImageDenoise (OIDN) + bundled AgX color transform.
 
-- **100% CleverLang host tools** — zero Python, zero Perl, zero Blender required.
+- **Nothing else to install** — no Python, Perl or Blender needed. Scenes, tools and GPU kernels are CleverLang; the thin host that drives Metal is C and Objective-C.
 - **Sandboxed by default** — compiled scenes run under macOS Seatbelt (`clever --sandbox`), `Fs`/`Net` capabilities are rejected before execution, and asset reads are `realpath()`-jailed to the scene directory.
 - **Agent-ready** — ships with `SKILL.md`, `SPEC.md`, `cleverfx mcp` (7 stdio MCP tools), `cleverfx ask` (zero-GPU geometry oracle), and `cleverfx --strict` (9-invariant numerical image/video verifier).
 
