@@ -43,7 +43,34 @@ def same_json(name, new, old, tol=2e-4):
     check(name, new[0] == old[0] and not d, f"exit {old[0]} vs {new[0]}; " + "; ".join(d[:4]))
 
 
+SANDBOX_CHECK = """set -euo pipefail
+eval "$(sed -n '/^sandbox_check() {/,/^}/p' cleverfx)"
+nm() { echo ' U _sandbox_init' | sed "s/_sandbox_init/$SYMBOL/"; seq 40000; }
+strings() { echo "$PROFILE"; seq 40000 | sed 's/.*/(allow file-ioctl)/' | head -n "$FORBIDDEN"; }
+sandbox_check scene
+"""
+
+
+def sandbox(symbol="_sandbox_init", profile="(version 1)(deny default)", forbidden=0):
+    script = SANDBOX_CHECK.replace("$SYMBOL", symbol).replace("$PROFILE", profile).replace("$FORBIDDEN", str(forbidden))
+    return run("bash", "-c", script)
+
+
+def test_sandbox_check():
+    """The check of a compiled scene, on symbol tables too long for a pipe to hold: a `grep -q` that
+    stops reading at its first match must not turn into a refusal, or worse, into a pass."""
+    good = [sandbox()[0] for _ in range(20)]
+    check("sandbox check accepts a confined scene every time", good == [0] * 20, good)
+    for name, bad, words in (("no _sandbox_init", {"symbol": "_other"}, "missing kernel Seatbelt profile"),
+                             ("no profile", {"profile": ""}, "missing kernel Seatbelt profile"),
+                             ("one forbidden capability", {"forbidden": 1}, "forbidden capability"),
+                             ("many forbidden capabilities", {"forbidden": 40000}, "forbidden capability")):
+        got = [sandbox(**bad) for _ in range(5)]
+        check(f"sandbox check refuses {name}", all(g[0] == 1 and words in g[2] for g in got), got[0])
+
+
 def main():
+    test_sandbox_check()
     for scene in SCENES:
         same_json(f"lint --json {scene}", run(ROOT / "cleverfx", "lint", scene, "--json"),
                   run(sys.executable, TOOLS / "lint.py", scene, "--json"))

@@ -213,6 +213,23 @@ run_cli() {
   CLEVER_ROOT=/ CFX_CWD="$(pwd -P)" CFX_ROOT="$(cd -P "$ROOT" && pwd -P)" CFX_PKG_ROOT="$(cd -P "$PKG_ROOT" && pwd -P)" "$CLI" "$@"
 }
 
+# Whether a compiled scene confines itself: it must call `_sandbox_init` with a profile that denies by
+# default and allows neither files nor network. No pipe into `grep -q`: it closes the pipe at its first
+# match, and under pipefail the writer's SIGPIPE then hides the match.
+sandbox_check() {
+  local exe=$1 syms prof
+  syms=$(nm "$exe" 2>/dev/null || true)
+  prof=$(strings "$exe" 2>/dev/null | grep -E '^\(version 1\)\(deny default\)|^\(allow (file-|network)' || true)
+  if [[ "$syms" != *_sandbox_init* || "$prof" != *'(version 1)(deny default)'* ]]; then
+    echo "cleverfx: sandbox: compiled scene binary is missing kernel Seatbelt profile (_sandbox_init)" >&2
+    return 1
+  fi
+  if [[ "$prof" == *'(allow file-'* || "$prof" == *'(allow network'* ]]; then
+    echo "cleverfx: sandbox: scene requested forbidden capability (Fs or Net); pure scenes may only emit IR via Out (pass --no-sandbox to override)" >&2
+    return 1
+  fi
+}
+
 # Compile a .clvr scene package or standalone .clvr file and emit its raw IR into `$2`.
 # Under sandbox=1 (default), builds with CleverLang's kernel Seatbelt `--sandbox`, rejects
 # binaries that link Fs or Net capabilities, verifies `_sandbox_init`, and executes confined.
@@ -245,17 +262,7 @@ scene_ir() {
   fi
   [[ -n "$exe" && -x "$exe" ]] || { echo "expected one executable from $scene" >&2; rm -rf -- "$work"; return 1; }
   if [[ "$sandbox" == 1 ]]; then
-    local syms prof
-    syms=$(nm "$exe" 2>/dev/null || true)
-    prof=$(strings "$exe" 2>/dev/null | grep -E '^\(version 1\)\(deny default\)|^\(allow (file-|network)' || true)
-    if ! printf '%s\n' "$syms" | grep -q '_sandbox_init' || ! printf '%s\n' "$prof" | grep -q '(version 1)(deny default)'; then
-      echo "cleverfx: sandbox: compiled scene binary is missing kernel Seatbelt profile (_sandbox_init)" >&2
-      rm -rf -- "$work"; return 1
-    fi
-    if printf '%s\n' "$prof" | grep -Eq '\(allow (file-|network)'; then
-      echo "cleverfx: sandbox: scene requested forbidden capability (Fs or Net); pure scenes may only emit IR via Out (pass --no-sandbox to override)" >&2
-      rm -rf -- "$work"; return 1
-    fi
+    sandbox_check "$exe" || { rm -rf -- "$work"; return 1; }
   fi
   "$exe" > "$out" || { rm -rf -- "$work"; return 1; }
   rm -rf -- "$work"
