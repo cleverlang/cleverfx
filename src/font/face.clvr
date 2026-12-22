@@ -1,0 +1,95 @@
+package cleverfx
+import std.*
+import self.math.*
+
+// ============================================================================
+// cleverfx :: font :: face
+// The baked type faces that canvas2d and text3d share. tools/gen_faces.sh runs the CleverLang
+// TrueType reader (ttf.clvr) over assets/fonts and writes faces_data.clvr, so scenes need no
+// font files at run time.
+//
+// Encoding of one face (hex text, all numbers fixed width):
+//   header  95 x 6 hex: offset of the glyph record for chars 32..126, from the blob start
+//           6 hex kerning offset, 4 hex kerning pair count
+//   glyph   4 hex advance, 2 hex contour count, then per contour 3 hex point count and per
+//           point 4 hex x, 4 hex y, 1 char corner flag ('1' sharp, '0' smooth)
+//   kerning 2 hex left char, 2 hex right char, 4 hex adjustment; sorted by (left, right)
+// Coordinates are glyph units (cap height = 14, baseline 0) in thousandths, biased by 32768.
+// ============================================================================
+
+const FACE_GEO: U8 = 0u8            // the original built-in geometric capitals
+const FACE_SANS: U8 = 1u8           // Sora SemiBold, the CleverLang display face (default: written 1u8
+                                    // in parameter defaults, which resolve at the call site)
+const FACE_SANS_REGULAR: U8 = 2u8   // Sora Regular
+const FACE_SANS_BOLD: U8 = 3u8      // Sora Bold
+const FACE_MONO: U8 = 4u8           // JetBrains Mono Regular
+const FACE_COUNT: U32 = 5u32
+
+private fun faceHex(c: U8): U32 = if (c <= 57u8) { (c - 48u8).toU32() } else { (c - 87u8).toU32() }
+private fun faceHexAt(b: &Bytes, o: U64, n: U64): U32 {
+  var v = 0u32
+  for (i in 0u64 until n) { v = v * 16u32 + faceHex(b[o + i]) }
+  v
+}
+private fun faceCoordAt(b: &Bytes, o: U64): F32 = (faceHexAt(b, o, 4u64).toF32() - 32768.0f32) / 1000.0f32
+
+private fun faceRecord(blob: &Bytes, c: U8): U64 {
+  if (c < 32u8 || c > 126u8 || blob.len < 580u64) { return 0u64 }
+  faceHexAt(blob, (c - 32u8).toU64() * 6u64, 6u64).toU64()
+}
+
+// Advance of a character in glyph units (cap height 14); 0 when the face lacks it.
+fun faceAdvanceIn(blob: &Bytes, c: U8): F32 {
+  val at = faceRecord(blob, c)
+  if (at == 0u64) { 0.0f32 } else { faceCoordAt(blob, at) }
+}
+
+fun faceHasGlyphIn(blob: &Bytes, c: U8): Bool {
+  val at = faceRecord(blob, c)
+  at != 0u64 && faceHexAt(blob, at + 4u64, 2u64) > 0u32
+}
+
+// Flattened outline of a character in glyph units.
+fun faceGlyphIn(blob: &Bytes, c: U8): TtfGlyph {
+  val at = faceRecord(blob, c)
+  if (at == 0u64) { return emptyTtfGlyph(0.0f32) }
+  var g = emptyTtfGlyph(faceCoordAt(blob, at))
+  val contours = faceHexAt(blob, at + 4u64, 2u64)
+  var o = at + 6u64
+  for (k in 0u32 until contours) {
+    val n = faceHexAt(blob, o, 3u64).toU64()
+    o += 3u64
+    for (p in 0u64 until n) {
+      g.xs.push(faceCoordAt(blob, o))
+      g.ys.push(faceCoordAt(blob, o + 4u64))
+      g.corner.push(if (blob[o + 8u64] == 49u8) { 1u8 } else { 0u8 })
+      o += 9u64
+    }
+    g.ends.push(g.xs.len.truncU32())
+  }
+  g
+}
+
+// Pair kerning between two characters in glyph units (usually negative).
+fun faceKernIn(blob: &Bytes, a: U8, b: U8): F32 {
+  if (blob.len < 580u64) { return 0.0f32 }
+  val base = faceHexAt(blob, 570u64, 6u64).toU64()
+  val count = faceHexAt(blob, 576u64, 4u64)
+  if (count == 0u32) { return 0.0f32 }
+  val key = a.toU32() * 256u32 + b.toU32()
+  var lo = 0u32
+  var hi = count
+  for (step in 0u32 until 20u32) {
+    if (lo < hi) {
+      val mid = (lo + hi) / 2u32
+      val at = base + mid.toU64() * 8u64
+      val k = faceHexAt(blob, at, 4u64)
+      if (k == key) { return faceCoordAt(blob, at + 4u64) }
+      if (k < key) { lo = mid + 1u32 } else { hi = mid }
+    }
+  }
+  0.0f32
+}
+
+// The baked blob of a face (empty for FACE_GEO and unknown ids).
+fun faceData(face: U8): Bytes = faceBlob(face)

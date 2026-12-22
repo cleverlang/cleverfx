@@ -67,6 +67,7 @@ private fun writePpm(fs: &mut Fs, path: &Bytes, layer: &Buf<U32>, w: U32, h: U32
   if (file != 0u64) { fs.write(file, bytes); fs.close(file) }
 }
 
+@limits(heap = 512 MiB)
 fun main(io: Io): U8 {
   val (sout, _, _, sfs, _, _, _, _) = io
   var out = sout
@@ -98,19 +99,20 @@ fun main(io: Io): U8 {
   val inside = halfLayer[(1080u64 - 150u64) * 1920u64 + 1200u64]
   failed += expect(out, near(coverage(halfLayer), 10000.0f64, 0.01f64) && (inside >> 24) >= 127u32 && (inside >> 24) <= 128u32 &&
     (halfLayer[(1080u64 - 150u64) * 1920u64 + 200u64] >> 24) == 0u32, b"group applies alpha and offset; colour is premultiplied")
-  // Typography: the letter E is 72 square units of ink.
+  // Typography. The geometric face (FACE_GEO) has exact outlines: its E is 72 square units of ink.
   val atlas = fontAtlas()
-  val (ic, ir) = fontCell(73u8)
-  val stem = atlas[((ir * FONT_CELL + 20u32) * fontAtlasWidth() + ic * FONT_CELL + 8u32).toU64()]
-  val corner = atlas[((ir * FONT_CELL) * fontAtlasWidth() + ic * FONT_CELL + 39u32).toU64()]
-  failed += expect(out, atlas.len == 96000u64 && (stem >> 24) > 140u32 && (corner >> 24) < 60u32, b"atlas: 400 x 240 texels, inside is high, far outside is low")
+  val (ic, ir) = fontCellIn(FACE_GEO, 73u8)
+  // Texel (7, 26) from the cell's top-left is 1 unit in and 7 units up the geometric I's stem.
+  val stem = atlas[((ir * FONT_CELL + 26u32) * fontAtlasWidth() + ic * FONT_CELL + 7u32).toU64()]
+  val corner = atlas[((ir * FONT_CELL) * fontAtlasWidth() + ic * FONT_CELL + 63u32).toU64()]
+  failed += expect(out, atlas.len == 1966080u64 && (stem >> 24) > 140u32 && (corner >> 24) < 60u32, b"atlas: 1024 x 1920 texels (5 faces), inside is high, far outside is low")
   var sizes = Buf<F32>()
   sizes.push(48.0f32); sizes.push(160.0f32); sizes.push(900.0f32)
   var inkOk = true
   var report = Bytes()
   for (i in 0u64 until sizes.len) {
     var letter = newCanvas2D()
-    letter.text("E", 300.0f32, 200.0f32, sizes[i])
+    letter.text("E", 300.0f32, 200.0f32, sizes[i], null, 1.0f32, 0u8, 0.0f32, 0.0f32, FACE_GEO)
     val unit = sizes[i].toF64() * 0.72f64 / 14.0f64
     val want = 72.0f64 * unit * unit
     val got = coverage(shade(letter, 1920u32, 1080u32))
@@ -122,7 +124,7 @@ fun main(io: Io): U8 {
   failed += expect(out, inkOk, b"glyph ink area matches the outline from 48 to 900 units (22x atlas magnification)")
   // Edge sharpness at 22x magnification: across the stem of a 900-unit I, the transition is about a pixel.
   var big = newCanvas2D()
-  big.text("I", 300.0f32, 200.0f32, 900.0f32)
+  big.text("I", 300.0f32, 200.0f32, 900.0f32, null, 1.0f32, 0u8, 0.0f32, 0.0f32, FACE_GEO)
   val bigLayer = shade(big, 1920u32, 1080u32)
   var soft = 0u32
   var solid = 0u32
@@ -136,7 +138,7 @@ fun main(io: Io): U8 {
   failed += expect(out, soft <= 4u32 && solid >= 90u32 && solid <= 94u32, b"edges stay one pixel wide at 22x magnification")
   // A 900-unit L: the inner corner pixel region is square, not rounded.
   var ell = newCanvas2D()
-  ell.text("L", 300.0f32, 200.0f32, 900.0f32)
+  ell.text("L", 300.0f32, 200.0f32, 900.0f32, null, 1.0f32, 0u8, 0.0f32, 0.0f32, FACE_GEO)
   val ellLayer = shade(ell, 1920u32, 1080u32)
   val unit = 900.0f32 * 0.72f32 / 14.0f32
   // Outline 00 a0 a2 22 2e 0e: inner corner at (2, 2) units. One and a half pixels inside each arm, and outside the notch.
@@ -147,6 +149,64 @@ fun main(io: Io): U8 {
   val notch = ellLayer[((1080.0f32 - (cy + 1.5f32)).truncU64()) * 1920u64 + (cx + 1.5f32).truncU64()] >> 24
   note(out, "L inner corner, 1.5 px off: arm=$inArm stem=$inStem notch=$notch (of 255)")
   failed += expect(out, inArm >= 250u32 && inStem >= 250u32 && notch <= 5u32, b"MSDF keeps the inner corner of L square at 22x")
+  // Baked TrueType faces (Sora SemiBold by default). Ink area of I and O against their outlines'
+  // signed area (counters wind the other way), from 48 to 900 units.
+  val sora = faceData(FACE_SANS)
+  var soraOk = true
+  var soraReport = Bytes()
+  for (ch in 0u32 until 2u32) {
+    val c = if (ch == 0u32) { 73u8 } else { 79u8 }
+    val g = faceGlyphIn(sora, c)
+    var area = 0.0f64
+    var start = 0u64
+    for (k in 0u64 until g.ends.len) {
+      val end = g.ends[k].toU64()
+      for (i in start until end) {
+        val j = if (i + 1u64 < end) { i + 1u64 } else { start }
+        area += (g.xs[i] * g.ys[j] - g.xs[j] * g.ys[i]).toF64() * 0.5f64
+      }
+      start = end
+    }
+    for (i in 0u64 until sizes.len) {
+      var letter = newCanvas2D()
+      letter.text(if (ch == 0u32) { "I" } else { "O" }, 300.0f32, 200.0f32, sizes[i])
+      val unit = sizes[i].toF64() * 0.72f64 / 14.0f64
+      val want = area.abs() * unit * unit
+      val got = coverage(shade(letter, 1920u32, 1080u32))
+      val piece = " ${sizes[i].toStr()}: ${got.toStr()} of ${want.toStr()}"
+      soraReport.append(piece.utf8)
+      if (!near(got, want, 0.015f64)) { soraOk = false }
+    }
+  }
+  out.write(b"       Sora I and O ink area by size:"); out.println(soraReport)
+  failed += expect(out, soraOk, b"Sora glyph ink area matches the TrueType outline from 48 to 900 units")
+  // Sora's H is three overlapping contours: across the bar, between the stems, ink is unbroken.
+  var hh = newCanvas2D()
+  hh.text("H", 300.0f32, 200.0f32, 900.0f32)
+  val hLayer = shade(hh, 1920u32, 1080u32)
+  val hg = faceGlyphIn(sora, 72u8)
+  val hUnit = 900.0f32 * 0.72f32 / 14.0f32
+  // Bar mid-height: the middle of the H's height, where Sora's bar sits.
+  val barRow = (1080.0f32 - (200.0f32 + 7.0f32 * hUnit)).truncU64() * 1920u64
+  var lo = 1.0e9f32
+  var hi = -1.0e9f32
+  for (i in 0u64 until hg.xs.len) {
+    if (hg.xs[i] < lo) { lo = hg.xs[i] }
+    if (hg.xs[i] > hi) { hi = hg.xs[i] }
+  }
+  var gaps = 0u32
+  val left = (300.0f32 + (lo + 0.6f32) * hUnit).truncU64()
+  val right = (300.0f32 + (hi - 0.6f32) * hUnit).truncU64()
+  for (x in left until right) { if ((hLayer[barRow + x] >> 24) < 250u32) { gaps += 1u32 } }
+  val span = (right - left).truncU32()
+  note(out, "Sora H at 900 units, bar scanline: $gaps pixels below full ink of $span")
+  failed += expect(out, gaps == 0u32, b"overlapping contours leave no seam (Sora H bar)")
+  // Kerning: "AV" sets tighter than A then V, by Sora's GPOS pair value.
+  val kern = fontKernIn(FACE_SANS, sora, 65u8, 86u8)
+  val pair = textWidth("AV", 100.0f32)
+  val apart = textWidth("A", 100.0f32) + textWidth("V", 100.0f32)
+  failed += expect(out, kern < -0.5f32 && (pair - (apart + kern * 100.0f32 * 0.72f32 / 14.0f32)).abs() < 0.01f32,
+    b"GPOS pair kerning tightens AV")
   // Motion.
   var peak = 0.0f32
   var late = 0.0f32

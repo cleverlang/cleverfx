@@ -8,6 +8,7 @@ public import self.geo.spatial.*
 public import self.geo.mesh.*
 public import self.geo.ops.*
 public import self.geo.metaballs.*
+public import self.font.*
 public import self.geo.text3d.*
 
 public import self.modeling.*

@@ -5,6 +5,7 @@ import self.geo.detail.*
 import self.geo.mesh.*
 import self.geo.ops.*
 import self.geo.spatial.*
+import self.font.*
 
 // Original geometric outlines on a 14-unit cap-height grid. Each pair is hex XY.
 // A slash opens a counter. A pipe starts a detached solid.
@@ -87,7 +88,109 @@ private fun glyphMesh(outline: &Bytes, size: F32, depth: F32, bevel: F32,
   width
 }
 
-fun text3d(text: String, size: F32 = 1.0f32, depth: F32 = 0.2f32, bevel: F32 = 0.03f32): TriMesh {
+private fun t3Area(g: &TtfGlyph, first: U64, end: U64): F32 {
+  var twice = 0.0f32
+  for (i in first until end) {
+    val j = if (i + 1u64 < end) { i + 1u64 } else { first }
+    twice += g.xs[i] * g.ys[j] - g.xs[j] * g.ys[i]
+  }
+  twice * 0.5f32
+}
+
+private fun t3Inside(g: &TtfGlyph, first: U64, end: U64, px: F32, py: F32): Bool {
+  var inside = false
+  for (i in first until end) {
+    val j = if (i > first) { i - 1u64 } else { end - 1u64 }
+    val xi = g.xs[i]
+    val yi = g.ys[i]
+    val xj = g.xs[j]
+    val yj = g.ys[j]
+    if ((yi > py) != (yj > py) && px < (xj - xi) * (py - yi) / (yj - yi) + xi) { inside = !inside }
+  }
+  inside
+}
+
+// Extrude a baked glyph: contours wound like the largest one are solids, the others are holes
+// of the smallest solid around them. Overlapping solids are extruded separately; a path tracer
+// renders their union.
+private fun faceGlyphMesh(g: &TtfGlyph, cell: F32, depth: F32, bevel: F32, offset: Vec3, mesh: &mut TriMesh) {
+  val n = g.ends.len
+  if (n == 0u64) { return }
+  var firsts = Buf<U64>()
+  var areas = Buf<F32>()
+  var biggest = 0u64
+  var prev = 0u64
+  for (k in 0u64 until n) {
+    val end = g.ends[k].toU64()
+    firsts.push(prev)
+    areas.push(t3Area(g, prev, end))
+    if (areas[k].abs() > areas[biggest].abs()) { biggest = k }
+    prev = end
+  }
+  val solidSign = areas[biggest] > 0.0f32
+  var owner = Buf<U64>()
+  for (k in 0u64 until n) {
+    var best = n
+    if ((areas[k] > 0.0f32) != solidSign) {
+      val end = g.ends[k].toU64()
+      val mx = (g.xs[firsts[k]] + g.xs[firsts[k] + 1u64]) * 0.5f32
+      val my = (g.ys[firsts[k]] + g.ys[firsts[k] + 1u64]) * 0.5f32
+      for (o in 0u64 until n) {
+        if ((areas[o] > 0.0f32) == solidSign && t3Inside(g, firsts[o], g.ends[o].toU64(), mx, my)) {
+          if (best == n || areas[o].abs() < areas[best].abs()) { best = o }
+        }
+      }
+      if (end == 0u64) { best = n }
+    }
+    owner.push(best)
+  }
+  for (k in 0u64 until n) {
+    if ((areas[k] > 0.0f32) == solidSign) {
+      var points = Buf<Vec2>()
+      var ends = Buf<U32>()
+      for (i in firsts[k] until g.ends[k].toU64()) { points.push(Vec2(g.xs[i] * cell, g.ys[i] * cell)) }
+      ends.push(points.len.truncU32())
+      for (h in 0u64 until n) {
+        if (owner[h] == k) {
+          for (i in firsts[h] until g.ends[h].toU64()) { points.push(Vec2(g.xs[i] * cell, g.ys[i] * cell)) }
+          ends.push(points.len.truncU32())
+        }
+      }
+      var part = extrudeContours(points, ends, depth, bevel)
+      part.translate(offset)
+      mesh.merge(part)
+    }
+  }
+}
+
+// Extruded text, cap height `size`, front face at z = depth, baseline at y = 0.
+// `font` is a FACE_* constant: FACE_SANS (Sora SemiBold) unless given; FACE_GEO is the original
+// geometric capitals.
+fun text3d(text: String, size: F32 = 1.0f32, depth: F32 = 0.2f32, bevel: F32 = 0.03f32,
+    font: U8 = 1u8): TriMesh {
+  val blob = faceData(font)
+  if (font != FACE_GEO && blob.len > 0u64) {
+    var mesh = TriMesh()
+    if (size <= 0.0f32 || depth <= 0.0f32 || bevel < 0.0f32 ||
+        !geoFinite(size) || !geoFinite(depth) || !geoFinite(bevel)) { return mesh }
+    val cell = size / 14.0f32
+    val source = text.utf8
+    var x = 0.0f32
+    var y = 0.0f32
+    for (i in 0u64 until source.len) {
+      val c = source[i]
+      if (c == 10u8) {
+        x = 0.0f32
+        y -= size * 1.35f32
+      } else if (c >= 32u8 && c <= 126u8) {
+        val g = faceGlyphIn(blob, c)
+        faceGlyphMesh(g, cell, depth, bevel, Vec3(x, y, 0.0f32), mesh)
+        x += g.advance * cell
+        if (i + 1u64 < source.len) { x += faceKernIn(blob, c, source[i + 1u64]) * cell }
+      }
+    }
+    return mesh
+  }
   var mesh = TriMesh()
   if (size <= 0.0f32 || depth <= 0.0f32 || bevel < 0.0f32 ||
       !geoFinite(size) || !geoFinite(depth) || !geoFinite(bevel)) { return mesh }

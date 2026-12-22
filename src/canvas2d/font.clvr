@@ -1,5 +1,6 @@
 package cleverfx
 import std.*
+import self.font.*
 import self.geo.text3d.*
 import self.math.*
 
@@ -12,14 +13,16 @@ import self.math.*
 // holds the true distance for soft shadows and glows.
 // ============================================================================
 
-const FONT_CELL: U32 = 40u32          // texels per atlas cell
-const FONT_COLUMNS: U32 = 10u32
-const FONT_ROWS: U32 = 6u32
-const FONT_PAD: F32 = 6.0f32          // texels between the cell edge and the glyph origin
-const FONT_TEXELS_PER_UNIT: F32 = 2.0f32
+const FONT_CELL: U32 = 64u32          // texels per atlas cell
+const FONT_COLUMNS: U32 = 16u32
+const FONT_FACE_ROWS: U32 = 6u32      // rows per face: 95 printable characters in 16 columns
+const FONT_ROWS: U32 = 30u32          // FONT_FACE_ROWS * FACE_COUNT
+const FONT_PAD: F32 = 5.0f32          // texels between the cell's left edge and the glyph origin
+const FONT_BASE: F32 = 20.0f32        // texels between the cell's bottom edge and the baseline
+const FONT_TEXELS_PER_UNIT: F32 = 2.5f32
 const FONT_RANGE: F32 = 4.0f32        // distance in texels that maps to 0 or 1
 const FONT_CAP_UNITS: F32 = 14.0f32   // cap height in glyph units
-const FONT_FIRST: U8 = 32u8           // the atlas covers ' ' through 'Z'
+const FONT_FIRST: U8 = 32u8           // the atlas covers ' ' through '~'
 
 // Outline of a character on the 14-unit grid: hex XY pairs, `/` opens a counter, `|` a new solid.
 fun fontOutline(raw: U8): Bytes {
@@ -37,7 +40,9 @@ fun fontOutline(raw: U8): Bytes {
 
 private fun hexDigit(c: U8): F32 = if (c <= 57u8) { (c - 48u8).toF32() } else { (c - 87u8).toF32() }
 
-// Advance width of a character in glyph units.
+private fun foldCase(raw: U8): U8 = if (raw >= 97u8 && raw <= 122u8) { raw - 32u8 } else { raw }
+
+// Advance width of a character of the geometric face, in glyph units.
 fun fontAdvance(raw: U8): F32 {
   val outline = fontOutline(raw)
   if (outline.len == 0u64) { return 5.6f32 }
@@ -55,52 +60,31 @@ fun fontAdvance(raw: U8): F32 {
 
 fun fontHasGlyph(raw: U8): Bool = fontOutline(raw).len > 0u64
 
-// Atlas cell of a character: column, row.
-fun fontCell(raw: U8): (U32, U32) {
-  val c = if (raw >= 97u8 && raw <= 122u8) { raw - 32u8 } else { raw }
-  val index = if (c >= FONT_FIRST && c <= 90u8) { (c - FONT_FIRST).toU32() } else { 0u32 }
-  (index % FONT_COLUMNS, index / FONT_COLUMNS)
+// Advance of a character in `face` (glyph units), with `blob` = faceData(face).
+fun fontAdvanceIn(face: U8, blob: &Bytes, raw: U8): F32 =
+  if (face == FACE_GEO || blob.len == 0u64) { fontAdvance(raw) } else { faceAdvanceIn(blob, raw) }
+
+fun fontHasGlyphIn(face: U8, blob: &Bytes, raw: U8): Bool =
+  if (face == FACE_GEO || blob.len == 0u64) { fontHasGlyph(raw) } else { faceHasGlyphIn(blob, raw) }
+
+// Kerning between two characters (glyph units); the geometric face has none.
+fun fontKernIn(face: U8, blob: &Bytes, a: U8, b: U8): F32 =
+  if (face == FACE_GEO || blob.len == 0u64) { 0.0f32 } else { faceKernIn(blob, a, b) }
+
+// Atlas cell of a character: column, row. Each face owns FONT_FACE_ROWS rows.
+fun fontCell(raw: U8): (U32, U32) = fontCellIn(FACE_GEO, raw)
+
+fun fontCellIn(face: U8, raw: U8): (U32, U32) {
+  val c = if (face == FACE_GEO) { foldCase(raw) } else { raw }
+  val index = if (c >= FONT_FIRST && c <= 126u8) { (c - FONT_FIRST).toU32() } else { 0u32 }
+  val f = if (face.toU32() < FACE_COUNT) { face.toU32() } else { 0u32 }
+  (index % FONT_COLUMNS, f * FONT_FACE_ROWS + index / FONT_COLUMNS)
 }
 
-private data FontEdges(
-  val ax: Buf<F32>, val ay: Buf<F32>, val bx: Buf<F32>, val by: Buf<F32>, val mask: Buf<U32>)
-
-private fun contourEdges(xs: &Buf<F32>, ys: &Buf<F32>, first: U64, end: U64, hole: Bool, edges: &mut FontEdges) {
-  val n = end - first
-  if (n < 3u64) { return }
-  var twice = 0.0f32
-  for (i in 0u64 until n) {
-    val j = (i + 1u64) % n
-    twice += xs[first + i] * ys[first + j] - xs[first + j] * ys[first + i]
-  }
-  // Solids run counter-clockwise and counters clockwise, so the inside is always on the left.
-  val reverse = (twice < 0.0f32) != hole
-  val colours = [3u32, 6u32, 5u32] // yellow, cyan, magenta: any two share exactly one channel
-  for (i in 0u64 until n) {
-    val a = if (reverse) { first + (n - 1u64 - i) } else { first + i }
-    val b = if (reverse) { first + (2u64 * n - 2u64 - i) % n } else { first + (i + 1u64) % n }
-    var colour = colours[i % 3u64]
-    if (i == n - 1u64 && n % 3u64 == 1u64) { colour = colours[1u64] }
-    edges.ax.push(xs[a]); edges.ay.push(ys[a]); edges.bx.push(xs[b]); edges.by.push(ys[b]); edges.mask.push(colour)
-  }
-}
-
-private fun insideContour(xs: &Buf<F32>, ys: &Buf<F32>, first: U64, end: U64, px: F32, py: F32): Bool {
-  var inside = false
-  val n = end - first
-  for (i in 0u64 until n) {
-    val j = (i + n - 1u64) % n
-    val xi = xs[first + i]
-    val yi = ys[first + i]
-    val xj = xs[first + j]
-    val yj = ys[first + j]
-    if ((yi > py) != (yj > py) && px < (xj - xi) * (py - yi) / (yj - yi) + xi) { inside = !inside }
-  }
-  inside
-}
-
-private fun glyphEdges(outline: &Bytes): FontEdges {
-  var edges = FontEdges(Buf<F32>(), Buf<F32>(), Buf<F32>(), Buf<F32>(), Buf<U32>())
+// The geometric face's outline as a flattened glyph, contours oriented by nesting
+// (solids counter-clockwise, counters clockwise) so nonzero winding fills it.
+fun geoGlyph(raw: U8): TtfGlyph {
+  val outline = fontOutline(raw)
   var xs = Buf<F32>()
   var ys = Buf<F32>()
   var starts = Buf<U64>()
@@ -116,31 +100,166 @@ private fun glyphEdges(outline: &Bytes): FontEdges {
     }
   }
   starts.push(xs.len)
+  var g = emptyTtfGlyph(fontAdvance(raw))
   for (k in 0u64 until starts.len - 1u64) {
     val first = starts[k]
     val end = starts[k + 1u64]
     if (end >= first + 3u64) {
-      // A contour nested an odd number of times is a counter.
       val mx = (xs[first] + xs[first + 1u64]) * 0.5f32
       val my = (ys[first] + ys[first + 1u64]) * 0.5f32
       var depth = 0u32
       for (o in 0u64 until starts.len - 1u64) {
         if (o != k && insideContour(xs, ys, starts[o], starts[o + 1u64], mx, my)) { depth += 1u32 }
       }
-      contourEdges(xs, ys, first, end, depth % 2u32 == 1u32, edges)
+      var twice = 0.0f32
+      val n = end - first
+      for (i in 0u64 until n) {
+        val j = (i + 1u64) % n
+        twice += xs[first + i] * ys[first + j] - xs[first + j] * ys[first + i]
+      }
+      val reverse = (twice < 0.0f32) != (depth % 2u32 == 1u32)
+      for (i in 0u64 until n) {
+        val at = if (reverse) { first + (n - 1u64 - i) } else { first + i }
+        g.xs.push(xs[at]); g.ys.push(ys[at]); g.corner.push(1u8)
+      }
+      g.ends.push(g.xs.len.truncU32())
     }
+  }
+  g
+}
+
+fun fontGlyphIn(face: U8, blob: &Bytes, raw: U8): TtfGlyph =
+  if (face == FACE_GEO || blob.len == 0u64) { geoGlyph(foldCase(raw)) } else { faceGlyphIn(blob, raw) }
+
+private data FontEdges(
+  val ax: Buf<F32>, val ay: Buf<F32>, val bx: Buf<F32>, val by: Buf<F32>, val mask: Buf<U32>)
+
+private fun insideContour(xs: &Buf<F32>, ys: &Buf<F32>, first: U64, end: U64, px: F32, py: F32): Bool {
+  var inside = false
+  val n = end - first
+  for (i in 0u64 until n) {
+    val j = (i + n - 1u64) % n
+    val xi = xs[first + i]
+    val yi = ys[first + i]
+    val xj = xs[first + j]
+    val yj = ys[first + j]
+    if ((yi > py) != (yj > py) && px < (xj - xi) * (py - yi) / (yj - yi) + xi) { inside = !inside }
+  }
+  inside
+}
+
+// Nonzero winding number of the whole glyph around (px, py).
+private fun windingAt(g: &TtfGlyph, px: F32, py: F32): F32 {
+  var w = 0.0f32
+  var start = 0u64
+  for (k in 0u64 until g.ends.len) {
+    val end = g.ends[k].toU64()
+    for (i in start until end) {
+      val j = if (i + 1u64 < end) { i + 1u64 } else { start }
+      val ax = g.xs[i]
+      val ay = g.ys[i]
+      val bx = g.xs[j]
+      val by = g.ys[j]
+      val side = (bx - ax) * (py - ay) - (px - ax) * (by - ay)
+      if (ay <= py) { if (by > py && side > 0.0f32) { w += 1.0f32 } }
+      else if (by <= py && side < 0.0f32) { w -= 1.0f32 }
+    }
+    start = end
+  }
+  w
+}
+
+// Boundary edges of the filled glyph, inside on the left, coloured for the MSDF.
+// Edges are cut into short pieces and a piece is kept only where the fill changes across it,
+// so overlapping contours (common in variable-font instances) leave no seams.
+private fun glyphEdges(g: &TtfGlyph): FontEdges {
+  var edges = FontEdges(Buf<F32>(), Buf<F32>(), Buf<F32>(), Buf<F32>(), Buf<U32>())
+  val colours = [3u32, 6u32, 5u32] // yellow, cyan, magenta: any two share exactly one channel
+  val eps = 0.02f32
+  var start = 0u64
+  for (k in 0u64 until g.ends.len) {
+    val end = g.ends[k].toU64()
+    val n = end - start
+    val first = edges.mask.len
+    var newRun = Buf<U8>()
+    var broken = false
+    for (i in 0u64 until n) {
+      val a = start + i
+      val b = if (i + 1u64 < n) { a + 1u64 } else { start }
+      val ex = g.xs[b] - g.xs[a]
+      val ey = g.ys[b] - g.ys[a]
+      val length = (ex * ex + ey * ey).sqrt()
+      if (length > 0.0f32) {
+        var pieces = (length / 0.4f32).ceil().truncU32()
+        if (pieces < 1u32) { pieces = 1u32 }
+        val nx = -ey / length
+        val ny = ex / length
+        for (q in 0u32 until pieces) {
+          val t0 = q.toF32() / pieces.toF32()
+          val t1 = (q + 1u32).toF32() / pieces.toF32()
+          val x0 = g.xs[a] + ex * t0
+          val y0 = g.ys[a] + ey * t0
+          val x1 = g.xs[a] + ex * t1
+          val y1 = g.ys[a] + ey * t1
+          val mx = (x0 + x1) * 0.5f32
+          val my = (y0 + y1) * 0.5f32
+          val inLeft = windingAt(g, mx + nx * eps, my + ny * eps) != 0.0f32
+          val inRight = windingAt(g, mx - nx * eps, my - ny * eps) != 0.0f32
+          if (inLeft == inRight) {
+            broken = true
+          } else {
+            val sharp = broken || (q == 0u32 && g.corner[a] == 1u8)
+            broken = false
+            if (inLeft) { edges.ax.push(x0); edges.ay.push(y0); edges.bx.push(x1); edges.by.push(y1) }
+            else { edges.ax.push(x1); edges.ay.push(y1); edges.bx.push(x0); edges.by.push(y0) }
+            edges.mask.push(7u32)
+            newRun.push(if (sharp) { 1u8 } else { 0u8 })
+          }
+        }
+      }
+    }
+    // Colour the contour's kept pieces: one colour per run between corners.
+    val kept = edges.mask.len - first
+    var runs = 0u32
+    for (i in 0u64 until kept) { if (newRun[i] == 1u8) { runs += 1u32 } }
+    if (runs == 1u32) {
+      // A single corner (a teardrop): split the loop into three colours from the corner.
+      var at = 0u64
+      for (i in 0u64 until kept) { if (newRun[i] == 1u8) { at = i } }
+      for (i in 0u64 until kept) {
+        val step = (i + kept - at) % kept
+        edges.mask[first + i] = colours[(step * 3u64 / kept) % 3u64]
+      }
+    } else if (runs > 1u32) {
+      var run = 0u32
+      var seen = false
+      for (i in 0u64 until kept) {
+        if (newRun[i] == 1u8) {
+          if (seen) { run += 1u32 }
+          seen = true
+        }
+        // Pieces before the first corner close the last run.
+        val r = if (seen) { run } else { runs - 1u32 }
+        var colour = colours[(r % 3u32).toU64()]
+        if (r == runs - 1u32 && runs % 3u32 == 1u32) { colour = colours[1u64] }
+        edges.mask[first + i] = colour
+      }
+    }
+    start = end
   }
   edges
 }
 
 private fun toByte(field: F32): U32 = (clampf(field, 0.0f32, 1.0f32) * 255.0f32 + 0.5f32).truncU32()
 
-// Fill one cell of the atlas with the field of a glyph.
-private fun glyphField(edges: &FontEdges, atlas: &mut Buf<U32>, width: U32, cellX: U32, cellY: U32) {
+// Fill one cell of the atlas with the field of a glyph. Inside/outside comes from the nonzero
+// winding rule, which also corrects texels where the three-channel median disagrees with it
+// (the clash artifacts of multi-channel fields, worst where overlapping contours meet).
+private fun glyphField(edges: &FontEdges, glyph: &TtfGlyph, atlas: &mut Buf<U32>, width: U32, cellX: U32, cellY: U32) {
   for (j in 0u32 until FONT_CELL) {
     for (i in 0u32 until FONT_CELL) {
       val px = (i.toF32() + 0.5f32 - FONT_PAD) / FONT_TEXELS_PER_UNIT
-      val py = (FONT_CELL.toF32() - (j.toF32() + 0.5f32) - FONT_PAD) / FONT_TEXELS_PER_UNIT
+      val py = (FONT_CELL.toF32() - (j.toF32() + 0.5f32) - FONT_BASE) / FONT_TEXELS_PER_UNIT
       var best = [1.0e9f32, 1.0e9f32, 1.0e9f32, 1.0e9f32]   // nearest distance: red, green, blue, any
       var ortho = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
       var value = [-1.0e9f32, -1.0e9f32, -1.0e9f32, -1.0e9f32]
@@ -170,6 +289,12 @@ private fun glyphField(edges: &FontEdges, atlas: &mut Buf<U32>, width: U32, cell
           }
         }
       }
+      val inside = windingAt(glyph, px, py) != 0.0f32
+      value[3u64] = if (inside) { best[3u64] } else { -best[3u64] }
+      val lo = if (value[0u64] < value[1u64]) { value[0u64] } else { value[1u64] }
+      val hi = if (value[0u64] < value[1u64]) { value[1u64] } else { value[0u64] }
+      val median = if (value[2u64] < lo) { lo } else if (value[2u64] > hi) { hi } else { value[2u64] }
+      if ((median >= 0.0f32) != inside) { value[0u64] = value[3u64]; value[1u64] = value[3u64]; value[2u64] = value[3u64] }
       val scale = FONT_TEXELS_PER_UNIT / (2.0f32 * FONT_RANGE)
       // Bits 0..2 of an edge mask are red, green, blue.
       val r = toByte(0.5f32 + value[0u64] * scale)
@@ -185,19 +310,23 @@ private fun glyphField(edges: &FontEdges, atlas: &mut Buf<U32>, width: U32, cell
 fun fontAtlasWidth(): U32 = FONT_CELL * FONT_COLUMNS
 fun fontAtlasHeight(): U32 = FONT_CELL * FONT_ROWS
 
-// The whole atlas: fontAtlasWidth() x fontAtlasHeight() texels, 0xAARRGGBB each.
+// The whole atlas: fontAtlasWidth() x fontAtlasHeight() texels, 0xAARRGGBB each, every face.
 fun fontAtlas(): Buf<U32> {
   val width = fontAtlasWidth()
   var atlas = Buf<U32>()
   val empty = 0u32
   for (i in 0u64 until (width * fontAtlasHeight()).toU64()) { atlas.push(empty) }
-  for (code in 33u32 until 91u32) {
-    val c = code.truncU8()
-    val outline = fontOutline(c)
-    if (outline.len > 0u64) {
-      val (column, row) = fontCell(c)
-      val edges = glyphEdges(outline)
-      glyphField(edges, atlas, width, column, row)
+  for (f in 0u32 until FACE_COUNT) {
+    val face = f.truncU8()
+    val blob = faceData(face)
+    for (code in 33u32 until 127u32) {
+      val c = code.truncU8()
+      val glyph = fontGlyphIn(face, blob, c)
+      if (glyph.ends.len > 0u64) {
+        val (column, row) = fontCellIn(face, c)
+        val edges = glyphEdges(glyph)
+        glyphField(edges, glyph, atlas, width, column, row)
+      }
     }
   }
   atlas
