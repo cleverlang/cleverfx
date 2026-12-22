@@ -4,7 +4,15 @@ import self.math.*
 import self.geo.mesh.*
 import self.geo.spatial.*
 
-private fun oceanChecks(): Bool {
+private fun reportMesh(out: &mut Out, mesh: &TriMesh) {
+  val obj = mesh.toObj()
+  var hash = 2166136261u32
+  for (i in 0u64 until obj.len) { hash = (hash ^ obj[i].toU32()) *% 16777619u32 }
+  val line = "${mesh.triangleCount()} triangles, OBJ FNV-1a $hash"
+  out.println(line.utf8)
+}
+
+private fun oceanChecks(out: &mut Out): Bool {
   var waves = Buf<OceanWave>()
   waves.push(OceanWave(1i32, 0i32, 0.5f32, 0.0f32))
   val tile = oceanTile(waves, 8u32, 8.0f32, 0.0f32)
@@ -22,6 +30,7 @@ private fun oceanChecks(): Bool {
     val i = j * 9u64
     if (b.mesh.vz[i] != b.mesh.vz[i + 8u64] || b.foam[j] != b.foam[j + 72u64]) { return false }
   }
+  reportMesh(out,b.mesh)
   a.mesh.vz[0u64] != b.mesh.vz[0u64]
 }
 
@@ -41,7 +50,15 @@ private fun fractureChecks(): Bool {
         if (!s.mesh.validate(true).watertight || (s.inertia.x - 8.0f32).abs() > 0.00001f32) { return false }
         var cuts = 0u64
         for (k in 0u64 until s.interior.len) {
-          if (s.interior[k]) { cuts += 1u64 }
+          if (s.interior[k]) {
+            val a = s.mesh.ia[k].toU64()
+            val b = s.mesh.ib[k].toU64()
+            val c = s.mesh.ic[k].toU64()
+            val uvArea = (s.mesh.u[b] - s.mesh.u[a]) * (s.mesh.v[c] - s.mesh.v[a]) -
+              (s.mesh.v[b] - s.mesh.v[a]) * (s.mesh.u[c] - s.mesh.u[a])
+            if (uvArea.abs() <= 0.00001f32) { return false }
+            cuts += 1u64
+          }
         }
         if (cuts < 2u64) { return false }
         mass += s.mass
@@ -53,10 +70,10 @@ private fun fractureChecks(): Bool {
 }
 
 private fun main(io: Io): U8 {
-  if (!oceanChecks()) { io.out.println(b"FAIL ocean"); return 1u8 }
+  if (!oceanChecks(io.out)) { io.out.println(b"FAIL ocean"); return 1u8 }
   if (!fractureChecks()) { io.out.println(b"FAIL fracture"); return 2u8 }
   if (!fieldChecks()) { io.out.println(b"FAIL field"); return 3u8 }
-  if (!graphChecks()) { io.out.println(b"FAIL nodes"); return 4u8 }
+  if (!graphChecks(io.out)) { io.out.println(b"FAIL nodes"); return 4u8 }
   if (!solidNodes(io.out)) { io.out.println(b"FAIL solid nodes"); return 5u8 }
   io.out.println(b"PASS nonconvex fracture, Boolean, bevel and capped sweep")
   io.out.println(b"PASS closed CSG, shell, gyroid and geometry graph replay")
@@ -77,7 +94,7 @@ private fun fieldChecks(): Bool {
   sdfMesh(lattice, gray(-1.0f32), gray(1.0f32), 24u32).validate().watertight
 }
 
-private fun graphChecks(): Bool {
+private fun graphChecks(out: &mut Out): Bool {
   var nodes = Buf<GeoNode>()
   nodes.push(geoNode(GEO_BOX, origin = Vec3(1.5f32)))
   nodes.push(geoNode(GEO_BOX, vector = gray(0.03f32)))
@@ -92,6 +109,7 @@ private fun graphChecks(): Bool {
   when (r) {
     is Err -> false
     is Ok -> {
+      reportMesh(out,r.value)
       val repeat = evaluateGeo(nodes, 8u64)
       when (repeat) {
         is Err -> false

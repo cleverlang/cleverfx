@@ -63,11 +63,19 @@ private fun take(): Bytes {
   bytes
 }
 
-private fun replay(): Bool {
+private fun reportBytes(out: &mut Out, bytes: &Bytes) {
+  var hash = 2166136261u32
+  for (i in 0u64 until bytes.len) { hash = (hash ^ bytes[i].toU32()) *% 16777619u32 }
+  val line = "${bytes.len} archive bytes, FNV-1a $hash"
+  out.println(line.utf8)
+}
+
+private fun replay(out: &mut Out): Bool {
   val a = take()
   val b = take()
   if (a.len != 192u64 || a.len != b.len) { return false }
   for (i in 0u64 until a.len) { if (a[i] != b[i]) { return false } }
+  reportBytes(out,a)
   val file = cfxtOpen(a)
   when (file) {
     is Err -> false
@@ -91,16 +99,16 @@ private fun contacts(): Bool {
 private fun main(io: Io): U8 {
   if (!pendulum(io.out)) { io.out.println(b"FAIL pendulum"); return 1u8 }
   if (!coupled()) { io.out.println(b"FAIL coupled"); return 2u8 }
-  if (!replay()) { io.out.println(b"FAIL take"); return 3u8 }
+  if (!replay(io.out)) { io.out.println(b"FAIL take"); return 3u8 }
   if (!contacts()) { io.out.println(b"FAIL contact"); return 4u8 }
-  if (!flowChecks()) { io.out.println(b"FAIL flow"); return 5u8 }
+  if (!flowChecks(io.out)) { io.out.println(b"FAIL flow"); return 5u8 }
   if (!batchChecks()) { io.out.println(b"FAIL batches"); return 6u8 }
   io.out.println(b"PASS shard import, packed records and disjoint constraints")
   io.out.println(b"PASS transport, projection, combustion and CFXV0001")
   io.out.println(b"PASS energy, cloth, hair, tetrahedron, contacts, breakage, deterministic BodyPose48")
   0u8
 }
-private fun flowChecks(): Bool {
+private fun flowChecks(out: &mut Out): Bool {
   var seeds = Buf<U32>()
   seeds.push(62u32)
   val grid = sparseSmoke(5u32, 5u32, 5u32, Vec3(), 1.0f32, seeds)
@@ -121,6 +129,7 @@ private fun flowChecks(): Bool {
       s.state[1u64] = Vec3(1.5f32)
       s.appendVolume(bytes)
       val file = cfxvOpen(bytes)
+      reportBytes(out,bytes)
       when (file) {
         is Err -> { return false }
         is Ok -> {
@@ -128,6 +137,19 @@ private fun flowChecks(): Bool {
               cfxvDensity(bytes,file.value,0u32,2u32,2u32,2u32) != 0.5f32 ||
               cfxvDensity(bytes,file.value,1u32,2u32,2u32,2u32) != 1.5f32 ||
               cfxvFrameStats(bytes,file.value,1u32).occupied != 1u64) { return false }
+        }
+      }
+      var thermal = Bytes()
+      val start = s.beginVolume(thermal, 1u32, 24u32, true)
+      when (start) { is Err -> { return false } is Ok -> {} }
+      s.appendVolume(thermal, true)
+      val temp = cfxvOpen(thermal)
+      when (temp) {
+        is Err -> { return false }
+        is Ok -> {
+          if (!temp.value.hasTemperature() || cfxvTemperature(thermal,temp.value,0u32,2u32,2u32,2u32) != 293.0f32) {
+            return false
+          }
         }
       }
       for (i in 1u64 until s.cells.len) { s.velocity[i] = Vec3(1.0f32) }
