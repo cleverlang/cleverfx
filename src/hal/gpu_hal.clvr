@@ -68,6 +68,7 @@ fun HalModel.lastError(&this, out: &mut Bytes): U64 {
   0u64
 }
 fun HalModel.bufferCreate(&mut this, dev: U64, bytes: U64): U64 = this.issue(dev != 0u64 && bytes > 0u64)
+fun HalModel.bufferCreateGpu(&mut this, dev: U64, bytes: U64): U64 = this.bufferCreate(dev, bytes)
 fun HalModel.bufferDestroy(&mut this, buf: U64) { this.drop(buf) }
 fun HalModel.bufferWrite(&mut this, buf: U64, offset: U64, src: &Bytes): Bool = buf != 0u64
 fun HalModel.bufferRead(&mut this, buf: U64, offset: U64, dst: &mut Bytes): Bool {
@@ -84,6 +85,9 @@ fun HalModel.texDownload(&mut this, tex: U64, dst: &mut Bytes): Bool {
 fun HalModel.texDestroy(&mut this, tex: U64) { this.drop(tex) }
 fun HalModel.pipelineLoad(&mut this, dev: U64, binary: &Bytes, reflection: &Bytes, entry: &Bytes): U64 =
   this.issue(dev != 0u64 && binary.len > 0u64 && reflection.len > 0u64)
+fun HalModel.pipelineSpecialize(&mut this, dev: U64, binary: &Bytes, reflection: &Bytes,
+    entry: &Bytes, constants: &Array<U32, 1>, count: U32): U64 =
+  if (count <= 1u32) { this.pipelineLoad(dev, binary, reflection, entry) } else { 0u64 }
 fun HalModel.bind(&mut this, pipe: U64, name: &Bytes, resource: U64, offset: U64): Bool =
   pipe != 0u64 && resource != 0u64 && name.len > 0u64 && offset % GPU_BIND_ALIGN == 0u64
 fun HalModel.workgroup(&this, pipe: U64, axis: U32): U32 = if (pipe != 0u64 && axis < 3u32) { 1u32 } else { 0u32 }
@@ -121,6 +125,11 @@ fun EncoderModel.tlasBuild(&mut this, cmd: U64, instances: &Bytes, flags: U32): 
   this.issue(cmd != 0u64 && instances.len > 0u64 && instances.len % GPU_INSTANCE_BYTES == 0u64)
 fun EncoderModel.dispatch(&mut this, cmd: U64, pipe: U64, x: U32, y: U32, z: U32): Bool =
   this.count(cmd != 0u64 && pipe != 0u64)
+fun EncoderModel.dispatchIndirect(&mut this, cmd: U64, pipe: U64, args: U64, offset: U64): Bool =
+  this.count(cmd != 0u64 && pipe != 0u64 && args != 0u64 && offset % 4u64 == 0u64)
+fun EncoderModel.copyBuffer(&mut this, cmd: U64, src: U64, srcOffset: U64, dst: U64, dstOffset: U64, bytes: U64): Bool =
+  cmd != 0u64 && src != 0u64 && dst != 0u64 && bytes > 0u64 &&
+  (srcOffset | dstOffset | bytes) % 4u64 == 0u64
 fun EncoderModel.renderPass(&mut this, cmd: U64, pipe: U64, color: U64, vertices: U32, clear: U32): Bool =
   this.count(cmd != 0u64 && pipe != 0u64 && color != 0u64)
 fun EncoderModel.barrier(&mut this, cmd: U64) {}
@@ -141,6 +150,7 @@ cap class GpuDevice models HalModel {
   @symbol("cfx_hal_describe") extern fun describe(&this, dev: U64, out: &mut Bytes): U64
   @symbol("cfx_hal_last_error") extern fun lastError(&this, out: &mut Bytes): U64
   @symbol("cfx_hal_buffer_create") extern fun bufferCreate(&mut this, dev: U64, bytes: U64): U64
+  @symbol("cfx_hal_buffer_create_gpu") extern fun bufferCreateGpu(&mut this, dev: U64, bytes: U64): U64
   @symbol("cfx_hal_buffer_destroy") extern fun bufferDestroy(&mut this, buf: U64)
   @symbol("cfx_hal_buffer_write") extern fun bufferWrite(&mut this, buf: U64, offset: U64, src: &Bytes): Bool
   @symbol("cfx_hal_buffer_read") extern fun bufferRead(&mut this, buf: U64, offset: U64, dst: &mut Bytes): Bool
@@ -149,6 +159,9 @@ cap class GpuDevice models HalModel {
   @symbol("cfx_hal_tex_download") extern fun texDownload(&mut this, tex: U64, dst: &mut Bytes): Bool
   @symbol("cfx_hal_tex_destroy") extern fun texDestroy(&mut this, tex: U64)
   @symbol("cfx_hal_pipeline_load") extern fun pipelineLoad(&mut this, dev: U64, binary: &Bytes, reflection: &Bytes, entry: &Bytes): U64
+  // Wavefront has one feature word. A fixed array passes a pointer without a slice's U64 length.
+  @symbol("cfx_hal_pipeline_specialize") extern fun pipelineSpecialize(&mut this, dev: U64, binary: &Bytes, reflection: &Bytes, entry: &Bytes, constants: &Array<U32, 1>, count: U32): U64
+    requires count <= 1u32
   @symbol("cfx_hal_bind") extern fun bind(&mut this, pipe: U64, name: &Bytes, resource: U64, offset: U64): Bool
   @symbol("cfx_hal_workgroup") extern fun workgroup(&this, pipe: U64, axis: U32): U32
   @symbol("cfx_hal_release") extern fun release(&mut this, handle: U64)
@@ -164,6 +177,8 @@ cap class GpuEncoder models EncoderModel {
   @symbol("cfx_hal_blas_refit") extern fun blasRefit(&mut this, cmd: U64, blas: U64): Bool
   @symbol("cfx_hal_tlas_build") extern fun tlasBuild(&mut this, cmd: U64, instances: &Bytes, flags: U32): U64
   @symbol("cfx_hal_dispatch") extern fun dispatch(&mut this, cmd: U64, pipe: U64, x: U32, y: U32, z: U32): Bool
+  @symbol("cfx_hal_dispatch_indirect") extern fun dispatchIndirect(&mut this, cmd: U64, pipe: U64, args: U64, offset: U64): Bool
+  @symbol("cfx_hal_copy") extern fun copyBuffer(&mut this, cmd: U64, src: U64, srcOffset: U64, dst: U64, dstOffset: U64, bytes: U64): Bool
   @symbol("cfx_hal_render_pass") extern fun renderPass(&mut this, cmd: U64, pipe: U64, color: U64, vertices: U32, clear: U32): Bool
   @symbol("cfx_hal_barrier") extern fun barrier(&mut this, cmd: U64)
   @symbol("cfx_hal_upscale") extern fun upscale(&mut this, cmd: U64, src: U64, dst: U64): Bool
@@ -339,3 +354,25 @@ fun modelEncodeSubmit(k: U32): Bool {
   e.submitWait(c) && e.open == 0u64 && e.dispatches == n && !e.submitWait(0u64)
 }
 law encoderCountsAndCloses(k: U32): modelEncodeSubmit(k)
+
+law gpuOnlyBufferBalances(bytes: U64): {
+  var m = HalModel(0u64, 0u64)
+  val b = m.bufferCreateGpu(1u64, bytes)
+  m.bufferDestroy(b)
+  (b != 0u64) == (bytes > 0u64) && m.live == 0u64
+}
+law specializationBalances(bits: U32): {
+  var m = HalModel(0u64, 0u64)
+  val p = m.pipelineSpecialize(1u64, b"bin", b"{}", b"wfBounce", [bits], 1u32)
+  m.release(p)
+  p != 0u64 && m.live == 0u64 && m.pipelineSpecialize(1u64, b"", b"{}", b"x", [bits], 1u32) == 0u64
+}
+law indirectCountsAligned(offset: U64): {
+  var e = EncoderModel(0u64, 0u64, 0u64)
+  val ok = e.dispatchIndirect(1u64, 2u64, 3u64, offset)
+  ok == (offset % 4u64 == 0u64) && e.dispatches == (if (ok) { 1u64 } else { 0u64 })
+}
+law copyNeedsWholeWords(a: U64, b: U64, n: U64): {
+  var e = EncoderModel(0u64, 0u64, 0u64)
+  e.copyBuffer(1u64, 2u64, a, 3u64, b, n) == (n != 0u64 && a % 4u64 == 0u64 && b % 4u64 == 0u64 && n % 4u64 == 0u64)
+}
