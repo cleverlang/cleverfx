@@ -140,13 +140,13 @@ bake_sims() {
   done < <(grep '^#@cleverfx-sim[[:blank:]]' "$dir/scene.cfx")
 }
 
-# A .blend file becomes a scene package, read by the user's own Blender with the file's scripts off.
+# A .blend file becomes a scene package natively in pure CleverLang (zero Blender required).
 cmd_import() {
-  local file="" dir="" force=0 blender log line; local -a opts=()
+  local file="" dir="" force=0 importer="$BIN_DIR/cleverfx-import"; local -a opts=()
   while [[ $# -gt 0 ]]; do
     case "$1" in
-      --force) force=1; shift ;;
-      --animate) opts+=(--animate 1); shift ;;
+      --force) force=1; opts+=(--force); shift ;;
+      --animate) opts+=(--animate); shift ;;
       --frame|--bake) [[ $# -ge 2 && "$2" =~ ^-?[0-9]+$ ]] || die "$1 needs a whole number"; opts+=("$1" "$2"); shift 2 ;;
       -*) die "import: unknown option $1" ;;
       *) if [[ -z "$file" ]]; then file=$1; elif [[ -z "$dir" ]]; then dir=$1; else die "import takes one file and one directory"; fi; shift ;;
@@ -154,18 +154,10 @@ cmd_import() {
   done
   [[ -n "$file" && -n "$dir" ]] || die "usage: cleverfx import FILE.blend DIR [--frame N | --animate] [--bake PIXELS] [--force]"
   [[ -f "$file" ]] || die "no such file: $file"
+  [[ -x "$importer" ]] || die "native importer missing: $importer (run tools/build.sh)"
   file=$(abspath "$file"); [[ "$dir" = /* ]] || dir="$PWD/$dir"
   [[ ! -e "$dir/src/main.clvr" || $force == 1 ]] || die "$dir already holds a scene; --force replaces its source and assets"
-  blender=${BLENDER:-$(command -v blender || true)}
-  [[ -n "$blender" ]] || blender=/Applications/Blender.app/Contents/MacOS/Blender
-  [[ -x "$blender" ]] || die "import needs Blender: install it, or set BLENDER to its program"
-  log=$(mktemp "${TMPDIR:-/tmp}/cleverfx-import.XXXXXX")
-  if ! "$blender" -b --factory-startup "$file" --disable-autoexec --python-exit-code 1 -P "$SHARE_DIR/tools/blend_import.py" -- "$dir" "$PKG_ROOT" ${opts[@]+"${opts[@]}"} > "$log" 2>&1 ||
-     ! line=$(grep '^IMPORT ' "$log"); then
-    tail -15 "$log" >&2; die "import failed; the whole log is $log"
-  fi
-  rm -f "$log"
-  echo "${line#IMPORT }"
+  CLEVER_ROOT=/ "$importer" "${file#/}" "${dir#/}" --cleverfx "$PKG_ROOT" ${opts[@]+"${opts[@]}"}
 }
 
 abspath() {
@@ -439,7 +431,7 @@ json_string() { local s=${1//\\/\\\\}; printf '"%s"' "${s//\"/\\\"}"; }
 render_live() {
   local cfx=$1 asset=$2 stream=$3 frames=$4 request=$5 line work ok=0 pid
   work=$(mktemp -d "$scene_work/live.XXXXXX"); mkfifo "$work/in" "$work/out"
-  CFX_SANDBOX=$sandbox CFX_SANDBOX_WORK=$(physical "$scene_work") "$LIVE" --serve < "$work/in" > "$work/out" 2> "$work/err" & pid=$!
+  CLEVER_ROOT=/ CFX_CWD="$PWD" CFX_SANDBOX=$sandbox CFX_SANDBOX_WORK=$(physical "$scene_work") "$LIVE" --serve < "$work/in" > "$work/out" 2> "$work/err" & pid=$!
   exec 7> "$work/in" 8< "$work/out"
   printf '{"op":"load","scene":%s,"asset_dir":%s}\n' "$(json_string "$cfx")" "$(json_string "$asset")" >&7
   line=""; IFS= read -r line <&8 || true
@@ -864,7 +856,7 @@ helper_live() {
     fi
     live_dir=$(mktemp -d "$helper_dir/live.XXXXXX")
     mkfifo "$live_dir/in" "$live_dir/out"
-    (exec "$LIVE" --serve < "$live_dir/in" > "$live_dir/out" 2> "$live_dir/stderr.txt") &
+    (exec env CLEVER_ROOT=/ CFX_CWD="$PWD" "$LIVE" --serve < "$live_dir/in" > "$live_dir/out" 2> "$live_dir/stderr.txt") &
     live_pid=$!
     exec 5> "$live_dir/in" 6< "$live_dir/out"
   fi
@@ -987,7 +979,7 @@ case "$sub" in
     cmd_serve viewport "$s" "$@" ;;
   inspect|lint|ask) cmd_host "$sub" "$@" ;;
   export)  cmd_export "$@" ;;
-  live)    need_live; need_cli; exec "$LIVE" --serve ;;
+  live)    need_live; need_cli; exec env CLEVER_ROOT=/ CFX_CWD="$PWD" "$LIVE" --serve ;;
   mcp|session) cmd_serve "$sub" "$@" ;;
   render)  cmd_render "$@" ;;
   preview)

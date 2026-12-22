@@ -114,7 +114,7 @@ clang -O2 -fobjc-arc -Wall -Wno-deprecated-declarations -Iruntime runtime/clever
   -framework AVFoundation -framework CoreMedia -framework Foundation -framework CoreGraphics -framework CoreText -framework ImageIO -lz \
   -o out/cleverfx-rt
 
-echo "[live] CleverLang path tracer and out/cleverfx-live..."
+echo "[live] Pure CleverLang path tracer and out/cleverfx-live (live/ + thin Metal HAL)..."
 mkdir -p "$B/live"
 for m in wavefront present; do
   "$CLEVER" metal "engine/src/gpu/$m.clvr" --msl -o "$B/live/$m.metal" --emit-reflection "$B/live/$m.msl.json"
@@ -123,20 +123,24 @@ for m in wavefront present; do
 done
 cp "$B/canvas2d_atlas.bin" "$B/live/"
 JSONC=$(pkg-config --variable=libdir json-c)/libjson-c.a
-[[ -f "$JSONC" ]] || { echo "build.sh: json-c is missing (brew install json-c libpng jpeg-turbo)" >&2; exit 1; }
-LIVE_FLAGS="-O2 -Wall -Wno-misleading-indentation -Ihal/include -Ihal/common $(pkg-config --cflags json-c libpng libturbojpeg)"
-IMAGE_LIBS="$(pkg-config --variable=libdir libpng)/libpng16.a $(pkg-config --variable=libdir libturbojpeg)/libturbojpeg.a"
-clang $LIVE_FLAGS -std=gnu11 -c hal/render/cfxr.c -o "$B/live/cfxr.o"
+[[ -f "$JSONC" ]] || { echo "build.sh: json-c is missing (brew install json-c)" >&2; exit 1; }
+LIVE_FLAGS="-O2 -Wall -Wno-misleading-indentation -Ihal/include -Ihal/common $(pkg-config --cflags json-c)"
 clang $LIVE_FLAGS -std=gnu11 -c hal/common/hal_common.c -o "$B/live/hal_common.o"
 clang $LIVE_FLAGS -fobjc-arc -c hal/metal4/hal_metal.m -o "$B/live/hal_metal.o"
 clang -O2 -Wall -fobjc-arc -c hal/render/movie.m -o "$B/live/movie.o"
-clang "$B"/live/{cfxr,movie,hal_common,hal_metal}.o "$JSONC" $IMAGE_LIBS -framework Metal -framework MetalFX -framework AVFoundation \
-  -framework CoreMedia -framework CoreVideo -framework Accelerate -framework CoreText -framework CoreGraphics -framework Foundation -lz -o out/cleverfx-live
+"$CLEVER" c live/src/main.clvr --caps=host --exe -o out/cleverfx-live \
+  --link "$B/live/hal_common.o" --link "$B/live/hal_metal.o" --link "$B/live/movie.o" \
+  --link "$JSONC" --link -Wl,-framework,Metal,-framework,MetalFX,-framework,AVFoundation,-framework,CoreMedia,-framework,CoreVideo,-framework,Foundation,-framework,CoreGraphics,-framework,Accelerate
+
+echo "[import] out/cleverfx-import (native pure-CleverLang .blend SDNA importer, zero Blender)..."
+mkdir -p "$B/importer"
+"$CLEVER" build src/importer --target exe --release --no-lock -o "$B/importer"
+cp "$B/importer/blendimport" out/cleverfx-import
 
 echo "[host] out/cleverfx-cli (lint, ask, session, mcp, probe: CleverLang, cli/)..."
 mkdir -p out/build/cli
-"$CLEVER" build cli --target exe --release --no-lock -o out/build/cli
+CLEVER_TV=off "$CLEVER" build cli --target exe --release --no-lock -o out/build/cli
 cp out/build/cli/cleverfx_cli out/cleverfx-cli
 
-ls -l out/cleverfx_core out/cleverfx-cli out/cleverfx-rt "$B"/*.metallib | awk '{printf "  %8d  %s\n", $5, $NF}'
+ls -l out/cleverfx_core out/cleverfx-live out/cleverfx-import out/cleverfx-cli out/cleverfx-rt "$B"/*.metallib | awk '{printf "  %8d  %s\n", $5, $NF}'
 echo "build.sh: done"
