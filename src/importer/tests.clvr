@@ -53,7 +53,8 @@ fun selfTest(fs: &mut Fs): Result<U64, String> {
     val d = parseBlend(b.share())?
     val r = d.resolve(42u64)
     if (d.kind(r) != "T" || d.real(r, "x") != 1.5f32 || d.ptr(r, "next").p != r.p ||
-        d.resolve(17u64).p != 0u64 || d.field(r, "xx").p != 0u64) { return Err("field or pointer resolution") }
+        d.resolve(17u64).p != 0u64 ||
+        d.field(r, "xx").p != 0u64) { return Err("field or pointer resolution") }
     for (k in 0u64 until b.len) {
       var prefix = Bytes(); prefix.append(b.sub(0u64, k))
       val result = parseBlend(prefix)
@@ -69,79 +70,85 @@ fun selfTest(fs: &mut Fs): Result<U64, String> {
     val sample = path.at(t)
     if (sample[1u64] != (if (t < 3.0f32) t else 3.0f32)) { return Err("linear interpolation") }
   }
-  val usd = "point3f[] points = [(0,0,0),(1,0,0),(0,1,0)] int[] faceVertexCounts = [3] int[] faceVertexIndices = [0,1,2]"
-  val triangle = usdMesh(usd,true)?
+  val usd =
+    "point3f[] points = [(0,0,0),(1,0,0),(0,1,0)] int[] faceVertexCounts = [3] int[] faceVertexIndices = [0,1,2]"
+  val triangle = usdMesh(usd, true)?
   val doc = glbOpen(triangle)?
-  val json = textOf(triangle,20u64,doc.binAt-8u64)
-  val uri = base64Encode(triangle.sub(doc.binAt,doc.binLen))
-  val gltf = json.replace("\"buffers\":[{","\"buffers\":[{\"uri\":\"data:application/octet-stream;base64,$uri\",")
-  val bundled = bundleGltf(fs,"triangle.gltf",gltf.utf8)?
-  val mesh = glbLoad(bundled,"")?
+  val json = textOf(triangle, 20u64, doc.binAt - 8u64)
+  val uri = base64Encode(triangle.sub(doc.binAt, doc.binLen))
+  val gltf = json.replace(
+    "\"buffers\":[{",
+    "\"buffers\":[{\"uri\":\"data:application/octet-stream;base64,$uri\","
+  )
+  val bundled = bundleGltf(fs, "triangle.gltf", gltf.utf8)?
+  val mesh = glbLoad(bundled, "")?
   if (mesh.triCount() != 1u64 || mesh.vertexCount() != 3u64) { return Err("USD to GLB and embedded glTF round trip") }
   Ok(4u64)
 }
 
 // Reproduce the test_import 16x16-block statistic for archived 256x160 linear
 // dumps. Both PFM images are bottom-up, so the row order cancels.
-fun archivedP90(fs: &mut Fs, dir: &String, name: &String, symmetric: Bool): Result<F32,String> {
-  val a = loadInput(fs,"$dir/$name-f12-ours.pfm".utf8)?
-  val b = loadInput(fs,"$dir/tfilm-f12.pfm".utf8)?
-  if (a.len != 491536u64 || b.len != a.len || !hasMagic(a,0u64,b"PF\n256 160\n-1.0\n") ||
-      !hasMagic(b,0u64,b"PF\n256 160\n-1.0\n")) { return Err("unexpected PFM layout") }
+fun archivedP90(fs: &mut Fs, dir: &String, name: &String, symmetric: Bool): Result<F32, String> {
+  val a = loadInput(fs, "$dir/$name-f12-ours.pfm".utf8)?
+  val b = loadInput(fs, "$dir/tfilm-f12.pfm".utf8)?
+  if (a.len != 491536u64 || b.len != a.len || !hasMagic(a, 0u64, b"PF\n256 160\n-1.0\n") ||
+      !hasMagic(b, 0u64, b"PF\n256 160\n-1.0\n")) { return Err("unexpected PFM layout") }
   var diff = Buf<F32>()
   for (tile in 0u64 until 160u64) {
     var x = 0.0f32
     var y = 0.0f32
-    var rgbA = [0.0f32,0.0f32,0.0f32]
-    var rgbB = [0.0f32,0.0f32,0.0f32]
+    var rgbA = [0.0f32, 0.0f32, 0.0f32]
+    var rgbB = [0.0f32, 0.0f32, 0.0f32]
     for (j in 0u64 until 16u64) {
-      val pos = 16u64+((tile/16u64*16u64+j)*256u64+tile%16u64*16u64)*12u64
+      val pos = 16u64 + ((tile / 16u64 * 16u64 + j) * 256u64 + tile % 16u64 * 16u64) * 12u64
       for (k in 0u64 until 48u64) {
-        rgbA[k%3u64] = rgbA[k%3u64]+leF32(a,pos+4u64*k)
-        rgbB[k%3u64] = rgbB[k%3u64]+leF32(b,pos+4u64*k)
-        x = x+leF32(a,pos+4u64*k)
-        y = y+leF32(b,pos+4u64*k)
+        rgbA[k % 3u64] = rgbA[k % 3u64] + leF32(a, pos + 4u64 * k)
+        rgbB[k % 3u64] = rgbB[k % 3u64] + leF32(b, pos + 4u64 * k)
+        x = x + leF32(a, pos + 4u64 * k)
+        y = y + leF32(b, pos + 4u64 * k)
       }
     }
     var rgbError = 0.0f32
-    for (k in 0u64 until 3u64) { rgbError = rgbError+(rgbA[k]-rgbB[k]).abs() }
-    val delta = if (symmetric) 2.0f32*rgbError/maximum(x+y,1.0e-8f32) else (x-y).abs()/maximum(y,1.0e-8f32)
+    for (k in 0u64 until 3u64) { rgbError = rgbError + (rgbA[k] - rgbB[k]).abs() }
+    val delta = if (symmetric) 2.0f32 * rgbError / maximum(x + y, 1.0e-8f32) else (x - y).abs() /
+      maximum(y, 1.0e-8f32)
     var i = diff.len
     diff.push(delta)
-    while (i > 0u64 && diff[i-1u64] > delta) decreases (i) {
-      diff[i] = diff[i-1u64]; i = i-1u64
+    while (i > 0u64 && diff[i - 1u64] > delta) decreases (i) {
+      diff[i] = diff[i - 1u64]; i = i - 1u64
     }
     diff[i] = delta
   }
-  Ok(0.9f32*diff[143u64]+0.1f32*diff[144u64])
+  Ok(0.9f32 * diff[143u64] + 0.1f32 * diff[144u64])
 }
 
-private fun filmTest(fs: &mut Fs, dir: &String): Result<Bool,String> {
-  val d = openBlend(fs,"$dir/tfilm.blend")?
+private fun filmTest(fs: &mut Fs, dir: &String): Result<Bool, String> {
+  val d = openBlend(fs, "$dir/tfilm.blend")?
   val s = d.scene()
-  val film = filmOf(d,s,true,null)
-  val camera = d.ptr(s,"camera")
-  val cam = world(d,camera,12.0f32)
-  if (film.count != 12u64 || film.fps != 24u64 || (cam.p.x-0.6f32).abs() > 0.0001f32 ||
-      (cam.p.y+6.5f32).abs() > 0.0001f32 || d.real(d.ptr(camera,"data"),"lens") != 50.0f32) {
+  val film = filmOf(d, s, true, null)
+  val camera = d.ptr(s, "camera")
+  val cam = world(d, camera, 12.0f32)
+  if (film.count != 12u64 || film.fps != 24u64 || (cam.p.x - 0.6f32).abs() > 0.0001f32 ||
+      (cam.p.y + 6.5f32).abs() > 0.0001f32 || d.real(d.ptr(camera, "data"), "lens") != 50.0f32) {
     return Err("film camera or timing")
   }
-  val objects = places(d,s)
+  val objects = places(d, s)
   var found = false
   for (i in 0u64 until objects.len) {
     val obj = objects[i].obj
     if (d.title(obj) == "Mover") {
-      val start = world(d,obj,1.0f32)
-      val middle = world(d,obj,2.0f32)
-      val end = world(d,obj,12.0f32)
-      if (curves(d,obj).len != 6u64 || start.p.x != -2.0f32 || end.p.x != -1.0f32 ||
-          (middle.p.x+1.97671f32).abs() > 0.0001f32 || (end.euler().z-1.0f32).abs() > 0.0001f32) {
+      val start = world(d, obj, 1.0f32)
+      val middle = world(d, obj, 2.0f32)
+      val end = world(d, obj, 12.0f32)
+      if (curves(d, obj).len != 6u64 || start.p.x != -2.0f32 || end.p.x != -1.0f32 ||
+          (middle.p.x + 1.97671f32).abs() > 0.0001f32 ||
+          (end.euler().z - 1.0f32).abs() > 0.0001f32) {
         return Err("object Bezier endpoints or interior")
       }
       found = true
     }
   }
-  val output = convert(d,true,null)?
+  val output = convert(d, true, null)?
   if (!found || !output.source.contains("play(mover") || !output.source.contains("eyeKeys.at(t)") ||
       !output.source.contains("?deform=1&loop=0") || !output.report.contains("\"strands\":800")) {
     return Err("film source or particle count")
@@ -153,52 +160,52 @@ private fun filmTest(fs: &mut Fs, dir: &String): Result<Bool,String> {
     val path = output.assets[i].path.share()
     val payload = output.assets[i].bytes.share()
     if (path.endsWith(".glb")) {
-      val m = glbLoad(payload,"")?
-      triangles = triangles+m.triCount()
+      val m = glbLoad(payload, "")?
+      triangles = triangles + m.triCount()
     }
     if (path.endsWith(".obj")) {
       val text = String.fromUtf8(payload.share()) ?: ""
       hair = text.contains(" 0.01000000\n") && text.contains(" 0.00500000\n")
     }
     if (path.endsWith(".cfxdeform") && payload.len >= 64u64) {
-      val n = leU32(payload,16u64).toU64()
-      val t = leU32(payload,20u64).toU64()
-      val base = 64u64+t*12u64+n*8u64
-      if (t != 1280u64 || n*144u64+base != payload.len) { return Err("bad deformation layout") }
+      val n = leU32(payload, 16u64).toU64()
+      val t = leU32(payload, 20u64).toU64()
+      val base = 64u64 + t * 12u64 + n * 8u64
+      if (t != 1280u64 || n * 144u64 + base != payload.len) { return Err("bad deformation layout") }
       var first = 0.0f32
       var last = 0.0f32
       for (k in 0u64 until n) {
-        first = maximum(first,leF32(payload,base+k*12u64+8u64))
-        last = maximum(last,leF32(payload,base+(11u64*n+k)*12u64+8u64))
+        first = maximum(first, leF32(payload, base + k * 12u64 + 8u64))
+        last = maximum(last, leF32(payload, base + (11u64 * n + k) * 12u64 + 8u64))
       }
-      morph = (first-0.5f32).abs() < 0.00001f32 && (last-1.0f32).abs() < 0.00001f32
+      morph = (first - 0.5f32).abs() < 0.00001f32 && (last - 1.0f32).abs() < 0.00001f32
     }
   }
   if (!morph || !hair || triangles != 974u64) { return Err("film geometry, hair radii or shape keys") }
   Ok(true)
 }
 
-fun realTests(fs: &mut Fs, dir: &String): Result<String,String> {
-  val tested = filmTest(fs,dir)?
-  val animation = trackTest(fs,dir)?
-  val cases = ["point","spot","area","area_d","sun"]
-  val expected = ["253.302","cone = 0.45","63.661","40.528","381.33"]
+fun realTests(fs: &mut Fs, dir: &String): Result<String, String> {
+  val tested = filmTest(fs, dir)?
+  val animation = trackTest(fs, dir)?
+  val cases = ["point", "spot", "area", "area_d", "sun"]
+  val expected = ["253.302", "cone = 0.45", "63.661", "40.528", "381.33"]
   for (i in 0u64 until 5u64) {
-    val lamp = openBlend(fs,"$dir/l_${cases[i]}.blend")?
-    val output = convert(lamp,false,null)?
+    val lamp = openBlend(fs, "$dir/l_${cases[i]}.blend")?
+    val output = convert(lamp, false, null)?
     if (!output.report.contains("\"lamps\":1") || !output.source.contains(expected[i])) {
       return Err("lamp ${cases[i]} mismatch")
     }
   }
-  val rig = openBlend(fs,"$dir/rig.blend")?
-  val shot = convert(rig,true,null)?
-  val rigObjects = places(rig,rig.scene())
+  val rig = openBlend(fs, "$dir/rig.blend")?
+  val shot = convert(rig, true, null)?
+  val rigObjects = places(rig, rig.scene())
   var prop = false
   for (i in 0u64 until rigObjects.len) {
     if (rig.title(rigObjects[i].obj) == "Prop") {
-      val a = placement(rig,rigObjects[i],1.0f32)
-      val b = placement(rig,rigObjects[i],36.0f32)
-      prop = (a.p.x-1.25f32).abs() < 0.0001f32 && (b.p.y+1.56879f32).abs() < 0.0001f32
+      val a = placement(rig, rigObjects[i], 1.0f32)
+      val b = placement(rig, rigObjects[i], 36.0f32)
+      prop = (a.p.x - 1.25f32).abs() < 0.0001f32 && (b.p.y + 1.56879f32).abs() < 0.0001f32
     }
   }
   if (!prop || !shot.source.contains("propN") || !shot.source.contains("animate(36u32")) {
@@ -208,13 +215,13 @@ fun realTests(fs: &mut Fs, dir: &String): Result<String,String> {
   for (i in 0u64 until shot.assets.len) {
     val asset = shot.assets[i].share()
     if (asset.path.endsWith(".cfxdeform") && asset.bytes.len > 64u64) {
-      body = leU32(asset.bytes,20u64) == 2992u32 && leU32(asset.bytes,24u64) == 36u32 &&
-        (leF32(asset.bytes,44u64)+1.06172f32).abs() < 0.001f32
+      body = leU32(asset.bytes, 20u64) == 2992u32 && leU32(asset.bytes, 24u64) == 36u32 &&
+        (leF32(asset.bytes, 44u64) + 1.06172f32).abs() < 0.001f32
     }
   }
   if (!body) { return Err("skinned mesh bounds") }
-  val table = openBlend(fs,"$dir/table.blend")?
-  val still = convert(table,false,null)?
+  val table = openBlend(fs, "$dir/table.blend")?
+  val still = convert(table, false, null)?
   var image = false
   for (i in 0u64 until still.assets.len) {
     if (still.assets[i].path.endsWith(".png") && still.assets[i].bytes.len == 2339u64) { image = true }
@@ -226,65 +233,68 @@ fun realTests(fs: &mut Fs, dir: &String): Result<String,String> {
 // Rebind a copy of the fixture's transform action to a light and a material.
 // The fixture on disk is never written. This exercises layered slots and the
 // emitter when no local file happens to animate a material or lamp datablock.
-private fun trackTest(fs: &mut Fs, dir: &String): Result<Bool,String> {
-  var d = openBlend(fs,"$dir/anim.blend")?
+private fun trackTest(fs: &mut Fs, dir: &String): Result<Bool, String> {
+  var d = openBlend(fs, "$dir/anim.blend")?
   val s = d.scene()
-  val objects = places(d,s)
+  val objects = places(d, s)
   var owner = Ref()
   var lamp = Ref()
   var mat = Ref()
   for (i in 0u64 until objects.len) {
     val o = objects[i].obj
-    val target = d.ptr(o,"data")
+    val target = d.ptr(o, "data")
     if (d.kind(target) == "Lamp") { lamp = target }
-    if (d.title(o) == "Box") { owner = o; mat = materialRef(d,o,0u64) }
+    if (d.title(o) == "Box") { owner = o; mat = materialRef(d, o, 0u64) }
   }
-  val adt = d.field(owner,"adt")
-  val ma = d.field(mat,"adt")
-  val la = d.field(lamp,"adt")
-  val camera = d.ptr(d.ptr(s,"camera"),"data")
-  val projection = d.field(camera,"type")
-  if (adt.end-adt.p != d.h.ptr || ma.end-ma.p != d.h.ptr || la.end-la.p != d.h.ptr || projection.p == 0u64) {
+  val adt = d.field(owner, "adt")
+  val ma = d.field(mat, "adt")
+  val la = d.field(lamp, "adt")
+  val camera = d.ptr(d.ptr(s, "camera"), "data")
+  val projection = d.field(camera, "type")
+  if (adt.end - adt.p != d.h.ptr || ma.end - ma.p != d.h.ptr || la.end - la.p != d.h.ptr || projection.p == 0u64) {
     return Err("fixture lacks expected animation fields")
   }
   d.bytes[projection.p] = 1u8
   for (i in 0u64 until d.h.ptr) {
-    val byte = d.bytes[adt.p+i]
-    d.bytes[ma.p+i] = byte; d.bytes[la.p+i] = byte
+    val byte = d.bytes[adt.p + i]
+    d.bytes[ma.p + i] = byte; d.bytes[la.p + i] = byte
   }
-  val original = curves(d,owner)
+  val original = curves(d, owner)
   for (i in 0u64 until d.blocks.len) {
     val f = d.block(i)
     if (d.kind(f) == "FCurve") {
-      val path = d.ptr(f,"rna_path")
+      val path = d.ptr(f, "rna_path")
       val old = d.stringAt(path)
       val replacement = if (old == "location") "energy" else "diffuse_color"
       for (k in 0u64 until original.len) {
-        if (d.ptr(f,"bezt").p == original[k].points.p && replacement.utf8.len < path.end-path.p) {
+        if (d.ptr(
+          f,
+          "bezt"
+        ).p == original[k].points.p && replacement.utf8.len < path.end - path.p) {
           val text = replacement.utf8
-          for (j in 0u64 until text.len) { d.bytes[path.p+j] = text[j] }
-          d.bytes[path.p+text.len] = 0u8
+          for (j in 0u64 until text.len) { d.bytes[path.p + j] = text[j] }
+          d.bytes[path.p + text.len] = 0u8
         }
       }
     }
   }
-  val shot = convert(d,true,null)?
+  val shot = convert(d, true, null)?
   if (!shot.source.contains("playLight(") || !shot.source.contains("playMaterial(") ||
       !shot.source.contains("orthoScale = 6.0f32")) { return Err("animated material, lamp or ortho missing") }
-  val still = convert(d,false,48.0f32)?
+  val still = convert(d, false, 48.0f32)?
   if (!still.source.contains("col = v3(0.0f32, 0.6f32, 4.0f32)")) { return Err("material terminal value") }
   Ok(true)
 }
 
-private fun compressedTest(b: &Bytes): Result<Bool,String> {
+private fun compressedTest(b: &Bytes): Result<Bool, String> {
   var gzip = Bytes()
-  putU16(gzip,0x8b1fu32); gzip.push(8u8); gzip.push(8u8)
-  putZeros(gzip,6u64); gzip.append(b"scene.blend"); gzip.push(0u8)
-  deflateFixed(gzip,b,0u64,b.len)
-  putU32(gzip,crcUpdate(crcTable(),0u32,b,0u64,b.len)); putU32(gzip,b.len.truncU32())
+  putU16(gzip, 0x8b1fu32); gzip.push(8u8); gzip.push(8u8)
+  putZeros(gzip, 6u64); gzip.append(b"scene.blend"); gzip.push(0u8)
+  deflateFixed(gzip, b, 0u64, b.len)
+  putU32(gzip, crcUpdate(crcTable(), 0u32, b, 0u64, b.len)); putU32(gzip, b.len.truncU32())
   val plain = unpack(gzip)?
   if (plain != b) { return Err("gzip payload") }
-  gzip[gzip.len-8u64] = gzip[gzip.len-8u64] ^ 1u8
+  gzip[gzip.len - 8u64] = gzip[gzip.len - 8u64] ^ 1u8
   val bad = unpack(gzip)
   when (bad) {
     is Ok -> { return Err("accepted gzip checksum mismatch") }
@@ -292,8 +302,8 @@ private fun compressedTest(b: &Bytes): Result<Bool,String> {
   }
   // Single segment Zstandard frame containing a raw last block.
   var zstd = Bytes()
-  putU32(zstd,0xfd2fb528u32); zstd.push(32u8); zstd.push(b.len.truncU8())
-  integer(zstd,b.len*8u64+1u64,3u64,false); zstd.append(b)
+  putU32(zstd, 0xfd2fb528u32); zstd.push(32u8); zstd.push(b.len.truncU8())
+  integer(zstd, b.len * 8u64 + 1u64, 3u64, false); zstd.append(b)
   val second = unpack(zstd)?
   if (second != b) { return Err("zstd payload") }
   Ok(true)
