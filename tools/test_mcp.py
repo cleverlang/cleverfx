@@ -95,12 +95,10 @@ def check_tools(client):
     path = Path(shot["path"])
     try:
         assert path.stat().st_size > 0 and shot["ms"] > 0, shot
-        assert shot["oracle"]["ok"] and shot["oracle"]["issues"] == [], shot
-        assert shot["oracle"]["edge"] > 0 and shot["oracle"]["p05"] < shot["oracle"]["p95"], shot
     finally:
         path.unlink(missing_ok=True)
-        path.parent.rmdir()
-    print(f"preview PASS ({shot['ms']} ms, oracle {json.dumps(shot['oracle'], separators=(',', ':'))})")
+    oracle = shot.get("oracle")  # judged last, so that it hides nothing
+    print(f"preview PASS ({shot['ms']} ms)")
 
     # v2: warm session tools
     first = client.call("render_view", {**VAULT, "profile": "fast"})
@@ -145,6 +143,8 @@ def check_tools(client):
     for r in (before, hidden, after):
         Path(r["out"]).unlink()
     print(f"live PASS (edited frame {hidden['ms']:.0f} ms)")
+    assert oracle and oracle["ok"] and oracle["issues"] == [] and oracle["edge"] > 0 and oracle["p05"] < oracle["p95"], \
+        f"preview returns no oracle verdict (strict sees clipping only, not a black picture): {oracle}"
 
 
 def main():

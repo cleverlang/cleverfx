@@ -129,6 +129,28 @@ def test_launcher():
             assert r.returncode == 0 and (y.sibling / "new.png").stat().st_size > 100, r.stderr[-300:]
 
 
+def test_preview():
+    """`preview` fills in its own size, samples and grade before it renders: the same promises hold, for --out and
+    for the name it takes when none is given."""
+    with scratch() as t:
+        y = Yard(t); (y.t / "s.cfx").write_text(BALL)
+        def preview(*a): return launch("preview", y.t / "s.cfx", "--frames", "1", "--spp", "1", "--denoiser", "none", *a, cwd=y.t)
+        for suffix in (".png", ".mp4"):
+            for o in [named(p, suffix) for p in (y.dir, y.t / "dirlink", y.t / "filelink", y.t / "nowhere", y.t / "pipe")]:
+                y.before = y.look(); r = preview("--out", o)
+                y.check(f"preview --out {o.name}"); assert r.returncode and "cannot write" in r.stderr, f"preview --out {o.name}: {r.stderr[-300:]}"
+                o.rename(o.with_name(o.name[:-4]))
+            y.before = y.look()
+        for o in ("new.png", "new.mp4"):  # made, then replaced
+            for _ in range(2):
+                r = preview("--strict", "--out", o)
+                assert r.returncode == 0 and (y.t / o).stat().st_size > 1000, r.stderr[-500:]
+            y.check(f"preview {o}")
+        (y.t / "new.png").write_text("old"); (y.t / "s.cfx").write_text(BALL + "sphere c 0 0 0 r 1 mat nobody\n")
+        assert preview("--out", y.t / "new.png").returncode and (y.t / "new.png").read_text() == "old"  # a scene at fault
+        y.check("preview of a broken scene")
+
+
 def test_audio_beside_a_film():
     """The film that gets the sound is private: `NAME.audio.tmp.mp4` beside it may be the user's."""
     with scratch() as t:
