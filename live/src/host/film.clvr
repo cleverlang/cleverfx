@@ -219,24 +219,36 @@ fun animate(a: &Session, s: &Scene, c: &mut Cache, d: &mut Device, h: &mut GpuDe
   val q = shot(s, c, r, 1280, 720)?
   val fps = jNum(r, "fps") ?: 24.0f64
   if (!(fps > 0.0f64 && fps <= 1000.0f64)) { return Err("invalid fps") }
-  var video = 0u64
-  if (out != "" && bytesFind(out.utf8, b"%", 0) == null) {
-    if (fps < 0.5f64) { return Err("video needs at least one frame per second") }
-    val name = a.paths.abs(out)
-    if (a.paths.fs(name) == null) { return Err("video outside filesystem root") }
-    val flags = if ((jStr(r, "codec") ?: "") == "hevc") 2u32 else 0u32
-    video = h.videoOpen(
-      d.dev,
-      name.utf8,
-      q.w.truncU32(),
-      q.h.truncU32(),
-      (fps + 0.5f64).truncU32(),
-      flags
-    )
-    if (video == 0) { return Err(failure(h)) }
+  // Before the first frame, not after the last.
+  val stills = r.get("stills") ?: jsonArray()
+  for (k in 0u64 until stills.size()) {
+    val still = stills.at(k) ?: break
+    val image = jStr(still, "out") ?: ""
+    val linear = jStr(still, "linear") ?: ""
+    if (image != "") { checkTarget(fs, a.paths, a.paths.abs(image))? }
+    if (linear != "") { checkTarget(fs, a.paths, a.paths.abs(linear))? }
   }
   var scene = s.share()
+  if (out == "" || bytesFind(out.utf8, b"%", 0) != null) {
+    return filmFrames(a, scene, c, d, h, e, fs, clock, r, j, 0, q, out, fps)
+  }
+  if (fps < 0.5f64) { return Err("video needs at least one frame per second") }
+  val flags = if ((jStr(r, "codec") ?: "") == "hevc") 2u32 else 0u32
+  // The video writer deletes whatever has the name it is given: it only ever gets a draft's.
+  val film = draft(fs, a.paths, a.paths.abs(out))?
+  val video = h.videoOpen(
+    d.dev,
+    film.file.utf8,
+    q.w.truncU32(),
+    q.h.truncU32(),
+    (fps + 0.5f64).truncU32(),
+    flags
+  )
+  if (video == 0) { film.drop(fs); return Err(failure(h)) }
   val result = filmFrames(a, scene, c, d, h, e, fs, clock, r, j, video, q, out, fps)
-  if (video != 0 && !h.videoClose(video)) { return Err(failure(h)) }
-  result
+  val closed = h.videoClose(video)
+  when (result) { is Err -> { film.drop(fs); return Err(result.error.share()) }
+    is Ok -> {} }
+  if (!closed) { film.drop(fs); return Err(failure(h)) }
+  film.done(fs)
 }

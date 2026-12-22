@@ -100,6 +100,33 @@ fi
 
 die() { echo "cleverfx: $*" >&2; exit 1; }
 
+# Outputs under way. Each is written in a directory that this run makes for it, beside its target, and takes the
+# target's name once it is whole. A failure leaves the old file. The programs we start, some of which clear or
+# overwrite the name they are given, never learn the target's own; `place` replaces nothing but an ordinary file.
+made=(); draft_from=(); draft_to=(); drafted=""
+cleanup() { local d; for d in ${made[@]+"${made[@]}"}; do rm -rf -- "$d"; done; }
+draft() { # TARGET; sets $drafted, the name to write
+  local to=$1 dir
+  if [[ -L "$to" ]]; then die "cannot write $to: it is a symbolic link"
+  elif [[ -d "$to" ]]; then die "cannot write $to: it is a directory"
+  elif [[ -e "$to" && ! -f "$to" ]]; then die "cannot write $to: it is not an ordinary file"
+  elif [[ -e "$to" && ! -w "$to" ]]; then die "cannot write $to: it is write-protected"; fi
+  mkdir -p "$(dirname "$to")" && dir=$(cd -P "$(dirname "$to")" && pwd -P) || die "cannot write $to"
+  drafted=$(mktemp -d "${dir%/}/.cleverfx-XXXXXX") || die "cannot write $to"
+  made+=("$drafted"); trap cleanup EXIT
+  to="${dir%/}/$(basename "$to")"; drafted="$drafted/$(basename "$to")"
+  draft_from+=("$drafted"); draft_to+=("$to")
+}
+place_drafts() { # every one that can be, and status 1 if any cannot
+  local i bad=0
+  for ((i = 0; i < ${#draft_to[@]}; i++)); do
+    if [[ ! -f "${draft_from[$i]}" ]]; then echo "cleverfx: nothing was written for ${draft_to[$i]}" >&2; bad=1
+    else run_cli place --no-sandbox "${draft_from[$i]}" "${draft_to[$i]}" || bad=1; fi
+  done
+  draft_from=(); draft_to=()
+  return $bad
+}
+
 usage() {
   sed -n '2,/^set -/ { /^#/ { s/^# *//; p; }; }' "${BASH_SOURCE[0]}"
 }
@@ -112,7 +139,7 @@ bake_sims() {
   grep -q '^#@cleverfx-sim[[:blank:]]' "$dir/scene.cfx" || return 0
   field() { sed -nE "s/^$1[[:space:]]*=[[:space:]]*\"([^\"]*)\".*/\1/p" "$toml" | head -1; }
   while read -r _ plugin id spec; do
-    [[ "$id" =~ ^[A-Za-z0-9_-]+$ ]] || { echo "cleverfx: bad simulation name: $id" >&2; return 1; }
+    [[ "$id" =~ ^[A-Za-z0-9_-]+$ && "$plugin" =~ ^[A-Za-z0-9_-]+$ ]] || { echo "cleverfx: bad simulation name: $plugin $id" >&2; return 1; }
     toml=$(grep -lE "^id[[:space:]]*=[[:space:]]*\"$plugin\"" "$ROOT"/plugins/*/cleverfx-plugin.toml 2>/dev/null | head -1)
     [[ -n "$toml" ]] || { echo "cleverfx: simulation $id needs the $plugin plugin (plugins/*/cleverfx-plugin.toml)" >&2; return 1; }
     home=$(dirname "$toml"); baker="$home/$(field baker)"; build=$(field build)
@@ -206,7 +233,7 @@ need_scene_work() {
   if [[ -z "$scene_work" ]]; then
     mkdir -p "$WORK_BASE"
     scene_work=$(mktemp -d "$WORK_BASE/scene.XXXXXX")
-    trap 'rm -rf -- "$scene_work"' EXIT
+    made+=("$scene_work"); trap cleanup EXIT
   fi
 }
 
@@ -284,8 +311,9 @@ mux_audio() {
     local labels="" i; for ((i = 1; i <= n; i++)); do labels+="[$i:a]"; done
     mix=(-filter_complex "${labels}amix=inputs=$n:normalize=0:duration=longest,apad[a]" -map "[a]")
   fi
-  local tmp="${video%.mp4}.audio.tmp.mp4"
-  "$ffmpeg" -hide_banner -loglevel error -y -i "$video" "${inputs[@]}" -map 0:v "${mix[@]}" -c:v copy -c:a aac -b:a 192k \
+  local tmp; tmp=$(mktemp -d "$(dirname "$video")/.cleverfx-XXXXXX") || return 1
+  made+=("$tmp"); tmp="$tmp/sound.mp4"
+  "$ffmpeg" -nostdin -hide_banner -loglevel error -y -i "$video" "${inputs[@]}" -map 0:v "${mix[@]}" -c:v copy -c:a aac -b:a 192k \
     -shortest -movflags +faststart "$tmp" && mv -f "$tmp" "$video" && echo "cleverfx: muxed audio into $video" >&2
 }
 
@@ -368,7 +396,15 @@ cmd_warm() {
   return $status
 }
 
+skill_into() {
+  draft "$1/SKILL.md"; cp "$SKILL_FILE" "$drafted"
+  if [[ -f "$SPEC_FILE" ]]; then draft "$1/SPEC.md"; cp "$SPEC_FILE" "$drafted"; fi
+  place_drafts || exit 1
+  echo "installed CleverFX skill -> $1/SKILL.md"
+}
+
 cmd_install_skill() {
+  need_cli
   [[ -f "$SKILL_FILE" ]] || die "SKILL.md not found at $SKILL_FILE"
   local target_dir=""
   while [[ $# -gt 0 ]]; do
@@ -378,19 +414,13 @@ cmd_install_skill() {
     esac
   done
   if [[ -n "$target_dir" ]]; then
-    mkdir -p "$target_dir"
-    cp "$SKILL_FILE" "$target_dir/SKILL.md"
-    [[ -f "$SPEC_FILE" ]] && cp "$SPEC_FILE" "$target_dir/SPEC.md"
-    echo "installed CleverFX skill -> $target_dir/SKILL.md"
+    skill_into "$target_dir"
     return 0
   fi
   local dirs=("$HOME/.agents/skills/cleverfx" "$HOME/.claude/skills/cleverfx")
   local d
   for d in "${dirs[@]}"; do
-    mkdir -p "$d"
-    cp "$SKILL_FILE" "$d/SKILL.md"
-    [[ -f "$SPEC_FILE" ]] && cp "$SPEC_FILE" "$d/SPEC.md"
-    echo "installed CleverFX skill -> $d/SKILL.md"
+    skill_into "$d"
   done
 }
 
@@ -522,7 +552,7 @@ cmd_render() {
         shift ;;
       --dump-frame)
         [[ $# -ge 2 ]] || die "--dump-frame needs a frame index and a path"
-        local dump; dump=$(abspath "$2")
+        local dump; dump=$(abspath "$2"); draft "$dump"; dump=$drafted
         if [[ "$dump" == *.ppm ]]; then
           args+=("$a" "$1" "$dump")
         else
@@ -532,6 +562,10 @@ cmd_render() {
           conversions=$((conversions + 1))
         fi
         shift 2 ;;
+      --dump-linear)
+        [[ $# -ge 2 ]] || die "--dump-linear needs a frame index and a path"
+        local linear; linear=$(abspath "$2"); draft "$linear"
+        args+=("$a" "$1" "$drafted"); shift 2 ;;
       *) args+=("$a") ;;
     esac
   done
@@ -561,6 +595,8 @@ cmd_render() {
   if [[ -z "$output" ]]; then
     if [[ "$LAYOUT" == "bundle" ]]; then output=$(abspath "cleverfx.mp4"); else output="$ROOT/out/cleverfx.mp4"; fi
   fi
+
+  local final=$output; draft "$output"; output=$drafted
 
   # Support still-image --out (.png/.jpg/.jpeg/.ppm) directly!
   local low_out rt_out="$output" still_out=0
@@ -624,7 +660,6 @@ cmd_render() {
     fi
   done
 
-  mkdir -p "$(dirname "$rt_out")" "$(dirname "$output")"
   local cmd=("$RT" --scene "$cfx" --asset-dir "$asset_dir")
   if [[ "$sandbox" == 1 ]]; then
     cmd+=(--sandbox)
@@ -639,7 +674,7 @@ cmd_render() {
     cmd+=(--stream "$ndj")
   fi
 
-  local rendered=0 request=""
+  local rendered=0 request="" audio=1
   if [[ "$engine" != classic ]]; then
     if [[ ! -x "$LIVE" || ! -f "$CFXR_SHADERS/wavefront.metallib" ]]; then live_why="it is not built"
     elif [[ "$ndj" == "-" ]]; then live_why="frames from standard input"
@@ -655,21 +690,23 @@ cmd_render() {
   [[ "$rendered" == 1 ]] || "${cmd[@]}" ${final_args[@]+"${final_args[@]}"}
 
   if [[ "$still_out" == 0 && -n "$scene_work" && -s "$scene_work/audio.list" && "$output" == *.mp4 && -s "$output" ]]; then
-    mux_audio "$output" "$scene_work/audio.list"
+    mux_audio "$output" "$scene_work/audio.list" || audio=0
   fi
 
   local index fmt source target
   for ((index=0; index<conversions; index++)); do
     source=${convert_from[$index]}; target=${convert_to[$index]}
-    [[ -f "$source" ]] || die "renderer did not write the requested frame for $target"
+    [[ -f "$source" ]] || continue
     fmt=$(printf '%s' "${target##*.}" | tr '[:upper:]' '[:lower:]')
     [[ "$fmt" == jpg ]] && fmt=jpeg
     sips -s format "$fmt" "$source" --out "$target" >/dev/null
-    echo "cleverfx: wrote $target" >&2
   done
+  place_drafts || exit 1
+  [[ "$audio" == 1 ]] || die "ffmpeg could not add the sound: $final is silent"
+  echo "cleverfx: wrote $final" >&2
 
   if [[ "$strict" == 1 ]]; then
-    run_oracle "$output" "$oracle_ppm"
+    run_oracle "$final" "$oracle_ppm"
   fi
 }
 
@@ -757,20 +794,18 @@ cmd_plugin() {
   if [[ "$sub" == "fetch" ]]; then
     local plan
     plan=$(run_cli plugin fetch-plan ${args[@]+"${args[@]}"}) || exit $?
-    local action pname relpath dest url sha size part
+    local action pname relpath dest url sha size
     while IFS=$'\t' read -r action pname relpath dest url sha size; do
       [[ -n "$action" ]] || continue
       if [[ "$action" == "verified" ]]; then
         echo "${pname}: ${relpath} verified"
       else
-        mkdir -p "$(dirname "$dest")"
-        part="${dest}.part"
-        rm -f "$part"
-        curl -fLsS --max-time 60 -A "cleverfx-plugin-fetch" "$url" -o "$part" || { rm -f "$part"; die "${relpath}: download failed from $url"; }
-        if ! run_cli plugin verify-pin "$(physical "$part")" "$sha" "$size"; then
-          rm -f "$part"; exit 2
-        fi
-        mv -f "$part" "$dest"
+        # A link inside the plugin would lead out of it.
+        [[ "$(physical "$(dirname "$dest")")" == "$(dirname "$dest")" ]] || die "${relpath}: its path crosses a symbolic link"
+        draft "$dest"
+        curl -fLsS --max-time 60 -A "cleverfx-plugin-fetch" -o "$drafted" --url "$url" || die "${relpath}: download failed from $url"
+        run_cli plugin verify-pin "$drafted" "$sha" "$size" || exit 2
+        place_drafts || exit 1
         echo "${pname}: ${relpath} fetched"
       fi
     done <<< "$plan"
@@ -802,7 +837,7 @@ scene_fingerprint() {
 # same until a source changes, so a warm renderer finds everything it already knows.
 cmd_export() {
   [[ $# == 1 ]] || die "usage: cleverfx export <scene-dir | scene.clvr>"
-  local scene key base dir tmp assets sandbox="${CFX_SANDBOX:-1}" flags=() old
+  local scene key base dir tmp assets sandbox="${CFX_SANDBOX:-1}" flags=() mine=0
   scene=$(physical "$1")
   [[ -d "$scene" ]] && scene="$scene/src/main.clvr"
   [[ -f "$scene" ]] || die "scene file does not exist: $scene"
@@ -813,17 +848,16 @@ cmd_export() {
   if [[ ! -e "$dir/ready" ]]; then
     mkdir -p "$base"
     tmp=$(mktemp -d "$base/new.XXXXXX")
-    trap "rm -rf -- $(printf '%q' "$tmp")" EXIT
+    made+=("$tmp"); trap cleanup EXIT
     scene_ir "$scene" "$tmp/raw.cfx" "$sandbox" || die "could not evaluate $scene"
     assets=$(dirname "$scene")
     [[ $(basename "$assets") == src ]] && assets=$(dirname "$assets")
     [[ "$sandbox" == 1 ]] && flags=(--sandbox ${SHARED_ASSETS:+--shared-assets "$SHARED_ASSETS"})
     # Paths inside scene.cfx are absolute, so it is prepared where it will stay.
-    mkdir -p "$dir"
-    run_cli prepare "$tmp/raw.cfx" "$dir" --asset-dir "$assets" ${flags[@]+"${flags[@]}"} >&2 && bake_sims "$dir" || { rm -rf -- "$dir"; exit 1; }
+    # It is removed on failure only when this run made it: another export may be at work in it.
+    mkdir "$dir" 2>/dev/null && mine=1
+    run_cli prepare "$tmp/raw.cfx" "$dir" --asset-dir "$assets" ${flags[@]+"${flags[@]}"} >&2 && bake_sims "$dir" || { [[ "$mine" == 0 ]] || rm -rf -- "$dir"; exit 1; }
     : > "$dir/ready"
-    # Keep the three newest exports of this scene.
-    /bin/ls -1td "$base"/*/ 2>/dev/null | grep -v '/new\.' | tail -n +4 | while IFS= read -r old; do rm -rf -- "$old"; done
   fi
   printf '%s\n' "$dir"
 }

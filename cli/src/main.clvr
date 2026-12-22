@@ -94,6 +94,18 @@ partial fun main(io: Io): U8 {
       is Err -> { puts(eout,result.error); return 1u8 }
     }
   }
+  // The launcher's last step for an output: FROM, a file it made beside TO, takes TO's name.
+  if (cmd == "place") {
+    if (rest.len != 2u64) { puts(eout,"usage: cleverfx-cli place FROM TO"); return 2u8 }
+    val to = paths.abs(rest[1u64])
+    val free = checkTarget(fs,paths,to)
+    when (free) { is Err -> { puts(eout,"cleverfx: ${free.error}"); return 1u8 }; is Ok -> {} }
+    val a = paths.fs(paths.abs(rest[0u64])) ?: Bytes()
+    val b = paths.fs(to) ?: Bytes()
+    if (fs.rename(a,b) == 0u64) { return 0u8 }
+    puts(eout,"cleverfx: cannot write ${to}: something else took its place, or the output is missing")
+    return 1u8
+  }
   if (cmd == "now-ms") {
     val ms = clock.now() / 1000000u64
     puts(out, "${ms}")
