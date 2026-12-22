@@ -55,6 +55,7 @@ private fun rewriteOneAudioLine(
   line: &String,
   assetDir: &String,
   geoDir: &String,
+  shared: &String,
   sandbox: Bool,
   fs: &mut Fs,
   paths: &Paths,
@@ -93,7 +94,7 @@ private fun rewriteOneAudioLine(
       if (kv.startsWith("audio=")) {
         val aVal = strRange(kv.utf8, 6u64, kv.utf8.len)
         val resolved = absFrom(assetDir, aVal)
-        if (sandbox && !isWithinDir(assetDir, resolved) && !isWithinDir(geoDir, resolved)) {
+        if (sandbox && !isWithinDir(assetDir, resolved) && !isWithinDir(geoDir, resolved) && !isWithinDir(shared, resolved)) {
           return Err("sandbox: character audio path '${aVal}' resolves outside '${assetDir}'")
         }
         if (!isFile(fs, paths, resolved)) {
@@ -123,6 +124,7 @@ private fun rewriteCharacterAudio(
   ir: &Bytes,
   assetDir: &String,
   geoDir: &String,
+  shared: &String,
   sandbox: Bool,
   fs: &mut Fs,
   paths: &Paths,
@@ -131,7 +133,7 @@ private fun rewriteCharacterAudio(
   val lines = splitLines(ir)
   var out = Bytes()
   for (ln in 0u64 until lines.len) {
-    val rew = rewriteOneAudioLine(lines[ln], assetDir, geoDir, sandbox, fs, paths, audioOut)?
+    val rew = rewriteOneAudioLine(lines[ln], assetDir, geoDir, shared, sandbox, fs, paths, audioOut)?
     out.append(rew.utf8)
     out.push(10u8)
   }
@@ -190,20 +192,26 @@ fun prepareFile(fs: &mut Fs, paths: &Paths, source: &String, work: &String, asse
   val parts = splitStream(raw)
   if (isBlank(parts.ir)) { return Err("no scene IR emitted by ${source}") }
   val split = splitAssets(parts.ir)?
+  prepareParts(fs,paths,split,parts.stream,work,assets,shared,sandbox)
+}
+
+fun prepareParts(fs: &mut Fs, paths: &Paths, split: &SplitIr, stream: &Bytes, work: &String, assets: &String,
+    shared: &String, sandbox: Bool): Result<Bool,String> {
+  if (sandbox && isWithinDir(shared,work)) { return Err("sandbox: shared assets are read-only") }
   val geo = pathJoin(work, "geometry")
   if (sandbox) { validateSandboxIr(split.ir, assets, "", shared)? }
   val ir = rewriteObjRefs(split.ir, split.assets, geo)
   var tracks = Buf<String>()
-  val text = rewriteCharacterAudio(ir, assets, geo, sandbox, fs, paths, tracks)?
+  val text = rewriteCharacterAudio(ir, assets, geo, shared, sandbox, fs, paths, tracks)?
   if (sandbox) { validateSandboxIr(text, assets, geo, shared)? }
   for (k in 0u64 until split.assets.ids.len) {
     val id = split.assets.ids[k].share()
-    writeFile(fs, paths, "${geo}/${id}.obj", split.assets.texts[k])?
+    writeIfChanged(fs, paths, "${geo}/${id}.obj", split.assets.texts[k])?
   }
   var audio = Bytes()
   for (i in 0u64 until tracks.len) { audio.append(tracks[i].utf8); audio.push(10u8) }
-  writeFile(fs, paths, pathJoin(work, "scene.cfx"), text)?
-  writeFile(fs, paths, pathJoin(work, "stream.jsonl"), parts.stream)?
-  writeFile(fs, paths, pathJoin(work, "audio.list"), audio)?
+  writeIfChanged(fs, paths, pathJoin(work, "scene.cfx"), text)?
+  writeIfChanged(fs, paths, pathJoin(work, "stream.jsonl"), stream)?
+  writeIfChanged(fs, paths, pathJoin(work, "audio.list"), audio)?
   Ok(true)
 }

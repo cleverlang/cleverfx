@@ -40,8 +40,11 @@ fun exportScene(fs: &mut Fs, p: &Paths, scene: &String, assetDir: &String): Resu
   val key = hex64(fnv64("${src}|${assets}|${p.sandbox}".utf8))
   val dir = "${p.work}/scenes/live/${key}/${digest}"
   val shared = pathJoin(p.pkgRoot,"assets")
-  prepareFile(fs,p,src,dir,assets,shared,p.sandbox)?
-  val stream = if (isBlank(splitStream(raw).stream)) "" else pathJoin(dir,"stream.jsonl")
+  val parts = splitStream(raw)
+  if (isBlank(parts.ir)) { return Err("empty scene") }
+  val split = splitAssets(parts.ir)?
+  prepareParts(fs,p,split,parts.stream,dir,assets,shared,p.sandbox)?
+  val stream = if (isBlank(parts.stream)) "" else pathJoin(dir,"stream.jsonl")
   Ok(Exported(dir, assets, stream))
 }
 
@@ -72,7 +75,22 @@ partial fun Session.liveRequest(&mut this, req: &JsonValue, fs: &mut Fs, p: &Pat
       is Err -> return Err("bad ask reply")
     }
   }
+  checkImageOutputs(p,req)?
   this.liveCall(net,req)
+}
+
+fun checkImageOutputs(p: &Paths, req: &JsonValue): Result<Bool,String> {
+  val output = jStr(req,"out")
+  if (output != null) { p.checkOutput(output)? }
+  val stills = req.get("stills") ?: jsonArray()
+  for (i in 0u64 until stills.size()) {
+    val frame = stills.at(i) ?: return Err("missing still frame")
+    val image = jStr(frame,"out")
+    val linear = jStr(frame,"linear")
+    if (image != null) { p.checkOutput(image)? }
+    if (linear != null) { p.checkOutput(linear)? }
+  }
+  Ok(true)
 }
 
 partial fun liveMain(out: &mut Out, inp: &mut In, fs: &mut Fs, paths: &Paths, clock: &mut Clock, net: &mut Net, args: &Args): U8 {

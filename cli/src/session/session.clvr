@@ -2,6 +2,7 @@ package cleverfx_cli
 import std.*
 import self.util.*
 import self.ir.*
+import self.prepare.*
 import self.ask.*
 
 // The warm session: a scene cache (parsed once per source change), the dirty-tier cache, the
@@ -35,69 +36,6 @@ fun sessionNew(args: &Args): Session {
 
 data Resolved(val index: U64, val hit: Bool, val compileMs: F64)
 
-private fun bytesEq(a: &Bytes, b: &Bytes): Bool {
-  if (a.len != b.len) { return false }
-  for (i in 0u64 until a.len) {
-    if (a[i] != b[i]) { return false }
-  }
-  true
-}
-
-private fun writeIfChanged(fs: &mut Fs, paths: &Paths, abs: &String, buf: &Bytes): Result<Bool, String> {
-  if (isFile(fs, paths, abs)) {
-    val old = readFile(fs, paths, abs)
-    when (old) {
-      is Ok -> {
-        if (bytesEq(old.value, buf)) { return Ok(false) }
-      }
-      is Err -> {}
-    }
-  }
-  writeFile(fs, paths, abs, buf)?
-  Ok(true)
-}
-
-// Scene IR for the GPU daemon: embedded meshes written to a stable directory (only when their
-// bytes change, so unchanged geometry keeps its BLAS key) and their references resolved.
-private fun materialize(fs: &mut Fs, paths: &Paths, work: &String, ir: &Bytes, assets: &IrAssets): Result<Bytes, String> {
-  if (assets.ids.len == 0u64) {
-    var same = Bytes()
-    same.append(ir)
-    return Ok(same)
-  }
-  for (i in 0u64 until assets.ids.len) {
-    val id = assets.ids[i].share()
-    writeIfChanged(fs, paths, "${work}/geometry/${id}.obj", assets.texts[i])?
-  }
-  val needle = b"\"@cleverfx-obj/"
-  var out = Bytes()
-  var from = 0u64
-  var go = true
-  while (go) decreases (ir.len - from) {
-    val at = bytesFind(ir, needle, from)
-    if (at == null) {
-      go = false
-    } else {
-      var end = at + needle.len
-      while (end < ir.len && ir[end] >= 48u8 && ir[end] <= 57u8) decreases (ir.len - end) { end = end + 1u64 }
-      val id = strRange(ir, at + needle.len, end)
-      val closes = bytesAt(ir, end, b".obj\"")
-      out.append(ir.sub(from, at - from))
-      if (closes && assets.find(id) != null) {
-        val target = "\"${work}/geometry/${id}.obj\""
-        out.append(target.utf8)
-        from = end + 5u64
-      } else {
-        out.append(ir.sub(at, end - at))
-        from = end
-      }
-      if (from >= ir.len) { go = false }
-    }
-  }
-  if (from < ir.len) { out.append(ir.sub(from, ir.len - from)) }
-  Ok(out)
-}
-
 // Resolve a scene (package directory, .clvr program or .cfx IR; relative to the checkout).
 partial fun Session.resolve(&mut this, scene: &String, clock: &mut Clock, net: &mut Net, fs: &mut Fs, paths: &Paths): Result<Resolved, String> {
   val t0 = clock.now()
@@ -108,6 +46,7 @@ partial fun Session.resolve(&mut this, scene: &String, clock: &mut Clock, net: &
   if (isDir(fs, paths, abs)) { abs = pathJoin(abs, "src/main.clvr") }
   if (!isFile(fs, paths, abs)) { return Err("no such scene: ${key}") }
   var source = abs.share()
+  if (abs.contains("\t")) { return Err("invalid scene path") }
   if (abs.endsWith(".clvr") && this.bridge.available()) {
     val reply = tabFields(this.bridge.call(net, "ir\t${abs}")?)
     if (reply.len < 3u64 || reply[0u64] != "ok") {
@@ -130,11 +69,10 @@ partial fun Session.resolve(&mut this, scene: &String, clock: &mut Clock, net: &
   val parts = splitStream(raw)
   if (isBlank(parts.ir)) { return Err("no scene IR emitted by ${key}") }
   val split = splitAssets(parts.ir)?
-  if (paths.sandbox) { validateSandboxIr(split.ir, assetRoot, "", pathJoin(paths.pkgRoot, "assets"))? }
   val work = "${paths.work}/session/${hex64(fnv64(key.utf8))}"
-  val text = materialize(fs, paths, work, split.ir, split.assets)?
+  val shared = pathJoin(paths.pkgRoot,"assets")
+  prepareParts(fs,paths,split,parts.stream,work,assetRoot,shared,paths.sandbox)?
   val cfx = "${work}/scene.cfx"
-  writeIfChanged(fs, paths, cfx, text)?
   val sceneAssets = IrAssets(split.assets.ids.share(), split.assets.texts.share())
   val parsed = askParse(split.ir, sceneAssets, assetRoot)?
   if (index == this.keys.len) {
@@ -249,6 +187,7 @@ partial fun Session.render(&mut this, req: &JsonValue, dry: Bool, clock: &mut Cl
     }
     val path = jStr(req,"out") ?: "${paths.work}/session/frame-${this.n[1u64]}.png"
     val output = paths.abs(path)
+    paths.checkOutput(output)?
     val parent = pathParent(output) ?: paths.cwd.share()
     makeDirs(fs,paths,parent)
     request = request.with("out",jsonStr(output.share()))
@@ -272,6 +211,7 @@ partial fun Session.render(&mut this, req: &JsonValue, dry: Bool, clock: &mut Cl
     val o = outArg.asStr() ?: ""
     if (o.utf8.len > 0u64) { out = absFrom(paths.repo, o) }
   }
+  paths.checkOutput(out)?
   val parent = pathParent(out)
   if (parent != null) { makeDirs(fs, paths, parent) }
   var g = jsonWriter()

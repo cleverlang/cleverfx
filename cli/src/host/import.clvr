@@ -9,6 +9,7 @@ partial fun importScene(fs: &mut Fs, p: &Paths, net: &mut Net, args: &Args, req:
   val file = p.abs(jStr(req,"file") ?: return Err("import requires file"))
   val dir = p.abs(jStr(req,"dir") ?: return Err("import requires dir"))
   val main = pathJoin(dir,"src/main.clvr")
+  p.checkOutput(main)?
   val force = jBool(req,"force") ?: false
   if (!isFile(fs,p,file)) { return Err("no such file: ${file}") }
   if (isFile(fs,p,main) && !force) { return Err("${dir} already holds a scene, use --force to replace it") }

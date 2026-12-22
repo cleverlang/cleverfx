@@ -119,8 +119,18 @@ fun makeDirs(fs: &mut Fs, p: &Paths, abs: &String) {
   }
 }
 
+fun Paths.checkOutput(&this, file: &String): Result<Bool,String> {
+  val abs = this.abs(file)
+  if (this.fs(abs) == null) { return Err(outsideRoot(this,abs)) }
+  if (this.sandbox && isWithinDir(pathJoin(this.pkgRoot,"assets"),abs)) {
+    return Err("sandbox: shared assets are read-only")
+  }
+  Ok(true)
+}
+
 fun writeFile(fs: &mut Fs, p: &Paths, abs: &String, buf: &Bytes): Result<U64, String> {
   val f = p.fs(abs) ?: return Err(outsideRoot(p, abs))
+  p.checkOutput(abs)?
   val parent = pathParent(abs)
   if (parent != null) { makeDirs(fs, p, parent) }
   val h = fs.open(f, 1u64)
@@ -209,4 +219,26 @@ partial fun listDir(fs: &mut Fs, p: &Paths, abs: &String): Buf<String> {
     }
   }
   out
+}
+
+private fun bytesEq(a: &Bytes, b: &Bytes): Bool {
+  if (a.len != b.len) { return false }
+  for (i in 0u64 until a.len) {
+    if (a[i] != b[i]) { return false }
+  }
+  true
+}
+
+fun writeIfChanged(fs: &mut Fs, paths: &Paths, abs: &String, buf: &Bytes): Result<Bool, String> {
+  if (isFile(fs, paths, abs)) {
+    val old = readFile(fs, paths, abs)
+    when (old) {
+      is Ok -> {
+        if (bytesEq(old.value, buf)) { return Ok(false) }
+      }
+      is Err -> {}
+    }
+  }
+  writeFile(fs, paths, abs, buf)?
+  Ok(true)
 }

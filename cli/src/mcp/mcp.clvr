@@ -382,6 +382,7 @@ partial fun Mcp.agentTool(&mut this, name: &String, args: &JsonValue, clock: &mu
   val suffix = if (film) "mp4" else "png"
   val path = if (file == "") "${paths.work}/mcp/${name}-${clock.wallNow()}.${suffix}" else absFrom(paths.repo,file)
   if (!endsWithNoCase(path,".${suffix}")) { return Err("expected .${suffix} output") }
+  paths.checkOutput(path)?
   val dir = pathParent(path) ?: paths.work.share()
   makeDirs(fs,paths,dir)
   var request = jsonObject().with("op",jsonStr(op)).with("out",jsonStr(path.share()))
