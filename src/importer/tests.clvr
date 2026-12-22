@@ -49,6 +49,7 @@ fun selfTest(fs: &mut Fs): Result<U64, String> {
   if (compression(magic) != "gzip") { return Err("gzip magic") }
   for (i in 0u64 until 4u64) {
     val b = fixture(if (i < 2u64) 4u64 else 8u64, i % 2u64 == 1u64)
+    val decoded = compressedTest(b)?
     val d = parseBlend(b.share())?
     val r = d.resolve(42u64)
     if (d.kind(r) != "T" || d.real(r, "x") != 1.5f32 || d.ptr(r, "next").p != r.p ||
@@ -179,6 +180,7 @@ private fun filmTest(fs: &mut Fs, dir: &String): Result<Bool,String> {
 
 fun realTests(fs: &mut Fs, dir: &String): Result<String,String> {
   val tested = filmTest(fs,dir)?
+  val animation = trackTest(fs,dir)?
   val cases = ["point","spot","area","area_d","sun"]
   val expected = ["253.302","cone = 0.45","63.661","40.528","381.33"]
   for (i in 0u64 until 5u64) {
@@ -218,5 +220,81 @@ fun realTests(fs: &mut Fs, dir: &String): Result<String,String> {
     if (still.assets[i].path.endsWith(".png") && still.assets[i].bytes.len == 2339u64) { image = true }
   }
   if (!image || !still.report.contains("\"lamps\":4")) { return Err("packed image or table lamps") }
-  Ok("PASS film geometry, animation, hair, five lamp cases, skinned rig and packed image")
+  Ok("PASS film geometry, animation, hair, five lamp cases, skinned rig, packed image, animated materials, lights and ortho")
+}
+
+// Rebind a copy of the fixture's transform action to a light and a material.
+// The fixture on disk is never written. This exercises layered slots and the
+// emitter when no local file happens to animate a material or lamp datablock.
+private fun trackTest(fs: &mut Fs, dir: &String): Result<Bool,String> {
+  var d = openBlend(fs,"$dir/anim.blend")?
+  val s = d.scene()
+  val objects = places(d,s)
+  var owner = Ref()
+  var lamp = Ref()
+  var mat = Ref()
+  for (i in 0u64 until objects.len) {
+    val o = objects[i].obj
+    val target = d.ptr(o,"data")
+    if (d.kind(target) == "Lamp") { lamp = target }
+    if (d.title(o) == "Box") { owner = o; mat = materialRef(d,o,0u64) }
+  }
+  val adt = d.field(owner,"adt")
+  val ma = d.field(mat,"adt")
+  val la = d.field(lamp,"adt")
+  val camera = d.ptr(d.ptr(s,"camera"),"data")
+  val projection = d.field(camera,"type")
+  if (adt.end-adt.p != d.h.ptr || ma.end-ma.p != d.h.ptr || la.end-la.p != d.h.ptr || projection.p == 0u64) {
+    return Err("fixture lacks expected animation fields")
+  }
+  d.bytes[projection.p] = 1u8
+  for (i in 0u64 until d.h.ptr) {
+    val byte = d.bytes[adt.p+i]
+    d.bytes[ma.p+i] = byte; d.bytes[la.p+i] = byte
+  }
+  val original = curves(d,owner)
+  for (i in 0u64 until d.blocks.len) {
+    val f = d.block(i)
+    if (d.kind(f) == "FCurve") {
+      val path = d.ptr(f,"rna_path")
+      val old = d.stringAt(path)
+      val replacement = if (old == "location") "energy" else "diffuse_color"
+      for (k in 0u64 until original.len) {
+        if (d.ptr(f,"bezt").p == original[k].points.p && replacement.utf8.len < path.end-path.p) {
+          val text = replacement.utf8
+          for (j in 0u64 until text.len) { d.bytes[path.p+j] = text[j] }
+          d.bytes[path.p+text.len] = 0u8
+        }
+      }
+    }
+  }
+  val shot = convert(d,true,null)?
+  if (!shot.source.contains("playLight(") || !shot.source.contains("playMaterial(") ||
+      !shot.source.contains("orthoScale = 6.0f32")) { return Err("animated material, lamp or ortho missing") }
+  val still = convert(d,false,48.0f32)?
+  if (!still.source.contains("col = v3(0.0f32, 0.6f32, 4.0f32)")) { return Err("material terminal value") }
+  Ok(true)
+}
+
+private fun compressedTest(b: &Bytes): Result<Bool,String> {
+  var gzip = Bytes()
+  putU16(gzip,0x8b1fu32); gzip.push(8u8); gzip.push(8u8)
+  putZeros(gzip,6u64); gzip.append(b"scene.blend"); gzip.push(0u8)
+  deflateFixed(gzip,b,0u64,b.len)
+  putU32(gzip,crcUpdate(crcTable(),0u32,b,0u64,b.len)); putU32(gzip,b.len.truncU32())
+  val plain = unpack(gzip)?
+  if (plain != b) { return Err("gzip payload") }
+  gzip[gzip.len-8u64] = gzip[gzip.len-8u64] ^ 1u8
+  val bad = unpack(gzip)
+  when (bad) {
+    is Ok -> { return Err("accepted gzip checksum mismatch") }
+    is Err -> {}
+  }
+  // Single segment Zstandard frame containing a raw last block.
+  var zstd = Bytes()
+  putU32(zstd,0xfd2fb528u32); zstd.push(32u8); zstd.push(b.len.truncU8())
+  integer(zstd,b.len*8u64+1u64,3u64,false); zstd.append(b)
+  val second = unpack(zstd)?
+  if (second != b) { return Err("zstd payload") }
+  Ok(true)
 }
