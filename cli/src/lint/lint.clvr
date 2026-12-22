@@ -518,7 +518,7 @@ fun lintJson(r: &LintResult): String {
 
 fun lintText(r: &LintResult): String {
   var b = stringBuilder()
-  b.add("${r.primitives} primitives, ${r.materials} materials, ${r.lights} sampled lights, ${r.words} GPU words est. (${SCENE_WORDS - r.words} free), ${r.frames} frames, ${r.cameraUnsafe} unsafe camera frames, ${r.contacts} contacts, ${r.overlaps} overlaps")
+  b.add("${r.primitives} primitives, ${r.materials} materials, ${r.lights} sampled lights, ${r.words} GPU words est. (${SCENE_WORDS - r.words} free), ${r.frames} frames, ${r.cameraUnsafe} camera frames at risk, ${r.contacts} contacts, ${r.overlaps} overlaps")
   for (i in 0u64 until r.issues.len) {
     b.add("\n${r.issues[i].code} (${r.issues[i].count}): ${r.issues[i].fix}")
   }

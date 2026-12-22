@@ -1,0 +1,11 @@
+package loop_regression
+import std.*
+
+// No cache file is needed to validate a simulation reference.
+fun main(io: Io): U8 {
+  val (sout, _, _, _, _, _, _, _) = io
+  var out = sout
+  out.write(b"mesh path \"@cleverfx-sim/demo/bend.cfxdeform?deform=1&loop=0\"\n")
+  out.write(b"mesh path \"@cleverfx-sim/demo/body.cfxdeform?rig=1&loop=0\"\n")
+  0u8
+}

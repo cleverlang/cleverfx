@@ -239,7 +239,8 @@ private fun lintMeshAsset(name: &String, raw: &String, assets: &IrAssets, assetR
     if (q != null) {  // a rigged character: settings ride as a query
       val file = strRange(path.utf8, 0u64, q)
       val query = strRange(path.utf8, q + 1u64, path.utf8.len)
-      val lower = file.toLowerAscii()
+      val part = file.rfind("#") ?: file.utf8.len
+      val lower = strRange(file.utf8, 0u64, part).toLowerAscii()
       val deform = lower.endsWith(".cfxdeform")
       if (!deform && !lower.endsWith(".glb") && !lower.endsWith(".gltf")) {
         return Err(bad("a rigged character must be glTF (.glb): ${pyQuote(file)}"))
@@ -250,10 +251,7 @@ private fun lintMeshAsset(name: &String, raw: &String, assets: &IrAssets, assetR
         val eq = kv.find("=")
         val key = if (eq == null) kv.share() else strRange(kv.utf8, 0u64, eq)
         val value = if (eq == null) "" else strRange(kv.utf8, eq + 1u64, kv.utf8.len)
-        val valid = if (deform) (key == "deform" || key == "t" || key == "rebuild")
-          else (key == "rig" || key == "clip" || key == "audio" || key == "lipsync" || key == "t" ||
-              key == "speed" || key == "loop" || key == "rebuild")
-        if (!valid) {
+        if (!meshSetting(key, deform)) {
           return Err(bad("unknown character setting ${pyQuote(key)} in ${pyQuote(raw)}"))
         }
         if (key == "audio" && !isFile(fs, paths, absFrom(assetRoot, value))) {

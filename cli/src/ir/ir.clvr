@@ -104,6 +104,13 @@ fun isTakeKey(s: &String): Bool =
 
 fun isProceduralGeometry(s: &String): Bool = s == "domino_box" || s == "box"
 
+// Both character(loop = false) and baked deformation caches carry playback
+// settings inside the quoted mesh path, separate from mesh transform fields.
+fun meshSetting(key: &String, deform: Bool): Bool {
+  if (key == "rig" || key == "t" || key == "speed" || key == "loop" || key == "rebuild") { return true }
+  if (deform) key == "deform" else key == "clip" || key == "audio" || key == "lipsync"
+}
+
 // the keys a statement kind allows, or null for an unknown kind
 fun allowedKeys(kind: &String): String? {
   if (kind == "camera") { return "pos target lens fstop focus shift bokeh roll shutter" }
