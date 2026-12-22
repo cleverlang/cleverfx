@@ -1,5 +1,6 @@
 package blendimport
-import std.*
+import std.strings.*
+import std.io.*
 import cleverfx.math.*
 
 fun hairRadius(root: F32, tip: F32, scale: F32, shape: F32, u: F32): F32 {

@@ -1,0 +1,52 @@
+package blendimport
+import std.strings.*
+import std.io.*
+
+// Store one-based links so a zero-initialized bucket is empty. Keys cover
+// addresses, visited offsets and the (vertex, u bits, v bits) seam key.
+data Index(val head: Buf<U64>, val next: Buf<U64>, val keys: Buf<U128>, val values: Buf<U64>)
+fun emptyIndex(): Index = Index(Buf<U64>(),Buf<U64>(),Buf<U128>(),Buf<U64>())
+
+private fun bucket(key: U128, count: U64): U64 {
+  val k = key.truncU64() ^ (key >> 64u128).truncU64()
+  val hash = (k ^ (k >> 31u64)) *% 0x9e3779b97f4a7c15u64
+  (hash ^ (hash >> 32u64)) % count
+}
+
+impl Index {
+  fun findKey(&this, key: U128): U64 {
+    if (this.head.len == 0u64) { return 0u64 }
+    var i = this.head[bucket(key,this.head.len)]
+    while (i != 0u64) decreases (i) {
+      if (this.keys[i-1u64] == key) { return i }
+      i = this.next[i-1u64]
+    }
+    0u64
+  }
+
+  fun lookup(&this, key: U128, fallback: U64): U64 {
+    val i = this.findKey(key)
+    if (i == 0u64) fallback else this.values[i-1u64]
+  }
+
+  fun insert(&mut this, key: U128, value: U64) {
+    val found = this.findKey(key)
+    if (found > 0u64) { this.values[found-1u64] = value; return }
+    if (this.keys.len >= this.head.len) {
+      val count = this.head.len*2u64 + 8u64
+      this.head.clear()
+      for (i in 0u64 until count) { this.head.push(0u64) }
+      for (i in 0u64 until this.keys.len) {
+        val k = bucket(this.keys[i],count)
+        this.next[i] = this.head[k]
+        this.head[k] = i+1u64
+      }
+    }
+    val j = bucket(key,this.head.len)
+    this.keys.push(key); this.values.push(value); this.next.push(this.head[j])
+    this.head[j] = this.keys.len
+  }
+
+  fun contains(&this, key: U64): Bool = this.findKey(key.toU128()) != 0u64
+  fun visit(&mut this, key: U64) { this.insert(key.toU128(),1u64) }
+}

@@ -1,5 +1,6 @@
 package blendimport
-import std.*
+import std.strings.*
+import std.io.*
 import cleverfx.host.loaders.*
 
 @limits(heap = 3072 MiB)
@@ -62,7 +63,7 @@ fun run(fs: &mut Fs, args: &Args): Result<String,String> {
   val file = String.fromUtf8(args.bytes(0u64)) ?: ""
   if (file == "--test") {
     val passed = selfTest()?
-    return Ok("PASS ${passed} SDNA layouts, truncation, compression, interpolation and scene stream")
+    return Ok("PASS ${passed} SDNA layouts, truncation, compression and interpolation")
   }
   val dir = String.fromUtf8(args.bytes(1u64)) ?: ""
   if (file == "" || dir == "") { return Err("usage: blendimport FILE DIR --cleverfx PATH [--frame N | --animate] [--force]") }

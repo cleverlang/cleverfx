@@ -1,5 +1,6 @@
 package blendimport
-import std.*
+import std.strings.*
+import std.io.*
 import cleverfx.math.*
 import cleverfx.host.loaders.*
 
@@ -76,7 +77,7 @@ fun geometry(d: &Blend, m: Ref): Result<Geometry,String> {
   var faces = Buf<Face>()
   var corners = Buf<Corner>()
   var slots = Buf<U64>()
-  var seen = hashMapOf<U64,Bool>()
+  var seen = emptyIndex()
   for (i in 0u64 until nf) {
     var start = 0u64
     var n = 0u64
@@ -102,7 +103,7 @@ fun geometry(d: &Blend, m: Ref): Result<Geometry,String> {
     }
     if (n < 3u64 || n > 1000000u64 || corners.len+n > 24000000u64) { return Err("invalid polygon size") }
     if (slot >= d.number(m,"totcol")) { slot = 0u64 }
-    if (!(seen.get(slot) ?: false)) { slots.push(slot); seen.set(slot,true) }
+    if (!(seen.contains(slot))) { slots.push(slot); seen.visit(slot) }
     faces.push(Face(corners.len,n,slot,smooth))
     for (k in 0u64 until n) {
       val j = start + k

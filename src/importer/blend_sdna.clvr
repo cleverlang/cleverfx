@@ -1,5 +1,6 @@
 package blendimport
-import std.*
+import std.strings.*
+import std.io.*
 import cleverfx.host.loaders.*
 import zstd.*
 
@@ -61,7 +62,7 @@ data Block(val code: String, val old: U64, val sdna: U64, val count: U64, val st
 data Field(val name: String, val typ: U64, val offset: U64, val size: U64, val pointer: Bool)
 data Layout(val fields: Buf<Field>, val types: Buf<String>, val sizes: Buf<U64>,
   val first: Buf<U64>, val counts: Buf<U64>, val structs: Buf<U64>)
-data Blend(val bytes: Bytes, val h: Header, val blocks: Buf<Block>, val pointers: HashMap<U64, U64>, val previous: Buf<U64>, val dna: Layout)
+data Blend(val bytes: Bytes, val h: Header, val blocks: Buf<Block>, val pointers: Index, val previous: Buf<U64>, val dna: Layout)
 // Zero offset denotes a missing member or null pointer. end is exclusive.
 data Ref(val p: U64 = 0u64, val typ: U64 = 0u64, val end: U64 = 0u64)
 
@@ -188,7 +189,7 @@ fun parseBlend(b: Bytes): Result<Blend, String> {
   var p = h.size
   var blocks = Buf<Block>()
   var previous = Buf<U64>()
-  var ptrs = hashMapOf<U64, U64>()
+  var ptrs = emptyIndex()
   var start = 0u64
   var size = 0u64
   var done = false
@@ -205,8 +206,8 @@ fun parseBlend(b: Bytes): Result<Blend, String> {
     if (len > b.len - p) { return Err("block extends beyond file") }
     if (code == "ENDB") { done = true; break }
     if (code == "DNA1") { start = p; size = len }
-    previous.push(ptrs.get(old) ?: 0xffffffffffffffffu64)
-    if (old != 0u64) { ptrs.set(old, blocks.len) }
+    previous.push(ptrs.lookup(old.toU128(),0xffffffffffffffffu64))
+    if (old != 0u64) { ptrs.insert(old.toU128(), blocks.len) }
     blocks.push(Block(code, old, sdna, count, p, p + len))
     p = p + len
   }
@@ -229,7 +230,7 @@ impl Blend {
     Ref(b.start, this.dna.structs[b.sdna], b.end)
   }
 
-  fun resolve(&this, old: U64): Ref = this.block(this.pointers.get(old) ?: this.blocks.len)
+  fun resolve(&this, old: U64): Ref = this.block(this.pointers.lookup(old.toU128(),this.blocks.len))
 
   fun kind(&this, r: Ref): String = if (r.p == 0u64) "" else this.dna.types[r.typ].share()
 
@@ -260,7 +261,7 @@ impl Blend {
   // DATA addresses (in particular 5.3 AttributeArray wrappers) may be reused
   // across IDs. Prefer the first forward definition for a local pointer.
   fun local(&this, owner: Ref, old: U64): Ref {
-    var i = this.pointers.get(old) ?: this.blocks.len
+    var i = this.pointers.lookup(old.toU128(),this.blocks.len)
     if (i >= this.blocks.len) { return Ref() }
     while (this.previous[i] < i && this.blocks[this.previous[i]].start > owner.p) decreases (i) {
       i = this.previous[i]
@@ -297,11 +298,11 @@ impl Blend {
   fun str(&this, r: Ref, key: &String): String = this.stringAt(this.field(r, key))
   fun list(&this, r: Ref, key: &String): Buf<Ref> {
     var out = Buf<Ref>()
-    var seen = hashMapOf<U64, Bool>()
+    var seen = emptyIndex()
     var x = this.ptr(this.field(r, key), "first")
     for (i in 0u64 until this.blocks.len) {
-      if (x.p == 0u64 || (seen.get(x.p) ?: false)) { break }
-      seen.set(x.p, true)
+      if (x.p == 0u64 || (seen.contains(x.p))) { break }
+      seen.visit(x.p)
       out.push(x)
       x = this.ptr(x, "next")
     }

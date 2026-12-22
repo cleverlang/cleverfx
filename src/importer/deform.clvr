@@ -1,5 +1,6 @@
 package blendimport
-import std.*
+import std.strings.*
+import std.io.*
 import cleverfx.math.*
 import cleverfx.host.loaders.*
 
@@ -136,7 +137,7 @@ fun deformed(d: &Blend, o: Ref, g: &Geometry, frame: F32): Buf<Vec3> {
 
 data Film(val first: F32, val count: U64, val fps: U64, val width: U64, val height: U64)
 fun deformAsset(d: &Blend, o: Ref, g: &Geometry, film: Film, slot: U64, flip: Bool): Result<Bytes,String> {
-  var unique = hashMapOf<U128,U64>()
+  var unique = emptyIndex()
   var vertices = Buf<U64>()
   var uv = Bytes()
   var tris = Bytes()
@@ -148,9 +149,9 @@ fun deformAsset(d: &Blend, o: Ref, g: &Geometry, film: Film, slot: U64, flip: Bo
       for (k in 0u64 until f.n) {
         val c = g.corners[f.start+k]
         val key = (c.v.toU128() << 64u128) | (c.u.toBits().toU128() << 32u128) | c.t.toBits().toU128()
-        val j = unique.get(key) ?: vertices.len
+        val j = unique.lookup(key,vertices.len)
         if (j == vertices.len) {
-          unique.set(key,j); vertices.push(c.v); putF32(uv,c.u); putF32(uv,c.t)
+          unique.insert(key,j); vertices.push(c.v); putF32(uv,c.u); putF32(uv,c.t)
         }
         if (k == 0u64) { first = j }
         if (k >= 2u64) { indexTri(tris,first,prev,j,flip) }

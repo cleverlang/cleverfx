@@ -1,5 +1,6 @@
 package blendimport
-import std.*
+import std.strings.*
+import std.io.*
 import cleverfx.math.*
 import cleverfx.host.loaders.*
 
@@ -227,21 +228,21 @@ fun placement(d: &Blend, place: &Place, frame: F32): Basis {
   m.times(world(d,place.obj,frame))
 }
 
-private fun gather(d: &Blend, c: Ref, path: &Place, out: &mut Buf<Place>, seen: &mut HashMap<U64,Bool>,
+private fun gather(d: &Blend, c: Ref, path: &Place, out: &mut Buf<Place>, seen: &mut Index,
     depth: U64, budget: &mut U64) decreases (depth) {
   if (depth == 0u64 || budget == 0u64 || (d.number(c,"flag") & 8u64) != 0u64) { return }
   budget = budget - 1u64
   val members = d.list(c,"gobject")
   for (i in 0u64 until members.len) {
     val o = d.ptr(members[i],"ob")
-    if (o.p != 0u64 && !(seen.get(o.p) ?: false)) {
-      seen.set(o.p,true)
+    if (o.p != 0u64 && !(seen.contains(o.p))) {
+      seen.visit(o.p)
       val inst = d.ptr(o,"dup_group")
       if (inst.p != 0u64 && (d.number(o,"restrictflag") & 4u64) == 0u64) {
         var nested = path.share()
         nested.instances.push(o)
         nested.offsets.push(d.vec(d.field(inst,"dupli_ofs")))
-        var fresh = hashMapOf<U64,Bool>()
+        var fresh = emptyIndex()
         gather(d,inst,nested,out,fresh,depth - 1u64,budget)
       } else {
         out.push(Place(o,path.instances.share(),path.offsets.share()))
@@ -258,7 +259,7 @@ fun places(d: &Blend, s: Ref): Buf<Place> {
   var out = Buf<Place>()
   val root = d.ptr(s,"master_collection")
   if (root.p != 0u64) {
-    var seen = hashMapOf<U64,Bool>()
+    var seen = emptyIndex()
     var budget = 100000u64
     gather(d,root,Place(Ref(),Buf<Ref>(),Buf<Vec3>()),out,seen,32u64,budget)
   } else {
