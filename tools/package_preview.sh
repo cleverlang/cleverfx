@@ -32,7 +32,7 @@ fi
 [[ -n "$TC_ROOT" && -d "$TC_ROOT/lib/std" ]] || die "CleverLang stdlib not found (set CLEVER_TOOLCHAIN to dir containing lib/std)"
 
 # Ensure runtime binaries and metallibs are built and up-to-date
-[[ -x out/cleverfx_core && -x out/cleverfx-rt && -x out/cleverfx-cli && -x out/cleverfx-live ]] || die "missing out/ binaries; run CLEVER_BIN=... ./cleverfx build first"
+[[ -x out/cleverfx_core && -x out/cleverfx-rt && -x out/cleverfx-cli && -x out/cleverfx-live && -x out/cleverfx-import ]] || die "missing out/ binaries; run CLEVER_BIN=... ./cleverfx build first"
 mcount=$(find out/build -maxdepth 1 -name '*.metallib' | wc -l | tr -d ' ')
 (( mcount >= 17 )) || die "expected 17 metallibs in out/build, found $mcount"
 
@@ -91,6 +91,7 @@ chmod +x "$STAGE/bin/cleverfx"
 cp "$ROOT/out/cleverfx-cli" "$STAGE/bin/cleverfx-cli"
 cp "$ROOT/out/cleverfx-rt" "$STAGE/bin/cleverfx-rt"
 cp "$ROOT/out/cleverfx-live" "$STAGE/bin/cleverfx-live"
+cp "$ROOT/out/cleverfx-import" "$STAGE/bin/cleverfx-import"
 cp "$ROOT/out/cleverfx_core" "$STAGE/bin/cleverfx_core"
 cp "$CLEVER" "$STAGE/bin/clever"
 chmod +x "$STAGE/bin/cleverfx-cli" "$STAGE/bin/cleverfx-rt" "$STAGE/bin/cleverfx_core" "$STAGE/bin/clever"
@@ -130,8 +131,6 @@ for ex in poly_workshop fur_creature; do
   cp "$ROOT/examples/$ex/clever.toml" "$STAGE/share/cleverfx/examples/$ex/"
   cp "$ROOT/examples/$ex/src/main.clvr" "$STAGE/share/cleverfx/examples/$ex/src/"
 done
-mkdir -p "$STAGE/share/cleverfx/tools"
-cp "$ROOT/tools/blend_import.py" "$STAGE/share/cleverfx/tools/"
 cp "$ROOT/SPEC.md" "$STAGE/share/cleverfx/SPEC.md"
 cp "$ROOT/SKILL.md" "$STAGE/share/cleverfx/SKILL.md"
 cp "$ROOT/viewport/index.html" "$STAGE/share/cleverfx/viewport/index.html"
