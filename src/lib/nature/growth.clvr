@@ -4,40 +4,59 @@ import self.*
 import self.modeling.botany.{neemNoise, neemStem, neemArc, radial, nz, neemLobe, pinna, flameBlossom}
 
 // Keep each random choice addressable. Skipping detail cannot advance a shared RNG.
-internal fun jitter(k:U32):F32 = neemNoise(k)
-internal fun unitRand(k:U32):F32 = 0.5f32 + 0.5f32*jitter(k)
-internal fun up(z:F32):Vec3 = nz(z)
-internal fun ray(a:F32):Vec3 = radial(a)
-internal fun detail(lod:U32, hero:U32, near:U32, far:U32):U32 =
-  if(lod==0u32){hero}else if(lod==1u32){near}else{far}
+internal fun jitter(k: U32): F32 = neemNoise(k)
+internal fun unitRand(k: U32): F32 = 0.5f32 + 0.5f32 * jitter(k)
+internal fun up(z: F32): Vec3 = nz(z)
+internal fun ray(a: F32): Vec3 = radial(a)
+internal fun detail(lod: U32, hero: U32, near: U32, far: U32): U32 =
+  if (lod == 0u32) { hero } else if (lod == 1u32) { near } else { far }
 
-internal fun limb(m:&mut TriMesh,p:Vec3,q:Vec3,r:Vec3,w:F32,t:F32,n:U32,k:U32) {
-  neemStem(m,p,q,r,w,t,n,k)
+internal fun limb(m: &mut TriMesh, p: Vec3, q: Vec3, r: Vec3, w: F32, t: F32, n: U32, k: U32) {
+  neemStem(m, p, q, r, w, t, n, k)
 }
-internal fun along(p:Vec3,q:Vec3,r:Vec3,t:F32,n:U32):Vec3 {
-  if(n>=9u32){neemArc(p,q,r,t)}
-  else if(t<0.5f32){p.lerp(q,2.0f32*t)}else{q.lerp(r,2.0f32*t-1.0f32)}
+internal fun along(p: Vec3, q: Vec3, r: Vec3, t: F32, n: U32): Vec3 {
+  if (n >= 9u32) { neemArc(p, q, r, t) }
+  else if (t < 0.5f32) { p.lerp(q, 2.0f32 * t) } else { q.lerp(r, 2.0f32 * t - 1.0f32) }
 }
-internal fun tuft(m:&mut TriMesh,p:Vec3,w:F32,h:F32,k:U32,n:U32) {
-  neemLobe(m,p,w,h,k,n)
+internal fun tuft(m: &mut TriMesh, p: Vec3, w: F32, h: F32, k: U32, n: U32) {
+  neemLobe(m, p, w, h, k, n)
 }
-internal fun blade(m:&mut TriMesh,p:Vec3,d:Vec3,wing:Vec3) {
-  pinna(m,p,d,wing)
+internal fun blade(m: &mut TriMesh, p: Vec3, d: Vec3, wing: Vec3) {
+  pinna(m, p, d, wing)
 }
-internal fun bloom(m:&mut TriMesh,p:Vec3,a:F32,w:F32,k:U32,hero:Bool) {
-  flameBlossom(m,p,a,w,k,hero)
+internal fun bloom(m: &mut TriMesh, p: Vec3, a: F32, w: F32, k: U32, hero: Bool) {
+  flameBlossom(m, p, a, w, k, hero)
 }
 
-internal fun pigment(s:&mut Scene,c:Vec3):Mat =
-  if(c.x>c.y){s.foliage(Foliage(col=c,rough=0.52f32,translucency=0.49f32,transTint=rgb(1.0f32,0.61f32,0.75f32),leafVar=0.26f32))}
-  else{s.foliage(Foliage(col=c,rough=0.43f32,ior=1.45f32,translucency=0.83f32,leafVar=0.74f32))}
-internal fun earth(s:&mut Scene,c:Vec3,bump:F32=0.16f32):Mat =
-  s.clay(Clay(col=c,rough=0.84f32,bump=bump,sss=0.0f32))
+internal fun pigment(s: &mut Scene, c: Vec3): Mat =
+  if (c.x > c.y) { s.foliage(Foliage(
+    col = c,
+    rough = 0.52f32,
+    translucency = 0.49f32,
+    transTint = rgb(1.0f32, 0.61f32, 0.75f32),
+    leafVar = 0.26f32
+  )) }
+else { s.foliage(Foliage(
+  col = c,
+  rough = 0.43f32,
+  ior = 1.45f32,
+  translucency = 0.83f32,
+  leafVar = 0.74f32
+)) }
+internal fun earth(s: &mut Scene, c: Vec3, bump: F32 = 0.16f32): Mat =
+  s.clay(Clay(col = c, rough = 0.84f32, bump = bump, sss = 0.0f32))
 
 // Publish one indexed mesh per material, including the placement transform.
-internal fun plant(s:&mut Scene,m:&mut TriMesh,mat:Mat,pos:Vec3,scale:F32,flat:Bool=false) {
-  if(m.triangleCount()>0u64){
-    if(!flat){m.recomputeSmoothNormals()}
-    s.triMesh(m,mat,pos=pos,scale=gray(scale),smooth=!flat)
+internal fun plant(
+  s: &mut Scene,
+  m: &mut TriMesh,
+  mat: Mat,
+  pos: Vec3,
+  scale: F32,
+  flat: Bool = false
+) {
+  if (m.triangleCount() > 0u64) {
+    if (!flat) { m.recomputeSmoothNormals() }
+    s.triMesh(m, mat, pos = pos, scale = gray(scale), smooth = !flat)
   }
 }

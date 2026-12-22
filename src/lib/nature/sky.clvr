@@ -2,102 +2,190 @@ package cleverfx
 import std.*
 import self.*
 
-fun goldenHourSky(s:&mut Scene,seed:U32=11u32,scale:F32=1.0f32,lod:U32=0u32,azimuth:F32=0.86f32) {
-  s.sunSky(SunSky(sunDir=(ray(azimuth+0.11f32*jitter(seed))+up(0.32f32)).norm(),
-    sunColor=rgb(1.0f32,0.67f32,0.36f32),sunRadius=0.023f32,turbidity=3.8f32,
-    exposure=scale,clouds=if(lod<2u32){0.21f32}else{0.0f32}))
-  s.haze(Haze(density=0.004f32,color=rgb(0.54f32,0.41f32,0.31f32),heightFalloff=0.12f32,sunScatter=0.6f32))
+fun goldenHourSky(
+  s: &mut Scene,
+  seed: U32 = 11u32,
+  scale: F32 = 1.0f32,
+  lod: U32 = 0u32,
+  azimuth: F32 = 0.86f32
+) {
+  s.sunSky(SunSky(sunDir = (ray(azimuth + 0.11f32 * jitter(seed)) + up(0.32f32)).norm(),
+    sunColor = rgb(1.0f32, 0.67f32, 0.36f32), sunRadius = 0.023f32, turbidity = 3.8f32,
+    exposure = scale, clouds = if (lod < 2u32) { 0.21f32 } else { 0.0f32 }))
+  s.haze(Haze(
+    density = 0.004f32,
+    color = rgb(0.54f32, 0.41f32, 0.31f32),
+    heightFalloff = 0.12f32,
+    sunScatter = 0.6f32
+  ))
 }
 
-fun alpineNoonSky(s:&mut Scene,seed:U32=21u32,scale:F32=1.0f32,lod:U32=0u32,azimuth:F32=3.8f32) {
-  s.sunSky(SunSky(sunDir=(ray(azimuth+0.16f32*jitter(seed))+up(1.47f32)).norm(),
-    sunRadius=0.009f32,turbidity=2.0f32,exposure=scale,clouds=if(lod<2u32){0.34f32}else{0.0f32}))
-  s.haze(Haze(density=0.003f32,color=rgb(0.52f32,0.71f32,1.0f32),heightFalloff=0.035f32))
+fun alpineNoonSky(
+  s: &mut Scene,
+  seed: U32 = 21u32,
+  scale: F32 = 1.0f32,
+  lod: U32 = 0u32,
+  azimuth: F32 = 3.8f32
+) {
+  s.sunSky(SunSky(sunDir = (ray(azimuth + 0.16f32 * jitter(seed)) + up(1.47f32)).norm(),
+    sunRadius =
+      0.009f32, turbidity =
+      2.0f32, exposure = scale, clouds = if (lod < 2u32) { 0.34f32 } else { 0.0f32 }))
+  s.haze(Haze(density = 0.003f32, color = rgb(0.52f32, 0.71f32, 1.0f32), heightFalloff = 0.035f32))
 }
 
-fun mistyDawnSky(s:&mut Scene,seed:U32=41u32,scale:F32=1.0f32,lod:U32=0u32,azimuth:F32=2.45f32,density:F32=0.025f32) {
-  s.sunSky(SunSky(sunDir=(ray(azimuth+0.1f32*jitter(seed))+up(0.38f32)).norm(),
-    sunColor=rgb(1.0f32,0.84f32,0.73f32),sunRadius=0.032f32,turbidity=4.2f32,
-    exposure=scale,clouds=if(lod<2u32){0.27f32}else{0.0f32}))
-  s.haze(Haze(density=density,color=rgb(0.49f32,0.64f32,0.82f32),heightFalloff=0.16f32,sunScatter=0.75f32))
+fun mistyDawnSky(
+  s: &mut Scene,
+  seed: U32 = 41u32,
+  scale: F32 = 1.0f32,
+  lod: U32 = 0u32,
+  azimuth: F32 = 2.45f32,
+  density: F32 = 0.025f32
+) {
+  s.sunSky(SunSky(sunDir = (ray(azimuth + 0.1f32 * jitter(seed)) + up(0.38f32)).norm(),
+    sunColor = rgb(1.0f32, 0.84f32, 0.73f32), sunRadius = 0.032f32, turbidity = 4.2f32,
+    exposure = scale, clouds = if (lod < 2u32) { 0.27f32 } else { 0.0f32 }))
+  s.haze(Haze(
+    density = density,
+    color = rgb(0.29f32, 0.409f32, 0.556f32),
+    heightFalloff = 0.16f32,
+    sunScatter = 0.4f32
+  ))
 }
 
-fun twilightNeonSky(s:&mut Scene,seed:U32=17u32,scale:F32=1.0f32,lod:U32=0u32,azimuth:F32=1.33f32) {
-  s.sunSky(SunSky(sunDir=(ray(azimuth+0.07f32*jitter(seed))+up(0.115f32)).norm(),
-    sunColor=rgb(1.0f32,0.52f32,0.73f32),sunRadius=0.041f32,turbidity=3.2f32,
-    exposure=1.5f32*scale,clouds=if(lod<2u32){0.32f32}else{0.0f32}))
-  s.haze(Haze(density=0.009f32,color=rgb(0.48f32,0.25f32,0.55f32),heightFalloff=0.14f32,sunScatter=0.49f32))
+fun twilightNeonSky(
+  s: &mut Scene,
+  seed: U32 = 17u32,
+  scale: F32 = 1.0f32,
+  lod: U32 = 0u32,
+  azimuth: F32 = 1.33f32
+) {
+  s.sunSky(SunSky(sunDir = (ray(azimuth + 0.07f32 * jitter(seed)) + up(0.115f32)).norm(),
+    sunColor = rgb(1.0f32, 0.52f32, 0.73f32), sunRadius = 0.041f32, turbidity = 3.2f32,
+    exposure = 1.5f32 * scale, clouds = if (lod < 2u32) { 0.32f32 } else { 0.0f32 }))
+  s.haze(Haze(
+    density = 0.009f32,
+    color = rgb(0.48f32, 0.25f32, 0.55f32),
+    heightFalloff = 0.14f32,
+    sunScatter = 0.49f32
+  ))
 }
 
 // Use the physical disc as the moon. Uniform sampling in z gives constant star density.
-fun moonlitNightSky(s:&mut Scene,seed:U32=37u32,scale:F32=1.0f32,lod:U32=0u32,azimuth:F32=1.8f32) {
-  s.sunSky(SunSky(sunDir=(ray(azimuth+0.14f32*jitter(seed))+up(0.29f32)).norm(),
-    sunColor=rgb(0.08f32,0.15f32,0.32f32),sunRadius=0.032f32,turbidity=1.7f32,exposure=0.34f32*scale,clouds=0.0f32))
+fun moonlitNightSky(
+  s: &mut Scene,
+  seed: U32 = 37u32,
+  scale: F32 = 1.0f32,
+  lod: U32 = 0u32,
+  azimuth: F32 = 1.8f32
+) {
+  s.sunSky(SunSky(sunDir = (ray(azimuth + 0.14f32 * jitter(seed)) + up(0.29f32)).norm(),
+    sunColor = rgb(
+      0.08f32,
+      0.15f32,
+      0.32f32
+    ), sunRadius = 0.032f32, turbidity = 1.7f32, exposure = 0.58f32 * scale, clouds = 0.0f32))
   var stars = TriMesh()
-  for(i in 0u32 until detail(lod,2400u32,960u32,320u32)){
-    val k = seed +% i*% 137u32
-    val z = 0.06f32+0.94f32*unitRand(k)
-    val a = PI*jitter(k +% 1u32)
-    val d = ray(a).scale((1.0f32-z*z).sqrt())+up(z)
+  for (i in 0u32 until detail(lod, 2400u32, 960u32, 320u32)) {
+    val k = seed +% i *% 137u32
+    val z = 0.06f32 + 0.94f32 * unitRand(k)
+    val a = PI * jitter(k +% 1u32)
+    val d = ray(a).scale((1.0f32 - z * z).sqrt()) + up(z)
     val p = d.scale(480.0f32)
-    val t = ray(a+HALF_PI).scale(0.18f32+0.36f32*unitRand(k +% 2u32))
+    val t = ray(a + HALF_PI).scale(0.18f32 + 0.36f32 * unitRand(k +% 2u32))
     val v = d.cross(t)
-    val n = stars.addVertex(p+t)
-    stars.addVertex(p+v)
-    stars.addVertex(p-t)
-    stars.addVertex(p-v)
-    stars.addTriangle(n,n+2u32,n+1u32)
-    stars.addTriangle(n,n+3u32,n+2u32)
+    val n = stars.addVertex(p + t)
+    stars.addVertex(p + v)
+    stars.addVertex(p - t)
+    stars.addVertex(p - v)
+    stars.addTriangle(n, n + 2u32, n + 1u32)
+    stars.addTriangle(n, n + 3u32, n + 2u32)
   }
-  s.triMesh(stars,s.emit(Emit(rad=rgb(2.2f32,2.6f32,3.4f32).scale(scale))),smooth=false)
+  s.triMesh(stars, s.emit(Emit(rad = rgb(2.2f32, 2.6f32, 3.4f32).scale(scale))), smooth = false)
 }
 
 // One shared density grid. Age the puffs before frame zero so a still gets
 // fully expanded billows, wide at the condensation level and heaped above.
-fun cumulusCloudDeck(s:&mut Scene,pos:Vec3,seed:U32=67u32,
-    scale:F32=1.0f32,lod:U32=0u32,count:U32=5u32) {
-  s.dustPuffs(DustPuffs(density=0.37f32/scale,albedo=rgb(0.98f32,0.98f32,1.0f32),g=0.45f32,
-    multiScatter=0.85f32,res=detail(lod,192u32,128u32,64u32),noiseFreq=1.4f32/scale))
-  for(i in 0u32 until count){
-    val k = seed +% i*% 1237u32
-    val c = v3(14.0f32*(i.toF32()-0.5f32*(count.toF32()-1.0f32)),8.0f32*jitter(k),2.1f32*jitter(k +% 1u32))
-    for(j in 0u32 until detail(lod,13u32,8u32,4u32)){
-      val f = k +% j*17u32
-      val p = c+v3(6.0f32*jitter(f +% 2u32),2.4f32*jitter(f +% 3u32),if(j%3u32==0u32){2.8f32}else{0.0f32})
-      s.dustPuff(DustPuff(pos=pos+p.scale(scale),radius=scale*(3.1f32+jitter(f +% 4u32)),time=-4.0f32,
-        growth=0.03f32,life=60.0f32,rise=0.0f32,density=0.87f32))
+fun cumulusCloudDeck(s: &mut Scene, pos: Vec3, seed: U32 = 67u32,
+  scale: F32 = 1.0f32, lod: U32 = 0u32, count: U32 = 5u32) {
+  s.dustPuffs(DustPuffs(density = 0.37f32 / scale, albedo = rgb(
+    0.98f32,
+    0.98f32,
+    1.0f32
+  ), g = 0.45f32,
+    multiScatter = 0.85f32, res = detail(lod, 192u32, 128u32, 64u32), noiseFreq = 1.4f32 / scale))
+  for (i in 0u32 until count) {
+    val k = seed +% i *% 1237u32
+    val c = v3(
+      14.0f32 * (i.toF32() - 0.5f32 * (count.toF32() - 1.0f32)),
+      8.0f32 * jitter(k),
+      2.1f32 * jitter(k +% 1u32)
+    )
+    for (j in 0u32 until detail(lod, 13u32, 8u32, 4u32)) {
+      val f = k +% j * 17u32
+      val p = c + v3(
+        6.0f32 * jitter(f +% 2u32),
+        2.4f32 * jitter(f +% 3u32),
+        if (j % 3u32 == 0u32) { 2.8f32 } else { 0.0f32 }
+      )
+      s.dustPuff(DustPuff(pos = pos + p.scale(scale), radius = scale * (3.1f32 + jitter(f +% 4u32)), time = -4.0f32,
+        growth = 0.03f32, life = 60.0f32, rise = 0.0f32, density = 0.87f32))
     }
   }
 }
 
-private fun precipitation(s:&mut Scene,pos:Vec3,seed:U32,scale:F32,lod:U32,wind:F32,snow:Bool) {
+private fun precipitation(
+  s: &mut Scene,
+  pos: Vec3,
+  seed: U32,
+  scale: F32,
+  lod: U32,
+  wind: F32,
+  snow: Bool
+) {
   var m = TriMesh()
-  for(i in 0u32 until detail(lod,2700u32,1300u32,510u32)){
-    val k = seed +% i*19u32
-    val p = v3(7.0f32*jitter(k),4.0f32*jitter(k +% 1u32),7.0f32*unitRand(k +% 2u32))
-    val a = PI*jitter(k +% 3u32)
-    val w = 0.012f32+0.007f32*jitter(k +% 4u32)
-    if(snow){
-      val d = ray(a)+up(jitter(k +% 5u32))
-      val side = ray(a+HALF_PI)
-      for(j in 0u32 until 3u32){
-        val b = PI*j.toF32()/3.0f32
-        val u = (d.scale(b.cos())+side.scale(b.sin())).scale(w)
-        blade(m,p-u,u.scale(2.0f32),(side.scale(b.cos())-d.scale(b.sin())).scale(w*0.32f32))
+  for (i in 0u32 until detail(lod, 2700u32, 1300u32, 510u32)) {
+    val k = seed +% i * 19u32
+    val p = v3(7.0f32 * jitter(k), 4.0f32 * jitter(k +% 1u32), 7.0f32 * unitRand(k +% 2u32))
+    val a = PI * jitter(k +% 3u32)
+    val w = 0.012f32 + 0.007f32 * jitter(k +% 4u32)
+    if (snow) {
+      val d = ray(a) + up(jitter(k +% 5u32))
+      val side = ray(a + HALF_PI)
+      for (j in 0u32 until 3u32) {
+        val b = PI * j.toF32() / 3.0f32
+        val u = (d.scale(b.cos()) + side.scale(b.sin())).scale(w)
+        blade(
+          m,
+          p - u,
+          u.scale(2.0f32),
+          (side.scale(b.cos()) - d.scale(b.sin())).scale(w * 0.32f32)
+        )
       }
-    }else{
-      val d = v3(wind+0.05f32*a,0.0f32,-1.0f32).scale(10.0f32*w)
-      blade(m,p,d,v3(w*0.16f32,0.0f32,0.0f32))
+    } else {
+      val d = v3(wind + 0.05f32 * a, 0.0f32, -1.0f32).scale(10.0f32 * w)
+      blade(m, p, d, v3(w * 0.16f32, 0.0f32, 0.0f32))
     }
   }
-  val mat = if(snow){earth(s,gray(0.94f32),0.0f32)}else{s.glass(Glass(col=rgb(0.87f32,0.95f32,1.0f32),ior=1.333f32,rough=0.07f32))}
-  plant(s,m,mat,pos,scale)
+  val mat = if (snow) { earth(s, gray(0.94f32), 0.0f32) } else { s.glass(Glass(
+    col = rgb(0.87f32, 0.95f32, 1.0f32),
+    ior = 1.333f32,
+    rough = 0.07f32
+  )) }
+  plant(s, m, mat, pos, scale)
 }
 
-fun rainCurtain(s:&mut Scene,pos:Vec3,seed:U32=22u32,scale:F32=1.0f32,lod:U32=0u32,wind:F32=0.18f32) {
-  precipitation(s,pos,seed,scale,lod,wind,false)
+fun rainCurtain(
+  s: &mut Scene,
+  pos: Vec3,
+  seed: U32 = 22u32,
+  scale: F32 = 1.0f32,
+  lod: U32 = 0u32,
+  wind: F32 = 0.18f32
+) {
+  precipitation(s, pos, seed, scale, lod, wind, false)
 }
 
-fun snowFlurry(s:&mut Scene,pos:Vec3,seed:U32=23u32,scale:F32=1.0f32,lod:U32=0u32) {
-  precipitation(s,pos,seed,scale,lod,0.0f32,true)
+fun snowFlurry(s: &mut Scene, pos: Vec3, seed: U32 = 23u32, scale: F32 = 1.0f32, lod: U32 = 0u32) {
+  precipitation(s, pos, seed, scale, lod, 0.0f32, true)
 }

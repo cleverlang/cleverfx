@@ -2,125 +2,179 @@ package cleverfx
 import std.*
 import self.*
 
-private fun liquid(s:&mut Scene,slope:F32,freq:F32,speed:F32):Mat =
-  s.water(Water(col=rgb(0.92f32,0.99f32,1.0f32),absorb=rgb(0.43f32,0.112f32,0.071f32),
-    rough=0.021f32,ior=1.333f32,waveAmp=slope,waveScale=freq,flowSpeed=speed))
+private fun liquid(s: &mut Scene, slope: F32, freq: F32, speed: F32): Mat =
+  s.water(Water(col = rgb(0.92f32, 0.99f32, 1.0f32), absorb = rgb(0.43f32, 0.112f32, 0.071f32),
+    rough = 0.021f32, ior = 1.333f32, waveAmp = slope, waveScale = freq, flowSpeed = speed))
 
-private fun dropWaves(p:Vec3,k:U32,time:F32):F32 {
+private fun dropWaves(p: Vec3, k: U32, time: F32): F32 {
   var h = 0.0f32
-  for(i in 0u32 until 6u32){
-    val f = k +% 79u32*i
-    val c = v3(2.34f32*jitter(f),1.45f32*jitter(f +% 1u32),0.0f32)
-    val d = (p-c).len()
-    val r = d-0.61f32-0.4f32*jitter(f +% 2u32)-time*0.38f32
-    h += 0.017f32*(26.0f32*r).cos()/(1.0f32+17.0f32*r*r+1.6f32*d)
+  for (i in 0u32 until 6u32) {
+    val f = k +% 79u32 * i
+    val c = v3(2.34f32 * jitter(f), 1.45f32 * jitter(f +% 1u32), 0.0f32)
+    val d = (p - c).len()
+    val r = d - 0.61f32 - 0.4f32 * jitter(f +% 2u32) - time * 0.38f32
+    h += 0.017f32 * (26.0f32 * r).cos() / (1.0f32 + 17.0f32 * r * r + 1.6f32 * d)
   }
   h
 }
 
 // A single central vertex, then concentric rings. Keep the perimeter
 // independent of radial subdivision and close it with a wrapped index.
-private fun basin(s:&mut Scene,pos:Vec3,k:U32,scale:F32,lod:U32,r:F32,pond:Bool,puddle:Bool,time:F32) {
+private fun basin(
+  s: &mut Scene,
+  pos: Vec3,
+  k: U32,
+  scale: F32,
+  lod: U32,
+  r: F32,
+  pond: Bool,
+  puddle: Bool,
+  time: F32
+) {
   var m = TriMesh()
-  val rings = if(puddle){detail(lod,12u32,7u32,4u32)}else{detail(lod,75u32,44u32,22u32)}
-  val n = if(puddle){detail(lod,96u32,56u32,32u32)}else{detail(lod,264u32,148u32,75u32)}
-  m.addVertex(up(if(pond){dropWaves(Vec3(),k,time)}else{0.0f32}))
-  for(j in 1u32 until rings+1u32){
-    val v = j.toF32()/rings.toF32()
-    for(i in 0u32 until n){
-      val a = TAU*i.toF32()/n.toF32()
+  val rings =
+    if (puddle) { detail(lod, 12u32, 7u32, 4u32) } else { detail(lod, 75u32, 44u32, 22u32) }
+  val n =
+    if (puddle) { detail(lod, 96u32, 56u32, 32u32) } else { detail(lod, 264u32, 148u32, 75u32) }
+  m.addVertex(up(if (pond) { dropWaves(Vec3(), k, time) } else { 0.0f32 }))
+  for (j in 1u32 until rings + 1u32) {
+    val v = j.toF32() / rings.toF32()
+    for (i in 0u32 until n) {
+      val a = TAU * i.toF32() / n.toF32()
       val d = ray(a)
-      val shape = noiseAt(d.scale(2.7f32),k)+0.38f32*noiseAt(d.scale(7.1f32),k +% 7u32)
-      val p = d.mul(v3(1.0f32,0.73f32,0.0f32)).scale(r*v*(1.0f32+shape*(if(puddle){0.39f32}else{0.11f32})))
-      val h = if(pond){dropWaves(p,k,time)}else if(puddle){0.0f32}else{
-        0.019f32*(p.x+0.57f32*p.y+PI*jitter(k)).sin()+0.009f32*(2.4f32*p.y-p.x).sin()}
-      val b = m.addVertex(p+up(h),p.x,p.y)
-      val c = 1u32+(j-1u32)*n+(i+1u32)%n
-      if(j==1u32){m.addTriangle(0u32,b,c)}
-      else{
-        m.addTriangle(b-n,b,c)
-        m.addTriangle(b-n,c,c-n)
+      val shape = noiseAt(d.scale(2.7f32), k) + 0.38f32 * noiseAt(d.scale(7.1f32), k +% 7u32)
+      val p = d.mul(v3(
+        1.0f32,
+        0.73f32,
+        0.0f32
+      )).scale(r * v * (1.0f32 + shape * (if (puddle) { 0.39f32 } else { 0.11f32 })))
+      val h = if (pond) { dropWaves(p, k, time) } else if (puddle) { 0.0f32 } else {
+        0.019f32 * (p.x + 0.57f32 * p.y + PI * jitter(k)).sin() +
+          0.009f32 * (2.4f32 * p.y - p.x).sin() }
+      val b = m.addVertex(p + up(h), p.x, p.y)
+      val c = 1u32 + (j - 1u32) * n + (i + 1u32) % n
+      if (j == 1u32) { m.addTriangle(0u32, b, c) }
+      else {
+        m.addTriangle(b - n, b, c)
+        m.addTriangle(b - n, c, c - n)
       }
     }
   }
-  val mat = liquid(s,if(pond){0.009f32}else{0.021f32},4.7f32/scale,0.0f32)
-  plant(s,m,mat,pos,scale)
+  val mat = liquid(s, if (pond) { 0.009f32 } else { 0.021f32 }, 4.7f32 / scale, 0.0f32)
+  plant(s, m, mat, pos, scale)
 }
 
-fun calmLake(s:&mut Scene,pos:Vec3,seed:U32=35u32,scale:F32=1.0f32,lod:U32=0u32,radius:F32=17.0f32) {
-  basin(s,pos,seed,scale,lod,radius,false,false,0.0f32)
+fun calmLake(
+  s: &mut Scene,
+  pos: Vec3,
+  seed: U32 = 35u32,
+  scale: F32 = 1.0f32,
+  lod: U32 = 0u32,
+  radius: F32 = 17.0f32
+) {
+  basin(s, pos, seed, scale, lod, radius, false, false, 0.0f32)
 }
-fun rippledPond(s:&mut Scene,pos:Vec3,seed:U32=12u32,scale:F32=1.0f32,lod:U32=0u32,time:F32=0.0f32) {
-  basin(s,pos,seed,scale,lod,3.6f32,true,false,time)
+fun rippledPond(
+  s: &mut Scene,
+  pos: Vec3,
+  seed: U32 = 12u32,
+  scale: F32 = 1.0f32,
+  lod: U32 = 0u32,
+  time: F32 = 0.0f32
+) {
+  basin(s, pos, seed, scale, lod, 3.6f32, true, false, time)
 }
-fun puddleSheet(s:&mut Scene,pos:Vec3,seed:U32=18u32,scale:F32=1.0f32,lod:U32=0u32) {
-  basin(s,pos,seed,scale,lod,1.2f32,false,true,0.0f32)
+fun puddleSheet(s: &mut Scene, pos: Vec3, seed: U32 = 18u32, scale: F32 = 1.0f32, lod: U32 = 0u32) {
+  basin(s, pos, seed, scale, lod, 1.2f32, false, true, 0.0f32)
 }
 
-fun mountainStream(s:&mut Scene,pos:Vec3,seed:U32=7u32,scale:F32=1.0f32,lod:U32=0u32,time:F32=0.0f32) {
+fun mountainStream(
+  s: &mut Scene,
+  pos: Vec3,
+  seed: U32 = 7u32,
+  scale: F32 = 1.0f32,
+  lod: U32 = 0u32,
+  time: F32 = 0.0f32
+) {
   var m = TriMesh()
-  val n = detail(lod,42u32,24u32,13u32)
-  val rows = detail(lod,432u32,224u32,108u32)
-  for(j in 0u32 until rows+1u32){
-    val y = 48.0f32*j.toF32()/rows.toF32()-24.0f32
-    val c = riverCourse(y,seed)
-    for(i in 0u32 until n+1u32){
-      val x = 4.96f32*i.toF32()/n.toF32()-2.48f32
-      val t = y+time*1.3f32
-      val z = 0.022f32*y+0.037f32*(4.3f32*t+2.1f32*x).sin()+0.016f32*(8.6f32*t-5.7f32*x).cos()+
-        0.034f32*noiseAt(v3(2.2f32*x,2.4f32*t,0.0f32),seed)
-      val b = m.addVertex(v3(c+x,y,z),x,y)
-      if(i>0u32 && j>0u32){
-        m.addTriangle(b-n-2u32,b-n-1u32,b)
-        m.addTriangle(b-n-2u32,b,b-1u32)
+  val n = detail(lod, 42u32, 24u32, 13u32)
+  val rows = detail(lod, 432u32, 224u32, 108u32)
+  for (j in 0u32 until rows + 1u32) {
+    val y = 48.0f32 * j.toF32() / rows.toF32() - 24.0f32
+    val c = riverCourse(y, seed)
+    for (i in 0u32 until n + 1u32) {
+      val x = 4.96f32 * i.toF32() / n.toF32() - 2.48f32
+      val t = y + time * 1.3f32
+      val z = 0.022f32 * y + 0.037f32 * (4.3f32 * t + 2.1f32 * x).sin() +
+        0.016f32 * (8.6f32 * t - 5.7f32 * x).cos() +
+        0.034f32 * noiseAt(v3(2.2f32 * x, 2.4f32 * t, 0.0f32), seed)
+      val b = m.addVertex(v3(c + x, y, z), x, y)
+      if (i > 0u32 && j > 0u32) {
+        m.addTriangle(b - n - 2u32, b - n - 1u32, b)
+        m.addTriangle(b - n - 2u32, b, b - 1u32)
       }
     }
   }
-  val mat = liquid(s,0.083f32,6.8f32/scale,-1.3f32*scale)
-  plant(s,m,mat,pos,scale)
+  val mat = liquid(s, 0.083f32, 6.8f32 / scale, -1.3f32 * scale)
+  plant(s, m, mat, pos, scale)
 }
 
 // Five deep-water waves. Horizontal compression is strongest under the
 // crest. Sum of steepnesses stays below one, avoiding overturning folds.
-private fun swell(x:F32,y:F32,k:U32,time:F32,wind:F32):Vec3 {
-  var p = v3(x,y,0.0f32)
+private fun swell(x: F32, y: F32, k: U32, time: F32, wind: F32): Vec3 {
+  var p = v3(x, y, 0.0f32)
   var freq = 0.68f32
   var steep = 0.33f32
-  for(i in 0u32 until 5u32){
-    val f = k +% 37u32*i
-    val d = ray(wind+0.85f32*jitter(f))
-    val phase = freq*(x*d.x+y*d.y)-(9.81f32*freq).sqrt()*time+PI*jitter(f +% 1u32)
-    p = p+(d.scale(phase.cos())+up(phase.sin())).scale(steep/freq)
+  for (i in 0u32 until 5u32) {
+    val f = k +% 37u32 * i
+    val d = ray(wind + 0.85f32 * jitter(f))
+    val phase = freq * (x * d.x + y * d.y) - (9.81f32 * freq).sqrt() * time + PI * jitter(f +% 1u32)
+    p = p + (d.scale(phase.cos()) + up(phase.sin())).scale(steep / freq)
     freq *= 1.87f32
     steep *= 0.66f32
   }
   p
 }
 
-fun oceanSwell(s:&mut Scene,pos:Vec3,seed:U32=55u32,scale:F32=1.0f32,lod:U32=0u32,time:F32=0.0f32,wind:F32=-1.3f32) {
+fun oceanSwell(
+  s: &mut Scene,
+  pos: Vec3,
+  seed: U32 = 55u32,
+  scale: F32 = 1.0f32,
+  lod: U32 = 0u32,
+  time: F32 = 0.0f32,
+  wind: F32 = -1.3f32
+) {
   var m = TriMesh()
   var slots = Buf<U32>()
-  val n = detail(lod,240u32,148u32,80u32)
-  for(j in 0u32 until n+1u32){
-    val t = j.toF32()/n.toF32()
-    val y = -6.0f32+28.0f32*t+72.0f32*t*t*t*t
-    for(i in 0u32 until n+1u32){
-      val x = (i.toF32()/n.toF32()-0.5f32)*(53.0f32+1.9f32*y)
-      val b = m.addVertex(swell(x,y,seed,time,wind),x,y)
-      if(i>0u32 && j>0u32){
-        m.addTriangle(b-n-2u32,b-n-1u32,b)
-        m.addTriangle(b-n-2u32,b,b-1u32)
+  val n = detail(lod, 240u32, 148u32, 80u32)
+  for (j in 0u32 until n + 1u32) {
+    val t = j.toF32() / n.toF32()
+    val y = -6.0f32 + 28.0f32 * t + 72.0f32 * t * t * t * t
+    for (i in 0u32 until n + 1u32) {
+      val x = (i.toF32() / n.toF32() - 0.5f32) * (53.0f32 + 1.9f32 * y)
+      val b = m.addVertex(swell(x, y, seed, time, wind), x, y)
+      if (i > 0u32 && j > 0u32) {
+        m.addTriangle(b - n - 2u32, b - n - 1u32, b)
+        m.addTriangle(b - n - 2u32, b, b - 1u32)
       }
     }
   }
   m.recomputeSmoothNormals()
-  for(i in 0u64 until m.triangleCount()){
-    val p = (m.position(m.ia[i].toU64())+m.position(m.ib[i].toU64())+m.position(m.ic[i].toU64())).scale(0.333333f32)
-    val crest = p.z+0.081f32*noiseAt(p.scale(3.8f32),seed)+0.042f32*jitter(seed +% i.truncU32())
-    slots.push(if(crest>0.58f32){1u32}else{0u32})
+  for (i in 0u64 until m.triangleCount()) {
+    val p =
+      (m.position(m.ia[i].toU64()) + m.position(m.ib[i].toU64()) + m.position(m.ic[i].toU64())).scale(0.333333f32)
+    val crest =
+      p.z + 0.081f32 * noiseAt(p.scale(3.8f32), seed) + 0.042f32 * jitter(seed +% i.truncU32())
+    slots.push(if (crest > 0.58f32) { 1u32 } else { 0u32 })
   }
-  val brine = liquid(s,0.074f32,3.5f32/scale,0.0f32)
-  val foam = s.clay(Clay(col=rgb(0.85f32,0.96f32,0.97f32),rough=0.62f32,sss=0.15f32,bump=0.32f32))
-  surfaceSlot(s,m,slots,0u32,brine,pos,scale)
-  surfaceSlot(s,m,slots,1u32,foam,pos,scale)
+  val brine = liquid(s, 0.074f32, 3.5f32 / scale, 0.0f32)
+  val foam = s.clay(Clay(
+    col = rgb(0.85f32, 0.96f32, 0.97f32),
+    rough = 0.62f32,
+    sss = 0.15f32,
+    bump = 0.32f32
+  ))
+  surfaceSlot(s, m, slots, 0u32, brine, pos, scale)
+  surfaceSlot(s, m, slots, 1u32, foam, pos, scale)
 }
