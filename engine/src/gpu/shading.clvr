@@ -1383,7 +1383,18 @@ package cleverfx_gpu
   // Kind 2 shines from its front only.
   selF(cl > e.area * 0.0000001 && (e.kind != 2u32 || dot(cr, d) < 0.0), t * t / max(cl, 1.0e-30), 0.0)
 }
-@gpu fun misPower2(a: F32, b: F32): F32 { a * a / max(a * a + b * b, 0.0000000001) }
+// Normalize before squaring at the extremes. An absolute denominator
+// floor would lose energy when both techniques have small densities.
+@gpu fun misPower2(a: F32, b: F32): F32 {
+  val scale = max(a, b)
+  var weight = 0.0
+  if (scale > 0.0) {
+    val x = a / scale
+    val y = b / scale
+    weight = x * x / (x * x + y * y)
+  }
+  weight
+}
 // Scale c so its channel sum stays below 3 * limit (rt.clvr clampSum).
 @gpu fun clampSum(c: Float3, limit: F32): Float3 {
   val s = sum3(c)

@@ -949,6 +949,7 @@ fun wfBounce(@builtin(global_invocation_id) gid: UInt3, @builtin(local_invocatio
     var pn = Float3(ps.pnx, ps.pny, ps.pnz)
     var shadowA = emptyShadow()
     var maskA = 1u32
+    var visibilityA = 0u32
     var shadowB = emptyShadow()
     var shadowC = emptyShadow()
     val useTree = !photon && (feats & 8u32) != 0u32 && (frame.flags & 8u32) != 0u32
@@ -1074,6 +1075,12 @@ fun wfBounce(@builtin(global_invocation_id) gid: UInt3, @builtin(local_invocatio
           var node = em.leaf
           var pmf = 1.0
           var up = ltNodes[node].parent
+          // ReSTIR uses a fixed MIS partition in emitter/UV space. Negative
+          // lightSum carries -1/N on the continuation, independent of reuse.
+          if ((feats & 4u32) != 0u32 && ps.lightSum < 0.0) {
+            up = 0xffffffffu32
+            pmf = -ps.lightSum
+          }
           while (up != 0xffffffffu32) {
             val pair = ltNodes[up].child
             val i0 = ltImportance(ltNodes[pair], pp, pn, false)
@@ -1278,6 +1285,16 @@ fun wfBounce(@builtin(global_invocation_id) gid: UInt3, @builtin(local_invocatio
         var rDist = 0.0
         var rContrib = Float3(0.0)
         var rBent = false
+        var diWeight = 0.0
+        var diBase = 0u32
+        var diCount = 1.0
+        if ((feats & 4u32) != 0u32 && camera && useTree && !leaf && !exited) {
+          diBase = frame.stride +% 8u32 *% (rng.y *% frame.width +% rng.x)
+          diWeight = hdriCdf[diBase +% 3u32]
+          diCount = hdriCdf[diBase +% 7u32]
+        }
+        val reuse = (feats & 4u32) != 0u32 && diWeight > 0.0
+        if (reuse) { candidates = 1u32 }
         if (!photon && (sceneHas(feats, 0x04000000u32) || useTree) && wsum > 0.0) {
           for (ci in 0u32 until candidates) {
             val cd = dim +% ci *% 7u32
@@ -1296,9 +1313,16 @@ fun wfBounce(@builtin(global_invocation_id) gid: UInt3, @builtin(local_invocatio
                 pick = pick - wt
               }
             }
-            val u = sample2(blueNoise, rng, cd +% 1u32)
+            var u = Float2(0.0)
+            if (!reuse) { u = sample2(blueNoise, rng, cd +% 1u32) }
             var em = LtEmitter(0.0, 0.0, 0.0, 0u32, 0.0, 0.0, 0.0, 0u32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0u32)
-            if (useTree) {
+            if (reuse) {
+              em = ltEmitters[U32(hdriCdf[diBase])]
+              chosen = minU(em.light, 255u32)
+              u = Float2(hdriCdf[diBase +% 1u32], hdriCdf[diBase +% 2u32])
+              wl = 1.0 / abs(diCount)
+            }
+            if (useTree && !reuse) {
               // Stochastic descent in proportion to importance; deep levels draw fresh bits.
               var node = 0u32
               var child = ltNodes[0u32].child
@@ -1335,7 +1359,8 @@ fun wfBounce(@builtin(global_invocation_id) gid: UInt3, @builtin(local_invocatio
                 val spent = em.kind == 0u32 && lights[chosen].reach != 0u32 && depth >= lights[chosen].reach
                 val contrib = f.f * ls.rad * selF(spent, 0.0, selF(walls, 1.0, misPower2(lp, f.pdf)))
                 val phat = luminance(contrib)
-                val w = phat / max(lp, 0.0000000001)
+                var w = phat / max(lp, 0.0000000001)
+                if (reuse) { w = phat * diWeight / ls.pdf }
                 rWsum = rWsum + w
                 val take = ci < 1u32 || rand1(blueNoise, rng, cd +% 51u32) * rWsum < w
                 if (take) {
@@ -1359,6 +1384,12 @@ fun wfBounce(@builtin(global_invocation_id) gid: UInt3, @builtin(local_invocatio
           val c = thr * rContrib * (rWsum / F32(candidates) / rPhat)
           // Light flagged `caustics` arrives through glass along its real, bent paths only.
           if (rBent) { maskA = 3u32 }
+          if (reuse && rDist > off) {
+            so = sp + rDir * off
+            rDist = rDist - off
+            val cached = Float3(hdriCdf[diBase +% 4u32], hdriCdf[diBase +% 5u32], hdriCdf[diBase +% 6u32])
+            if (diSame(sp, cached)) { visibilityA = selU(diCount < 0.0, 2u32, 1u32) }
+          }
           shadowA = ShadowGpu(so.x, so.y, so.z, rDist, rDir.x, rDir.y, rDir.z, pathIndex, c.x, c.y, c.z, limit)
         }
         val sunOn = (feats & 1u32) != 0u32 && (sky.flags & skySun()) != 0u32
@@ -1445,7 +1476,7 @@ fun wfBounce(@builtin(global_invocation_id) gid: UInt3, @builtin(local_invocatio
           pp = sp
           pn = side
           prevPdf = f.pdf
-          lightSum = wsum
+          lightSum = selF(reuse, -1.0 / max(abs(diCount), 1.0), wsum)
           no = sp + geomN * selF(transmitted, -off, off)
           if (hair) { no = sp + dir * hairClear(fibre, dir, bb, n) }
           nd = dir
@@ -1466,7 +1497,12 @@ fun wfBounce(@builtin(global_invocation_id) gid: UInt3, @builtin(local_invocatio
       if (sh.tmax > 0.0) {
         val so = Float3(sh.ox, sh.oy, sh.oz)
         val sd = Float3(sh.dx, sh.dy, sh.dz)
-        if (!occluded(accel, so, sd, sh.tmax, 1.0, selU(si == 0u32, maskA, 1u32))) {
+        val cachedVisibility = selU(si == 0u32, visibilityA, 0u32)
+        var visibleNow = cachedVisibility == 1u32
+        if (cachedVisibility == 0u32) {
+          visibleNow = !occluded(accel, so, sd, sh.tmax, 1.0, selU(si == 0u32, maskA, 1u32))
+        }
+        if (visibleNow) {
           var tint = Float3(1.0)
           if (glassShadows && (si != 0u32 || maskA == 1u32)) {
             var from = 0.0001
