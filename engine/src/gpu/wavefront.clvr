@@ -754,7 +754,7 @@ fun wfShade(@builtin(global_invocation_id) gid: UInt3, @binding(0) frame: &Frame
 // One bounce of one path: closest hit, shading, both shadow rays and the append of a surviving
 // path to the next queue. The path is read and written once and nothing else goes through memory.
 @ray @compute @workgroup_size(128)
-fun wfBounce(@builtin(global_invocation_id) gid: UInt3, @specialize(0) feats: U32, @binding(0) frame: &FrameUniforms,
+fun wfBounce(@builtin(global_invocation_id) gid: UInt3, @builtin(local_invocation_index) lane: U32, @specialize(0) feats: U32, @binding(0) frame: &FrameUniforms,
     @binding(1) sky: &SkyUniforms, @binding(2) paths: &mut Array<PathState, 4194304>,
     @binding(3) queue: &Array<U32, 4194304>, @binding(5) control: &mut Array<U32, 64>,
     @binding(8) sortedQueue: &mut Array<U32, 4194304>, @binding(11) accel: AccelStruct,
@@ -768,6 +768,11 @@ fun wfBounce(@builtin(global_invocation_id) gid: UInt3, @specialize(0) feats: U3
     @binding(18) texels: &Array<U32, 268435456>, @binding(19) radiance: &mut Array<AccumRgb, 4194304>,
     @binding(4) volumes: &Array<VolumeGrid, 4>, @binding(6) voxels: &Array<U32, 1073741824>,
     @binding(9) ltNodes: &Array<LtNode, 1048576>, @binding(10) ltEmitters: &Array<LtEmitter, 4194304>) {
+  @shared var ranks: Array<U32, 128>
+  @shared var totals: Array<U32, 16>
+  @shared var offsets: Array<U32, 17>
+  var keepPath = false
+  var survivor = 0u32
   val k = gid.x
   if (k < control[0u32]) {
     // The first bounce makes its own camera rays, so a path is only stored once it has scattered.
@@ -1571,10 +1576,36 @@ fun wfBounce(@builtin(global_invocation_id) gid: UInt3, @specialize(0) feats: U3
       paths[pathIndex] = PathState(no.x, no.y, no.z, ps.time, nd.x, nd.y, nd.z, lambda, thr.x, thr.y, thr.z, prevPdf,
                                    rad.x, rad.y, rad.z, lightSum, pp.x, pp.y, pp.z, pn.x, pn.y, pn.z,
                                    flags +% bitU(alive), ps.pixel, ps.sample, bitU(alive))
-      val dst = atomicAdd(control[2u32], 1u32)
-      sortedQueue[dst] = pathIndex
+      keepPath = true
+      survivor = pathIndex
     } else { radiance[pathIndex] = toAccum(sel3(photon, landed, rad)) }
   }
+  // Scan eight adjacent votes per run. Each run has a single writer and
+  // disjoint storage. Tail lanes vote zero and participate in every barrier.
+  ranks[lane] = bitU(keepPath)
+  workgroupBarrier()
+  if (lane < 16u32) {
+    var within = 0u32
+    for (j8 in 0u32 until 8u32) {
+      val slot8 = lane *% 8u32 +% j8
+      val vote = ranks[slot8]
+      ranks[slot8] = within
+      within = within +% vote
+    }
+    totals[lane] = within
+  }
+  workgroupBarrier()
+  if (lane < 16u32) {
+    var prefix = 0u32
+    for (r16 in 0u32 until lane) { prefix = prefix +% totals[r16] }
+    offsets[lane] = prefix
+    if (lane > 14u32 && prefix +% totals[15u32] > 0u32) {
+      val startAt = atomicAdd(control[2u32], prefix +% totals[15u32])
+      offsets[16u32] = startAt
+    }
+  }
+  workgroupBarrier()
+  if (keepPath) { sortedQueue[offsets[16u32] +% offsets[lane >> 3u32] +% ranks[lane]] = survivor }
 }
 
 // Visibility of both deferred shadow rays of one path, attenuated by haze; one thread per path

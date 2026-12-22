@@ -1,0 +1,45 @@
+package cleverfx_gpu
+
+// Split pipeline only. After wfTraceShadow, retain the shade count at word 11
+// and recycle the append counter. Dispatch wfCompact indirectly at byte 32,
+// then wfAdvance once and the next intersection indirectly at byte 16.
+// Binding 8 is this bounce's sorted queue, 3 the now-free intersection queue.
+// wfBounce already compacts directly into its opposite queue.
+@compute @workgroup_size(1)
+fun wfCompactBegin(@binding(5) control: &mut Array<U32, 64>) {
+  control[2u32] = 0u32
+}
+
+@compute @workgroup_size(128)
+fun wfCompact(@builtin(global_invocation_id) gid: UInt3, @builtin(local_invocation_index) lane: U32,
+    @binding(2) paths: &Array<PathState, 4194304>, @binding(3) queue: &mut Array<U32, 4194304>,
+    @binding(5) control: &mut Array<U32, 64>, @binding(8) sortedQueue: &Array<U32, 4194304>) {
+  @shared var scan: Array<U32, 256>
+  @shared var base: Array<U32, 1>
+  var index = 0u32
+  var vote = 0u32
+  if (gid.x < control[11u32]) {
+    index = sortedQueue[gid.x]
+    vote = bitU(paths[index].alive != 0u32)
+  }
+  // Double-buffered inclusive workgroup scan. No subgroup width assumption.
+  scan[lane] = vote
+  workgroupBarrier()
+  var src = 0u32
+  var step = 1u32
+  for (level in 0u32 until 7u32) {
+    var sum = scan[src +% lane]
+    if (lane >= step) { sum = sum +% scan[src +% lane -% step] }
+    src = src ^ 128u32
+    scan[src +% lane] = sum
+    workgroupBarrier()
+    step = step << 1u32
+  }
+  val count = scan[255u32]
+  if (lane < 1u32 && count > 0u32) {
+    val start = atomicAdd(control[2u32], count)
+    base[0u32] = start
+  }
+  workgroupBarrier()
+  if (vote > 0u32) { queue[base[0u32] +% scan[128u32 +% lane] -% 1u32] = index }
+}
