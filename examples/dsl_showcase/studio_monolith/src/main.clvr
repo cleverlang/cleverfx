@@ -1,0 +1,23 @@
+package studio_monolith
+import std.*
+import cleverfx.*
+import cleverfx_dsl.*
+
+// 15-line poster hero shot using cleverfx_dsl (zero numeric suffixes!).
+fun main(io: Io): U8 = scene(io.out) {
+  bounces(Bounces(diffuse = 4, glossy = 6, trans = 10, total = 12, clamp = 12))
+  sky(Sky(zenith = hex(0x090C14), nadir = hex(0x040508)))
+  orbitCam(v3(0.05, 0, 1.26), dist = 7.6, azDeg = -28, elDeg = 16, lens = 42, fstop = 2.8)
+  studioRig(v3(0.15, 0, 1.25), keyKelvin = 3800, rimKelvin = 8600, scale = 1.15)
+  val obsidian = matteObsidian()
+  val gold = brushedGold()
+  val titanium = brushedTitanium()
+  val crystal = crystalGlass()
+  val lamp = glow(kelvin(2600), 14)
+  ground(obsidian)
+  block(v3z(0.14), v3(3.1, 2.4, 0.28), obsidian)
+  block(v3(-0.36, 0.16, 1.38), v3(0.96, 0.42, 2.2), gold)
+  ball(v3(0.76, -0.34, 0.8), 0.52, crystal)
+  torus(Torus(c = v3(-0.36, 0.72, 1.48), axis = 121, major = 1.08, minor = 0.038, mat = titanium))
+  ball(v3(-1.12, 0.58, 0.46), 0.18, lamp)
+}

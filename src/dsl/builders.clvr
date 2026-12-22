@@ -1,0 +1,179 @@
+package cleverfx_dsl
+import std.*
+import cleverfx.*
+
+// ============================================================================
+// cleverfx_dsl :: builders
+// Zero-stutter camera, geometry, and procedural spatial combinators.
+// ============================================================================
+
+/// Ergonomic camera placement without `Cam(...)` wrapper boilerplate.
+fun Scene.cam(
+  &mut this,
+  pos: Vec3,
+  target: Vec3? = null,
+  lens: F32 = 50.0f32,
+  fstop: F32 = 0.0f32,
+  focus: Vec3? = null,
+  roll: F32 = 0.0f32
+) {
+  this.camera(Cam(
+    pos = pos,
+    target = target ?: Vec3(0.0f32, 0.0f32, 1.0f32),
+    lens = lens,
+    fstop = fstop,
+    focus = focus,
+    roll = deg(roll)
+  ))
+}
+
+/// Spherical orbit camera around `target` with azimuth & elevation in degrees.
+/// At `azDeg = 0`, `elDeg = 0`, the camera sits on the `-Y` axis looking toward `+Y`.
+fun Scene.orbitCam(
+  &mut this,
+  target: Vec3? = null,
+  dist: F32 = 6.5f32,
+  azDeg: F32 = -22.0f32,
+  elDeg: F32 = 18.0f32,
+  lens: F32 = 50.0f32,
+  fstop: F32 = 0.0f32
+) {
+  val tgt = target ?: Vec3(0.0f32, 0.0f32, 1.0f32)
+  val az = deg(azDeg)
+  val el = deg(elDeg)
+  val horiz = dist * el.cos()
+  val pos = Vec3(
+    tgt.x + az.sin() * horiz,
+    tgt.y - az.cos() * horiz,
+    tgt.z + dist * el.sin()
+  )
+  this.camera(Cam(
+    pos = pos,
+    target = tgt,
+    lens = lens,
+    fstop = fstop,
+    focus = tgt
+  ))
+}
+
+/// Sphere centered at `at` with radius `r`.
+fun Scene.ball(&mut this, at: Vec3, r: F32 = 0.5f32, mat: Mat? = null): Obj =
+  this.sphere(Sphere(c = at, r = r, mat = mat))
+
+/// Axis-aligned box centered at `at` with **full** extents `size` (auto-halved for IR).
+fun Scene.block(&mut this, at: Vec3, size: Vec3? = null, mat: Mat? = null): Obj {
+  val s = size ?: Vec3(1.0f32, 1.0f32, 1.0f32)
+  this.box(Box(c = at, half = s.scale(0.5f32), mat = mat))
+}
+
+/// Vertical cylinder rising from base center `at` to height `h`.
+fun Scene.pillar(&mut this, at: Vec3, r: F32 = 0.25f32, h: F32 = 2.0f32, mat: Mat? = null): Obj =
+  this.cyl(Cyl(a = at, b = at + Vec3(0.0f32, 0.0f32, h), r = r, mat = mat))
+
+/// Seamless ground plane at height `z` spanning `size` metres total width (auto-halved).
+/// Named `ground` to avoid colliding with inherent `Scene.floor(z, half, mat)`.
+fun Scene.ground(&mut this, mat: Mat? = null, z: F32 = 0.0f32, size: F32 = 80.0f32): Obj =
+  this.floor(z = z, half = size * 0.5f32, mat = mat)
+
+/// Scoped placement block: translates child origin by `pos`.
+/// When called inside `animate`/`film`, `rotDeg` and `scale` are also applied to every
+/// primitive created inside `body` via per-frame `Pose` overrides.
+fun Scene.place(
+  &mut this,
+  pos: Vec3,
+  rotDeg: Vec3? = null,
+  scale: Vec3? = null,
+  body: (&mut Scene).() -> Unit
+) {
+  val idStart = this.meta[1u64]
+  this.at(pos, body)
+  val idEnd = this.meta[1u64]
+  if (this.meta[4u64] == 1u32 && (rotDeg != null || scale != null)) {
+    var rotRad: Vec3? = null
+    if (rotDeg != null) {
+      rotRad = Vec3(deg(rotDeg.x), deg(rotDeg.y), deg(rotDeg.z))
+    }
+    var id = idStart
+    for (k in 0u32 until (idEnd - idStart)) {
+      this.set(Obj(id), Pose(rot = rotRad, scale = scale))
+      id = id + 1u32
+    }
+  }
+}
+
+/// Centered 2D lattice of `nx` by `ny` cells spaced by `(dx, dy)`.
+fun Scene.grid(
+  &mut this,
+  nx: U32,
+  ny: U32,
+  dx: F32,
+  dy: F32,
+  body: (&mut Scene).(U32, U32) -> Unit
+) {
+  val ox = (nx.toF32() - 1.0f32) * 0.5f32 * dx
+  val oy = (ny.toF32() - 1.0f32) * 0.5f32 * dy
+  for (iy in 0u32 until ny) {
+    val y = iy.toF32() * dy - oy
+    for (ix in 0u32 until nx) {
+      val x = ix.toF32() * dx - ox
+      this.at(Vec3(x, y, 0.0f32)) {
+        body(this, ix, iy)
+      }
+    }
+  }
+}
+
+/// Evenly distributes `n` elements around a circle of radius `r` in the XY plane.
+/// Passes `(index, angleRad)` to `body` with the origin translated onto the ring.
+fun Scene.ring(
+  &mut this,
+  n: U32,
+  r: F32,
+  body: (&mut Scene).(U32, F32) -> Unit
+) {
+  if (n == 0u32) { return }
+  val step = TAU / n.toF32()
+  for (i in 0u32 until n) {
+    val ang = i.toF32() * step
+    this.at(Vec3(r * ang.cos(), r * ang.sin(), 0.0f32)) {
+      body(this, i, ang)
+    }
+  }
+}
+
+/// Evenly distributes `n` elements along a circular arc from `startDeg` to `endDeg`.
+/// Passes `(index, angleRad)` to `body` with the origin translated onto the arc.
+fun Scene.arc(
+  &mut this,
+  n: U32,
+  r: F32,
+  startDeg: F32,
+  endDeg: F32,
+  body: (&mut Scene).(U32, F32) -> Unit
+) {
+  if (n == 0u32) { return }
+  val a0 = deg(startDeg)
+  val a1 = deg(endDeg)
+  val denom = if (n > 1u32) { (n - 1u32).toF32() } else { 1.0f32 }
+  for (i in 0u32 until n) {
+    val t = i.toF32() / denom
+    val ang = lerpf(a0, a1, t)
+    this.at(Vec3(r * ang.cos(), r * ang.sin(), 0.0f32)) {
+      body(this, i, ang)
+    }
+  }
+}
+
+/// Stacks `n` elements vertically along `+Z` spaced by `dz`.
+fun Scene.stack(
+  &mut this,
+  n: U32,
+  dz: F32,
+  body: (&mut Scene).(U32) -> Unit
+) {
+  for (i in 0u32 until n) {
+    this.at(Vec3(0.0f32, 0.0f32, i.toF32() * dz)) {
+      body(this, i)
+    }
+  }
+}

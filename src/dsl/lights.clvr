@@ -1,0 +1,179 @@
+package cleverfx_dsl
+import std.*
+import cleverfx.*
+
+// ============================================================================
+// cleverfx_dsl :: lights
+// Self-documenting physical studio lighting with automatic orthonormal aiming.
+// Right-handed rule verified against runtime: `rectLight` emits along `u x v`.
+// ============================================================================
+
+private fun emitOrientedSoftbox(
+  sc: &mut Scene,
+  at: Vec3,
+  aim: Vec3,
+  power: F32,
+  size: F32,
+  col: Vec3
+): Obj {
+  val n = (aim - at).norm()
+  val upRef = if (n.z > 0.95f32 || n.z < -0.95f32) {
+    Vec3(0.0f32, 1.0f32, 0.0f32)
+  } else {
+    Vec3(0.0f32, 0.0f32, 1.0f32)
+  }
+  val half = size * 0.5f32
+  // Choose u, v so that u x v == +n (pointing directly at `aim`).
+  val u = n.cross(upRef).norm().scale(half)
+  val v = n.cross(u).norm().scale(half)
+  sc.rectLight(at, u, v, col.scale(power), oneside = true, nocam = true)
+}
+
+/// Primary key softbox automatically aimed at `aim` (default `(0, 0, 1)`).
+fun Scene.keyLight(
+  &mut this,
+  at: Vec3,
+  aim: Vec3? = null,
+  power: F32 = 16.0f32,
+  size: F32 = 2.6f32,
+  col: Vec3? = null
+): Obj =
+  emitOrientedSoftbox(
+    this,
+    at,
+    aim ?: Vec3(0.0f32, 0.0f32, 1.0f32),
+    power,
+    size,
+    col ?: kelvin(5200.0f32)
+  )
+
+/// Soft fill bounce panel automatically aimed at `aim`.
+fun Scene.fillLight(
+  &mut this,
+  at: Vec3,
+  aim: Vec3? = null,
+  power: F32 = 6.0f32,
+  size: F32 = 3.4f32,
+  col: Vec3? = null
+): Obj =
+  emitOrientedSoftbox(
+    this,
+    at,
+    aim ?: Vec3(0.0f32, 0.0f32, 1.0f32),
+    power,
+    size,
+    col ?: kelvin(6800.0f32)
+  )
+
+/// Back/edge rim softbox to separate silhouettes from the background.
+fun Scene.rimLight(
+  &mut this,
+  at: Vec3,
+  aim: Vec3? = null,
+  power: F32 = 22.0f32,
+  size: F32 = 2.0f32,
+  col: Vec3? = null
+): Obj =
+  emitOrientedSoftbox(
+    this,
+    at,
+    aim ?: Vec3(0.0f32, 0.0f32, 1.0f32),
+    power,
+    size,
+    col ?: kelvin(8500.0f32)
+  )
+
+/// Focused spotlight aimed from `at` toward `aim`, cone half-angle in degrees.
+fun Scene.spot(
+  &mut this,
+  at: Vec3,
+  aim: Vec3? = null,
+  power: F32 = 40.0f32,
+  angleDeg: F32 = 28.0f32,
+  blend: F32 = 0.25f32,
+  col: Vec3? = null
+): Obj {
+  val target = aim ?: Vec3(0.0f32, 0.0f32, 1.0f32)
+  val dir = (target - at).norm()
+  val c = col ?: kelvin(4800.0f32)
+  this.sphere(Sphere(
+    c = at,
+    r = 0.12f32,
+    lightRad = c.scale(power),
+    aim = dir,
+    cone = deg(angleDeg),
+    blend = blend,
+    nocam = true
+  ))
+}
+
+/// Omnidirectional spherical lamp bulb.
+fun Scene.bulb(
+  &mut this,
+  at: Vec3,
+  power: F32 = 12.0f32,
+  radius: F32 = 0.18f32,
+  col: Vec3? = null
+): Obj {
+  val c = col ?: kelvin(3200.0f32)
+  this.sphere(Sphere(
+    c = at,
+    r = radius,
+    lightRad = c.scale(power),
+    nocam = false
+  ))
+}
+
+/// Physical sun & sky positioned by azimuth and elevation in degrees.
+fun Scene.sun(
+  &mut this,
+  azDeg: F32 = 35.0f32,
+  elDeg: F32 = 32.0f32,
+  power: F32 = 1.0f32,
+  col: Vec3? = null
+) {
+  val az = deg(azDeg)
+  val el = deg(elDeg)
+  val ce = el.cos()
+  val dir = Vec3(az.sin() * ce, -az.cos() * ce, el.sin()).norm()
+  this.sunSky(SunSky(
+    sunDir = dir,
+    sunColor = col ?: kelvin(5600.0f32),
+    exposure = power
+  ))
+}
+
+/// Instant 3-point cinema studio lighting rig aimed at `subject`.
+fun Scene.studioRig(
+  &mut this,
+  subject: Vec3? = null,
+  keyKelvin: F32 = 4800.0f32,
+  rimKelvin: F32 = 7800.0f32,
+  scale: F32 = 1.0f32
+) {
+  val tgt = subject ?: Vec3(0.0f32, 0.0f32, 1.0f32)
+  val keyCol = kelvin(keyKelvin)
+  val rimCol = kelvin(rimKelvin)
+  val fillCol = kelvin(lerpf(keyKelvin, rimKelvin, 0.55f32))
+  this.keyLight(
+    tgt + Vec3(3.6f32 * scale, -3.4f32 * scale, 3.8f32 * scale),
+    aim = tgt,
+    power = 18.0f32,
+    size = 2.6f32 * scale,
+    col = keyCol
+  )
+  this.fillLight(
+    tgt + Vec3(-4.4f32 * scale, -2.0f32 * scale, 2.4f32 * scale),
+    aim = tgt,
+    power = 6.5f32,
+    size = 3.6f32 * scale,
+    col = fillCol
+  )
+  this.rimLight(
+    tgt + Vec3(-2.4f32 * scale, 4.2f32 * scale, 2.8f32 * scale),
+    aim = tgt,
+    power = 26.0f32,
+    size = 2.0f32 * scale,
+    col = rimCol
+  )
+}

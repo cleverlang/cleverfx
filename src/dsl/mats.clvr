@@ -1,0 +1,107 @@
+package cleverfx_dsl
+import std.*
+import cleverfx.*
+
+// ============================================================================
+// cleverfx_dsl :: mats
+// Concise single-name material shorthands and curated physical studio presets.
+// ============================================================================
+
+/// Matte dielectric surface (chalk, plaster, matte paint, studio paper).
+fun Scene.matte(&mut this, col: Vec3? = null, rough: F32 = 0.85f32): Mat =
+  this.plastic(Plastic(
+    col = col ?: Vec3(0.65f32, 0.65f32, 0.65f32),
+    rough = rough,
+    coat = 0.0f32
+  ))
+
+/// Glossy coated dielectric (lacquer, ceramic, automotive paint, resin).
+fun Scene.gloss(&mut this, col: Vec3? = null, rough: F32 = 0.16f32, coat: F32 = 0.85f32): Mat =
+  this.plastic(Plastic(
+    col = col ?: Vec3(0.18f32, 0.22f32, 0.28f32),
+    rough = rough,
+    coat = coat,
+    coatRough = 0.03f32
+  ))
+
+/// Conductor metal shorthand. `coat` maps to OpenPBR `wetness` dielectric clearcoat layer.
+fun Scene.metalMat(&mut this, col: Vec3? = null, rough: F32 = 0.18f32, coat: F32 = 0.0f32): Mat =
+  this.metal(Metal(
+    col = col ?: Vec3(0.82f32, 0.84f32, 0.88f32),
+    rough = rough,
+    wetness = coat
+  ))
+
+/// Transmissive glass shorthand. `disp` sets Abbe dispersion (e.g. 25 flint/crystal, 55 crown).
+fun Scene.glassMat(
+  &mut this,
+  ior: F32 = 1.52f32,
+  tint: Vec3? = null,
+  rough: F32 = 0.0f32,
+  disp: F32 = 0.0f32
+): Mat =
+  this.glass(Glass(
+    col = tint ?: Vec3(0.96f32, 0.99f32, 0.98f32),
+    ior = ior,
+    rough = rough,
+    abbe = disp
+  ))
+
+/// Emissive glowing material scaled by `power`.
+fun Scene.glow(&mut this, col: Vec3? = null, power: F32 = 10.0f32): Mat {
+  val c = col ?: Vec3(1.0f32, 1.0f32, 1.0f32)
+  this.emit(Emit(rad = c.scale(power)))
+}
+
+/// Hair / fur shader shorthand (Chiang 2016 pigment model).
+fun Scene.furMat(&mut this, col: Vec3? = null, melanin: F32 = 0.5f32, rough: F32 = 0.32f32): Mat =
+  this.hairMat(HairMat(
+    col = col,
+    melanin = melanin,
+    rough = rough
+  ))
+
+// ── Curated Physical Material Presets ──────────────────────────────────────
+
+/// Anisotropically brushed 24k architectural gold.
+fun Scene.brushedGold(&mut this): Mat =
+  this.metal(Metal(
+    col = Vec3(0.94f32, 0.72f32, 0.36f32),
+    rough = 0.22f32,
+    aniso = 0.55f32
+  ))
+
+/// Cool satin brushed aerospace titanium.
+fun Scene.brushedTitanium(&mut this): Mat =
+  this.metal(Metal(
+    col = Vec3(0.62f32, 0.60f32, 0.57f32),
+    rough = 0.26f32,
+    aniso = 0.50f32
+  ))
+
+/// High-index dispersive optical lead crystal.
+fun Scene.crystalGlass(&mut this): Mat =
+  this.glass(Glass(
+    col = Vec3(0.96f32, 0.99f32, 1.0f32),
+    ior = 1.58f32,
+    rough = 0.0f32,
+    abbe = 28.0f32
+  ))
+
+/// Deep light-absorbing studio obsidian stone.
+fun Scene.matteObsidian(&mut this): Mat =
+  this.plastic(Plastic(
+    col = Vec3(0.025f32, 0.028f32, 0.032f32),
+    rough = 0.78f32,
+    coat = 0.08f32,
+    coatRough = 0.25f32
+  ))
+
+/// Warm seamless studio cyclorama paper sweep.
+fun Scene.warmStudioPaper(&mut this): Mat =
+  this.clay(Clay(
+    col = Vec3(0.76f32, 0.72f32, 0.66f32),
+    rough = 0.92f32,
+    sss = 0.0f32,
+    bump = 0.0f32
+  ))
