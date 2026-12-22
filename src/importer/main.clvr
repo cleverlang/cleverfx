@@ -1,0 +1,169 @@
+package blendimport
+import std.strings.*
+import std.io.*
+import cleverfx.host.loaders.*
+
+@limits(heap = 3072 MiB)
+
+fun loadInput(fs: &mut Fs, path: &Bytes): Result<Bytes, String> {
+  var b = Bytes()
+  val r = fs.withMappedFile(path) { view ->
+      if (view.len <= 1073741824u64) { b.append(view) }
+    1u64
+  }
+  if (b.len == 0u64) { return Err("missing, empty or oversized input") }
+  Ok(b)
+}
+
+fun writeBytes(fs: &mut Fs, path: &String, b: &Bytes): Bool {
+  val fd = fs.open(path.utf8, 1u64)
+  if (fd == 0u64) { return false }
+  var off = 0u64
+  while (off < b.len) decreases (b.len - off) {
+    val size = smaller(1048576u64, b.len - off)
+    val n = fs.write(fd, b.sub(off, size))
+    if (n == 0u64 || n > size) { break }
+    off = off + n
+  }
+  fs.close(fd)
+  off == b.len
+}
+
+fun exists(fs: &mut Fs, path: &String): Bool {
+  val fd = fs.open(path.utf8, 0u64)
+  if (fd == 0u64) { return false }
+  fs.close(fd)
+  true
+}
+
+fun save(
+  fs: &mut Fs,
+  dir: &String,
+  dep: &String,
+  output: &Output,
+  force: Bool
+): Result<String, String> {
+  val manifest = "$dir/clever.toml"
+  val entry = "$dir/src/main.clvr"
+  if (!force && (exists(
+    fs,
+    manifest
+  ) || exists(fs, entry))) { return Err("scene exists. Pass --force to overwrite") }
+  if (!force) {
+    for (i in 0u64 until output.assets.len) {
+      if (exists(
+        fs,
+        "$dir/${output.assets[i].path}"
+      )) { return Err("asset exists. Pass --force to overwrite") }
+    }
+  }
+  val parts = dir.split("/")
+  var prefix = stringBuilder()
+  for (i in 0u64 until parts.size()) {
+    val part = parts.at(i)
+    if (part != "" && part != ".") {
+      if (prefix.bytes.len > 0u64) { prefix.add("/") }
+      prefix.add(part)
+      fs.mkdir(prefix.bytes)
+    }
+  }
+  fs.mkdir("$dir/src".utf8)
+  fs.mkdir("$dir/assets".utf8)
+  for (i in 0u64 until output.assets.len) {
+    val path = "$dir/${output.assets[i].path}"
+    if (!writeBytes(fs, path, output.assets[i].bytes)) { return Err("cannot write $path") }
+  }
+  val toml = "[package]\nname = \"imported_scene\"\n\n[deps]\ncleverfx = { path = ${quote(dep)} }\n"
+  if (!writeBytes(
+    fs,
+    entry,
+    output.source.utf8
+  ) || !writeBytes(fs, manifest, toml.utf8)) { return Err("cannot write package in $dir") }
+  Ok(output.report.share())
+}
+
+fun openBlend(fs: &mut Fs, file: &String): Result<Blend, String> {
+  val raw = loadInput(fs, file.utf8)?
+  val bytes = unpack(raw)?
+  parseBlend(bytes)
+}
+
+fun run(fs: &mut Fs, args: &Args): Result<String, String> {
+  val file = String.fromUtf8(args.bytes(0u64)) ?: ""
+  if (file == "--test") {
+    val passed = selfTest(fs)?
+    return Ok("PASS ${passed} SDNA layouts, truncation, compression, interpolation, USD and glTF")
+  }
+  val dir = String.fromUtf8(args.bytes(1u64)) ?: ""
+  if (file == "" || dir == "") { return Err("usage: blendimport FILE DIR [--cleverfx PATH] [--frame N | --animate] [--force]") }
+  if (file == "--test-real") { return realTests(fs, dir) }
+  if (file == "--compare-film") {
+    val a = archivedP90(fs, dir, "tfilm", false)?
+    val b = archivedP90(fs, dir, "tfilm2", false)?
+    val c = archivedP90(fs, dir, "tfilm", true)?
+    val d = archivedP90(fs, dir, "tfilm2", true)?
+    return Ok("Archived frame 12 symmetric p90 hair=${c.toFixed(6u32)} surface=${d.toFixed(6u32)}. Relative p90 hair=${a.toFixed(6u32)} surface=${b.toFixed(6u32)}")
+  }
+  if (file.startsWith("/") || dir.startsWith("/")) { return Err("input and output must be relative to CLEVER_ROOT") }
+  var dep = ""
+  val folders = dir.split("/")
+  for (i in 0u64 until folders.size()) {
+    val name = folders.at(i)
+    if (name == "..") { return Err("output must be below CLEVER_ROOT") }
+    if (name != "." && name != "") { dep = if (dep == "") ".." else "$dep/.." }
+  }
+  if (dep == "") { return Err("choose a scene subdirectory") }
+  var bake = false
+  var animate = false
+  var force = false
+  var at: F32? = null
+  var i = 2u64
+  val n = args.len()
+  while (i < n) decreases (n - i) {
+    val opt = String.fromUtf8(args.bytes(i)) ?: ""
+    i = i + 1u64
+    if (opt == "--animate") {
+      animate = true
+      if (i < n && args.bytes(i) == b"1") { i = i + 1u64 }
+    } else if (opt == "--bake" && i < n) {
+      val size = parseU64(String.fromUtf8(args.bytes(i)) ?: "", 10u32)
+      when (size) {
+        is Err -> { return Err("invalid --bake") }
+        is Ok -> { bake = true }
+      }
+      i = i + 1u64
+    }
+    else if (opt == "--force") { force = true }
+    else if (opt == "--cleverfx" && i < n) { dep = String.fromUtf8(args.bytes(i)) ?: ""; i = i + 1u64 }
+    else if (opt == "--frame" && i < n) {
+      val number = parseI64(String.fromUtf8(args.bytes(i)) ?: "", 10u32)
+      when (number) {
+        is Err -> { return Err("invalid --frame") }
+        is Ok -> { at = number.value.toF32() }
+      }
+      i = i + 1u64
+    } else { return Err("unknown or incomplete option $opt") }
+  }
+  if (animate && at != null) { return Err("choose --frame or --animate") }
+  val parts = file.toLowerAscii().split(".")
+  val ext = parts.at(parts.size() - 1u64)
+  if (ext == "glb" || ext == "gltf" || ext == "usd" || ext == "usda" || ext == "vdb" || ext == "cfxvol") {
+    val asset = interchange(fs, file, ext)?
+    return save(fs, dir, dep, asset, force)
+  }
+  val d = openBlend(fs, file)?
+  val output = convert(d, animate, at, bake)?
+  save(fs, dir, dep, output, force)
+}
+
+partial fun main(io: Io): U8 {
+  val (sout, serr, _, fs0, _, _, _, args) = io
+  var out = sout
+  var err = serr
+  var fs = fs0
+  val result = run(fs, args)
+  when (result) {
+    is Err -> { err.println(result.error.utf8); 1u8 }
+    is Ok -> { out.println(result.value.utf8); 0u8 }
+  }
+}

@@ -1,0 +1,202 @@
+package blendimport
+import std.strings.*
+import std.io.*
+import cleverfx.math.*
+import cleverfx.host.loaders.*
+
+data Joint(val name: String, val skin: Basis, val pose: Basis, val length: F32)
+
+private fun boneTree(d: &Blend, bones: &Buf<Ref>, channels: &Buf<Ref>, all: &Buf<Channel>,
+  parent: Basis, frame: F32, joints: &mut Buf<Joint>, depth: U64) decreases (depth) {
+  if (depth == 0u64) { return }
+  for (i in 0u64 until bones.len) {
+    if (joints.len >= 4096u64) { return }
+    val bone = bones[i]
+    val name = d.str(bone, "name")
+    val rest = matrix(d, d.field(bone, "arm_mat"))
+    var delta = identity()
+    for (j in 0u64 until channels.len) {
+      if (d.str(channels[j], "name") == name) {
+        delta = localPose(d, channels[j], frame, all, "pose.bones[\"$name\"].")
+        break
+      }
+    }
+    val pose = parent.times(rest).times(delta)
+    val skin = pose.times(rest.inverse())
+    joints.push(Joint(name, skin, pose, d.real(bone, "length")))
+    boneTree(d, d.list(bone, "childbase"), channels, all, skin, frame, joints, depth - 1u64)
+  }
+}
+
+fun skeleton(d: &Blend, arm: Ref, frame: F32): Buf<Joint> {
+  var result = Buf<Joint>()
+  boneTree(d, d.list(d.ptr(arm, "data"), "bonebase"), d.list(d.ptr(arm, "pose"), "chanbase"),
+    curves(d, arm), identity(), frame, result, 64u64)
+  result
+}
+
+fun attach(d: &Blend, parent: Ref, child: Ref, frame: F32): Basis {
+  val name = d.str(child, "parsubstr")
+  val joints = skeleton(d, parent, frame)
+  for (i in 0u64 until joints.len) {
+    if (joints[i].name == name) {
+      val p = joints[i].pose
+      val n = d.real(child, "parent_bone_head_tail_factor", 1.0f32) * joints[i].length
+      return Basis(p.x, p.y, p.z, p.p + p.y.scale(n))
+    }
+  }
+  identity()
+}
+
+fun modifiers(d: &Blend, o: Ref): Buf<Ref> {
+  var result = Buf<Ref>()
+  var m = d.ptr(d.field(o, "modifiers"), "first")
+  for (i in 0u64 until smaller(d.blocks.len, 1024u64)) {
+    if (m.p == 0u64) { break }
+    val base = d.field(m, "modifier")
+    if ((d.number(base, "mode", 2u64) & 2u64) != 0u64) { result.push(m) }
+    m = d.ptr(if (base.p == 0u64) m else base, "next")
+  }
+  result
+}
+
+fun skinPoints(d: &Blend, o: Ref, arm: Ref, frame: F32, weights: Ref, p: &mut Buf<Vec3>) {
+  val joints = skeleton(d, arm, frame)
+  var groups = d.list(d.ptr(o, "data"), "vertex_group_names")
+  if (groups.len == 0u64) { groups = d.list(o, "defbase") }
+  val toArm = world(d, arm, frame).inverse().times(world(d, o, frame))
+  var palette = Buf<Basis>()
+  for (i in 0u64 until groups.len) {
+    var transform = identity()
+    val name = d.str(groups[i], "name")
+    for (j in 0u64 until joints.len) {
+      if (joints[j].name == name) { transform = toArm.inverse().times(joints[j].skin).times(toArm); break }
+    }
+    palette.push(transform)
+  }
+  for (i in 0u64 until smaller(p.len, d.records(weights))) {
+    val v = d.item(weights, i)
+    val dw = d.ptr(v, "dw")
+    var result = Vec3()
+    var sum = 0.0f32
+    for (k in 0u64 until smaller(d.number(v, "totweight"), d.records(dw))) {
+      val w = d.item(dw, k)
+      val j = d.number(w, "def_nr")
+      if (j < palette.len) {
+        val a = d.real(w, "weight")
+        result = result + palette[j].point(p[i]).scale(a)
+        sum = sum + a
+      }
+    }
+    if (sum > 1.0e-7f32) { p[i] = result.scale(1.0f32 / sum) }
+  }
+}
+
+fun deformed(d: &Blend, o: Ref, g: &Geometry, frame: F32): Buf<Vec3> {
+  val key = d.ptr(d.ptr(o, "data"), "key")
+  val blocks = d.list(key, "block")
+  val all = curves(d, key)
+  var p = g.points.share()
+  for (i in 1u64 until blocks.len) {
+    val b = blocks[i]
+    val relative = d.number(b, "relative")
+    val name = d.str(b, "name")
+    val value = anim(d, all, "key_blocks[\"$name\"].value", 0u64, frame, d.real(b, "curval"))
+    if (relative < blocks.len && value != 0.0f32) {
+      val base = d.ptr(blocks[relative], "data")
+      val dataRef = d.ptr(b, "data")
+      if (p.len * 12u64 <= smaller(base.end - base.p, dataRef.end - dataRef.p)) {
+        for (k in 0u64 until p.len) {
+          p[k] = p[k] + (d.vec(dataRef, k * 3u64) - d.vec(base, k * 3u64)).scale(value)
+        }
+      }
+    }
+  }
+  val mods = modifiers(d, o)
+  for (i in 0u64 until mods.len) {
+    val m = mods[i]
+    if (d.kind(m) == "ArmatureModifierData") { skinPoints(
+      d,
+      o,
+      d.ptr(m, "object"),
+      frame,
+      g.weights,
+      p
+    ) }
+    if (d.kind(m) == "SimpleDeformModifierData" && d.number(
+      m,
+      "mode"
+    ) == 2u64 && d.number(m, "deform_axis") == 0u64) {
+      val name = d.str(d.field(m, "modifier"), "name")
+      val angle =
+        anim(d, curves(d, o), "modifiers[\"$name\"].angle", 0u64, frame, d.real(m, "factor"))
+      var lo = p[0u64].z
+      var hi = lo
+      for (k in 0u64 until p.len) { lo = -maximum(-lo, -p[k].z); hi = maximum(hi, p[k].z) }
+      if (angle.abs() > 0.00001f32 && hi > lo) {
+        val r = (hi - lo) / angle
+        for (k in 0u64 until p.len) {
+          val v = p[k]
+          val t = v.z / r
+          p[k] = v3(v.x, (v.y + r) * t.cos() - r, (v.y + r) * t.sin())
+        }
+      }
+    }
+  }
+  p
+}
+
+data Film(val first: F32, val count: U64, val fps: U64, val width: U64, val height: U64)
+fun deformAsset(
+  d: &Blend,
+  o: Ref,
+  g: &Geometry,
+  film: Film,
+  slot: U64,
+  flip: Bool
+): Result<Bytes, String> {
+  var unique = emptyIndex()
+  var vertices = Buf<U64>()
+  var uv = Bytes()
+  var tris = Bytes()
+  for (i in 0u64 until g.faces.len) {
+    val f = g.faces[i]
+    if (f.slot == slot) {
+      var first = 0u64
+      var prev = 0u64
+      for (k in 0u64 until f.n) {
+        val c = g.corners[f.start + k]
+        val key =
+          (c.v.toU128() << 64u128) | (c.u.toBits().toU128() << 32u128) | c.t.toBits().toU128()
+        val j = unique.lookup(key, vertices.len)
+        if (j == vertices.len) {
+          unique.insert(key, j); vertices.push(c.v); putF32(uv, c.u); putF32(uv, c.t)
+        }
+        if (k == 0u64) { first = j }
+        if (k >= 2u64) { indexTri(tris, first, prev, j, flip) }
+        prev = j
+      }
+    }
+  }
+  if (vertices.len * 12u64 * film.count > 536870912u64) { return Err("deformation exceeds 512 MiB") }
+  var out = Bytes()
+  out.append(b"CFXD0001"); putU32(out, 1u32); putU32(out, 1u32)
+  putU32(out, vertices.len.truncU32()); putU32(out, (tris.len / 12u64).truncU32())
+  putU32(
+    out,
+    film.count.truncU32()
+  ); putU32(out, film.fps.truncU32()); putU32(out, 1u32); putU32(out, 0u32)
+  putZeros(out, 24u64); out.append(tris); out.append(uv)
+  var low = gray(1.0e30f32)
+  var high = low.neg()
+  for (k in 0u64 until film.count) {
+    val p = deformed(d, o, g, film.first + k.toF32())
+    for (i in 0u64 until vertices.len) {
+      val v = p[vertices[i]]
+      putXYZ(out, v); low = minVec(low, v); high = maxVec(high, v)
+    }
+  }
+  var bounds = Bytes(); putXYZ(bounds, low); putXYZ(bounds, high)
+  for (i in 0u64 until 24u64) { out[40u64 + i] = bounds[i] }
+  Ok(out)
+}

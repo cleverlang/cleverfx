@@ -1,0 +1,122 @@
+package zstd
+
+// Bit-level helpers shared by the decoder and the encoder.
+//
+// Backward bitstreams (RFC 8878 §4.1): FSE and Huffman streams are written forward and
+// read from their end towards their start. The last byte holds a 1 marker above its
+// padding (zero) bits; the first bit read is the one just below the marker. A reader is
+// three U64s, kept in locals by its user:
+//
+//   bits  the 8 bytes src[ptr, ptr + 8) as a little-endian word (for a stream shorter than
+//         8 bytes: its bytes, in the low end, the missing top bytes counted as consumed)
+//   cons  how many bits of `bits` have been consumed, counted from the most significant;
+//         at most 64 while the stream is not overconsumed
+//   ptr   the offset of the low byte of `bits`: start <= ptr, and ptr + 8 <= end (a long
+//         stream) or ptr == start (a short one)
+//
+// A stream is consumed exactly when ptr == start and cons == 64 (`bitDone`). Reads
+// never trap: shift counts are masked, so reading past the start gives meaningless bits,
+// and the decoders reject an overconsumed stream (cons > 64 once ptr == start).
+
+// floor(log2(x)) for x >= 1 (0 for x = 0), by binary search (law `highbit_spec`; the
+// solver blasts these compares and constant shifts, where `clz` would not be). Only table
+// building uses it, on values below 2^17.
+inline fun highbit32(x: U32): U32 {
+  var v = x
+  var h = 0u32
+  if (v >= 0x10000u32) { v = v >> 16; h = h | 16u32 }
+  if (v >= 0x100u32) { v = v >> 8; h = h | 8u32 }
+  if (v >= 0x10u32) { v = v >> 4; h = h | 4u32 }
+  if (v >= 4u32) { v = v >> 2; h = h | 2u32 }
+  if (v >= 2u32) { h = h | 1u32 }
+  h & 31u32
+}
+inline fun highbit(x: U64): U64 = if (x > 0xFFFFFFFFu64) { 32u64 } else { highbit32(x.truncU32()).toU64() }
+
+// The window with its consumed bits shifted out (the unread ones on top).
+inline fun bitAlign(bits: U64, cons: U64): U64 = bits << (cons & 63u64)
+
+// The top nb bits of y (0 <= nb <= 63) as an integer (laws bit_top_*).
+inline fun bitTop(y: U64, nb: U64): U64 = (y >> 1u64) >> ((63u64 - (nb & 63u64)) & 63u64)
+
+// The same for 1 <= nb <= 63, one shift fewer (law bit_top_fast).
+inline fun bitTopFast(y: U64, nb: U64): U64 = y >> ((64u64 -% nb) & 63u64)
+
+// The next `nb` bits after the `cons` consumed ones, as an integer.
+inline fun bitLook(bits: U64, cons: U64, nb: U64): U64 = bitTop(bitAlign(bits, cons), nb)
+
+// The same for 1 <= nb <= 63 (a Huffman or FSE table index).
+inline fun bitLookFast(bits: U64, cons: U64, nb: U64): U64 = bitTopFast(bitAlign(bits, cons), nb)
+
+// The bytes of a stream shorter than 8 bytes as a little-endian word.
+fun bitShortWord(src: &Bytes, start: U64, end: U64): U64 {
+  var w = 0u64
+  if (start > end || end > src.len || end - start > 8u64) { return 0u64 }
+  for (i in 0u64 until end - start) { w = w | (src[start + i].toU64() << (i * 8u64)) }
+  w
+}
+
+// The reader of src[start, end), which must be non-empty with a non-zero last byte:
+// (bits, cons, ptr). Callers check both first (libzstd's BIT_initDStream errors); without
+// them the reader is overconsumed from the start.
+fun bitInit(src: &Bytes, start: U64, end: U64): (U64, U64, U64) {
+  if (start >= end || end > src.len) { (0u64, 128u64, start) }
+  else if (end - start >= 8u64) { (src.loadLe64(end - 8u64), clz(src[end - 1u64]).toU64() + 1u64, end - 8u64) }
+  else {
+    (bitShortWord(src, start, end), clz(src[end - 1u64]).toU64() + 1u64 + (8u64 - (end - start)) * 8u64, start)
+  }
+}
+
+// Moves the window back over the consumed whole bytes (never below `start`):
+// BIT_reloadDStream without its status. Afterwards cons < 8 unless ptr == start.
+inline fun bitReload(src: &Bytes, start: U64, bits: U64, cons: U64, ptr: U64): (U64, U64, U64) {
+  val k = cons >> 3
+  if (k == 0u64 || ptr < start || ptr > src.len) { (bits, cons, ptr) }
+  else if (k <= ptr - start) {
+    if (src.len - (ptr - k) >= 8u64) { (src.loadLe64(ptr - k), cons & 7u64, ptr - k) } else { (bits, cons, ptr) }
+  } else if (ptr > start && src.len - start >= 8u64) {
+    // the start is reached: move back what is left
+    // cons = 8k + (cons & 7) and ptr - start < k
+    (src.loadLe64(start), (cons & 7u64) + (k - (ptr - start)) * 8u64, start)
+  } else { (bits, cons, ptr) }
+}
+
+// The `n` <= 8 bytes at src[at + off ..] as a little-endian integer, 0 when they are not
+// all there (header fields: `at` a frame's start, `off` the field's place in the header).
+fun readLe(src: &Bytes, at: U64, off: U64, n: U64): U64 {
+  var w = 0u64
+  if (at <= src.len && off <= src.len - at && n <= 8u64 && n <= src.len - at - off) {
+    for (i in 0u64 until n) { w = w | (src[at + off + i].toU64() << (i * 8u64)) }
+  }
+  w
+}
+
+// Is the stream consumed exactly?
+inline fun bitDone(start: U64, cons: U64, ptr: U64): Bool = ptr == start && cons == 64u64
+
+// ---------------------------------------------------------------- Laws
+
+// highbit32 is floor(log2): the highest set bit of x is bit h, so 2^h <= x < 2^(h+1)
+law highbit_spec(x: U32): x == 0u32 || (x >> highbit32(x)) == 1u32
+  proof by bv
+
+// A field of nb bits on top of a window reads back as itself (both forms).
+fun topOk(v: U64, nb: U64): Bool {
+  val y = v << (64u64 - nb)
+  bitTop(y, nb) == v && bitTopFast(y, nb) == v
+}
+law bit_top_field(v: U64, nb: U64): !(nb >= 1u64 && nb <= 32u64 && v < (1u64 << nb)) || topOk(v, nb)
+  proof by bv
+
+// A read of nb bits is below 2^nb, whatever the window: a baseline below 2^32 plus nb <= 31
+// extra bits does not wrap, and masking such a read with 2^31 - 1 changes nothing.
+law bit_top_bounded(y: U64, nb: U64): nb > 63u64 || bitTop(y, nb) < (1u64 << nb)
+  proof by bv
+
+// A read of no bits is 0 (the decoders read 0 extra bits this way).
+law bit_top_zero(y: U64): bitTop(y, 0u64) == 0u64
+  proof by bv
+
+// The fast form is the same read for 1 <= nb <= 63.
+law bit_top_fast(y: U64, nb: U64): !(nb >= 1u64 && nb <= 63u64) || bitTopFast(y, nb) == bitTop(y, nb)
+  proof by bv

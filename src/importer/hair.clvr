@@ -1,0 +1,107 @@
+package blendimport
+import std.strings.*
+import std.io.*
+import cleverfx.math.*
+
+fun hairRadius(root: F32, tip: F32, scale: F32, shape: F32, u: F32): F32 {
+  val bend = if (shape < 0.0f32) u.pow(maximum(0.001f32, 1.0f32 + shape))
+  else if (shape > 0.0f32) 1.0f32 - (1.0f32 - u).pow(1.0f32 / maximum(
+    0.001f32,
+    1.0f32 - shape
+  )) else u
+  lerpf(root, tip, bend) * scale * 0.5f32
+}
+
+private fun randomUnit(seed: &mut U32): F32 {
+  seed = seed *% 1664525u32 +% 1013904223u32
+  (seed >> 8u32).toF32() / 16777216.0f32
+}
+
+fun strands(d: &Blend, system: Ref, g: &Geometry, project: &mut Project): Bytes {
+  val cfg = d.ptr(system, "part")
+  val particles = d.ptr(system, "particles")
+  val cached = smaller(d.records(particles), d.number(system, "totpart"))
+  val count = if (cached > 0u64) cached else d.number(cfg, "totpart")
+  val steps = 1u64 << smaller(8u64, d.number(cfg, "ren_step", 3u64))
+  val root = d.real(cfg, "rad_root", 1.0f32)
+  val tip = d.real(cfg, "rad_tip")
+  val scale = d.real(cfg, "rad_scale", 0.01f32)
+  val shape = d.real(cfg, "shape")
+  val length = d.real(cfg, "normfac") * 4.0f32
+  if (cached == 0u64) { project.loss("Hair has no saved ParticleData. Generated approximate strands from emitter and settings") }
+  if (d.number(cfg, "childtype") != 0u64) { project.loss("Procedural child hairs omitted") }
+  if (count > 500000u64 || count * (steps + 1u64) > 5000000u64) { project.loss("Hair exceeds strand budget"); return Bytes() }
+  var seed = d.number(system, "seed").truncU32()
+  val normals = smoothNormals(g, g.points)
+  // Sample triangles by surface area. A quad contributes both halves.
+  var cumulative = Buf<F32>()
+  var faceIndex = Buf<U64>()
+  var lastCorner = Buf<U64>()
+  var total = 0.0f32
+  for (i in 0u64 until g.faces.len) {
+    val f = g.faces[i]
+    val a = g.points[g.corners[f.start].v]
+    for (j in 2u64 until f.n) {
+      val b = g.points[g.corners[f.start + j - 1u64].v]
+      val c = g.points[g.corners[f.start + j].v]
+      total = total + (b - a).cross(c - a).len()
+      cumulative.push(total)
+      faceIndex.push(i)
+      lastCorner.push(j)
+    }
+  }
+  var text = stringBuilder()
+  var index = 1u64
+  for (i in 0u64 until count) {
+    val particle = d.item(particles, i)
+    val hair = d.ptr(particle, "hair")
+    val keys = smaller(d.records(hair), d.number(particle, "totkey"))
+    val target = randomUnit(seed) * total
+    var lo = 0u64
+    var hi = cumulative.len
+    while (lo < hi) decreases (hi - lo) {
+      val mid = lo + (hi - lo) / 2u64
+      if (cumulative[mid] < target) { lo = mid + 1u64 } else { hi = mid }
+    }
+    val tri = smaller(lo, cumulative.len - 1u64)
+    val face = g.faces[if (keys > 1u64) smaller(
+      d.number(particle, "num"),
+      g.faces.len - 1u64
+    ) else faceIndex[tri]]
+    val fuv = d.field(particle, "fuv")
+    val a = randomUnit(seed).sqrt()
+    val b = randomUnit(seed)
+    var p = Vec3()
+    var normal = Vec3()
+    val corners = if (keys > 1u64) smaller(face.n, 4u64) else 3u64
+    for (j in 0u64 until corners) {
+      val local = if (keys > 1u64 || j == 0u64) j else lastCorner[tri] + j - 2u64
+      val v = g.corners[face.start + local].v
+      val u = if (keys > 1u64) d.floatAt(
+        fuv,
+        j
+      ) else if (j == 0u64) 1.0f32 - a else if (j == 1u64) a * (1.0f32 - b) else if (j == 2u64) a *
+        b else 0.0f32
+      p = p + g.points[v].scale(u)
+      normal = normal + normals[v].scale(u)
+    }
+    val z = normal.norm()
+    val edge = g.points[g.corners[face.start + 1u64].v] - g.points[g.corners[face.start].v]
+    val y = z.cross(edge).norm()
+    val basis = Basis(y.cross(z), y, z, p)
+    val n = if (keys > 1u64) smaller(keys, 1024u64) else steps + 1u64
+    var line = stringBuilder()
+    line.add("l")
+    for (j in 0u64 until n) {
+      val t = j.toF32() / (n - 1u64).toF32()
+      val point = if (keys > 1u64) basis.point(d.vec(d.field(d.item(hair, j), "co"))) else p +
+        z.scale(t * length)
+      val rad = hairRadius(root, tip, scale, shape, t)
+      text.add("v ${point.x.toFixed(7u32)} ${point.y.toFixed(7u32)} ${point.z.toFixed(7u32)} ${rad.toFixed(8u32)}\n")
+      line.add(" $index"); index = index + 1u64
+    }
+    text.add(line.build()); text.add("\n")
+    project.count(4u64)
+  }
+  text.bytes.share()
+}

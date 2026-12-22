@@ -1,0 +1,6 @@
+[package]
+name = "blendimport"
+
+[deps]
+cleverfx = { path = "../.." }
+zstd = { path = "vendor/zstd" }

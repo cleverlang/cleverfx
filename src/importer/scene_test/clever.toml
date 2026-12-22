@@ -1,0 +1,5 @@
+[package]
+name = "scene_test"
+
+[deps]
+cleverfx = { path = "../../.." }

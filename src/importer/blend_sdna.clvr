@@ -1,0 +1,329 @@
+package blendimport
+import std.strings.*
+import std.io.*
+import cleverfx.host.loaders.*
+import zstd.*
+
+const MAX_BLEND: U64 = 1073741824u64
+
+fun compression(b: &Bytes): String {
+  if (hasMagic(b, 0u64, b"BLENDER")) { return "raw" }
+  if (b.len >= 2u64 && leU16(b, 0u64) == 0x8b1fu32) { return "gzip" }
+  if (b.len >= 4u64 && (leU32(b, 0u64) == 0xfd2fb528u32 ||
+      (leU32(b, 0u64) & 0xfffffff0u32) == 0x184d2a50u32)) { return "zstd" }
+  "unknown"
+}
+
+fun unpack(b: &Bytes): Result<Bytes, String> {
+  val kind = compression(b)
+  if (kind == "raw") { var plain = Bytes(); plain.append(b); return Ok(plain) }
+  if (kind == "zstd") {
+    // Blender writes independent frames followed by a skippable seek table.
+    var ws = Bytes.zeros(WS_SIZE)
+    var cap = 1048576u64
+    for (i in 0u64 until 11u64) {
+      var dest = Bytes.zeros(cap)
+      val n = decompressWs(dest, b, ws)
+      if (!isError(n)) { dest.truncate(n); return Ok(dest) }
+      if (errorCode(n) != ERR_DST_TOO_SMALL) { return Err("zstd error ${errorCode(n)}") }
+      cap = cap * 2u64
+    }
+    return Err("zstd output exceeds limit")
+  }
+  if (kind != "gzip" || b.len < 18u64 || b[2u64] != 8u8 || b[3u64] >= 32u8) {
+    return Err("invalid blend container")
+  }
+  val flags = b[3u64]
+  val end = b.len - 8u64
+  val table = crcTable()
+  var p = 10u64
+  if ((flags & 4u8) != 0u8) { p = p + 2u64 + leU16(b, p).toU64() }
+  for (mask in 3u32 until 5u32) {
+    if ((flags.toU32() & (1u32 << mask)) != 0u32) {
+      while (p < end && b[p] != 0u8) decreases (end - p) { p = p + 1u64 }
+      p = p + 1u64
+    }
+  }
+  if ((flags & 2u8) != 0u8) {
+    if (p + 2u64 > end || (crcUpdate(table, 0u32, b, 0u64, p) & 65535u32) != leU16(b, p)) {
+      return Err("bad gzip header CRC")
+    }
+    p = p + 2u64
+  }
+  var dest = Bytes()
+  val stop = inflateRaw(b, p, end, dest, MAX_BLEND)?
+  if (stop != end || dest.len != leU32(b, end + 4u64).toU64() ||
+      crcUpdate(table, 0u32, dest, 0u64, dest.len) !=
+      leU32(b, end)) { return Err("bad gzip trailer") }
+  Ok(dest)
+}
+
+data Header(val size: U64, val ptr: U64, val big: Bool, val version: U64)
+data Block(
+  val code: String,
+  val old: U64,
+  val sdna: U64,
+  val count: U64,
+  val start: U64,
+  val end: U64
+)
+data Field(val name: String, val typ: U64, val offset: U64, val size: U64, val pointer: Bool)
+data Layout(val fields: Buf<Field>, val types: Buf<String>, val sizes: Buf<U64>,
+  val first: Buf<U64>, val counts: Buf<U64>, val structs: Buf<U64>)
+data Blend(
+  val bytes: Bytes,
+  val h: Header,
+  val blocks: Buf<Block>,
+  val pointers: Index,
+  val previous: Buf<U64>,
+  val dna: Layout
+)
+// Zero offset denotes a missing member or null pointer. end is exclusive.
+data Ref(val p: U64 = 0u64, val typ: U64 = 0u64, val end: U64 = 0u64)
+
+fun word(b: &Bytes, p: U64, n: U64, big: Bool): U64 {
+  if (p > b.len || n > b.len - p) { return 0u64 }
+  if (n == 1u64) { return b[p].toU64() }
+  if (n == 2u64) { return (if (big) beU16(b, p) else leU16(b, p)).toU64() }
+  if (n == 4u64) { return (if (big) beU32(b, p) else leU32(b, p)).toU64() }
+  if (n != 8u64) { return 0u64 }
+  if (!big) { return leU64(b, p) }
+  (beU32(b, p).toU64() << 32u64) | beU32(b, p + 4u64).toU64()
+}
+
+fun header(b: &Bytes): Result<Header, String> {
+  if (b.len < 12u64 || !hasMagic(b, 0u64, b"BLENDER")) { return Err("missing BLENDER") }
+  val ext = hasMagic(b, 7u64, b"17-01")
+  val size = if (ext) 17u64 else 12u64
+  val order = if (ext) 12u64 else 8u64
+  if (b.len < size || (!ext && b[7u64] != 45u8 && b[7u64] != 95u8) ||
+      (b[order] != 118u8 && b[order] != 86u8)) { return Err("unsupported blend header") }
+  var ver = 0u64
+  for (i in order + 1u64 until size) {
+    if (b[i] < 48u8 || b[i] > 57u8) { return Err("invalid Blender version") }
+    ver = ver * 10u64 + (b[i] - 48u8).toU64()
+  }
+  Ok(Header(size, if (b[7u64] == 95u8) 4u64 else 8u64, b[order] == 86u8, ver))
+}
+
+fun align4(n: U64): U64 = n + (4u64 - n % 4u64) % 4u64
+
+private fun strings(b: &Bytes, pos: &mut U64, big: Bool): Result<Buf<String>, String> {
+  val count = word(b, pos, 4u64, big)
+  pos = pos + 4u64
+  if (count == 0u64 || count > 65536u64) { return Err("bad DNA string count") }
+  var list = Buf<String>()
+  for (i in 0u64 until count) {
+    val start = pos
+    while (pos < b.len && b[pos] != 0u8) decreases (b.len - pos) { pos = pos + 1u64 }
+    if (pos >= b.len) { return Err("unterminated DNA name") }
+    list.push(textOf(b, start, pos))
+    pos = pos + 1u64
+  }
+  pos = align4(pos)
+  Ok(list)
+}
+
+data Decl(val name: String, val ptr: Bool, val mult: U64)
+private fun declaration(s: &String): Result<Decl, String> {
+  val b = s.utf8
+  var a = 0u64
+  var ptr = false
+  while (a < b.len && (b[a] == 42u8 || b[a] == 40u8)) decreases (b.len - a) {
+    if (b[a] == 42u8) { ptr = true }
+    a = a + 1u64
+  }
+  var end = a
+  while (end < b.len && b[end] != 91u8 && b[end] != 41u8) decreases (b.len - end) { end = end + 1u64 }
+  var product = 1u64
+  var dim = 0u64
+  for (i in end until b.len) {
+    if (b[i] == 91u8) { dim = 0u64 }
+    if (b[i] >= 48u8 && b[i] <= 57u8) { dim = dim * 10u64 + (b[i] - 48u8).toU64() }
+    if (b[i] == 93u8) { product = product * dim }
+    if (dim > 65535u64 || product > 65535u64) { return Err("DNA dimension too large") }
+  }
+  Ok(Decl(textOf(b, a, end), ptr, product))
+}
+
+fun parseDNA(b: &Bytes, h: Header): Result<Layout, String> {
+  if (!hasMagic(b, 0u64, b"SDNANAME")) { return Err("missing SDNA NAME") }
+  var p = 8u64
+  val names = strings(b, p, h.big)?
+  if (!hasMagic(b, p, b"TYPE")) { return Err("missing TYPE") }
+  p = p + 4u64
+  val types = strings(b, p, h.big)?
+  if (!hasMagic(b, p, b"TLEN")) { return Err("missing TLEN") }
+  p = p + 4u64
+  var sizes = Buf<U64>()
+  var first = Buf<U64>()
+  var counts = Buf<U64>()
+  for (i in 0u64 until types.len) {
+    sizes.push(word(b, p, 2u64, h.big))
+    first.push(0u64); counts.push(0u64)
+    p = p + 2u64
+  }
+  p = align4(p)
+  if (!hasMagic(b, p, b"STRC")) { return Err("missing STRC") }
+  val n = word(b, p + 4u64, 4u64, h.big)
+  p = p + 8u64
+  if (n == 0u64 || n > types.len) { return Err("bad STRC count") }
+  var fields = Buf<Field>()
+  var structs = Buf<U64>()
+  for (i in 0u64 until n) {
+    val t = word(b, p, 2u64, h.big)
+    val count = word(b, p + 2u64, 2u64, h.big)
+    p = p + 4u64
+    if (t >= types.len || !inRange(p, count, 4u64, b.len) || fields.len + count > 1000000u64) {
+      return Err("bad struct definition")
+    }
+    structs.push(t)
+    first[t] = fields.len
+    counts[t] = count
+    var offset = 0u64
+    for (k in 0u64 until count) {
+      val ft = word(b, p, 2u64, h.big)
+      val fn = word(b, p + 2u64, 2u64, h.big)
+      p = p + 4u64
+      if (ft >= types.len || fn >= names.len) { return Err("bad field index") }
+      val decl = declaration(names[fn])?
+      val (name, ptr, mult) = decl
+      val size = (if (ptr) h.ptr else sizes[ft]) * mult
+      fields.push(Field(name, ft, offset, size, ptr))
+      offset = offset + size
+    }
+    if (offset > sizes[t]) { return Err("fields exceed TLEN for ${types[t]}") }
+  }
+  Ok(Layout(fields, types, sizes, first, counts, structs))
+}
+
+fun parseBlend(b: Bytes): Result<Blend, String> {
+  val h = header(b)?
+  val ext = h.size == 17u64
+  val width = if (ext) 32u64 else 16u64 + h.ptr
+  var p = h.size
+  var blocks = Buf<Block>()
+  var previous = Buf<U64>()
+  var ptrs = emptyIndex()
+  var start = 0u64
+  var size = 0u64
+  var done = false
+  while (p < b.len) decreases (b.len - p) {
+    if (b.len - p < width || blocks.len >= 4000000u64) { return Err("truncated or excessive BHeads") }
+    var end = p
+    for (i in p until p + 4u64) { if (b[i] == 0u8) { break }; end = i + 1u64 }
+    val code = textOf(b, p, end)
+    val old = word(b, p + 8u64, h.ptr, h.big)
+    val sdna = word(b, p + (if (ext) 4u64 else 8u64 + h.ptr), 4u64, h.big)
+    val len = if (ext) word(b, p + 16u64, 8u64, h.big) else word(b, p + 4u64, 4u64, h.big)
+    val count =
+      if (ext) word(b, p + 24u64, 8u64, h.big) else word(b, p + 12u64 + h.ptr, 4u64, h.big)
+    p = p + width
+    if (len > b.len - p) { return Err("block extends beyond file") }
+    if (code == "ENDB") { done = true; break }
+    if (code == "DNA1") { start = p; size = len }
+    previous.push(ptrs.lookup(old.toU128(), 0xffffffffffffffffu64))
+    if (old != 0u64) { ptrs.insert(old.toU128(), blocks.len) }
+    blocks.push(Block(code, old, sdna, count, p, p + len))
+    p = p + len
+  }
+  if (!done || size == 0u64) { return Err("missing DNA1 or ENDB") }
+  val dna = parseDNA(b.sub(start, size), h)?
+  for (i in 0u64 until blocks.len) {
+    val k = blocks[i].share()
+    if (k.sdna >= dna.structs.len || (k.sdna != 0u64 &&
+        !inRange(k.start, k.count, dna.sizes[dna.structs[k.sdna]], k.end))) {
+      return Err("bad SDNA index or count in block ${i}")
+    }
+  }
+  Ok(Blend(b, h, blocks, ptrs, previous, dna))
+}
+
+impl Blend {
+  fun block(&this, i: U64): Ref {
+    if (i >= this.blocks.len) { return Ref() }
+    val b = this.blocks[i].share()
+    Ref(b.start, this.dna.structs[b.sdna], b.end)
+  }
+
+  fun resolve(&this, old: U64): Ref =
+    this.block(this.pointers.lookup(old.toU128(), this.blocks.len))
+
+  fun kind(&this, r: Ref): String = if (r.p == 0u64) "" else this.dna.types[r.typ].share()
+
+  fun item(&this, r: Ref, i: U64): Ref {
+    val n = this.dna.sizes[r.typ]
+    if (n == 0u64 || i >= (r.end - r.p) / n) { return Ref() }
+    Ref(r.p + i * n, r.typ, r.end)
+  }
+
+  fun field(&this, r: Ref, key: &String): Ref {
+    if (r.p == 0u64) { return Ref() }
+    val first = this.dna.first[r.typ]
+    for (i in first until first + this.dna.counts[r.typ]) {
+      val f = this.dna.fields[i].share()
+      if (f.name == key && f.offset + f.size <= r.end - r.p) {
+        val p = r.p + f.offset
+        return Ref(p, f.typ, p + f.size)
+      }
+    }
+    Ref()
+  }
+
+  fun uint(&this, r: Ref, off: U64, n: U64): U64 {
+    if (off > r.end - r.p || n > r.end - r.p - off) { return 0u64 }
+    word(this.bytes, r.p + off, n, this.h.big)
+  }
+
+  // DATA addresses (in particular 5.3 AttributeArray wrappers) may be reused
+  // across IDs. Prefer the first forward definition for a local pointer.
+  fun local(&this, owner: Ref, old: U64): Ref {
+    var i = this.pointers.lookup(old.toU128(), this.blocks.len)
+    if (i >= this.blocks.len) { return Ref() }
+    while (this.previous[i] < i && this.blocks[this.previous[i]].start > owner.p) decreases (i) {
+      i = this.previous[i]
+    }
+    this.block(i)
+  }
+  fun ptr(&this, r: Ref, key: &String): Ref =
+    this.local(r, this.uint(this.field(r, key), 0u64, this.h.ptr))
+  fun indirect(&this, r: Ref, i: U64): Ref {
+    if (i >= (r.end - r.p) / this.h.ptr) { return Ref() }
+    this.local(r, this.uint(r, i * this.h.ptr, this.h.ptr))
+  }
+
+  fun number(&this, r: Ref, key: &String, fallback: U64 = 0u64): U64 {
+    val f = this.field(r, key)
+    if (f.p == 0u64) fallback else this.uint(f, 0u64, f.end - f.p)
+  }
+
+  fun floatAt(&this, r: Ref, i: U64): F32 {
+    if (i >= (r.end - r.p) / 4u64) { return 0.0f32 }
+    val v = F32.fromBits(this.uint(r, i * 4u64, 4u64).truncU32())
+    if (finite32(v)) v else 0.0f32
+  }
+
+  fun real(&this, r: Ref, key: &String, fallback: F32 = 0.0f32): F32 {
+    val f = this.field(r, key)
+    if (f.p == 0u64) fallback else this.floatAt(f, 0u64)
+  }
+
+  fun stringAt(&this, r: Ref): String {
+    var e = r.p
+    while (e < r.end && this.bytes[e] != 0u8 && e - r.p < 8192u64) decreases (r.end - e) { e = e + 1u64 }
+    textOf(this.bytes, r.p, e)
+  }
+  fun str(&this, r: Ref, key: &String): String = this.stringAt(this.field(r, key))
+  fun list(&this, r: Ref, key: &String): Buf<Ref> {
+    var out = Buf<Ref>()
+    var seen = emptyIndex()
+    var x = this.ptr(this.field(r, key), "first")
+    for (i in 0u64 until this.blocks.len) {
+      if (x.p == 0u64 || (seen.contains(x.p))) { break }
+      seen.visit(x.p)
+      out.push(x)
+      x = this.ptr(x, "next")
+    }
+    out
+  }
+}

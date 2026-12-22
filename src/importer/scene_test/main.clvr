@@ -1,0 +1,24 @@
+package scene_test
+import std.strings.*
+import cleverfx.scene.*
+import cleverfx.types.*
+
+fun main(io: Io): U8 {
+  var scene = newScene()
+  val obj = scene.mesh(Mesh("m.cfxdeform?deform=1"))
+  val lamp = keys("0 1 1 1 0.458333333 2 3 4", 4u32)
+  val surface = keys("0 0 0 0 1 0.458333333 1 0 0 0", 5u32)
+  scene.camera(Cam(orthoScale = 4.0f32))
+  scene.animate(12u32, 24u32) { _, t ->
+      playLight(obj, lamp, t)
+    playMaterial(obj, surface, t)
+  }
+  val stream = String.fromUtf8(scene.stream.share()) ?: ""
+  val ir = String.fromUtf8(scene.ir.share()) ?: ""
+  if (!ir.contains("&loop=0") || !ir.contains("ortho 4") || !stream.contains("\"frame\":11,") ||
+      !stream.contains("\"em\":[2.00000,3.00000,4.00000]") ||
+      !stream.contains("\"rough\":0.00000")) {
+    return 1u8
+  }
+  0u8
+}

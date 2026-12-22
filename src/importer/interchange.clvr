@@ -1,0 +1,148 @@
+package blendimport
+import std.strings.*
+import std.io.*
+import std.json.*
+import std.base64.*
+import cleverfx.math.*
+import cleverfx.host.loaders.*
+
+// Resolve only an adjacent .bin or an embedded base64 buffer. Arbitrary paths
+// from a scene must never grant access to other files under the caller's root.
+fun bundleGltf(fs: &mut Fs, file: &String, raw: &Bytes): Result<Bytes, String> {
+  val parsed = parseJsonBytes(raw)
+  val root = when (parsed) {
+    is Err -> { return Err("invalid glTF JSON") }
+    is Ok -> parsed.value.share()
+  }
+  val buffers = root.get("buffers") ?: return Err("missing buffers")
+  if (buffers.size() != 1u64) { return Err("expected one glTF buffer") }
+  val buf = buffers.at(0u64) ?: return Err("invalid buffer")
+  val src = buf.get("uri") ?: return Err("missing buffer URI")
+  val uri = src.asStr() ?: return Err("invalid buffer URI")
+  var bytes = Bytes()
+  if (uri.startsWith("data:") && uri.contains(";base64,")) {
+    val parts = uri.split(";base64,")
+    bytes = base64Decode(parts.at(1u64).utf8) ?: return Err("invalid base64 buffer")
+  } else {
+    if (!uri.endsWith(".bin") || uri.contains("/") || uri.contains("\\") || uri.contains("..")) { return Err("expected sibling .bin") }
+    val slash = file.rfind("/")
+    val prefix = if (slash != null) file.slice(0u64, slash + 1u64) ?: "" else ""
+    bytes = loadInput(fs, "$prefix$uri".utf8)?
+  }
+  if (glbNum(
+    buf,
+    glbGet(buf, buf.node(), "byteLength"),
+    GLB_NONE
+  ) != bytes.len) { return Err("buffer size mismatch") }
+  var json = stringBuilder()
+  json.add("{")
+  for (i in 0u64 until root.size()) {
+    val key = root.keyAt(i) ?: return Err("invalid object")
+    val v = root.get(key) ?: return Err("missing member")
+    if (i > 0u64) { json.add(",") }
+    json.add(quote(key)); json.add(":")
+    if (key == "buffers") { json.add("[{\"byteLength\":${bytes.len}}]") } else { json.add(v.stringify()) }
+  }
+  json.add("}")
+  Ok(wrapGlb(json.build(), bytes))
+}
+
+private fun usdArray(body: &String, field: &String): Result<Buf<F32>, String> {
+  val p = body.find(field) ?: return Err("missing USD $field")
+  val open = body.findFrom("[", p) ?: return Err("expected USD array")
+  val close = body.findFrom("]", open) ?: return Err("unterminated USD array")
+  val bytes = body.utf8
+  var out = Buf<F32>()
+  var i = open + 1u64
+  while (i < close) decreases (close - i) {
+    val c = bytes[i]
+    if (c <= 32u8 || c == 40u8 || c == 41u8 || c == 44u8) { i = i + 1u64 }
+    else {
+      var j = i
+      while (j < close && bytes[j] > 32u8 && bytes[j] != 44u8 && bytes[j] != 41u8) decreases (close - j) { j = j + 1u64 }
+      val x = parseF32In(bytes, i, j)
+      when (x) {
+        is Err -> { return Err("invalid USD value") }
+        is Ok -> {
+          if (!finite32(x.value)) { return Err("nonfinite USD value") }
+          out.push(x.value)
+        }
+      }
+      i = j
+    }
+  }
+  Ok(out)
+}
+
+// Static Mesh prim subset of an ASCII OpenUSD layer. No stage composition.
+fun usdMesh(body: &String, zUp: Bool): Result<Bytes, String> {
+  val xyz = usdArray(body, "points")?
+  val sizes = usdArray(body, "faceVertexCounts")?
+  val index = usdArray(body, "faceVertexIndices")?
+  if (xyz.len % 3u64 != 0u64 || sizes.len == 0u64) { return Err("invalid USD mesh") }
+  var points = Buf<Vec3>()
+  var faces = Buf<Face>()
+  var corners = Buf<Corner>()
+  var normals = Buf<Vec3>()
+  for (i in 0u64 until xyz.len / 3u64) {
+    val v = v3(xyz[3u64 * i], xyz[3u64 * i + 1u64], xyz[3u64 * i + 2u64])
+    points.push(if (zUp) v else v3(v.x, -v.z, v.y)); normals.push(Vec3())
+  }
+  var pos = 0u64
+  for (i in 0u64 until sizes.len) {
+    val count = sizes[i]
+    if (count < 3.0f32 || count > 1000000.0f32 || count.floor() != count || count.truncU64() > index.len - pos) { return Err("bad USD face") }
+    faces.push(Face(pos, count.truncU64(), 0u64, false))
+    pos = pos + count.truncU64()
+  }
+  if (pos != index.len) { return Err("unused USD indices") }
+  for (i in 0u64 until index.len) {
+    val j = index[i]
+    if (j < 0.0f32 || j >= points.len.toF32() || j.floor() != j) { return Err("bad USD index") }
+    corners.push(Corner(j.truncU64(), 0.0f32, 0.0f32))
+  }
+  val g = Geometry(points, corners, faces, Buf<U64>(), normals, Ref())
+  Ok(glbAsset(g, g.points, 0u64, body.contains("leftHanded")))
+}
+
+fun interchange(fs: &mut Fs, file: &String, ext: &String): Result<Output, String> {
+  val raw = loadInput(fs, file.utf8)?
+  var project = newProject()
+  project.line("camera(Cam())")
+  project.line("sky(Sky())")
+  if (ext == "glb" || ext == "gltf") {
+    val bytes = if (ext == "gltf") bundleGltf(fs, file, raw)? else raw.share()
+    val mesh = glbLoad(bytes, "")?
+    if (mesh.triCount() == 0u64) { return Err("empty glTF") }
+    project.asset("assets/model.glb", bytes)
+    project.line("mesh(Mesh(\"assets/model.glb\"))")
+    project.count(0u64); project.count(1u64)
+    project.loss("Static glTF default scene. Cameras, lights, animation and external images require separate setup")
+  } else if (ext == "usd" || ext == "usda") {
+    if (!hasMagic(raw, 0u64, b"#usda")) { return Err("only ASCII OpenUSD layers are supported") }
+    val text = String.fromUtf8(raw) ?: return Err("invalid USD text")
+    val meshes = text.split("def Mesh ")
+    if (meshes.size() < 2u64) { return Err("no explicit Mesh prim") }
+    for (i in 1u64 until meshes.size()) {
+      val glb = usdMesh(meshes.at(i), text.contains("upAxis = \"Z\""))?
+      project.asset("assets/part$i.glb", glb)
+      project.line("mesh(Mesh(\"assets/part$i.glb\"))")
+      project.count(0u64); project.count(1u64)
+    }
+    project.loss("ASCII USD local mesh positions and topology only. No transforms, materials, subdivision, composition or motion")
+  } else if (ext == "cfxvol") {
+    val volume = cfxvOpen(raw)?
+    project.asset("assets/grid.cfxvol", raw)
+    project.line("volume(Volume(\"assets/grid.cfxvol\"))")
+  } else {
+    if (raw.len < 16u64 || leU64(
+      raw,
+      0u64
+    ) != 0x56444220u64) { return Err("invalid OpenVDB signature") }
+    project.asset("assets/grid.vdb", raw)
+    project.line("// OpenVDB source assets/grid.vdb. Convert to assets/grid.cfxvol to enable the volume.")
+    project.line("// volume(Volume(\"assets/grid.cfxvol\"))")
+    project.loss("OpenVDB grid retained as a reference. Sparse voxel conversion is unavailable")
+  }
+  Ok(finish(project, Film(1.0f32, 1u64, 24u64, 1920u64, 1080u64), "agx"))
+}

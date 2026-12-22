@@ -1,0 +1,552 @@
+package blendimport
+import std.strings.*
+import std.io.*
+import cleverfx.math.*
+import cleverfx.host.loaders.*
+import cleverfx.scene.*
+
+data Asset(val path: String, val bytes: Bytes)
+data Project(val assets: Buf<Asset>, val notes: Buf<String>, val setup: StringBuilder,
+  val tracks: StringBuilder, val play: StringBuilder, val counts: Buf<U64>)
+
+fun newProject(): Project {
+  var counts = Buf<U64>()
+  for (i in 0u64 until 6u64) { counts.push(0u64) }
+  Project(Buf<Asset>(), Buf<String>(), stringBuilder(), stringBuilder(), stringBuilder(), counts)
+}
+impl Project {
+  fun loss(&mut this, note: String) {
+    for (i in 0u64 until this.notes.len) { if (this.notes[i] == note) { return } }
+    this.notes.push(note)
+  }
+  fun asset(&mut this, path: String, bytes: Bytes) {
+    for (i in 0u64 until this.assets.len) { if (this.assets[i].path == path) { return } }
+    this.assets.push(Asset(path, bytes))
+  }
+  fun line(&mut this, text: &String) { this.setup.add("    $text\n") }
+  fun count(&mut this, i: U64) { this.counts[i] = this.counts[i] + 1u64 }
+}
+
+fun decimal(x: F32, precision: U32): String {
+  if (!finite32(x) || x == 0.0f32) { return "0.0" }
+  val s = x.toFixed(precision)
+  val b = s.utf8
+  var end = b.len
+  while (end > 1u64 && b[end - 1u64] == 48u8 && b[end - 2u64] != 46u8) decreases (end) { end = end - 1u64 }
+  textOf(b, 0u64, end)
+}
+fun num(x: F32): String = "${decimal(x,7u32)}f32"
+fun vec(v: Vec3): String = "v3(${num(v.x)}, ${num(v.y)}, ${num(v.z)})"
+fun identifier(name: &String, serial: U64): String {
+  val b = name.toLowerAscii().utf8
+  var s = Bytes()
+  for (i in 0u64 until smaller(40u64, b.len)) {
+    val c = b[i]
+    if ((c >= 97u8 && c <= 122u8) || (s.len > 0u64 && c >= 48u8 && c <= 57u8)) { s.push(c) }
+  }
+  if (s.len == 0u64) { s.push(111u8) }
+  val stem = String.fromUtf8(s) ?: "obj"
+  "${stem}N$serial"
+}
+fun pushVec(out: &mut Buf<F32>, v: Vec3) { out.push(v.x); out.push(v.y); out.push(v.z) }
+
+// Rows contain values only. Compress linear runs while retaining both endpoints.
+fun track(project: &mut Project, name: &String, v: &Buf<F32>, film: Film): Bool {
+  if (film.count < 2u64 || v.len == 0u64) { return false }
+  val s = v.len / film.count
+  var changed = false
+  for (i in s until v.len) { if (v[i] != v[i % s]) { changed = true; break } }
+  if (!changed) { return false }
+  project.tracks.add("    val $name = keys(\"")
+  for (k in 0u64 until film.count) {
+    val j = k * s
+    var keep = k == 0u64 || k + 1u64 == film.count
+    if (!keep) {
+      for (i in j until j + s) {
+        if (v[i] - v[i - s] != v[i + s] - v[i]) { keep = true; break }
+      }
+    }
+    if (keep) {
+      if (k != 0u64) { project.tracks.add("\\n") }
+      project.tracks.add(decimal(k.toF32() / film.fps.toF32(), 9u32))
+      for (i in j until j + s) { project.tracks.add(" ${decimal(v[i],7u32)}") }
+    }
+  }
+  project.tracks.add("\", ${s+1u64}u32)\n")
+  true
+}
+
+fun filmOf(d: &Blend, s: Ref, animate: Bool, at: F32?): Film {
+  val r = d.field(s, "r")
+  val a = d.number(r, "sfra", 1u64).truncI32().toF32()
+  val b = d.number(r, "efra", 1u64).truncI32().toF32()
+  val fps = clampf(
+    d.number(r, "frs_sec", 24u64).toF32() / maximum(0.001f32, d.real(r, "frs_sec_base", 1.0f32)) +
+      0.5f32,
+    1.0f32,
+    10000.0f32
+  )
+  val percent = smaller(d.number(r, "size", 100u64), 10000u64)
+  val first = if (animate) a else at ?: d.number(r, "cfra", 1u64).truncI32().toF32()
+  Film(first, if (animate) maximum(1.0f32, b - a + 1.0f32).truncU64() else 1u64, fps.truncU64(),
+    smaller(d.number(r, "xsch", 1920u64), 100000u64) * percent /
+      100u64, smaller(d.number(r, "ysch", 1080u64), 100000u64) * percent / 100u64)
+}
+
+fun cameraSource(d: &Blend, s: Ref, film: Film, project: &mut Project) {
+  val obj = d.ptr(s, "camera")
+  val c = d.ptr(obj, "data")
+  if (d.kind(c) != "Camera") { project.loss("No active camera"); project.line("camera(Cam())"); return }
+  val dof = d.field(c, "dof")
+  val focus = d.ptr(dof, "focus_object")
+  val fit = d.number(c, "sensor_fit")
+  val w = maximum(1.0f32, film.width.toF32())
+  val h = maximum(1.0f32, film.height.toF32())
+  val unit = if (fit == 1u64) w else if (fit == 2u64) h else maximum(w, h)
+  val sensor = if (fit == 2u64) d.real(c, "sensor_y", 24.0f32) else d.real(c, "sensor_x", 36.0f32)
+  val factor = 36.0f32 * unit / (w * maximum(0.001f32, sensor))
+  val shiftX = 2.0f32 * d.real(c, "shiftx") * unit / w
+  val shiftY = 2.0f32 * d.real(c, "shifty") * unit / h
+  val near = d.real(c, "clipsta")
+  val far = d.real(c, "clipend")
+  val ortho = d.number(c, "type") == 1u64
+  if (ortho) { project.loss("Orthographic scale and clip planes require renderer support") }
+  if (d.number(c, "type") > 1u64) { project.loss("Panoramic camera approximated by perspective") }
+  val all = curves(d, c)
+  var rows = Buf<F32>()
+  val extra =
+    ", shiftX = ${num(shiftX)}, shiftY = ${num(shiftY)}, clipStart = ${num(near)}, clipEnd = ${num(far)}"
+  for (i in 0u64 until film.count) {
+    val frame = film.first + i.toF32()
+    val m = world(d, obj, frame)
+    val f = m.z.norm().neg()
+    var level = f.cross(v3(0.0f32, 0.0f32, 1.0f32))
+    if (level.len() < 1.0e-5f32) { level = f.cross(v3(0.0f32, 1.0f32, 0.0f32)) }
+    val turn = (-m.x.dot(level.cross(f))).atan2(m.x.dot(level))
+    val roll = if (i == 0u64) turn else unwrapAngle(turn, rows[(i - 1u64) * 10u64 + 7u64])
+    val lens = anim(d, all, "lens", 0u64, frame, d.real(c, "lens", 50.0f32)) * factor
+    val dist = if (focus.p != 0u64)(world(d, focus, frame).p - m.p).dot(f) else
+      anim(d, all, "dof.focus_distance", 0u64, frame, d.real(dof, "focus_distance", 10.0f32))
+    val target = m.p + f.scale(maximum(0.01f32, dist))
+    val aperture = if ((d.number(dof, "flag") & 1u64) != 0u64) anim(
+      d,
+      all,
+      "dof.aperture_fstop",
+      0u64,
+      frame,
+      d.real(dof, "aperture_fstop")
+    ) * factor else 0.0f32
+    val span = if (ortho) anim(d, all, "ortho_scale", 0u64, frame, d.real(c, "ortho_scale")) * w /
+      unit else 0.0f32
+    if (i == 0u64) {
+      project.line("camera(Cam(pos = ${vec(m.p)}, target = ${vec(target)}, lens = ${num(lens)}, roll = ${num(roll)}, fstop = ${num(aperture)}, orthoScale = ${num(span)}$extra))")
+    }
+    pushVec(
+      rows,
+      m.p
+    ); pushVec(rows, target); rows.push(lens); rows.push(roll); rows.push(aperture); rows.push(span)
+  }
+  if (track(project, "eyeKeys", rows, film)) {
+    project.play.add("      val eye = eyeKeys.at(t)\n      camera(Cam(pos = v3(eye[1u64], eye[2u64], eye[3u64]), target = v3(eye[4u64], eye[5u64], eye[6u64]), lens = eye[7u64], roll = eye[8u64], fstop = eye[9u64], orthoScale = eye[10u64]$extra))\n")
+  }
+}
+
+fun environment(d: &Blend, s: Ref, project: &mut Project) {
+  val w = d.ptr(s, "world")
+  val tree = treeOf(d, w)
+  val bg = source(d, nodeOf(d, tree, "ShaderNodeOutputWorld"), "Surface")
+  val horizon = v3(d.real(w, "horr"), d.real(w, "horg"), d.real(w, "horb"))
+  val col = color(d, bg, "Color", horizon).scale(scalar(d, bg, "Strength", 1.0f32))
+  if (source(
+    d,
+    bg,
+    "Color"
+  ).p != 0u64 || (tree.p != 0u64 && d.str(bg, "idname") != "ShaderNodeBackground")) {
+    project.loss("World network reduced to constant sky")
+  }
+  project.line("sky(Sky(zenith = ${vec(col)}, nadir = ${vec(col)}))")
+  val bounce = smaller(d.number(d.cycles(s, "max_bounces"), "val", 12u64), 30u64)
+  val clamp = d.real(d.cycles(s, "sample_clamp_indirect"), "val", 10.0f32)
+  project.line("bounces(Bounces(diffuse = 4u32, glossy = 4u32, trans = 12u32, total = ${bounce}u32, clamp = ${num(clamp)}))")
+}
+
+fun hidden(d: &Blend, o: Ref, all: &Buf<Channel>, frame: F32): Bool =
+  anim(
+    d,
+    all,
+    "hide_render",
+    0u64,
+    frame,
+    if ((d.visibility(o) & 4u64) != 0u64) 1.0f32 else 0.0f32
+  ) > 0.5f32
+
+fun unwrapAngle(x: F32, previous: F32): F32 = x + TAU * ((previous - x) / TAU + 0.5f32).floor()
+
+fun motion(
+  d: &Blend,
+  place: &Place,
+  name: &String,
+  film: Film,
+  project: &mut Project,
+  lamp: Bool,
+  sun: Bool
+) {
+  if (film.count < 2u64) { return }
+  val all = curves(d, place.obj)
+  val initial = placement(d, place, film.first)
+  var rows = Buf<F32>()
+  for (i in 0u64 until film.count) {
+    val frame = film.first + i.toF32()
+    val m = placement(d, place, frame)
+    val pose = if (lamp) m.times(initial.inverse()) else m
+    pushVec(rows, if (sun) m.z.norm().scale(500.0f32) else m.p)
+    val rot = pose.euler()
+    if (i == 0u64) { pushVec(rows, rot) } else {
+      val last = (i - 1u64) * 9u64 + 3u64
+      pushVec(
+        rows,
+        v3(
+          unwrapAngle(rot.x, rows[last]),
+          unwrapAngle(rot.y, rows[last + 1u64]),
+          unwrapAngle(rot.z, rows[last + 2u64])
+        )
+      )
+    }
+    pushVec(rows, if (hidden(d, place.obj, all, frame)) Vec3() else pose.scales())
+  }
+  if (track(
+    project,
+    "${name}Keys",
+    rows,
+    film
+  )) { project.play.add("      play($name, ${name}Keys, t)\n") }
+}
+
+fun lampSource(d: &Blend, place: &Place, film: Film, project: &mut Project, name: &String) {
+  val lamp = d.ptr(place.obj, "data")
+  val kind = d.number(lamp, "type")
+  val m = placement(d, place, film.first)
+  val all = curves(d, lamp)
+  val tree = treeOf(d, lamp)
+  val n = source(d, nodeOf(d, tree, "ShaderNodeOutputLight"), "#0")
+  val fall = source(d, n, "Strength")
+  val smooth = scalar(d, fall, "Smooth", 0.0f32)
+  val intensity = scalar(d, fall, "Strength", scalar(d, n, "Strength", 1.0f32))
+  val tint = color(d, n, "Color", gray(1.0f32)).scale(intensity)
+  if (fall.p != 0u64 && d.str(
+    fall,
+    "idname"
+  ) != "ShaderNodeLightFalloff") { project.loss("Unsupported light strength node") }
+  val mode = d.number(lamp, "mode")
+  if ((mode & 16777216u64) != 0u64) { project.loss("Light temperature tint omitted") }
+  if (kind == 4u64 && d.real(
+    lamp,
+    "area_spread",
+    PI
+  ) < 3.1f32) { project.loss("Area light spread omitted") }
+  val soft = if ((mode & 2097152u64) != 0u64) "true" else "false"
+  val noShadow = if ((mode & 1u64) == 0u64) "true" else "false"
+  val reach = d.number(d.cycles(lamp, "max_bounces"), "val", 1024u64)
+  val r = maximum(0.001f32, d.real(lamp, "radius", d.real(lamp, "area_size", 0.1f32)))
+  val sun = kind == 1u64
+  val shape = d.number(lamp, "area_shape")
+  val size = d.real(lamp, "area_size", 1.0f32)
+  val sizeY = if (shape == 1u64 || shape == 5u64) d.real(lamp, "area_sizey", size) else size
+  val disk = if (shape == 4u64 || shape == 5u64) 0.88622693f32 else 1.0f32
+  val angle = maximum(0.002f32, d.real(lamp, "sun_angle", 0.009f32)) * 0.5f32
+  val half = angle.sin() / angle.cos() * 0.88622693f32
+  val width = if (sun) half * 1000.0f32 else size * m.x.len() * disk
+  val height = if (sun) width else sizeY * m.y.len() * disk
+  val factor = if (sun) 4.0f32 * half * half else if (kind == 4u64) PI * width *
+    height else 4.0f32 * PI * PI * r * r
+  var values = Buf<F32>()
+  for (i in 0u64 until film.count) {
+    val f = film.first + i.toF32()
+    val energy =
+      anim(d, all, "energy", 0u64, f, d.real(lamp, "energy_new", d.real(lamp, "energy", 1.0f32)))
+    val exposure = anim(d, all, "exposure", 0u64, f, d.real(lamp, "exposure"))
+    val rad = animatedVec(
+      d,
+      all,
+      "color",
+      f,
+      rgbOf(d, lamp, 1.0f32)
+    ).mul(tint).scale(energy * 2.0f32.pow(exposure) / maximum(factor, 1.0e-12f32))
+    pushVec(values, rad)
+    if (i == 0u64) {
+      if (sun || kind == 4u64) {
+        val p = if (sun) m.z.norm().scale(500.0f32) else m.p
+        val u = m.x.norm().scale(width * 0.5f32)
+        val v =
+          m.y.norm().scale(if (m.x.cross(m.y).dot(m.z) < 0.0f32) height * 0.5f32 else -height * 0.5f32)
+        project.line("val $name = rectLight(${vec(p)}, ${vec(u)}, ${vec(v)}, ${vec(rad)}, unshadowed = $noShadow, reach = ${reach}u32, smooth = ${num(smooth)})")
+      } else {
+        val cone = d.real(lamp, "spotsize") * 0.5f32
+        val blend = d.real(lamp, "spotblend")
+        val spot =
+          if (kind == 2u64) ", aim = ${vec(m.z.norm().neg())}, cone = ${num(cone)}, blend = ${num(blend)}" else ""
+        project.line("val $name = sphere(Sphere(c = ${vec(m.p)}, r = ${num(r)}, lightRad = ${vec(rad)}, nocam = true, soft = $soft, reach = ${reach}u32, smooth = ${num(smooth)}, unshadowed = $noShadow$spot))")
+      }
+    }
+  }
+  if (track(
+    project,
+    "${name}Power",
+    values,
+    film
+  )) { project.play.add("      playLight($name, ${name}Power, t)\n") }
+  motion(d, place, name, film, project, true, sun)
+  project.count(2u64)
+}
+
+fun materialMotion(
+  d: &Blend,
+  mat: Ref,
+  s: &Surface,
+  film: Film,
+  project: &mut Project,
+  name: &String
+): Surface {
+  val direct = curves(d, mat)
+  val nodes = curves(d, treeOf(d, mat))
+  if (direct.len == 0u64 && nodes.len == 0u64) { return s.share() }
+  val inputs = d.list(s.node, "inputs")
+  val nodeName = d.str(s.node, "name")
+  val emitNode = d.str(s.node, "idname") == "ShaderNodeEmission"
+  if (film.count == 1u64) { project.loss("Animated material sampled at the selected frame") }
+  var rows = Buf<F32>()
+  for (k in 0u64 until film.count) {
+    val f = film.first + k.toF32()
+    var col = animatedVec(d, direct, "diffuse_color", f, s.col)
+    var rough = anim(d, direct, "roughness", 0u64, f, s.rough)
+    var emission = color(d, s.node, if (emitNode) "Color" else "Emission Color", Vec3())
+    var strength = scalar(d, s.node, if (emitNode) "Strength" else "Emission Strength", 1.0f32)
+    for (i in 0u64 until inputs.len) {
+      val path = "nodes[\"$nodeName\"].inputs[$i].default_value"
+      val key = d.str(inputs[i], "name")
+      if (key == "Base Color" || (key == "Color" && !emitNode)) { col = animatedVec(
+        d,
+        nodes,
+        path,
+        f,
+        col
+      ) }
+      if (key == "Roughness") { rough = anim(d, nodes, path, 0u64, f, rough) }
+      if (key == "Emission Color" || (key == "Color" && emitNode)) { emission = animatedVec(
+        d,
+        nodes,
+        path,
+        f,
+        emission
+      ) }
+      if (key == "Strength" || key == "Emission Strength") { strength = anim(
+        d,
+        nodes,
+        path,
+        0u64,
+        f,
+        strength
+      ) }
+    }
+    pushVec(rows, col); rows.push(rough); pushVec(rows, emission.scale(strength))
+  }
+  if (track(
+    project,
+    "${name}Surface",
+    rows,
+    film
+  )) { project.play.add("      playMaterial($name, ${name}Surface, t)\n") }
+  val col = v3(rows[0u64], rows[1u64], rows[2u64])
+  val glow = v3(rows[4u64], rows[5u64], rows[6u64])
+  Surface(s.kind.share(), s.node, col, rows[3u64], glow, s.extra.share(), s.flip)
+}
+
+fun cleanText(text: &String): String {
+  val b = text.utf8
+  var out = Bytes()
+  for (i in 0u64 until b.len) { out.push(if (b[i] < 32u8) 32u8 else b[i]) }
+  String.fromUtf8(out) ?: ""
+}
+fun quote(text: &String): String {
+  var b = Bytes()
+  putJsonText(b, text)
+  String.fromUtf8(b) ?: "\"\""
+}
+fun volumeInfo(d: &Blend, v: Ref, project: &mut Project, name: &String) {
+  val path = d.str(v, "filepath")
+  val cache = d.str(v, "cache_directory")
+  val grid = d.str(v, "velocity_grid")
+  val resolution = d.number(v, "maxres")
+  val start = d.number(v, "cache_frame_start", d.number(v, "frame_start"))
+  val stop = d.number(v, "cache_frame_end", d.number(v, "frame_duration"))
+  val format = d.number(v, "cache_data_format")
+  val info =
+    "Volume $name file=$path cache=$cache grid=$grid resolution=$resolution start=$start endOrDuration=$stop format=$format"
+  project.line("// ${cleanText(info)}")
+  project.loss("Volume cache requires conversion to CFXV0001. $info")
+  val b = packed(d, v)
+  if (b.len > 0u64) { project.asset("assets/$name.vdb", b) }
+}
+
+fun meshSource(
+  d: &Blend,
+  place: &Place,
+  film: Film,
+  project: &mut Project,
+  name: &String
+): Result<Bool, String> {
+  val o = place.obj
+  val mesh = d.ptr(o, "data")
+  val mods = modifiers(d, o)
+  var bends = d.ptr(mesh, "key").p != 0u64
+  for (j in 0u64 until mods.len) {
+    val mod = mods[j]
+    val kind = d.kind(mod)
+    if (kind == "FluidModifierData" || kind == "SmokeModifierData") {
+      val domain = d.ptr(mod, "domain")
+      if (domain.p != 0u64) { volumeInfo(d, domain, project, name); return Ok(false) }
+    } else if (kind == "ArmatureModifierData") {
+      bends = true
+    } else if (kind == "SimpleDeformModifierData" && d.number(
+      mod,
+      "mode"
+    ) == 2u64 && d.number(mod, "deform_axis") == 0u64) {
+      bends = true; project.loss("Simple deform uses a full-span X bend approximation")
+    } else if (kind != "ParticleSystemModifierData") { project.loss("Unapplied modifier $kind") }
+  }
+  val parsed = geometry(d, mesh)
+  val g = when (parsed) {
+    is Err -> { project.loss("Skipped $name (${parsed.error})"); return Ok(false) }
+    is Ok -> parsed.value.share()
+  }
+  val m = placement(d, place, film.first)
+  val transform = "pos = ${vec(m.p)}, rot = ${vec(m.euler())}, scale = ${vec(m.scales())}"
+  val flags = d.visibility(o)
+  val noCam = if ((flags & 8u64) != 0u64) ", nocam = true" else ""
+  val noShadow = if ((flags & 256u64) != 0u64) ", noshadow = true" else ""
+  val points = if (bends) deformed(d, o, g, film.first) else g.points.share()
+  for (j in 0u64 until g.slots.len) {
+    val slot = g.slots[j]
+    val id = if (j == 0u64) name.share() else "${name}Part$j"
+    val mat = materialRef(d, o, slot)
+    val surface = look(d, mat, project)
+    val s = materialMotion(d, mat, surface, film, project, id)
+    val deform = bends && film.count > 1u64
+    val ext = if (deform) "cfxdeform" else "glb"
+    val query = if (deform) "?deform=1&loop=0" else ""
+    val flip = if (s.flip) "back" else ""
+    val assetId = if (bends) o.p else mesh.p
+    val path = "assets/mesh${assetId}_$slot$flip.$ext"
+    var exists = false
+    for (k in 0u64 until project.assets.len) { if (project.assets[k].path == path) { exists = true; break } }
+    if (!exists) {
+      val bytes =
+        if (deform) deformAsset(d, o, g, film, slot, s.flip)? else glbAsset(g, points, slot, s.flip)
+      project.asset(path.share(), bytes)
+      project.count(1u64)
+    }
+    project.line("val ${id}Mat = ${materialSource(s)}")
+    project.line("val $id = mesh(Mesh(path = \"$path$query\", $transform, mat = ${id}Mat$noCam$noShadow))")
+    motion(d, place, id, film, project, false, false)
+    project.count(0u64); project.count(3u64)
+  }
+  val systems = d.list(o, "particlesystem")
+  for (j in 0u64 until systems.len) {
+    val cfg = d.ptr(systems[j], "part")
+    if (d.number(cfg, "type") == 2u64) {
+      val id = "${name}Fur$j"
+      val bytes = strands(d, systems[j], g, project)
+      if (bytes.len > 0u64) {
+        val path = "assets/$id.obj"
+        project.asset(path.share(), bytes)
+        val index = d.number(cfg, "omat", 1u64)
+        val mat = materialRef(d, o, if (index > 0u64) index - 1u64 else 0u64)
+        val s = look(d, mat, project)
+        project.line("val ${id}Mat = ${materialSource(s)}")
+        project.line("val $id = mesh(Mesh(path = \"$path\", $transform, mat = ${id}Mat$noCam$noShadow))")
+        motion(d, place, id, film, project, false, false)
+        project.count(0u64); project.count(1u64); project.count(3u64)
+      }
+    } else { project.loss("Non-hair particle system on $name") }
+  }
+  Ok(true)
+}
+
+data Output(val source: String, val assets: Buf<Asset>, val report: String)
+fun finish(project: &Project, film: Film, grade: &String): Output {
+  val flags =
+    "--w ${film.width} --h ${film.height} --grade $grade --frames ${film.count} --fps ${film.fps}"
+  var lost = stringBuilder()
+  var src = stringBuilder()
+  src.add("package imported_scene\nimport std.*\nimport cleverfx.*\n\n// cleverfx render . $flags\n")
+  for (i in 0u64 until project.notes.len) {
+    if (i != 0u64) { lost.add(",") }
+    val note = cleanText(project.notes[i])
+    lost.add(quote(note)); src.add("// Not carried over in full. $note\n")
+  }
+  src.add("\nfun main(io: Io): U8 {\n  val (sout, _, _, _, _, _, _, _) = io\n  var out = sout\n  runScene(out) {\n")
+  src.add(project.setup.build())
+  if (film.count > 1u64) {
+    src.add("\n"); src.add(project.tracks.build())
+    src.add("    animate(${film.count}u32, ${film.fps}u32) { _, t ->\n")
+    src.add(project.play.build()); src.add("    }\n")
+  }
+  src.add("  }\n}\n")
+  val c = project.counts.share()
+  val report =
+    "{\"objects\":${c[0u64]},\"meshes\":${c[1u64]},\"lamps\":${c[2u64]},\"materials\":${c[3u64]},\"strands\":${c[4u64]},\"flags\":\"$flags\",\"lost\":[${lost.build()}]}"
+  Output(src.build(), project.assets.share(), report)
+}
+
+fun convert(d: &Blend, animate: Bool, at: F32?, bake: Bool = false): Result<Output, String> {
+  val s = d.scene()
+  if (s.p == 0u64) { return Err("missing Scene") }
+  val film = filmOf(d, s, animate, at)
+  if (film.count > 100000u64) { return Err("animation exceeds 100000 frames") }
+  var project = newProject()
+  if (bake) { project.loss("Texture baking is unavailable. Packed images retain their original resolution") }
+  cameraSource(d, s, film, project)
+  environment(d, s, project)
+  // Preserve packed assets even behind an unsupported graph.
+  for (i in 0u64 until d.blocks.len) {
+    val image = d.block(i)
+    if (d.kind(image) == "Image" && (d.ptr(image, "packedfile").p != 0u64 || d.ptr(
+      d.field(image, "packedfiles"),
+      "first"
+    ).p != 0u64)) {
+      val saved = saveImage(d, image, project)
+    }
+  }
+  val objects = places(d, s)
+  for (i in 0u64 until objects.len) {
+    val o = objects[i].obj
+    val dataRef = d.ptr(o, "data")
+    val kind = d.kind(dataRef)
+    val all = curves(d, o)
+    if (all.len != 0u64 && !animate) { project.loss("Single frame selected. Use --animate for motion") }
+    var blink = false
+    for (j in 0u64 until all.len) { if (all[j].path == "hide_render") { blink = true } }
+    if ((d.visibility(o) & 512u64) == 0u64 && (!hidden(
+      d,
+      o,
+      all,
+      film.first
+    ) || (animate && blink))) {
+      val name = identifier(d.title(o), i)
+      if (kind == "Mesh") {
+        val added = meshSource(d, objects[i], film, project, name)?
+      } else if (kind == "Lamp" || kind == "Light") {
+        lampSource(d, objects[i], film, project, name)
+      } else if (kind == "Volume") { volumeInfo(d, dataRef, project, name) }
+      else if (kind != "Camera" && kind != "bArmature" && kind != "") { project.loss("Unsupported object type $kind") }
+      if (d.ptr(
+        d.field(o, "constraints"),
+        "first"
+      ).p != 0u64) { project.loss("Object constraints not evaluated") }
+    }
+  }
+  val view = d.str(d.field(s, "view_settings"), "view_transform")
+  val grade =
+    if (view == "Standard" || view == "Raw") "none" else if (view == "Filmic") "film" else "agx"
+  Ok(finish(project, film, grade))
+}

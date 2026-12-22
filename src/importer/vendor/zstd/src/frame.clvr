@@ -1,0 +1,204 @@
+package zstd
+
+// Frames (RFC 8878 §3.1): the frame header, the blocks, the content checksum; skippable
+// frames (§3.1.2); any number of frames one after the other.
+
+const ZSTD_MAGIC: U64 = 0xFD2FB528u64
+const SKIPPABLE_MAGIC: U64 = 0x184D2A50u64    // 16 magics: 0x184D2A50 to 0x184D2A5F
+const CONTENTSIZE_UNKNOWN: U64 = 0xFFFFFFFFFFFFFFFFu64
+const CONTENTSIZE_ERROR: U64 = 0xFFFFFFFFFFFFFFFEu64
+const WINDOWLOG_MAX: U64 = 31u64
+
+// The frame header at src[at..] (the magic number checked by the caller): its size,
+// content size (CONTENTSIZE_UNKNOWN when absent), window size and dictionary ID, the
+// checksum flag; or an error in the first field. ZSTD_getFrameHeader's rules.
+fun frameHeader(src: &Bytes, at: U64): (U64, U64, U64, U64, Bool) {
+  if (at > src.len || src.len - at < 5u64) { return (zerr(ERR_SRC_SIZE_WRONG), 0u64, 0u64, 0u64, false) }
+  val fhd = src[at + 4u64].toU64()
+  val didCode = fhd & 3u64
+  val checksum = ((fhd >> 2) & 1u64) == 1u64
+  val single = ((fhd >> 5) & 1u64) == 1u64
+  val fcsCode = fhd >> 6
+  val didSize = if (didCode == 3u64) { 4u64 } else { didCode }
+  val fcsSize = if (fcsCode == 0u64) { if (single) { 1u64 } else { 0u64 } } else { 1u64 << fcsCode }
+  val hsize = 5u64 + (if (single) { 0u64 } else { 1u64 }) + didSize + fcsSize
+  if (src.len - at < hsize) { return (zerr(ERR_SRC_SIZE_WRONG), 0u64, 0u64, 0u64, false) }
+  if ((fhd & 8u64) != 0u64) { return (zerr(ERR_FRAME_PARAMETER_UNSUPPORTED), 0u64, 0u64, 0u64, false) }
+  // the fields after the descriptor: window descriptor, dictionary ID, content size
+  val dOff = if (single) { 5u64 } else { 6u64 }
+  val fOff = dOff + didSize
+  var window = 0u64
+  if (!single) {
+    val wd = readLe(src, at, 5u64, 1u64) & 255u64
+    val wlog = (wd >> 3) + 10u64
+    if (wlog > WINDOWLOG_MAX) { return (zerr(ERR_WINDOW_TOO_LARGE), 0u64, 0u64, 0u64, false) }
+    // 2^wlog + 2^wlog / 8 * mantissa
+    window = (8u64 + (wd & 7u64)) << (wlog - 3u64)
+  }
+  val dictId = readLe(src, at, dOff, didSize)
+  var fcs = CONTENTSIZE_UNKNOWN
+  if (fcsCode == 0u64) { if (single) { fcs = readLe(src, at, fOff, 1u64) } }
+  else if (fcsCode == 1u64) { fcs = (readLe(src, at, fOff, 2u64) & 0xFFFFu64) + 256u64 }
+  else { fcs = readLe(src, at, fOff, fcsSize) }
+  if (single) { window = fcs }
+  (hsize, fcs, window, dictId, checksum)
+}
+
+// One block's content (§3.1.1.2) from src[start, end) to dst[op..]: the bytes written or an error.
+fun decodeCompressedBlock(dst: &mut Bytes, fStart: U64, op: U64, ws: &mut Bytes, src: &Bytes,
+    start: U64, end: U64, blockMax: U64): U64 {
+  if (op > dst.len || start > end || end > src.len) { return zerr(ERR_CORRUPTION) }
+  if (end - start > blockMax) { return zerr(ERR_SRC_SIZE_WRONG) }
+  val cap = dst.len - op
+  val (lc, nLit) = decodeLiterals(ws, src, start, end, cap, blockMax)
+  if (isError(lc)) { return lc }
+  if (lc > end - start) { return zerr(ERR_CORRUPTION) }
+  val (sh, nbSeq) = decodeSeqHeader(ws, src, start + lc, end)
+  if (isError(sh)) { return sh }
+  if (sh > end - start - lc) { return zerr(ERR_CORRUPTION) }
+  if (nbSeq > 0u64 && cap == 0u64) { return zerr(ERR_DST_TOO_SMALL) }
+  if (nbSeq == 0u64) {
+    // literals only
+    if (nLit > cap || nLit > LIT_CAP || ws.len < WS_SIZE) { return zerr(ERR_DST_TOO_SMALL) }
+    dst.sub(op, nLit).copyFrom(ws.sub(WS_LIT, nLit))
+    return nLit
+  }
+  stSet(ws, ST_FSEOK, 1u64)
+  val r = execSequences(dst, fStart, op, ws, src, start + lc + sh, end, nbSeq, nLit)
+  if (isError(r) || r < op) { return r }
+  r - op
+}
+
+// One frame at src[at..] (magic number already read) to dst[op..]: (bytes written or an
+// error; bytes of input used). ZSTD_decompressFrame.
+fun decodeFrame(dst: &mut Bytes, op0: U64, ws: &mut Bytes, src: &Bytes, at: U64): (U64, U64) {
+  if (at > src.len || op0 > dst.len || ws.len < WS_SIZE) { return (zerr(ERR_GENERIC), 0u64) }
+  if (src.len - at < 9u64) { return (zerr(ERR_SRC_SIZE_WRONG), 0u64) }
+  val fhd = src[at + 4u64].toU64()
+  val single = ((fhd >> 5) & 1u64) == 1u64
+  val fcsCode = fhd >> 6
+  val didCode = fhd & 3u64
+  val hs0 = 5u64 + (if (single) { 0u64 } else { 1u64 }) + (if (didCode == 3u64) { 4u64 } else { didCode }) +
+    (if (fcsCode == 0u64) { if (single) { 1u64 } else { 0u64 } } else { 1u64 << fcsCode })
+  if (src.len - at < hs0 + 3u64) { return (zerr(ERR_SRC_SIZE_WRONG), 0u64) }
+  if (src.loadLe32(at).toU64() != ZSTD_MAGIC) { return (zerr(ERR_PREFIX_UNKNOWN), 0u64) }
+  val (hs, fcs, window, dictId, checksum) = frameHeader(src, at)
+  if (isError(hs)) { return (hs, 0u64) }
+  if (hs > src.len - at) { return (zerr(ERR_SRC_SIZE_WRONG), 0u64) }
+  if (dictId != 0u64) { return (zerr(ERR_DICTIONARY_WRONG), 0u64) }
+  val blockMax = if (window < LIT_CAP) { window } else { LIT_CAP }
+  // a frame starts with no tables and the repeat offsets 1, 4, 8 (§3.1.2.5)
+  stSet(ws, ST_REP0, 1u64)
+  stSet(ws, ST_REP1, 4u64)
+  stSet(ws, ST_REP2, 8u64)
+  stSet(ws, ST_HUFLOG, 0u64)
+  stSet(ws, ST_HUF2, 0u64)
+  stSet(ws, ST_FSEOK, 0u64)
+  var ip = at + hs
+  var op = op0
+  var done = false
+  // the checksum's lanes, fed each block's whole stripes while they are in cache
+  val (xs1, xs2, xs3, xs4) = xxhStart(0u64)
+  var x1 = xs1
+  var x2 = xs2
+  var x3 = xs3
+  var x4 = xs4
+  var hp = op0
+  while (!done && ip < src.len) decreases (src.len - ip) {
+    if (src.len - ip < 3u64) { return (zerr(ERR_SRC_SIZE_WRONG), 0u64) }
+    val bh = src.loadLe16(ip).toU64() | (src[ip + 2u64].toU64() << 16)
+    val last = (bh & 1u64) == 1u64
+    val btype = (bh >> 1) & 3u64
+    val bsize = bh >> 3
+    if (btype == 3u64) { return (zerr(ERR_CORRUPTION), 0u64) }
+    val csize = if (btype == 1u64) { 1u64 } else { bsize }
+    ip = ip + 3u64
+    if (csize > src.len - ip) { return (zerr(ERR_SRC_SIZE_WRONG), 0u64) }
+    if (op > dst.len) { return (zerr(ERR_GENERIC), 0u64) }
+    // RFC 8878 §3.1.1.2.4: Block_Maximum_Size bounds the decompressed size of every block
+    if (btype != 2u64 && bsize > blockMax) { return (zerr(ERR_CORRUPTION), 0u64) }
+    var n = 0u64
+    if (btype == 0u64) {
+      // raw
+      if (bsize > dst.len - op) { return (zerr(ERR_DST_TOO_SMALL), 0u64) }
+      dst.sub(op, bsize).copyFrom(src.sub(ip, bsize))
+      n = bsize
+    } else if (btype == 1u64) {
+      // RLE: one byte, repeated bsize times
+      if (bsize > dst.len - op) { return (zerr(ERR_DST_TOO_SMALL), 0u64) }
+      if (ip >= src.len) { return (zerr(ERR_SRC_SIZE_WRONG), 0u64) }
+      dst.sub(op, bsize).fill(src[ip])
+      n = bsize
+    } else {
+      n = decodeCompressedBlock(dst, op0, op, ws, src, ip, ip + csize, blockMax)
+      if (isError(n)) { return (n, 0u64) }
+      if (n > blockMax) { return (zerr(ERR_CORRUPTION), 0u64) }
+    }
+    if (n > dst.len - op) { return (zerr(ERR_GENERIC), 0u64) }
+    if (csize > src.len - ip) { return (zerr(ERR_SRC_SIZE_WRONG), 0u64) }
+    op = op + n
+    ip = ip + csize
+    done = last
+    val upto = if (op >= op0) { op - ((op - op0) & 31u64) } else { op0 }
+    if (checksum && upto > hp && hp >= op0 && upto <= dst.len) {
+      val (a, b, c, d) = xxhStripes(dst.sub(hp, upto - hp), x1, x2, x3, x4)
+      x1 = a; x2 = b; x3 = c; x4 = d
+      hp = upto
+    }
+  }
+  if (!done) { return (zerr(ERR_SRC_SIZE_WRONG), 0u64) }
+  if (op < op0 || op > dst.len || ip < at || ip > src.len) { return (zerr(ERR_GENERIC), 0u64) }
+  if (fcs != CONTENTSIZE_UNKNOWN && op - op0 != fcs) { return (zerr(ERR_CORRUPTION), 0u64) }
+  if (checksum) {
+    if (ip > src.len || src.len - ip < 4u64 || hp < op0 || hp > op) { return (zerr(ERR_CHECKSUM), 0u64) }
+    val h = xxhFinish(x1, x2, x3, x4, op - op0, dst.sub(hp, op - hp), 0u64) & 0xFFFFFFFFu64
+    if (src.loadLe32(ip).toU64() != h) { return (zerr(ERR_CHECKSUM), 0u64) }
+    ip = ip + 4u64
+  }
+  (op - op0, ip - at)
+}
+
+// Decompresses every frame of src into dst (ZSTD_decompressDCtx): the decompressed size,
+// or an error. ws: at least WS_SIZE bytes of workspace, contents irrelevant.
+fun decompressWs(dst: &mut Bytes, src: &Bytes, ws: &mut Bytes): U64 {
+  if (ws.len < WS_SIZE) { return zerr(ERR_WORKSPACE_TOO_SMALL) }
+  var ip = 0u64
+  var op = 0u64
+  var more = false
+  while (ip <= src.len && src.len - ip >= 5u64) decreases (src.len - ip) {
+    val magic = src.loadLe32(ip).toU64()
+    if ((magic & 0xFFFFFFF0u64) == SKIPPABLE_MAGIC) {
+      if (src.len - ip < 8u64) { return zerr(ERR_SRC_SIZE_WRONG) }
+      val sz = src.loadLe32(ip + 4u64).toU64()
+      if (sz > 0xFFFFFFF7u64) { return zerr(ERR_FRAME_PARAMETER_UNSUPPORTED) }
+      if (sz + 8u64 > src.len - ip) { return zerr(ERR_SRC_SIZE_WRONG) }
+      if (src.len - ip < 8u64 + sz) { return zerr(ERR_SRC_SIZE_WRONG) }
+      ip = ip + 8u64 + sz
+    } else {
+      if (op > dst.len) { return zerr(ERR_GENERIC) }
+      val (n, used) = decodeFrame(dst, op, ws, src, ip)
+      if (isError(n)) {
+        if (more && errorCode(n) == ERR_PREFIX_UNKNOWN) { return zerr(ERR_SRC_SIZE_WRONG) }
+        return n
+      }
+      if (n > dst.len - op || used == 0u64 || used > src.len - ip) { return zerr(ERR_GENERIC) }
+      op = op + n
+      ip = ip + used
+      more = true
+    }
+  }
+  if (ip != src.len) { return zerr(ERR_SRC_SIZE_WRONG) }
+  op
+}
+
+// The content size the first frame of src declares (ZSTD_getFrameContentSize):
+// CONTENTSIZE_UNKNOWN when absent, CONTENTSIZE_ERROR for a bad header, 0 for a skippable
+// frame.
+fun frameContentSize(src: &Bytes): U64 {
+  if (src.len < 5u64) { return CONTENTSIZE_ERROR }
+  val magic = src.loadLe32(0u64).toU64()
+  if ((magic & 0xFFFFFFF0u64) == SKIPPABLE_MAGIC) { return if (src.len >= 8u64) { 0u64 } else { CONTENTSIZE_ERROR } }
+  if (magic != ZSTD_MAGIC) { return CONTENTSIZE_ERROR }
+  val (hs, fcs, w, d, c) = frameHeader(src, 0u64)
+  if (isError(hs)) { CONTENTSIZE_ERROR } else { fcs }
+}
