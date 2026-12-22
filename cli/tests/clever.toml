@@ -1,2 +1,5 @@
 [package]
 name = "loop_regression"
+
+[deps]
+cleverfx_cli = { path = ".." }

@@ -1,10 +1,64 @@
 package loop_regression
 import std.*
+import cleverfx_cli.ir.*
+import cleverfx_cli.util.*
+import cleverfx_cli.ask.*
+import cleverfx_cli.source.*
+import cleverfx_cli.viewport.*
+import cleverfx_cli.mcp.*
 
-// No cache file is needed to validate a simulation reference.
+// Exercise the public, capability-free parts of the CLI before emitting
+// the film-import regression fixture for the actual lint command.
+fun checkContracts(): Result<Bool,String> {
+  if (!meshSetting("loop",true) || !meshSetting("loop",false) || meshSetting("looop",true)) { return Err("mesh keys") }
+  val basic = b"runScene(out) { character(path = \"@cleverfx-sim/demo/bend.cfxdeform\", loop = false) }"
+  val character = literalScene(basic,true)?
+  if (!str(character.ir).contains("?rig=1&loop=0")) { return Err("rig playback") }
+  val shared = b"mesh path \"../shared/hero.glb?rig=1&loop=0\""
+  validateSandboxIr(shared,"/scene","","/shared")?
+  val escaped = validateSandboxIr(b"mesh path \"x.glb?rig=1&audio=../voice.wav\"","/scene","","/shared")
+  when (escaped) {
+    is Ok -> return Err("audio escaped")
+    is Err -> {}
+  }
+  val caps = literalScene(b"fun read(f: Fs) {} runScene(out) {}",true)
+  when (caps) {
+    is Ok -> return Err("capability")
+    is Err -> {}
+  }
+  val source = b"runScene(out) {\n  // sphere(Sphere(c = v3(8,8,8)))\n  sphere(Sphere(c = v3(0.0f32, 0.0f32, 1.0f32)))\n}"
+  val program = literalScene(source,true)?
+  val sc = askParse(program.ir,IrAssets(Buf<String>(),Buf<Bytes>()),"/scene")?
+  val delta = jsonArray().plus(jsonNum(0.25f64)).plus(jsonNum(0.0f64)).plus(jsonNum(0.0f64))
+  val edit = jsonObject().with("object",jsonStr("sphere#0")).with("delta",delta)
+  val change = sourceChange(source,edit,false,sc,true)?
+  val expected = str(source).replace("v3(0.0f32,", "v3(0.25f32,")
+  if (str(change.text) != expected || change.edits != 1u64) { return Err("wrong literal range") }
+  val computed = literalScene(b"runScene(out) { sphere(Sphere(c = center)) }",true)
+  when (computed) {
+    is Ok -> return Err("computed source accepted")
+    is Err -> {}
+  }
+  val schema = parseJson(mcpToolsJson())
+  when (schema) {
+    is Err -> return Err("tool schema")
+    is Ok -> {
+      val tools = schema.value.get("tools") ?: return Err("missing tools")
+      if (tools.size() != 15u64) { return Err("tool count") }
+    }
+  }
+  Ok(true)
+}
+
 fun main(io: Io): U8 {
-  val (sout, _, _, _, _, _, _, _) = io
+  val (sout, serr, _, _, _, _, _, _) = io
   var out = sout
+  var err = serr
+  val checks = checkContracts()
+  when (checks) {
+    is Err -> { puts(err,checks.error); return 1u8 }
+    is Ok -> {}
+  }
   out.write(b"mesh path \"@cleverfx-sim/demo/bend.cfxdeform?deform=1&loop=0\"\n")
   out.write(b"mesh path \"@cleverfx-sim/demo/body.cfxdeform?rig=1&loop=0\"\n")
   0u8
