@@ -1,6 +1,29 @@
 import std.*
 import cleverfx.*
 import cleverfx.lib.materials.*
+import cleverfx.lib.studio.*
+
+fun studioChecks(): Bool {
+  for (i in 0u32 until 12u32) {
+    var stage = newScene()
+    when (i) {
+      0u32 -> stage.studioThreePoint()
+      1u32 -> stage.rembrandtDramatic()
+      2u32 -> stage.productCyclorama()
+      3u32 -> stage.appleKeynotePedestal()
+      4u32 -> stage.goldenHourBacklit()
+      5u32 -> stage.neonRainNoir()
+      6u32 -> stage.architecturalDaylight()
+      7u32 -> stage.museumGallery()
+      8u32 -> stage.darkChromeRim()
+      9u32 -> stage.overcastSoftbox()
+      10u32 -> stage.sunsetSilhouette()
+      else -> stage.prismOpticsBench()
+    }
+    if (stage.meta[1u64] == 0u32) { return false }
+  }
+  true
+}
 
 fun main(io: Io): U8 {
   val catalog = materialCatalog()
@@ -16,5 +39,6 @@ fun main(io: Io): U8 {
   }
   if (materialSwatch(scene, "Gold24K") != null) { return 5u8 }
   if (scene.meta[0u64].toU64() != catalog.len) { return 6u8 }
+  if (!studioChecks()) { return 7u8 }
   0u8
 }
