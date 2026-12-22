@@ -1,0 +1,301 @@
+package cleverfx
+
+// Position.w = inverse mass. Dispatch one graph colour at a time with a
+// barrier between colours. No two constraints may write the same index.
+// Zero accumulated multipliers at substep start, preserve broken flags.
+@gpu data Dynamics(val count: U32, val dt: F32, val gravity: Float3, val wind: Float3, val drag: F32)
+@gpu data Batch(val count: U32, val invDt2: F32)
+@gpu data GLink(val a: U32, val b: U32, val ra: Float3, val rb: Float3, val rest: F32,
+    val compliance: F32, val breakForce: F32)
+@gpu data GHinge(val ids: UInt4, val k: Float4, val rest: F32, val compliance: F32)
+@gpu data GTet(val ids: UInt4, val ga: Float3, val gb: Float3, val gc: Float3, val gd: Float3, val volume: F32, val shear: F32, val bulk: F32)
+@gpu data GContact(val a: U32, val b: U32, val radius: F32, val plane: Float4,
+    val friction: F32, val restitution: F32)
+@gpu data GFrame(val q: Float4, val invI: Float3)
+@gpu data GBodyPose48(val px: F32, val py: F32, val pz: F32, val qx: F32, val qy: F32, val qz: F32,
+    val qw: F32, val vx: F32, val vy: F32, val vz: F32, val scale: F32, val flags: U32)
+
+@gpu fun crossV(a: Float3, b: Float3): Float3 { a.yzx * b.zxy - a.zxy * b.yzx }
+@gpu fun lenV(v: Float3): F32 { sqrt(dot(v, v)) }
+@gpu fun normalV(v: Float3): Float3 {
+  var n = Float3(0.0, 0.0, 1.0)
+  if (dot(v, v) > 1.0e-20) { n = normalize(v) }
+  n
+}
+@gpu fun packV(v: Float3, w: F32): Float4 { Float4(v.x, v.y, v.z, w) }
+@gpu fun moveV(p: Float4, gradient: Float3, dl: F32): Float4 { packV(p.xyz + gradient * (p.w * dl), p.w) }
+@gpu fun rotateV(q: Float4, v: Float3): Float3 {
+  v + crossV(q.xyz, v * q.w + crossV(q.xyz, v)) * 2.0
+}
+@gpu fun inertiaV(frame: GFrame, g: Float3): Float3 {
+  val q = frame.q
+  rotateV(q, frame.invI * rotateV(packV(-q.xyz, q.w), g))
+}
+@gpu fun spinV(q: Float4, delta: Float3): Float4 {
+  val h = delta * 0.5
+  val r = packV(q.xyz + h * q.w + crossV(h, q.xyz), q.w - dot(h, q.xyz))
+  r * (1.0 / sqrt(dot(r, r)))
+}
+@gpu fun differenceV(a: Float4, b: Float4): Float3 {
+  var scale = 2.0
+  if (dot(a, b) < 0.0) { scale = -2.0 }
+  (a.xyz * b.w - b.xyz * a.w - crossV(a.xyz, b.xyz)) * scale
+}
+@gpu fun incrementV(error: F32, weight: F32, alpha: F32, lambda: F32): F32 {
+  var dl = 0.0
+  if (weight + alpha > 0.0) { dl = -(error + alpha * lambda) / (weight + alpha) }
+  dl
+}
+
+@compute @workgroup_size(64)
+fun predict(@builtin(global_invocation_id) gid: UInt3,
+    @binding(0) pos: &mut Array<Float4, 1048576>, @binding(1) velocity: &mut Array<Float3, 1048576>,
+    @binding(2) old: &mut Array<Float3, 1048576>, @binding(3) params: &Dynamics,
+    @binding(4) frames: &mut Array<GFrame, 1048576>, @binding(5) previous: &mut Array<Float4, 1048576>,
+    @binding(6) omega: &Array<Float3, 1048576>, @binding(7) areaNormal: &Array<Float3, 1048576>) {
+  val i = gid.x
+  if (i < params.count) {
+    val p = pos[i]
+    val f = frames[i]
+    old[i] = p.xyz
+    previous[i] = f.q
+    if (p.w > 0.0) {
+      val v = velocity[i]
+      val area = areaNormal[i]
+      val speed = dot(params.wind - v, normalV(area))
+      val a = params.gravity + area * (speed * abs(speed) * params.drag * p.w)
+      val nextV = v + a * params.dt
+      velocity[i] = nextV
+      pos[i] = packV(p.xyz + nextV * params.dt, p.w)
+      frames[i] = GFrame(spinV(f.q, omega[i] * params.dt), f.invI)
+    }
+  }
+}
+
+@compute @workgroup_size(64)
+fun solve_distance(@builtin(global_invocation_id) gid: UInt3, @binding(0) params: &Batch,
+    @binding(1) links: &Array<GLink, 1048576>, @binding(2) pos: &mut Array<Float4, 1048576>,
+    @binding(3) frames: &mut Array<GFrame, 1048576>, @binding(4) lambda: &mut Array<F32, 1048576>,
+    @binding(5) broken: &mut Array<U32, 1048576>) {
+  val i = gid.x
+  if (i < params.count) {
+    if (broken[i] == 0u32) {
+      val link = links[i]
+      val a = pos[link.a]
+      val b = pos[link.b]
+      val fa = frames[link.a]
+      val fb = frames[link.b]
+      val ra = rotateV(fa.q, link.ra)
+      val rb = rotateV(fb.q, link.rb)
+      val d = a.xyz + ra - b.xyz - rb
+      val n = normalV(d)
+      val ga = crossV(ra, n)
+      val gb = crossV(n, rb)
+      val ia = inertiaV(fa, ga)
+      val ib = inertiaV(fb, gb)
+      val w = a.w + b.w + dot(ga, ia) + dot(gb, ib)
+      val dl = incrementV(lenV(d) - link.rest, w, link.compliance * params.invDt2, lambda[i])
+      val next = lambda[i] + dl
+      if (link.breakForce > 0.0 && abs(next) * params.invDt2 > link.breakForce) {
+        broken[i] = 1u32
+      } else {
+        lambda[i] = next
+        pos[link.a] = moveV(a, n, dl)
+        pos[link.b] = moveV(b, n, -dl)
+        frames[link.a] = GFrame(spinV(fa.q, ia * dl), fa.invI)
+        frames[link.b] = GFrame(spinV(fb.q, ib * dl), fb.invI)
+      }
+    }
+  }
+}
+
+@compute @workgroup_size(64)
+fun solve_rod(@builtin(global_invocation_id) gid: UInt3, @binding(0) params: &Batch,
+    @binding(1) links: &Array<GLink, 1048576>, @binding(2) frames: &mut Array<GFrame, 1048576>,
+    @binding(3) lambda: &mut Array<F32, 1048576>) {
+  val i = gid.x
+  if (i < params.count) {
+    val link = links[i]
+    val a = frames[link.a]
+    val b = frames[link.b]
+    val diff = differenceV(a.q, b.q)
+    val n = normalV(diff)
+    val ia = inertiaV(a, n)
+    val ib = inertiaV(b, n)
+    val dl = incrementV(lenV(diff), dot(n, ia + ib), link.compliance * params.invDt2, lambda[i])
+    lambda[i] = lambda[i] + dl
+    frames[link.a] = GFrame(spinV(a.q, ia * dl), a.invI)
+    frames[link.b] = GFrame(spinV(b.q, ib * -dl), b.invI)
+  }
+}
+
+@compute @workgroup_size(64)
+fun solve_bend(@builtin(global_invocation_id) gid: UInt3, @binding(0) params: &Batch,
+    @binding(1) hinges: &Array<GHinge, 1048576>, @binding(2) pos: &mut Array<Float4, 1048576>,
+    @binding(3) lambda: &mut Array<F32, 1048576>) {
+  val i = gid.x
+  if (i < params.count) {
+    val h = hinges[i]
+    val a = pos[h.ids.x]
+    val b = pos[h.ids.y]
+    val c = pos[h.ids.z]
+    val d = pos[h.ids.w]
+    val k = h.k
+    val v = (b.xyz - a.xyz) * k.y + (c.xyz - a.xyz) * k.z + (d.xyz - a.xyz) * k.w
+    val n = normalV(v)
+    val w = dot(Float4(a.w, b.w, c.w, d.w), k * k)
+    val dl = incrementV(lenV(v) - h.rest, w, h.compliance * params.invDt2, lambda[i])
+    lambda[i] = lambda[i] + dl
+    pos[h.ids.x] = moveV(a, n, k.x * dl)
+    pos[h.ids.y] = moveV(b, n, k.y * dl)
+    pos[h.ids.z] = moveV(c, n, k.z * dl)
+    pos[h.ids.w] = moveV(d, n, k.w * dl)
+  }
+}
+@gpu fun stressV(x: Float3, y: Float3, z: Float3, grad: Float3, factor: F32): Float3 {
+  (x * grad.x + y * grad.y + z * grad.z) * factor
+}
+@compute @workgroup_size(64)
+fun solve_tet(@builtin(global_invocation_id) gid: UInt3, @binding(0) params: &Batch,
+    @binding(1) tets: &Array<GTet, 1048576>, @binding(2) pos: &mut Array<Float4, 1048576>,
+    @binding(3) lambda: &mut Array<F32, 1048576>) {
+  val i = gid.x
+  if (i < params.count) {
+    val t = tets[i]
+    val a = pos[t.ids.x]
+    val b = pos[t.ids.y]
+    val c = pos[t.ids.z]
+    val d = pos[t.ids.w]
+    val u = b.xyz - a.xyz
+    val v = c.xyz - a.xyz
+    val w = d.xyz - a.xyz
+    val x = u * t.gb.x + v * t.gc.x + w * t.gd.x
+    val y = u * t.gb.y + v * t.gc.y + w * t.gd.y
+    val z = u * t.gb.z + v * t.gc.z + w * t.gd.z
+    val dj = dot(x, crossV(y, z)) - 1.0
+    val strain = dot(x, x) + dot(y, y) + dot(z, z) - 3.0 - 2.0 * dj
+    val energy = t.volume * (t.shear * strain + t.bulk * dj * dj)
+    if (energy > 1.0e-12) {
+      val error = sqrt(energy)
+      val pressure = t.bulk * dj - t.shear
+      val px = x * t.shear + crossV(y, z) * pressure
+      val py = y * t.shear + crossV(z, x) * pressure
+      val pz = z * t.shear + crossV(x, y) * pressure
+      val factor = t.volume / error
+      val ga = stressV(px, py, pz, t.ga, factor)
+      val gb = stressV(px, py, pz, t.gb, factor)
+      val gc = stressV(px, py, pz, t.gc, factor)
+      val gd = stressV(px, py, pz, t.gd, factor)
+      val weight = a.w * dot(ga, ga) + b.w * dot(gb, gb) + c.w * dot(gc, gc) + d.w * dot(gd, gd)
+      val dl = incrementV(error, weight, params.invDt2, lambda[i])
+      lambda[i] = lambda[i] + dl
+      pos[t.ids.x] = moveV(a, ga, dl)
+      pos[t.ids.y] = moveV(b, gb, dl)
+      pos[t.ids.z] = moveV(c, gc, dl)
+      pos[t.ids.w] = moveV(d, gd, dl)
+    } else { lambda[i] = 0.0 }
+  }
+}
+
+// b = UINT_MAX selects a linearized SDF sample (n, distance - n dot p).
+// For two particles radius is their combined radius. Keep the most
+// recent active normal across iterations, clear it before the first pass.
+@compute @workgroup_size(64)
+fun solve_collide(@builtin(global_invocation_id) gid: UInt3, @binding(0) params: &Batch,
+    @binding(1) contacts: &Array<GContact, 1048576>, @binding(2) pos: &mut Array<Float4, 1048576>,
+    @binding(3) normals: &mut Array<Float3, 1048576>) {
+  val i = gid.x
+  if (i < params.count) {
+    val hit = contacts[i]
+    val a = pos[hit.a]
+    var b = Float4(0.0)
+    var n = hit.plane.xyz
+    var depth = hit.radius - dot(n, a.xyz) - hit.plane.w
+    if (hit.b != 0xffffffffu32) {
+      b = pos[hit.b]
+      val d = a.xyz - b.xyz
+      n = normalV(d)
+      depth = hit.radius - lenV(d)
+    }
+    val weight = a.w + b.w
+    if (depth >= 0.0 && weight > 0.0) {
+      normals[i] = n
+      pos[hit.a] = moveV(a, n, depth / weight)
+      if (hit.b != 0xffffffffu32) { pos[hit.b] = moveV(b, n, -depth / weight) }
+    }
+  }
+}
+
+@compute @workgroup_size(64)
+fun integrate(@builtin(global_invocation_id) gid: UInt3, @binding(0) params: &Dynamics,
+    @binding(1) pos: &Array<Float4, 1048576>, @binding(2) old: &Array<Float3, 1048576>,
+    @binding(3) velocity: &mut Array<Float3, 1048576>, @binding(4) frames: &Array<GFrame, 1048576>,
+    @binding(5) previous: &Array<Float4, 1048576>, @binding(6) omega: &mut Array<Float3, 1048576>,
+    @binding(7) incoming: &mut Array<Float3, 1048576>) {
+  val i = gid.x
+  if (i < params.count && params.dt > 0.0) {
+    incoming[i] = velocity[i]
+    velocity[i] = (pos[i].xyz - old[i]) * (1.0 / params.dt)
+    omega[i] = differenceV(frames[i].q, previous[i]) * (1.0 / params.dt)
+  }
+}
+
+@compute @workgroup_size(64)
+fun contact_impulse(@builtin(global_invocation_id) gid: UInt3, @binding(0) params: &Batch,
+    @binding(1) contacts: &Array<GContact, 1048576>, @binding(2) pos: &Array<Float4, 1048576>,
+    @binding(3) normals: &Array<Float3, 1048576>, @binding(4) velocity: &mut Array<Float3, 1048576>,
+    @binding(5) incoming: &Array<Float3, 1048576>, @binding(6) omega: &mut Array<Float3, 1048576>,
+    @binding(7) frames: &Array<GFrame, 1048576>, @binding(8) radius: &Array<F32, 1048576>) {
+  val i = gid.x
+  if (i < params.count) {
+    val n = normals[i]
+    if (dot(n, n) > 0.0) {
+      val hit = contacts[i]
+      val a = hit.a
+      val b = hit.b
+      val ra = n * -radius[a]
+      var rb = Float3(0.0)
+      var v = velocity[a] + crossV(omega[a], ra)
+      var pre = incoming[a]
+      var w = pos[a].w
+      if (b != 0xffffffffu32) {
+        rb = n * radius[b]
+        v = v - velocity[b] - crossV(omega[b], rb)
+        pre = pre - incoming[b]
+        w = w + pos[b].w
+      }
+      val speed = max(0.0, -dot(pre, n))
+      val tangent = v - n * dot(v, n)
+      val u = normalV(tangent)
+      val ga = crossV(ra, u)
+      var wt = w + dot(ga, inertiaV(frames[a], ga))
+      if (b != 0xffffffffu32) {
+        val gb = crossV(rb, u)
+        wt = wt + dot(gb, inertiaV(frames[b], gb))
+      }
+      val slide = min(lenV(tangent) / wt, hit.friction * speed * (1.0 + hit.restitution) / w)
+      val j = n * ((speed * hit.restitution - dot(v, n)) / w) - u * slide
+      velocity[a] = velocity[a] + j * pos[a].w
+      omega[a] = omega[a] + inertiaV(frames[a], crossV(ra, j))
+      if (b != 0xffffffffu32) {
+        velocity[b] = velocity[b] - j * pos[b].w
+        omega[b] = omega[b] - inertiaV(frames[b], crossV(rb, j))
+      }
+    }
+  }
+}
+
+@compute @workgroup_size(64)
+fun write_poses(@builtin(global_invocation_id) gid: UInt3, @binding(0) params: &Batch,
+    @binding(1) bodies: &Array<U32, 1048576>, @binding(2) pos: &Array<Float4, 1048576>,
+    @binding(3) frames: &Array<GFrame, 1048576>, @binding(4) velocity: &Array<Float3, 1048576>,
+    @binding(5) poses: &mut Array<GBodyPose48, 1048576>) {
+  val i = gid.x
+  if (i < params.count) {
+    val id = bodies[i]
+    val p = pos[id]
+    val q = frames[id].q
+    val v = velocity[id]
+    poses[i] = GBodyPose48(p.x, p.y, p.z, q.x, q.y, q.z, q.w, v.x, v.y, v.z, 1.0, 1u32)
+  }
+}
