@@ -26,9 +26,32 @@ fun request(a: &Session, s: &mut Scene, c: &mut Cache, d: &mut Device, h: &mut G
     val assets = if (op == "reset") s.dir.share() else jStr(r, "asset_dir") ?: ""
     val dir = if (assets == "") pathParent(file) ?: a.paths.cwd.share() else a.paths.abs(assets)
     val before = d.builds
-    val loaded = load(d, h, c, fs, a.paths, file, dir, a.jail)?
-    resident(c, d, h, e)?
-    s = loaded
+    val switching = s.path != "" && (file != s.path || dir != s.dir)
+    val cacheBytes = c.geo.v.len + c.geo.t.len + c.heap.len
+    if (switching || cacheBytes > 268435456u64) {
+      var fresh = cache()
+      val loaded = load(d, h, fresh, fs, a.paths, file, dir, a.jail)?
+      disposeCache(c, h)
+      resetSceneBuffers(d, h)
+      val res = resident(fresh, d, h, e)
+      when (res) {
+        is Err -> {
+          disposeCache(fresh, h)
+          c = cache()
+          s = blank()
+          d.history = 0
+          return Err(res.error.share())
+        }
+        is Ok -> {
+          c = fresh
+          s = loaded
+        }
+      }
+    } else {
+      val loaded = load(d, h, c, fs, a.paths, file, dir, a.jail)?
+      resident(c, d, h, e)?
+      s = loaded
+    }
     d.history = 0
     if (op == "load") { describeLoad(j, s, c, d.builds - before)
       if (s.missingLip) { j.kStr("not_rendered", "lipsync from audio") } }
