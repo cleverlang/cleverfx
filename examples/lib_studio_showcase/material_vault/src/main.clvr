@@ -1,0 +1,95 @@
+import std.*
+import cleverfx.*
+import cleverfx.lib.materials.*
+import cleverfx.lib.studio.*
+import cleverfx.lib.motion.*
+
+// The fixed 36 mm gate spans 9.6 m. Project each caption from its
+// specimen's centre so all four rows share a baseline rhythm.
+fun main(io: Io): U8 {
+  val (stdout, _, _, _, _, _, _, _) = io
+  var out = stdout
+  runScene(out) {
+    val aim = v3(0.0f32, 0.0f32, 2.64f32)
+    camera(Cam(pos = v3(0.0f32, -24.0f32, 2.64f32), target = aim, lens = 90.0f32))
+    overcastSoftbox(aim)
+    darkChromeRim(aim, blackout = false, span = 5.3f32, power = 0.78f32)
+    bounces(Bounces(glossy = 7u32, trans = 12u32, total = 14u32, clamp = 30.0f32))
+    val backing = plastic(Plastic(col = rgb(0.021f32, 0.03f32, 0.044f32), rough = 0.8f32))
+    val shelf = gunmetalSatin()
+    val lip = brassMachined()
+    box(Box(c = v3(0.0f32, 1.15f32, 2.64f32), half = v3(6.0f32, 0.08f32, 3.7f32), mat = backing))
+    // A concealed strip skims the back panel through the optical row.
+    rectLight(v3(0.0f32, 0.84f32, 0.62f32), v3(4.45f32, 0.0f32, 0.0f32), v3(0.0f32, 0.0f32, 0.04f32), rgb(2.8f32, 3.2f32, 4.1f32))
+    val samples = [
+      titaniumBrushed(),
+      roseGold(),
+      brassMachined(),
+      chromeMirror(),
+      copperPatina(),
+      carraraMarble(),
+      terracottaMatte(),
+      jadeSubsurface(),
+      neroMarquinaMarble(),
+      alabasterGlow(),
+      velvetCrimson(),
+      denimIndigo(),
+      walnutOiled(),
+      velvetEmerald(),
+      carPaintPearlWhite(),
+      amberBottleGlass(),
+      crownGlass(),
+      emeraldCrystal(),
+      dichroicGlass(),
+      smokedGlass()
+    ]
+    val captions = [
+      "Titanium",
+      "Rose gold",
+      "Brass",
+      "Chrome",
+      "Verdigris",
+      "Carrara",
+      "Terracotta",
+      "Jade",
+      "Marquina",
+      "Alabaster",
+      "Velvet",
+      "Denim",
+      "Walnut",
+      "Emerald pile",
+      "Pearl",
+      "Amber",
+      "Crown",
+      "Emerald",
+      "Dichroic",
+      "Smoke"
+    ]
+    var corners = Buf<Vec2>()
+    corners.push(Vec2(-0.42f32, -0.21f32))
+    corners.push(Vec2(0.31f32, -0.34f32))
+    corners.push(Vec2(0.12f32, 0.39f32))
+    val prism = extrude(corners, 0.786f32, bevel = 0.022f32, bevelSegs = 3u32)
+    for (i in 0u64 until 20u64) {
+      val x = ((i % 5u64).toF32() - 2.0f32) * 1.82f32
+      val z = 4.72f32 - (i / 5u64).toF32() * 1.29f32
+      val base = z - 0.401f32
+      box(Box(c = v3(x, 0.65f32, base - 0.035f32), half = v3(0.125f32, 0.42f32, 0.021f32), mat = shelf))
+      cyl(Cyl(a = v3(x, 0.0f32, base - 0.061f32), b = v3(x, 0.0f32, base - 0.009f32), r = 0.445f32, mat = shelf))
+      cyl(Cyl(a = v3(x, 0.0f32, base - 0.009f32), b = v3(x, 0.0f32, base), r = 0.412f32, mat = lip))
+      if (i < 15u64) {
+        sphere(Sphere(c = v3(x, 0.0f32, z), r = 0.401f32, mat = samples[i]))
+      } else {
+        triMesh(prism, samples[i], pos = v3(x, 0.0f32, base), smooth = false)
+      }
+    }
+    canvas2d {
+      for (i in 0u64 until 20u64) {
+        val cx = 960.0f32 + ((i % 5u64).toF32() - 2.0f32) * 364.0f32
+        val cy = 822.0f32 - (i / 5u64).toF32() * 258.0f32
+        text(captions[i].share(), cx, cy, 24.0f32, rgb(0.79f32, 0.835f32, 0.89f32),
+          align = ALIGN_MIDDLE, tracking = 1.2f32, face = FACE_MONO)
+      }
+    }
+  }
+}
