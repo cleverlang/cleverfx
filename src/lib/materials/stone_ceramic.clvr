@@ -1,0 +1,65 @@
+package cleverfx
+import self.math.*
+import self.scene.*
+import self.types.*
+
+// Stone grain uses procedural aggregate. Random-walk radii are RGB ratios,
+// scaled to metres. Use thinner pieces to bring out transmission in alabaster.
+
+fun Scene.carraraMarble(&mut this): Mat =
+  this.plastic(Plastic(col = rgb(0.79f32, 0.774f32, 0.735f32), rough = 0.22f32, ior = 1.55f32,
+    pattern = PAT_CONCRETE, patScale = 1.9f32, patCol2 = rgb(0.42f32, 0.45f32, 0.47f32),
+    subsurface = 0.54f32, sssRadius = rgb(1.0f32, 0.84f32, 0.66f32), sssScale = 0.012f32))
+
+fun Scene.neroMarquinaMarble(&mut this): Mat =
+  this.plastic(Plastic(col = rgb(0.014f32, 0.015f32, 0.018f32), rough = 0.16f32, ior = 1.56f32,
+    pattern = PAT_CONCRETE, patScale = 2.7f32, patCol2 = rgb(0.115f32, 0.106f32, 0.096f32),
+    coat = 0.26f32, coatRough = 0.09f32))
+
+fun Scene.terrazzoWarm(&mut this): Mat =
+  this.plastic(Plastic(col = rgb(0.58f32, 0.42f32, 0.32f32), rough = 0.35f32,
+    pattern = PAT_CONCRETE, patScale = 12.0f32, patCol2 = rgb(0.18f32, 0.078f32, 0.038f32)))
+
+fun Scene.rawConcrete(&mut this): Mat =
+  this.clay(Clay(col = rgb(0.32f32, 0.303f32, 0.276f32), rough = 0.86f32, sss = 0.0f32,
+    bump = 0.065f32, bumpScale = 43.0f32, pattern = PAT_CONCRETE, patScale = 2.8f32,
+    patCol2 = rgb(0.15f32, 0.141f32, 0.128f32)))
+
+fun Scene.architecturalConcrete(&mut this): Mat =
+  this.clay(Clay(col = rgb(0.448f32, 0.443f32, 0.424f32), rough = 0.63f32, sss = 0.0f32,
+    bump = 0.012f32, bumpScale = 72.0f32, pattern = PAT_CONCRETE, patScale = 1.4f32,
+    patCol2 = rgb(0.31f32, 0.3f32, 0.286f32)))
+
+fun Scene.terracottaMatte(&mut this): Mat =
+  this.clay(Clay(col = rgb(0.514f32, 0.133f32, 0.052f32), rough = 0.78f32,
+    sss = 0.035f32, bump = 0.033f32, bumpScale = 91.0f32))
+
+fun Scene.obsidianVolcanic(&mut this): Mat =
+  this.plastic(Plastic(col = rgb(0.008f32, 0.007f32, 0.011f32), rough = 0.105f32, ior = 1.49f32,
+    pattern = PAT_CONCRETE, patScale = 0.8f32, patCol2 = rgb(0.022f32, 0.017f32, 0.025f32)))
+
+fun Scene.porcelainGlazed(&mut this): Mat =
+  this.plastic(Plastic(col = rgb(0.83f32, 0.85f32, 0.84f32), rough = 0.33f32, ior = 1.54f32,
+    coat = 0.94f32, coatRough = 0.076f32, subsurface = 0.18f32,
+    sssRadius = rgb(1.0f32, 0.83f32, 0.76f32), sssScale = 0.003f32))
+
+fun Scene.matteCeramicWhite(&mut this): Mat =
+  this.plastic(Plastic(col = rgb(0.82f32, 0.807f32, 0.783f32), rough = 0.62f32, ior = 1.53f32))
+
+fun Scene.jadeSubsurface(&mut this): Mat =
+  this.plastic(Plastic(col = rgb(0.13f32, 0.57f32, 0.327f32), rough = 0.24f32, ior = 1.66f32,
+    subsurface = 0.79f32, sssRadius = rgb(0.34f32, 1.0f32, 0.62f32), sssScale = 0.026f32, sssAniso = 0.28f32))
+
+fun Scene.alabasterGlow(&mut this): Mat =
+  this.plastic(Plastic(col = rgb(0.86f32, 0.69f32, 0.474f32), rough = 0.43f32, ior = 1.53f32,
+    subsurface = 0.88f32, sssRadius = rgb(1.0f32, 0.68f32, 0.39f32), sssScale = 0.048f32, sssAniso = 0.23f32))
+
+fun Scene.sandstoneWarm(&mut this): Mat =
+  this.clay(Clay(col = rgb(0.63f32, 0.413f32, 0.208f32), rough = 0.83f32, sss = 0.028f32,
+    bump = 0.044f32, bumpScale = 64.0f32, pattern = PAT_CONCRETE, patScale = 5.0f32,
+    patCol2 = rgb(0.394f32, 0.229f32, 0.12f32)))
+
+fun Scene.basaltDark(&mut this): Mat =
+  this.clay(Clay(col = rgb(0.046f32, 0.049f32, 0.052f32), rough = 0.81f32, sss = 0.0f32,
+    bump = 0.08f32, bumpScale = 53.0f32, pattern = PAT_CONCRETE, patScale = 3.2f32,
+    patCol2 = rgb(0.021f32, 0.022f32, 0.024f32)))

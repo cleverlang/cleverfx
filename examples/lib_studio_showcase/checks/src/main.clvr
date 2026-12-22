@@ -1,0 +1,20 @@
+import std.*
+import cleverfx.*
+import cleverfx.lib.materials.*
+
+fun main(io: Io): U8 {
+  val catalog = materialCatalog()
+  if (catalog.len != 70u64) { return 1u8 }
+  var scene = newScene()
+  for (i in 0u64 until catalog.len) {
+    for (j in 0u64 until i) {
+      if (catalog[i].name == catalog[j].name) { return 2u8 }
+    }
+    val sample = materialSwatch(scene, catalog[i].name)
+    if (sample == null) { return 3u8 }
+    if (sample.id.toU64() != i) { return 4u8 }
+  }
+  if (materialSwatch(scene, "Gold24K") != null) { return 5u8 }
+  if (scene.meta[0u64].toU64() != catalog.len) { return 6u8 }
+  0u8
+}
