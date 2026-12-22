@@ -67,6 +67,14 @@ fun run(fs: &mut Fs, args: &Args): Result<String,String> {
   }
   val dir = String.fromUtf8(args.bytes(1u64)) ?: ""
   if (file == "" || dir == "") { return Err("usage: blendimport FILE DIR --cleverfx PATH [--frame N | --animate] [--force]") }
+  if (file == "--test-real") { return realTests(fs,dir) }
+  if (file == "--compare-film") {
+    val a = archivedP90(fs,dir,"tfilm",false)?
+    val b = archivedP90(fs,dir,"tfilm2",false)?
+    val c = archivedP90(fs,dir,"tfilm",true)?
+    val d = archivedP90(fs,dir,"tfilm2",true)?
+    return Ok("Archived frame 12 symmetric p90 hair=${c.toFixed(6u32)} surface=${d.toFixed(6u32)}. Relative p90 hair=${a.toFixed(6u32)} surface=${b.toFixed(6u32)}")
+  }
   var dep = ".."
   val pathBytes = dir.utf8
   for (i in 0u64 until pathBytes.len) { if (pathBytes[i] == 47u8) { dep = "$dep/.." } }
