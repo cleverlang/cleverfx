@@ -1,0 +1,147 @@
+package cleverfx_cli
+import std.*
+import self.util.*
+import self.ir.*
+import self.ask.*
+import self.session.*
+import self.source.*
+
+private fun positionKey(k: &String): String {
+  if (k == "mesh" || k == "character" || k == "softbox") { return "pos" }
+  if (k == "cyl") { return "a" }
+  "c"
+}
+
+private fun findCall(prog: &Program, index: U64, camera: Bool): Call? {
+  var found: Call? = null
+  for (i in 0u64 until prog.calls.len) {
+    val c = prog.calls[i].share()
+    val obj = c.object
+    if ((camera && c.name == "camera") || (!camera && obj != null && obj == index)) {
+      if (found != null) { return null }
+      found = c
+    }
+  }
+  found
+}
+
+private fun lineAt(bytes: &Bytes, offset: U64): U64 {
+  var line = 1u64
+  for (i in 0u64 until offset) { if (bytes[i] == 10u8) { line = line + 1u64 } }
+  line
+}
+
+partial fun objectInfo(sc: &mut AskScene, selector: &String, src: &Bytes, fs: &mut Fs, p: &Paths): Result<JsonValue,String> {
+  val indices = sc.select(selector,selector)?
+  if (indices.len != 1u64) { return Err("select one object") }
+  val i = indices[0u64]
+  val shape = sc.ensure(i,fs,p)?
+  val bounds = shapeAabb(sc.shapes[shape],sc.meshes)
+  val o = sc.objects[i].share()
+  var j = jsonWriter()
+  j.beginObj()
+  j.kStr("id","${o.kind}#${o.ordinal}"); j.kUint("index",i); j.kUint("line",o.line)
+  j.kStr("kind",o.kind)
+  if (o.hasMat) { j.kStr("mat",o.mat) }
+  if (o.hasName) { j.kStr("name",o.name) }
+  j.kVec("min",bounds.lo,6u32); j.kVec("max",bounds.hi,6u32)
+  j.kVec("center",vmul(vadd(bounds.lo,bounds.hi),0.5f64),6u32)
+  j.key("editable"); j.beginObj()
+  var editable = false
+  val program = literalScene(src,p.sandbox)
+  when (program) {
+    is Ok -> {
+      val call = findCall(program.value,i,false)
+      if (call != null && call.vec(positionKey(call.name)) != null && (call.name != "cyl" || call.vec("b") != null)) {
+        editable = true
+        j.kUint("line",lineAt(src,call.start))
+        j.kStr("call",strRange(src,call.start,call.end))
+      }
+    }
+    is Err -> {}
+  }
+  j.kBool("editable",editable)
+  if (!editable) { j.kStr("reason","Requires a unique literal position in a flat runScene block.") }
+  j.endObj(); j.endObj()
+  val parsed = parseJson(j.text())
+  when (parsed) {
+    is Ok -> Ok(parsed.value.share())
+    is Err -> Err("invalid bounds")
+  }
+}
+
+fun sourceDiff(before: &Bytes, after: &Bytes, path: &String): String {
+  val a = splitLines(before)
+  val b = splitLines(after)
+  var start = 0u64
+  while (start < a.len && start < b.len && a[start] == b[start]) decreases (a.len-start) { start = start + 1u64 }
+  var tail = 0u64
+  while (tail < a.len-start && tail < b.len-start && a[a.len-1u64-tail] == b[b.len-1u64-tail]) decreases (a.len-tail) { tail = tail + 1u64 }
+  val line = start+1u64
+  var text = "--- ${path}\n+++ ${path}\n@@ -${line},${a.len-start-tail} +${line},${b.len-start-tail} @@\n"
+  for (i in start until a.len-tail) { text = "${text}-${a[i]}\n" }
+  for (i in start until b.len-tail) { text = "${text}+${b[i]}\n" }
+  text
+}
+
+data Change(val text: Bytes, val edits: U64, val selector: String)
+
+private fun requestedVector(req: &JsonValue, key: &String): Result<V3,String> {
+  val v = req.get(key) ?: return Err("missing ${key}")
+  val vec = jVec3(v) ?: return Err("${key} must be a finite three-vector")
+  if (vmaxc(vabs(vec)) > 10000.0f64) { return Err("${key} outside scene bounds") }
+  Ok(vec)
+}
+
+// Splice only the selected call's literal vector ranges. The lexer excludes
+// comments and strings. Any computed field or ambiguous target fails closed.
+fun sourceChange(src: &Bytes, req: &JsonValue, camera: Bool, sc: &AskScene, sandbox: Bool): Result<Change,String> {
+  val parsed = literalScene(src,sandbox)?
+  val selector = jStr(req,"object") ?: ""
+  var index = 0u64
+  var delta = vzero()
+  if (!camera) {
+    val indices = sc.select(selector,selector)?
+    if (indices.len != 1u64) { return Err("select one object") }
+    index = indices[0u64]
+    delta = requestedVector(req,"delta")?
+  }
+  val c = findCall(parsed,index,camera) ?: return Err("no unique source call")
+  val key = positionKey(c.name)
+  var result = Bytes()
+  var cursor = 0u64
+  var edits = 0u64
+  for (i in 0u64 until c.fields.len) {
+    val f = c.fields[i].share()
+    val change = if (camera) f.name == "pos" || f.name == "target" else f.name == key || (c.name == "cyl" && f.name == "b")
+    if (change) {
+      val v = f.vec ?: return Err("computed position cannot be edited")
+      val old = V3(v.x.toF64(),v.y.toF64(),v.z.toF64())
+      val next = if (camera) requestedVector(req,f.name)? else vadd(old,delta)
+      if (vmaxc(vabs(next)) > 10000.0f64) { return Err("move outside scene bounds") }
+      result.append(src.sub(cursor,f.start-cursor))
+      result.append(makeV3Lit(next).utf8)
+      cursor = f.end
+      edits = edits + 1u64
+    }
+  }
+  val expected = if (camera || c.name == "cyl") 2u64 else 1u64
+  if (edits != expected) { return Err("required explicit vector literal missing") }
+  result.append(src.sub(cursor,src.len-cursor))
+  val checked = literalScene(result,sandbox)?
+  if (checked.calls.len != parsed.calls.len) { return Err("edit changed scene structure") }
+  Ok(Change(result,edits,selector))
+}
+
+fun replaceSource(fs: &mut Fs, p: &Paths, file: &String, expected: &Bytes, next: &Bytes, clock: &mut Clock): Result<Bool,String> {
+  val tmp = "${file}.${clock.now()}.tmp"
+  val target = p.fs(file) ?: return Err(outsideRoot(p,file))
+  val stage = p.fs(tmp) ?: return Err(outsideRoot(p,tmp))
+  writeFile(fs,p,tmp,next)?
+  val current = readFile(fs,p,file)?
+  if (current != expected || fs.rename(stage,target) != 0u64) {
+    fs.remove(stage)
+    return Err("source changed or could not be replaced, reload before editing")
+  }
+  Ok(true)
+}

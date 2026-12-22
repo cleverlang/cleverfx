@@ -52,7 +52,7 @@ private partial fun sendErrJson(net: &mut Net, c: U64, status: &String, msg: &St
   sendJson(net, c, status, j.text())
 }
 
-partial fun readHttpRequest(net: &mut Net, c: U64): HttpReq? {
+partial fun readHttpRequest(net: &mut Net, c: U64, port: U64): HttpReq? {
   var raw = Bytes()
   var chunk = Bytes.zeros(8192u64)
   var headerEnd = 0u64
@@ -79,13 +79,23 @@ partial fun readHttpRequest(net: &mut Net, c: U64): HttpReq? {
   val target = strRange(rest1.utf8, 0u64, sp2)
 
   var contentLen = 0u64
+  var localHost = false
   for (i in 1u64 until hdrLines.len) {
     val low = hdrLines[i].toLowerAscii()
+    if (low.startsWith("host:")) {
+      val host = strRange(low.utf8,5u64,low.utf8.len).trim()
+      localHost = host == "127.0.0.1:${port}" || host == "localhost:${port}"
+    }
+    if (low.startsWith("origin:")) {
+      val origin = strRange(low.utf8,7u64,low.utf8.len).trim()
+      if (origin != "http://127.0.0.1:${port}" && origin != "http://localhost:${port}") { return null }
+    }
     if (low.startsWith("content-length:")) {
       val v = strRange(low.utf8, 15u64, low.utf8.len).trim()
       contentLen = toUint(v) ?: 0u64
     }
   }
+  if (!localHost || contentLen > 4194304u64) { return null }
   var body = Bytes()
   if (raw.len > headerEnd) { body.append(raw.sub(headerEnd, raw.len - headerEnd)) }
   while (body.len < contentLen && body.len < 4194304u64) {
@@ -93,7 +103,8 @@ partial fun readHttpRequest(net: &mut Net, c: U64): HttpReq? {
     if (n == 0u64 || n == netAgain || n > chunk.len) { break }
     body.append(chunk.sub(0u64, n))
   }
-  if (body.len > contentLen && contentLen > 0u64) {
+  if (body.len < contentLen) { return null }
+  if (body.len > contentLen) {
     var trimmed = Bytes()
     trimmed.append(body.sub(0u64, contentLen))
     body = trimmed
@@ -102,40 +113,12 @@ partial fun readHttpRequest(net: &mut Net, c: U64): HttpReq? {
 }
 
 private fun formatF32Lit(x: F64): String {
-  val r = pyRound(x, 4u32)
-  val s = pyRepr(r)
-  if (s.contains(".")) "${s}f32" else "${s}.0f32"
+  val s = pyRepr(pyRound(x, 7u32))
+  if (s.contains(".") || s.contains("e")) "${s}f32" else "${s}.0f32"
 }
 
-private fun makeV3Lit(v: V3): String =
+fun makeV3Lit(v: V3): String =
   "v3(${formatF32Lit(v.x)}, ${formatF32Lit(v.y)}, ${formatF32Lit(v.z)})"
-
-private fun rewriteCameraSource(src: &String, pos: V3, target: V3): String? {
-  val camAt = src.find("camera(") ?: return null
-  val b = src.utf8
-  val posAt = bytesFind(b, b"pos", camAt) ?: return null
-  val posV3 = bytesFind(b, b"v3(", posAt) ?: return null
-  val posEnd = bytesFind(b, b")", posV3) ?: return null
-  val tgtAt = bytesFind(b, b"target", camAt) ?: return null
-  val tgtV3 = bytesFind(b, b"v3(", tgtAt) ?: return null
-  val tgtEnd = bytesFind(b, b")", tgtV3) ?: return null
-
-  var out = Bytes()
-  if (posV3 < tgtV3) {
-    out.append(b.sub(0u64, posV3))
-    out.append(makeV3Lit(pos).utf8)
-    out.append(b.sub(posEnd + 1u64, tgtV3 - (posEnd + 1u64)))
-    out.append(makeV3Lit(target).utf8)
-    out.append(b.sub(tgtEnd + 1u64, b.len - (tgtEnd + 1u64)))
-  } else {
-    out.append(b.sub(0u64, tgtV3))
-    out.append(makeV3Lit(target).utf8)
-    out.append(b.sub(tgtEnd + 1u64, posV3 - (tgtEnd + 1u64)))
-    out.append(makeV3Lit(pos).utf8)
-    out.append(b.sub(posEnd + 1u64, b.len - (posEnd + 1u64)))
-  }
-  str(out)
-}
 
 partial fun buildViewportStateJson(
   vp: &ViewportState,
@@ -217,18 +200,17 @@ partial fun viewportMain(
     return 2u8
   }
   val absScene = paths.abs(scene)
-  val assetDir = sceneAssetDir(fs, paths, absScene)
   var srcPath = absScene.share()
   if (isDir(fs, paths, srcPath)) { srcPath = pathJoin(srcPath, "src/main.clvr") }
   val hasSrc = srcPath.endsWith(".clvr") && isFile(fs, paths, srcPath)
-  val workDir = "${paths.repo}/out/viewport/${hex64(fnv64(absScene.utf8))}"
+  val workDir = "${paths.work}/viewport/${hex64(fnv64(absScene.utf8))}"
   makeDirs(fs, paths, "${workDir}/frames")
 
   var htmlPath = pathJoin(paths.repo, "viewport/index.html")
   if (!isFile(fs, paths, htmlPath)) { htmlPath = pathJoin(paths.pkgRoot, "viewport/index.html") }
   val htmlRes = readFile(fs, paths, htmlPath)
   val indexHtml = when (htmlRes) {
-    is Ok -> htmlRes.value.share()
+    is Ok -> str(htmlRes.value).replace("verified by recompiling","checked against scene declarations").utf8
     is Err -> b"<html><body><h1>CleverFX Viewport</h1><p>viewport/index.html not found</p></body></html>"
   }
 
@@ -249,11 +231,17 @@ partial fun viewportMain(
   var undoBefore = Bytes()
   var hasUndo = false
   var compileErr = ""
+  var snapshot = Bytes()
+  val initial = readFile(fs,paths,vp.sourcePath)
+  when (initial) {
+    is Ok -> { snapshot = initial.value.share() }
+    is Err -> { puts(eout,initial.error); return 1u8 }
+  }
 
   while (true) {
     val c = net.accept(listener)
     if (c == 0u64) { break }
-    val req = readHttpRequest(net, c)
+    val req = readHttpRequest(net, c, port)
     if (req != null) {
       val method = req.method.share()
       val target = req.target.share()
@@ -261,6 +249,27 @@ partial fun viewportMain(
       val qAt = target.find("?")
       val path = if (qAt == null) target.share() else strRange(target.utf8, 0u64, qAt)
 
+      var conflict = false
+      if (path == "/api/poll" || path == "/api/state" || path == "/api/move" || path == "/api/camera" || path == "/api/undo") {
+        val latest = readFile(fs,paths,vp.sourcePath)
+        when (latest) {
+          is Err -> { compileErr = latest.error.share(); conflict = true }
+          is Ok -> {
+            if (snapshot != latest.value) {
+              snapshot = latest.value.share()
+              version = version + 1u64
+              hasUndo = false
+              conflict = true
+              sess = sessionNew(args)
+              val refreshed = sess.resolve(vp.sceneAbs,clock,net,fs,paths)
+              when (refreshed) {
+                is Ok -> { compileErr = "" }
+                is Err -> { compileErr = refreshed.error.share() }
+              }
+            }
+          }
+        }
+      }
       if (method == "GET" && (path == "/" || path == "/index.html")) {
         httpSend(net, c, "200 OK", "text/html; charset=utf-8", indexHtml)
       } else if (method == "GET" && path == "/api/state") {
@@ -268,6 +277,20 @@ partial fun viewportMain(
         when (st) {
           is Ok -> sendJson(net, c, "200 OK", st.value)
           is Err -> sendErrJson(net, c, "400 Bad Request", st.error)
+        }
+      } else if (method == "GET" && path == "/api/object") {
+        val parts = target.split("id=")
+        val id = if (parts.size() > 1u64) parts.at(1u64).split("&").at(0u64).replace("%23","#") else ""
+        val sc = sess.resolve(vp.sceneAbs,clock,net,fs,paths)
+        when (sc) {
+          is Err -> sendErrJson(net,c,"400 Bad Request",sc.error)
+          is Ok -> {
+            val result = objectInfo(sess.scenes[sc.value.index],id,snapshot,fs,paths)
+            when (result) {
+              is Err -> sendErrJson(net,c,"400 Bad Request",result.error)
+              is Ok -> sendJson(net,c,"200 OK",jsonObject().with("ok",jsonBool(true)).with("object",result.value.share()).stringify())
+            }
+          }
         }
       } else if (method == "GET" && path == "/api/poll") {
         var j = jsonWriter()
@@ -278,7 +301,7 @@ partial fun viewportMain(
         if (compileErr.utf8.len > 0u64) { j.str(compileErr) } else { j.nil() }
         j.endObj()
         sendJson(net, c, "200 OK", j.text())
-      } else if (method == "GET" && path.startsWith("/frame/") && path.endsWith(".png")) {
+      } else if (method == "GET" && path.startsWith("/frame/") && path.utf8.len > 11u64 && path.endsWith(".png")) {
         val key = strRange(path.utf8, 7u64, path.utf8.len - 4u64)
         val wantId = if (key == "latest") latestId else (toUint(key) ?: 0u64)
         var foundPath = ""
@@ -333,8 +356,14 @@ partial fun viewportMain(
                   sendJson(net, c, "200 OK", repStr)
                 } else {
                   nextId = rid; latestId = rid; lastW = w; lastH = h
-                  vp.frameIds.push(rid)
-                  vp.frameFiles.push(outPng)
+                  if (vp.frameIds.len < 4u64) {
+                    vp.frameIds.push(rid)
+                    vp.frameFiles.push(outPng)
+                  } else {
+                    val slot = (rid-1u64) % 4u64
+                    vp.frameIds[slot] = rid
+                    vp.frameFiles[slot] = outPng
+                  }
                   var j = jsonWriter()
                   j.beginObj()
                   j.kBool("ok", true)
@@ -367,77 +396,67 @@ partial fun viewportMain(
             var r = jsonWriter()
             r.beginObj(); r.kStr("op", "pick"); r.kUint("x", px); r.kUint("y", py); r.endObj()
             val repStr = sess.handle(r.text(), clock, net, fs, paths)
-            sendJson(net, c, "200 OK", repStr)
+            val reply = parseJson(repStr)
+            var response = repStr.share()
+            when (reply) {
+              is Ok -> {
+                val index = jNum(reply.value,"object_index")
+                if (index != null && sess.n[0u64] != 0u64 && (jBool(reply.value,"hit") ?: false)) {
+                  val id = index.truncU64()
+                  val info = objectInfo(sess.scenes[sess.n[0u64]-1u64],"${id}",snapshot,fs,paths)
+                  when (info) {
+                    is Ok -> { response = jsonObject().with("ok",jsonBool(true)).with("hit",jsonBool(true)).with("object",info.value.share()).stringify() }
+                    is Err -> {}
+                  }
+                }
+              }
+              is Err -> {}
+            }
+            sendJson(net,c,"200 OK",response)
           }
         }
-      } else if (method == "POST" && path == "/api/camera") {
-        if (!vp.hasSource) {
-          sendErrJson(net, c, "200 OK", "the scene is .cfx IR; there is no source to write to")
+      } else if (method == "POST" && (path == "/api/move" || path == "/api/camera" || path == "/api/undo")) {
+        val undo = path == "/api/undo"
+        if (conflict || !vp.hasSource || (undo && !hasUndo)) {
+          sendErrJson(net,c,"409 Conflict",if (conflict) "source changed, reload first" else if (undo) "nothing to undo" else "IR has no editable source")
         } else {
-          val parsed = parseJson(if (body.len == 0u64) "{}" else str(body))
-          when (parsed) {
-            is Err -> sendErrJson(net, c, "400 Bad Request", "bad JSON body")
+          val change = planEdit(sess,vp,snapshot,body,undoBefore,undo,path == "/api/camera",clock,net,fs,paths)
+          when (change) {
+            is Err -> sendErrJson(net,c,"400 Bad Request",change.error)
             is Ok -> {
-              val posVal = parsed.value.get("pos")
-              val tgtVal = parsed.value.get("target")
-              val posV = if (posVal != null) jVec3(posVal) else null
-              val tgtV = if (tgtVal != null) jVec3(tgtVal) else null
-              if (posV == null || tgtV == null) {
-                sendErrJson(net, c, "400 Bad Request", "camera requires pos and target vectors")
-              } else {
-                val oldRes = readFile(fs, paths, vp.sourcePath)
-                when (oldRes) {
-                  is Err -> sendErrJson(net, c, "400 Bad Request", oldRes.error)
-                  is Ok -> {
-                    val oldBytes = oldRes.value.share()
-                    val updated = rewriteCameraSource(str(oldBytes), posV, tgtV)
-                    if (updated == null) {
-                      sendErrJson(net, c, "200 OK", "could not locate literal camera(Cam(pos = v3(..), target = v3(..)))")
-                    } else {
-                      val newBytes = updated.utf8
-                      val wr = writeFile(fs, paths, vp.sourcePath, newBytes)
-                      when (wr) {
-                        is Err -> sendErrJson(net, c, "400 Bad Request", wr.error)
-                        is Ok -> {
-                          version = version + 1u64
-                          undoBefore = oldBytes
-                          hasUndo = true
-                          var j = jsonWriter()
-                          j.beginObj()
-                          j.kBool("ok", true)
-                          j.kStr("file", vp.sourcePath)
-                          j.kBool("written", true)
-                          j.kUint("version", version)
-                          j.kBool("can_undo", true)
-                          j.endObj()
-                          sendJson(net, c, "200 OK", j.text())
+              val next = change.value.text.share()
+              val wr = replaceSource(fs,paths,vp.sourcePath,snapshot,next,clock)
+              when (wr) {
+                is Err -> sendErrJson(net,c,"409 Conflict",wr.error)
+                is Ok -> {
+                  val diff = sourceDiff(snapshot,next,vp.sourcePath)
+                  undoBefore = snapshot
+                  snapshot = next
+                  hasUndo = !undo
+                  version = version + 1u64
+                  compileErr = ""
+                  for (k in 0u64 until sess.stamps.len) { sess.stamps[k] = "" }
+                  var j = jsonWriter()
+                  j.beginObj()
+                  j.kBool("ok",true); j.kBool("written",true); j.kBool("can_undo",hasUndo)
+                  j.kStr("file",vp.sourcePath); j.kStr("diff",diff); j.kUint("version",version); j.kUint("edits",change.value.edits)
+                  val refreshed = sess.resolve(vp.sceneAbs,clock,net,fs,paths)
+                  when (refreshed) {
+                    is Err -> { compileErr = refreshed.error.share(); j.kStr("compile_error",compileErr) }
+                    is Ok -> {
+                      if (change.value.selector != "") {
+                        val info = objectInfo(sess.scenes[refreshed.value.index],change.value.selector,snapshot,fs,paths)
+                        when (info) {
+                          is Ok -> { j.key("bounds"); j.value(info.value) }
+                          is Err -> {}
                         }
                       }
                     }
                   }
+                  j.endObj()
+                  sendJson(net,c,"200 OK",j.text())
                 }
               }
-            }
-          }
-        }
-      } else if (method == "POST" && path == "/api/undo") {
-        if (!hasUndo || !vp.hasSource) {
-          sendErrJson(net, c, "200 OK", "nothing to undo")
-        } else {
-          val wr = writeFile(fs, paths, vp.sourcePath, undoBefore)
-          when (wr) {
-            is Err -> sendErrJson(net, c, "400 Bad Request", wr.error)
-            is Ok -> {
-              version = version + 1u64
-              hasUndo = false
-              var j = jsonWriter()
-              j.beginObj()
-              j.kBool("ok", true)
-              j.kStr("file", vp.sourcePath)
-              j.kUint("version", version)
-              j.kBool("can_undo", false)
-              j.endObj()
-              sendJson(net, c, "200 OK", j.text())
             }
           }
         }
@@ -449,4 +468,16 @@ partial fun viewportMain(
   }
   net.close(listener)
   0u8
+}
+
+
+partial fun planEdit(sess: &mut Session, vp: &ViewportState, src: &Bytes, body: &Bytes, before: &Bytes, undo: Bool, camera: Bool,
+    clock: &mut Clock, net: &mut Net, fs: &mut Fs, paths: &Paths): Result<Change,String> {
+  if (undo) { var copy = Bytes(); copy.append(before); return Ok(Change(copy,0u64,"")) }
+  val parsed = parseJsonBytes(body)
+  val found = sess.resolve(vp.sceneAbs,clock,net,fs,paths)?
+  when (parsed) {
+    is Err -> Err("invalid edit request")
+    is Ok -> sourceChange(src,parsed.value,camera,sess.scenes[found.index],paths.sandbox)
+  }
 }
