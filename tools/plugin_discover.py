@@ -81,7 +81,7 @@ def package_path_ok(path):
 
 
 def url_ok(url):
-    return any(url.startswith(scheme) and len(url) > len(scheme) for scheme in ("https://", "http://", "file://"))
+    return any(url.startswith(scheme) and len(url) > len(scheme) for scheme in ("https://", "http://"))
 
 
 def parse_manifest(text):
@@ -150,7 +150,7 @@ def parse_manifest(text):
         if not package_path_ok(pin["path"]):
             errors.append(f"assets[{index}].path: expected a relative path inside the package")
         if not url_ok(pin["url"]):
-            errors.append(f"assets[{index}].url: expected https://, http:// or file://")
+            errors.append(f"assets[{index}].url: expected https:// or http://")
         if not SHA256.fullmatch(pin["sha256"]):
             errors.append(f"assets[{index}].sha256: expected 64 lowercase hex digits")
         manifest["assets"].append(pin)

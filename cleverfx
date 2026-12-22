@@ -775,6 +775,39 @@ cmd_spec() {
   run_cli spec ${args[@]+"${args[@]}"}
 }
 
+# Downloads what the plan of the CLI names: seven values for each asset, each ended by a zero byte. The manifest behind it
+# may be a stranger's, so every target is checked again here.
+fetch_assets() {
+  local a target="" force=0 roots plan action pname dir relpath url sha size dest most
+  for a in "$@"; do
+    if [[ "$a" == --force ]]; then force=1; elif [[ -z "$target" ]]; then target=$a; fi
+  done
+  [[ "$target" != */src/*.clvr ]] || target=$(dirname "$(dirname "$target")")
+  roots=$'\n'$(package_closure "$target")$'\n'
+  plan=$(mktemp -d "${TMPDIR:-/tmp}/cleverfx-fetch.XXXXXX") || exit 1
+  made+=("$plan"); trap cleanup EXIT; plan="$plan/plan"
+  run_cli plugin fetch-plan "$@" > "$plan" || exit $?
+  while IFS= read -r -d '' action && IFS= read -r -d '' pname && IFS= read -r -d '' dir && IFS= read -r -d '' relpath &&
+        IFS= read -r -d '' url && IFS= read -r -d '' sha && IFS= read -r -d '' size; do
+    [[ "$pname$relpath$url$sha$size$dir" != *[[:cntrl:]]* ]] || die "the asset list of a plugin holds control characters"
+    if [[ "$action" == verified ]]; then echo "${pname}: ${relpath} verified"; continue; fi
+    dir=$(cd -P -- "$dir" 2>/dev/null && pwd -P) && [[ "$roots" == *$'\n'"$dir"$'\n'* ]] || die "${pname}: not a plugin of $target"
+    case "/$relpath/" in *//*|*/./*|*/../*) die "${pname}: ${relpath} is not a path inside the plugin" ;; esac
+    [[ "$url" == https://* || "$url" == http://* ]] || die "${relpath}: cannot download from $url"
+    dest="$dir/$relpath"
+    # A link inside the plugin would lead out of it.
+    [[ "$(physical "$(dirname "$dest")")" == "$(dirname "$dest")" ]] || die "${relpath}: its path crosses a symbolic link"
+    [[ $force == 1 || ! -e "$dest" ]] || die "${relpath}: there is another file with this name; --force replaces it"
+    draft "$dest"
+    most=(); [[ ! "$size" =~ ^[1-9][0-9]*$ ]] || most=(--max-filesize "$size")
+    curl -fLsS --proto =https,http --proto-redir =https,http ${most[@]+"${most[@]}"} --max-time 60 -A "cleverfx-plugin-fetch" \
+      -o "$drafted" --url "$url" || die "${relpath}: download failed from $url"
+    run_cli plugin verify-pin "$drafted" "$sha" "$size" || exit 2
+    place_drafts || exit 1
+    echo "${pname}: ${relpath} fetched"
+  done < "$plan"
+}
+
 cmd_plugin() {
   need_cli
   local sub=${1:-}; [[ -n "$sub" ]] && shift || true
@@ -795,23 +828,7 @@ cmd_plugin() {
     esac
   done
   if [[ "$sub" == "fetch" ]]; then
-    local plan
-    plan=$(run_cli plugin fetch-plan ${args[@]+"${args[@]}"}) || exit $?
-    local action pname relpath dest url sha size
-    while IFS=$'\t' read -r action pname relpath dest url sha size; do
-      [[ -n "$action" ]] || continue
-      if [[ "$action" == "verified" ]]; then
-        echo "${pname}: ${relpath} verified"
-      else
-        # A link inside the plugin would lead out of it.
-        [[ "$(physical "$(dirname "$dest")")" == "$(dirname "$dest")" ]] || die "${relpath}: its path crosses a symbolic link"
-        draft "$dest"
-        curl -fLsS --max-time 60 -A "cleverfx-plugin-fetch" -o "$drafted" --url "$url" || die "${relpath}: download failed from $url"
-        run_cli plugin verify-pin "$drafted" "$sha" "$size" || exit 2
-        place_drafts || exit 1
-        echo "${pname}: ${relpath} fetched"
-      fi
-    done <<< "$plan"
+    fetch_assets ${args[@]+"${args[@]}"}
     return 0
   fi
   if [[ "$sub" == "list" && " ${args[*]-} " != *" --no-budget "* && -n "$CLEVER" ]]; then
