@@ -93,7 +93,10 @@ static bool collect(json_object *ep, Reflect *r) {
       return cfx_fail("binding %d declared twice differently", (int)n);
     s->kind = kind;
     snprintf(s->name, sizeof s->name, "%s", name);
-    int64_t min = num(b, "minBindingSize");
+    /* An array's declared length is the kernel's index clamp, not a size the host must allocate
+     * (engine/src/gpu/types.clvr); the kernels guard with the counts they receive. */
+    int64_t min = num(b, "minBindingSize"), stride = num(b, "arrayStride");
+    if (stride > 0 && min > stride) min = stride;
     if (min > (int64_t)s->min_bytes) s->min_bytes = (uint64_t)min;
   }
   return true;
@@ -252,13 +255,20 @@ static BufBase *range(cfx_buf b, uint64_t off, uint64_t len) {
   }
   return o;
 }
+bool cfx_copy_ok(const BufBase *s, uint64_t so, const BufBase *d, uint64_t dof, uint64_t n) {
+  if (!n || (so | dof | n) % 4 || so > s->bytes || n > s->bytes - so || dof > d->bytes || n > d->bytes - dof)
+    return cfx_fail("copy range is empty, misaligned or outside its buffer");
+  return true;
+}
 bool cfx_hal_buffer_write(cfx_buf b, uint64_t off, const uint8_t *src, uint64_t len) {
   BufBase *o = range(b, off, len);
+  if (o && !o->map) return cfx_fail("a GPU-only buffer has no host pointer");
   if (o && len) memcpy((uint8_t *)o->map + off, src, len);
   return o != NULL;
 }
 bool cfx_hal_buffer_read(cfx_buf b, uint64_t off, uint8_t *dst, uint64_t len) {
   BufBase *o = range(b, off, len);
+  if (o && !o->map) return cfx_fail("a GPU-only buffer has no host pointer");
   if (o && len) memcpy(dst, (uint8_t *)o->map + off, len);
   return o != NULL;
 }
@@ -288,6 +298,9 @@ static const Oidn *oidn_api(void) {
   SYM(commitDevice, "oidnCommitDevice");
   SYM(getDeviceError, "oidnGetDeviceError");
   SYM(newSharedBuffer, "oidnNewSharedBuffer");
+  SYM(newBuffer, "oidnNewBuffer");
+  SYM(writeBuffer, "oidnWriteBuffer");
+  SYM(readBuffer, "oidnReadBuffer");
   SYM(newFilter, "oidnNewFilter");
   SYM(setFilterImage, "oidnSetFilterImage");
   SYM(setFilterBool, "oidnSetFilterBool");
@@ -307,6 +320,22 @@ static bool oidn_ok(const Oidn *api, void *odev) {
   const char *m = NULL;
   return api->getDeviceError(odev, &m) ? cfx_fail("OIDN: %s", m ? m : "error") : true;
 }
+static void drop_filter(DevBase *dev, int k) {
+  const Oidn *api = dev->denoise[k].filter ? oidn_api() : NULL;
+  if (api) {
+    for (int i = 0; i < 4; i++)
+      if (dev->denoise[k].image[i]) api->releaseBuffer(dev->denoise[k].image[i]);
+    api->releaseFilter(dev->denoise[k].filter);
+  }
+  memmove(&dev->denoise[k], &dev->denoise[k + 1], (3 - k) * sizeof *dev->denoise);
+  memset(&dev->denoise[3], 0, sizeof *dev->denoise);
+}
+/* A destroyed buffer's handle may be reused, so the filters reading it must go first. */
+void cfx_oidn_forget(BufBase *b) {
+  for (int k = 4; b->dev && k--;)
+    for (int i = 0; i < 4; i++)
+      if (b->dev->denoise[k].filter && b->dev->denoise[k].buf[i] == H(b)) { drop_filter(b->dev, k); break; }
+}
 bool cfx_hal_oidn_denoise(cfx_dev d, cfx_buf color, cfx_buf albedo, cfx_buf normal, cfx_buf out,
                           uint32_t w, uint32_t h, uint32_t quality) {
   DevBase *dev = cfx_obj(d, K_DEV);
@@ -321,29 +350,53 @@ bool cfx_hal_oidn_denoise(cfx_dev d, cfx_buf color, cfx_buf albedo, cfx_buf norm
       return cfx_fail("OIDN image '%s' must hold %ux%u float4 pixels", names[i], w, h);
   }
   if (!dev->oidn) {
-    if (!(dev->oidn = cfx_be_oidn_device(dev, api))) return cfx_fail("OIDN device unavailable");
-    api->commitDevice(dev->oidn);
-    if (!oidn_ok(api, dev->oidn)) return false;
-  }
-  void *filter = api->newFilter(dev->oidn, "RT"), *ob[4] = {0};
-  for (int i = 0; i < 4; i++)
-    if (bufs[i]) {
-      ob[i] = cfx_be_oidn_buffer(api, dev->oidn, bufs[i]);
-      api->setFilterImage(filter, names[i], ob[i], 3 /* FLOAT3 */, w, h, 0, 16, (size_t)w * 16);
+    for (;;) { /* a GPU device that does not start leaves the CPU one */
+      if ((dev->oidn = cfx_be_oidn_device(dev, api))) api->commitDevice(dev->oidn);
+      if (dev->oidn && oidn_ok(api, dev->oidn)) break;
+      if (dev->oidn) api->releaseDevice(dev->oidn);
+      dev->oidn = NULL;
+      if (!dev->oidn_copies) return cfx_fail("OIDN device unavailable");
+      dev->oidn_copies = false, dev->oidn_cpu = true;
     }
-  static const int q[4] = {0, 4, 5, 6};
-  api->setFilterBool(filter, "hdr", true);
-  api->setFilterInt(filter, "quality", q[quality & 3]);
-  api->commitFilter(filter);
-  api->executeFilter(filter);
-  bool ok = oidn_ok(api, dev->oidn);
-  for (int i = 0; i < 4; i++)
-    if (ob[i]) api->releaseBuffer(ob[i]);
-  api->releaseFilter(filter);
-  return ok;
+  }
+  struct Denoise *now = dev->denoise;
+  int k = 0;
+  while (k < 4 && (!now[k].filter || memcmp(now[k].buf, ids, sizeof ids) || now[k].w != w || now[k].h != h || now[k].quality != quality)) k++;
+  if (k < 4) {
+    struct Denoise hit = now[k];
+    memmove(&now[1], &now[0], k * sizeof hit);
+    now[0] = hit;
+  } else {
+    uint64_t pixels = (uint64_t)w * h; /* together they may hold one 4K picture */
+    for (k = 0; k < 3 && now[k].filter && (pixels += (uint64_t)now[k].w * now[k].h) <= 3840 * 2160; k++) {}
+    for (int i = 4; i-- > k;) drop_filter(dev, i);
+    memmove(&now[1], &now[0], 3 * sizeof *now);
+    memset(now, 0, sizeof *now);
+    void *filter = now->filter = api->newFilter(dev->oidn, "RT");
+    for (int i = 0; i < 4; i++)
+      if (bufs[i]) {
+        void *im = now->image[i] = dev->oidn_copies ? api->newBuffer(dev->oidn, (size_t)w * h * 16) : cfx_be_oidn_buffer(api, dev->oidn, bufs[i]);
+        api->setFilterImage(filter, names[i], im, 3 /* FLOAT3 */, w, h, 0, 16, (size_t)w * 16);
+      }
+    static const int q[4] = {0, 4, 5, 6};
+    api->setFilterBool(filter, "hdr", true);
+    api->setFilterInt(filter, "quality", q[quality & 3]);
+    api->commitFilter(filter);
+    memcpy(now->buf, ids, sizeof ids);
+    now->w = w, now->h = h, now->quality = quality;
+  }
+  size_t bytes = (size_t)w * h * 16;
+  for (int i = 0; dev->oidn_copies && i < 3; i++)
+    if (bufs[i]) api->writeBuffer(now->image[i], 0, bytes, bufs[i]->map);
+  api->executeFilter(now->filter);
+  if (dev->oidn_copies) api->readBuffer(now->image[3], 0, bytes, bufs[3]->map);
+  if (oidn_ok(api, dev->oidn)) return true;
+  drop_filter(dev, 0);
+  return false;
 }
 void cfx_oidn_release(DevBase *dev) {
   const Oidn *api = dev->oidn ? oidn_api() : NULL;
+  for (int k = 4; api && k--;) drop_filter(dev, k);
   if (api) api->releaseDevice(dev->oidn);
   dev->oidn = NULL;
 }

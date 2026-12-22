@@ -10,6 +10,7 @@ grid: the importer's axis conversion can differ from ours by one float32 ulp.
 
   python3 tools/test_skinning.py                      # the two-bone test rig (generated)
   python3 tools/test_skinning.py rig.glb CLIP T [T ...]   # any rigged .glb
+  python3 tools/test_skinning.py --live ...           # the live renderer instead
 Needs Blender (BLENDER env or /Applications/Blender.app). Exits non-zero past the tolerance.
 """
 
@@ -27,12 +28,12 @@ TOLERANCE = 1e-4   # metres: float32 skinning in two independent implementations
 
 
 def glb_positions(path):
-    """POSITION of every primitive of every mesh node, in the loader's order, mapped to Z-up."""
+    """POSITION (mapped to Z-up) and material of every vertex of every mesh node, in the loader's order."""
     data = Path(path).read_bytes()
     jlen = struct.unpack_from("<I", data, 12)[0]
     doc = json.loads(data[20:20 + jlen])
     bin_ = data[20 + jlen + 8:]
-    out = []
+    out, materials = [], []
 
     def accessor(i):
         a = doc["accessors"][i]
@@ -55,8 +56,10 @@ def glb_positions(path):
         if "mesh" not in node:
             continue
         for prim in doc["meshes"][node["mesh"]]["primitives"]:
-            out += [(x, -z, y) for x, y, z in accessor(prim["attributes"]["POSITION"])]
-    return out
+            points = accessor(prim["attributes"]["POSITION"])
+            out += [(x, -z, y) for x, y, z in points]
+            materials += [prim.get("material", -1)] * len(points)
+    return out, materials
 
 
 def runtime_verts(glb, clip, t, work):
@@ -75,6 +78,29 @@ def runtime_verts(glb, clip, t, work):
     return json.loads(dump.read_text())[0]["verts"]
 
 
+def live_verts(glb, clip, t, work):
+    """The live renderer's vertices, which it groups by material, back in the file's order."""
+    (work / "scene.cfx").write_text(
+        "camera pos 0 -5 1 target 0 0 1 lens 35\nmaterial m plastic col 0.5 0.5 0.5 rough 0.5\n"
+        f'mesh path "{glb}?clip={clip}" pos 0 0 0 mat m\n')
+    ask = [{"op": "load", "scene": str(work / "scene.cfx")}, {"op": "dump", "out": str(work / "live"), "time": t}]
+    run = subprocess.run([str(ROOT / "cleverfx"), "live"], input="\n".join(map(json.dumps, ask)) + "\n", cwd=ROOT,
+                         env=dict(os.environ, CFX_SANDBOX="0"), capture_output=True, text=True, check=True)
+    replies = [json.loads(x) for x in run.stdout.splitlines()]
+    assert all(r["ok"] for r in replies), replies
+    n = int(json.loads((work / "live.json").read_text())["vertices"])
+    raw = (work / "live.bin").read_bytes()
+    materials = glb_positions(glb)[1]
+    first = {}
+    for i, m in enumerate(materials):
+        first.setdefault(m, i)
+    order = sorted(range(n), key=lambda i: first[materials[i]])
+    out = [None] * n
+    for k, i in enumerate(order):
+        out[i] = struct.unpack_from("<3f", raw, k * 48)
+    return out
+
+
 def blender_verts(glb, clip, t, work):
     out = work / "oracle.json"
     subprocess.run([BLENDER, "-b", "--factory-startup", "--python", str(ROOT / "tools/blender_oracle.py"), "--",
@@ -82,8 +108,8 @@ def blender_verts(glb, clip, t, work):
     return json.loads(out.read_text())
 
 
-def compare(glb, clip, times):
-    rest = glb_positions(glb)
+def compare(glb, clip, times, live):
+    rest = glb_positions(glb)[0]
     index = {}
     key = lambda p: tuple(round(c * 1e5) for c in p)
     for i, p in enumerate(rest):
@@ -92,7 +118,7 @@ def compare(glb, clip, times):
     with tempfile.TemporaryDirectory(prefix="cfx-skin-") as d:
         work = Path(d)
         for t in times:
-            ours = runtime_verts(glb, clip, t, work)
+            ours = (live_verts if live else runtime_verts)(glb, clip, t, work)
             if len(ours) != len(rest):
                 raise SystemExit(f"runtime dumped {len(ours)} verts, the file has {len(rest)}")
             oracle = blender_verts(glb, clip, t, work)
@@ -118,14 +144,16 @@ def compare(glb, clip, times):
 
 
 def main():
-    if len(sys.argv) >= 4:
-        glb, clip, times = Path(sys.argv[1]).resolve(), sys.argv[2], [float(x) for x in sys.argv[3:]]
+    args = [a for a in sys.argv[1:] if a != "--live"]
+    live = len(args) < len(sys.argv) - 1
+    if len(args) >= 3:
+        glb, clip, times = Path(args[0]).resolve(), args[1], [float(x) for x in args[2:]]
     else:
         tmp = Path(tempfile.mkdtemp(prefix="cfx-rig-"))
         glb, clip, times = tmp / "test_rig.glb", "bend", [0.0, 0.37, 0.8]
         subprocess.run([sys.executable, str(ROOT / "tools/gen_test_rig.py"), str(glb)], check=True,
                        stdout=subprocess.DEVNULL)
-    worst = compare(glb, clip, times)
+    worst = compare(glb, clip, times, live)
     ok = worst <= TOLERANCE
     print(f"skinning vs Blender: worst {worst:.2e} m (tolerance {TOLERANCE:g}) -> {'PASS' if ok else 'FAIL'}")
     return 0 if ok else 1

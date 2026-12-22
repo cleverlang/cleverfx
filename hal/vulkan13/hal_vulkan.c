@@ -198,8 +198,11 @@ static VkDeviceMemory alloc(VDev *d, VkMemoryRequirements req, bool host, bool a
                                     : VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
   VkMemoryAllocateFlagsInfo flags = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO, .flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT};
   VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, address ? &flags : NULL, req.size, UINT32_MAX};
-  for (uint32_t i = 0; i < d->mem.memoryTypeCount && ai.memoryTypeIndex == UINT32_MAX; i++)
-    if (req.memoryTypeBits & (1u << i) && (d->mem.memoryTypes[i].propertyFlags & want) == want) ai.memoryTypeIndex = i;
+  for (VkMemoryPropertyFlags cached = host ? VK_MEMORY_PROPERTY_HOST_CACHED_BIT : 0;; cached = 0) { /* the CPU reads uncached memory very slowly */
+    for (uint32_t i = 0; i < d->mem.memoryTypeCount && ai.memoryTypeIndex == UINT32_MAX; i++)
+      if (req.memoryTypeBits & (1u << i) && (d->mem.memoryTypes[i].propertyFlags & (want | cached)) == (want | cached)) ai.memoryTypeIndex = i;
+    if (!cached || ai.memoryTypeIndex != UINT32_MAX) break;
+  }
   VkDeviceMemory m = VK_NULL_HANDLE;
   if (ai.memoryTypeIndex == UINT32_MAX || vkAllocateMemory(d->dev, &ai, NULL, &m)) cfx_fail("cannot allocate %llu bytes", (unsigned long long)req.size);
   return m;
@@ -229,15 +232,17 @@ static void drop_buffer(VBuf *b) {
   vkFreeMemory(d->dev, b->mem, NULL);
   free(b);
 }
-cfx_buf cfx_hal_buffer_create(cfx_dev dev, uint64_t bytes) {
+static cfx_buf public_buffer(cfx_dev dev, uint64_t bytes, bool host) {
   VDev *d = cfx_obj(dev, K_DEV);
   if (!d || !bytes) return cfx_fail("buffer needs a device and a size"), 0;
   VkBufferUsageFlags u = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
-                         (d->ray ? VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR : 0);
-  VBuf *b = buffer(d, bytes, u, true);
+                         VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | (d->ray ? VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR : 0);
+  VBuf *b = buffer(d, bytes, u, host);
   if (b) cfx_track(1);
   return H(b);
 }
+cfx_buf cfx_hal_buffer_create(cfx_dev dev, uint64_t bytes) { return public_buffer(dev, bytes, true); }
+cfx_buf cfx_hal_buffer_create_gpu(cfx_dev dev, uint64_t bytes) { return public_buffer(dev, bytes, false); }
 static void barrier(VkCommandBuffer cb, bool host) {
   VkMemoryBarrier mb = {VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT,
       .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT | (host ? VK_ACCESS_HOST_READ_BIT : 0)};
@@ -420,9 +425,17 @@ static const VkDescriptorType descriptor[] = {0, VK_DESCRIPTOR_TYPE_STORAGE_BUFF
                                               VK_DESCRIPTOR_TYPE_SAMPLER, VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR};
 cfx_pipe cfx_hal_pipeline_load(cfx_dev dev, const uint8_t *bin, uint64_t len, const uint8_t *json, uint64_t json_len,
                                const uint8_t *entry, uint64_t entry_len) {
+  return cfx_hal_pipeline_specialize(dev, bin, len, json, json_len, entry, entry_len, NULL, 0);
+}
+cfx_pipe cfx_hal_pipeline_specialize(cfx_dev dev, const uint8_t *bin, uint64_t len, const uint8_t *json, uint64_t json_len,
+                                     const uint8_t *entry, uint64_t entry_len, const uint32_t *constants, uint32_t count) {
   VDev *d = cfx_obj(dev, K_DEV);
   Reflect r;
   uint32_t magic = 0;
+  VkSpecializationMapEntry map[32];
+  if (count > 32) return cfx_fail("at most 32 specialization constants"), 0;
+  for (uint32_t i = 0; i < count; i++) map[i] = (VkSpecializationMapEntry){i, i * 4, 4};
+  VkSpecializationInfo spec = {count, map, count * 4ull, constants};
   if (len >= 4) memcpy(&magic, bin, 4);
   if (!d || !cfx_reflect(json, json_len, "spirv", entry, entry_len, &r)) return 0;
   if (magic != 0x07230203u || len % 4) return cfx_fail("binary is not little-endian SPIR-V"), 0;
@@ -444,7 +457,7 @@ cfx_pipe cfx_hal_pipeline_load(cfx_dev dev, const uint8_t *bin, uint64_t len, co
       .flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR, .bindingCount = nb, .pBindings = binds};
   VkPipelineLayoutCreateInfo lci = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 1, .pSetLayouts = &p->set};
   VkComputePipelineCreateInfo cci = {VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, .stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
-      .stage = VK_SHADER_STAGE_COMPUTE_BIT, .pName = p->b.r.entry}};
+      .stage = VK_SHADER_STAGE_COMPUTE_BIT, .pName = p->b.r.entry, .pSpecializationInfo = count ? &spec : NULL}};
   VkResult res = vkCreateShaderModule(d->dev, &mci, NULL, &p->module);
   if (!res) res = vkCreateDescriptorSetLayout(d->dev, &dci, NULL, &p->set);
   if (!res) res = vkCreatePipelineLayout(d->dev, &lci, NULL, &p->layout);
@@ -490,6 +503,24 @@ bool cfx_hal_dispatch(cfx_cmd cmd, cfx_pipe pipe, uint32_t x, uint32_t y, uint32
   if (g[0] > lim[0] || g[1] > lim[1] || g[2] > lim[2]) return cfx_fail("dispatch exceeds maxComputeWorkGroupCount");
   push(p, c->cb, VK_PIPELINE_BIND_POINT_COMPUTE);
   vkCmdDispatch(c->cb, g[0], g[1], g[2]);
+  return true;
+}
+bool cfx_hal_dispatch_indirect(cfx_cmd cmd, cfx_pipe pipe, cfx_buf args, uint64_t off) {
+  VCmd *c = cfx_obj(cmd, K_CMD);
+  VPipe *p = c ? cfx_obj(pipe, K_PIPE) : NULL;
+  VBuf *a = p ? cfx_obj(args, K_BUF) : NULL;
+  if (!a || !cfx_bound(&p->b)) return false;
+  if (p->b.r.graphics || off % 4 || a->b.bytes < 12 || off > a->b.bytes - 12) return cfx_fail("invalid indirect dispatch");
+  push(p, c->cb, VK_PIPELINE_BIND_POINT_COMPUTE);
+  vkCmdDispatchIndirect(c->cb, a->buf, off);
+  return true;
+}
+bool cfx_hal_copy(cfx_cmd cmd, cfx_buf src, uint64_t so, cfx_buf dst, uint64_t dof, uint64_t n) {
+  VCmd *c = cfx_obj(cmd, K_CMD);
+  VBuf *s = c ? cfx_obj(src, K_BUF) : NULL, *d = s ? cfx_obj(dst, K_BUF) : NULL;
+  if (!d || !cfx_copy_ok(&s->b, so, &d->b, dof, n)) return false;
+  VkBufferCopy r = {so, dof, n};
+  vkCmdCopyBuffer(c->cb, s->buf, d->buf, 1, &r);
   return true;
 }
 static bool graphics_pipeline(VPipe *p, VkFormat format) {
@@ -541,7 +572,7 @@ void cfx_hal_release(uint64_t handle) {
   Obj *o = (Obj *)(uintptr_t)handle;
   if (!o) return;
   switch (o->kind) {
-  case K_BUF: drop_buffer((VBuf *)o), cfx_track(-1); return;
+  case K_BUF: cfx_oidn_forget((BufBase *)o), drop_buffer((VBuf *)o), cfx_track(-1); return;
   case K_TEX: {
     VTex *t = (VTex *)o;
     VkDevice d = ((VDev *)t->b.dev)->dev;
@@ -574,12 +605,15 @@ void cfx_hal_release(uint64_t handle) {
   cfx_delete(o);
 }
 
-/* ---- post and delivery: no MetalFX; OIDN on its CPU device over mapped buffers; ffmpeg ---- */
+/* ---- post and delivery: no MetalFX; OIDN on CUDA, else on its CPU device over mapped buffers; ffmpeg ---- */
 bool cfx_hal_upscale(cfx_cmd cmd, cfx_tex src, cfx_tex dst) {
   (void)cmd, (void)src, (void)dst;
   return cfx_fail("MetalFX upscaling is only available on the Metal driver");
 }
-void *cfx_be_oidn_device(DevBase *dev, const Oidn *api) { return (void)dev, api->newDevice(1 /* CPU */); }
+void *cfx_be_oidn_device(DevBase *dev, const Oidn *api) {
+  dev->oidn_copies = !dev->oidn_cpu && ((VDev *)dev)->props.vendorID == 0x10de;
+  return api->newDevice(dev->oidn_copies ? 3 /* CUDA */ : 1 /* CPU */);
+}
 void *cfx_be_oidn_buffer(const Oidn *api, void *odev, BufBase *b) { return api->newSharedBuffer(odev, b->map, b->bytes); }
 /* No native encoder: cfx_hal_video_* use the ffmpeg pipe, so the write/close hooks never run. */
 VideoBase *cfx_be_video_open(DevBase *d, const char *f, uint32_t w, uint32_t h, uint32_t fps, uint32_t fl) {

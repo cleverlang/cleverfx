@@ -267,7 +267,7 @@ static void mesh_tangents(const PenMesh *mesh, MeshVert *verts) {
         float len = simd_length(t);
         if (!(len > 1e-20f) || !isfinite(len)) continue;
         t /= len;
-        float sign = provided ? given[3] : (simd_dot(simd_cross(n, t), sums[i][1]) < 0 ? -1 : 1);
+        float sign = provided ? given[3] : (simd_dot(simd_cross(n, t), sums[i][1]) < 0 ? 1 : -1); // v grows downwards, the map's green up
         verts[i].tangent = simd_make_float4(t.x, t.y, t.z, sign);
     }
     free(sums);

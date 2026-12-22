@@ -85,15 +85,17 @@ int cfx_be_describe(DevBase *dev, char *out, size_t cap) {
 }
 
 /* ---- buffers and textures ---- */
-cfx_buf cfx_hal_buffer_create(cfx_dev dev, uint64_t bytes) {
+static cfx_buf make_buffer(cfx_dev dev, uint64_t bytes, bool host) {
   MDev *m = cfx_obj(dev, K_DEV);
   if (!m || !bytes) return cfx_fail("buffer needs a device and a size"), 0;
-  id<MTLBuffer> buf = [m->dev newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+  id<MTLBuffer> buf = [m->dev newBufferWithLength:bytes options:host ? MTLResourceStorageModeShared : MTLResourceStorageModePrivate];
   if (!buf) return cfx_fail("cannot allocate %llu bytes", (unsigned long long)bytes), 0;
   MBuf *b = cfx_new(sizeof *b, K_BUF);
-  *b = (MBuf){{{K_BUF}, &m->b, bytes, buf.contents}, buf};
+  *b = (MBuf){{{K_BUF}, &m->b, bytes, host ? buf.contents : NULL}, buf};
   return H(b);
 }
+cfx_buf cfx_hal_buffer_create(cfx_dev dev, uint64_t bytes) { return make_buffer(dev, bytes, true); }
+cfx_buf cfx_hal_buffer_create_gpu(cfx_dev dev, uint64_t bytes) { return make_buffer(dev, bytes, false); }
 static MTLPixelFormat pixel_format(uint32_t f) {
   static const MTLPixelFormat map[] = {MTLPixelFormatInvalid, MTLPixelFormatRGBA8Unorm,
       MTLPixelFormatRGBA16Float, MTLPixelFormatRGBA32Float, MTLPixelFormatR16Float, MTLPixelFormatR32Float};
@@ -276,6 +278,11 @@ cfx_tlas cfx_hal_tlas_build(cfx_cmd cmd, const uint8_t *records, uint64_t bytes,
 /* ---- pipelines ---- */
 cfx_pipe cfx_hal_pipeline_load(cfx_dev dev, const uint8_t *bin, uint64_t len, const uint8_t *json,
                                uint64_t json_len, const uint8_t *entry, uint64_t entry_len) {
+  return cfx_hal_pipeline_specialize(dev, bin, len, json, json_len, entry, entry_len, NULL, 0);
+}
+cfx_pipe cfx_hal_pipeline_specialize(cfx_dev dev, const uint8_t *bin, uint64_t len, const uint8_t *json,
+                                     uint64_t json_len, const uint8_t *entry, uint64_t entry_len,
+                                     const uint32_t *constants, uint32_t count) {
   MDev *m = cfx_obj(dev, K_DEV);
   Reflect r;
   if (!m || !cfx_reflect(json, json_len, "msl", entry, entry_len, &r)) return 0;
@@ -295,7 +302,9 @@ cfx_pipe cfx_hal_pipeline_load(cfx_dev dev, const uint8_t *bin, uint64_t len, co
     if (!lib) return ns_fail("Metal library", err), 0;
     id<MTLComputePipelineState> cs = nil;
     if (!r.graphics) {
-      id<MTLFunction> fn = [lib newFunctionWithName:@(r.entry)];
+      MTLFunctionConstantValues *values = [MTLFunctionConstantValues new];
+      for (uint32_t i = 0; i < count; i++) [values setConstantValue:&constants[i] type:MTLDataTypeUInt atIndex:i];
+      id<MTLFunction> fn = [lib newFunctionWithName:@(r.entry) constantValues:values error:&err];
       if (!fn) return cfx_fail("library lacks %s", r.entry), 0;
       if (!(cs = [m->dev newComputePipelineStateWithFunction:fn error:&err])) return ns_fail("compute pipeline", err), 0;
       if (cs.maxTotalThreadsPerThreadgroup < (NSUInteger)r.wg[0] * r.wg[1] * r.wg[2])
@@ -361,6 +370,29 @@ bool cfx_hal_dispatch(cfx_cmd cmd, cfx_pipe pipe, uint32_t x, uint32_t y, uint32
   [c->ce dispatchThreadgroups:MTLSizeMake(n[0], n[1], n[2]) threadsPerThreadgroup:MTLSizeMake(g[0], g[1], g[2])];
   return true;
 }
+bool cfx_hal_dispatch_indirect(cfx_cmd cmd, cfx_pipe pipe, cfx_buf args, uint64_t off) {
+  MCmd *c = cfx_obj(cmd, K_CMD);
+  MPipe *p = c ? cfx_obj(pipe, K_PIPE) : NULL;
+  MBuf *a = p ? cfx_obj(args, K_BUF) : NULL;
+  if (!a || !cfx_bound(&p->b)) return false;
+  if (!p->compute || off % 4 || a->b.bytes < 12 || off > a->b.bytes - 12) return cfx_fail("invalid indirect dispatch");
+  if (!c->ce) c->ce = [c->cb computeCommandEncoder];
+  [c->ce setComputePipelineState:p->compute];
+  apply(p, c->ce, nil);
+  uint32_t *g = p->b.r.wg;
+  [c->ce dispatchThreadgroupsWithIndirectBuffer:a->buf indirectBufferOffset:off threadsPerThreadgroup:MTLSizeMake(g[0], g[1], g[2])];
+  return true;
+}
+bool cfx_hal_copy(cfx_cmd cmd, cfx_buf src, uint64_t so, cfx_buf dst, uint64_t dof, uint64_t n) {
+  MCmd *c = cfx_obj(cmd, K_CMD);
+  MBuf *s = c ? cfx_obj(src, K_BUF) : NULL, *d = s ? cfx_obj(dst, K_BUF) : NULL;
+  if (!d || !cfx_copy_ok(&s->b, so, &d->b, dof, n)) return false;
+  end_compute(c);
+  id<MTLBlitCommandEncoder> e = [c->cb blitCommandEncoder];
+  [e copyFromBuffer:s->buf sourceOffset:so toBuffer:d->buf destinationOffset:dof size:n];
+  [e endEncoding];
+  return true;
+}
 bool cfx_hal_render_pass(cfx_cmd cmd, cfx_pipe pipe, cfx_tex color, uint32_t vertices, uint32_t clear) {
   MCmd *c = cfx_obj(cmd, K_CMD);
   MPipe *p = c ? cfx_obj(pipe, K_PIPE) : NULL;
@@ -396,7 +428,7 @@ void cfx_hal_release(uint64_t handle) {
   Obj *o = (Obj *)(uintptr_t)handle;
   if (!o) return;
   switch (o->kind) {
-  case K_BUF: ((MBuf *)o)->buf = nil; break;
+  case K_BUF: cfx_oidn_forget((BufBase *)o), ((MBuf *)o)->buf = nil; break;
   case K_TEX: ((MTex *)o)->tex = nil; break;
   case K_BLAS:
   case K_TLAS: {

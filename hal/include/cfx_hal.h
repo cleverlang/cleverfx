@@ -80,6 +80,9 @@ void cfx_hal_release(uint64_t handle);
 
 /* ---- buffers ---- */
 cfx_buf cfx_hal_buffer_create(cfx_dev dev, uint64_t bytes);
+/* Memory only the GPU reaches: VRAM on a discrete card, private on Apple Silicon. Render state and
+ * static geometry belong here; fill and read it with cfx_hal_copy. Map, write and read fail. */
+cfx_buf cfx_hal_buffer_create_gpu(cfx_dev dev, uint64_t bytes);
 void cfx_hal_buffer_destroy(cfx_buf buf);
 void *cfx_hal_buffer_map(cfx_buf buf); /* persistent host pointer, valid until destroy */
 bool cfx_hal_buffer_write(cfx_buf buf, uint64_t offset, const uint8_t *src, uint64_t len);
@@ -112,6 +115,12 @@ cfx_tlas cfx_hal_tlas_build(cfx_cmd cmd, const uint8_t *instances, uint64_t byte
 cfx_pipe cfx_hal_pipeline_load(cfx_dev dev, const uint8_t *binary, uint64_t len,
                                const uint8_t *reflection_json, uint64_t json_len,
                                const uint8_t *entry, uint64_t entry_len);
+/* The same for a compute entry, compiled for fixed values: constants[i] sets `@specialize(i)`, so the
+ * driver removes what the values rule out. Constants past `count` keep their default (all ones). */
+cfx_pipe cfx_hal_pipeline_specialize(cfx_dev dev, const uint8_t *binary, uint64_t len,
+                                     const uint8_t *reflection_json, uint64_t json_len,
+                                     const uint8_t *entry, uint64_t entry_len,
+                                     const uint32_t *constants, uint32_t count);
 /* Binds a buffer (at byte offset), texture or TLAS to the shader parameter `name`. Samplers in
  * the reflection are bound automatically to a linear clamp-to-edge sampler. */
 bool cfx_hal_bind(cfx_pipe pipe, const uint8_t *name, uint64_t name_len, uint64_t resource,
@@ -123,6 +132,10 @@ uint32_t cfx_hal_workgroup(cfx_pipe pipe, uint32_t axis);
 cfx_cmd cfx_hal_cmd_begin(cfx_dev dev);
 /* x, y, z count invocations; the HAL rounds up to whole workgroups. */
 bool cfx_hal_dispatch(cfx_cmd cmd, cfx_pipe pipe, uint32_t x, uint32_t y, uint32_t z);
+/* Workgroup counts are three uint32 at `offset` (a multiple of 4) of `args`, read on the GPU. */
+bool cfx_hal_dispatch_indirect(cfx_cmd cmd, cfx_pipe pipe, cfx_buf args, uint64_t offset);
+/* Offsets and size are multiples of 4. Needs cfx_hal_barrier() around it like a dispatch. */
+bool cfx_hal_copy(cfx_cmd cmd, cfx_buf src, uint64_t src_offset, cfx_buf dst, uint64_t dst_offset, uint64_t bytes);
 /* Clears `color` to clear_rgba8 (0xAABBGGRR) and draws vertex_count vertices, no vertex buffers. */
 bool cfx_hal_render_pass(cfx_cmd cmd, cfx_pipe pipe, cfx_tex color, uint32_t vertex_count,
                          uint32_t clear_rgba8);

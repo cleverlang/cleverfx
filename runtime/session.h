@@ -96,6 +96,15 @@ static void session_reply(NSDictionary *reply) {
   pthread_mutex_unlock(&out_lock);
 }
 
+// The launcher's session front hands over one request at a time, so it reports a superseded one by
+// creating CFX_CANCEL_DIR/cancel.ID as soon as the newer request arrives.
+static BOOL cancel_marked(long long rid) {
+  const char *dir = getenv("CFX_CANCEL_DIR");
+  char path[1200];
+  if (!dir || snprintf(path, sizeof path, "%s/cancel.%lld", dir, rid) >= (int)sizeof path) return NO;
+  return access(path, F_OK) == 0;
+}
+
 static id request_id(NSDictionary *r) { return r[@"id"] ?: [NSNull null]; }
 
 static void *session_reader(void *unused) {
@@ -708,7 +717,7 @@ static NSDictionary *session_render(NSDictionary *r) {
   uint32_t done = 0, chunk = profile == PROFILE_PATH ? 16u : spp;
   atomic_store(&g_inflight, rid);
   while (done < spp) {
-    if (atomic_load(&g_cancel) == rid && rid >= 0) {
+    if (rid >= 0 && (atomic_load(&g_cancel) == rid || cancel_marked(rid))) {
       atomic_store(&g_inflight, -1);
       S.accKey = nil;
       return @{@"id": r[@"id"], @"ok": @NO, @"cancelled": @YES, @"spp_done": @(done)};

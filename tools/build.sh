@@ -13,6 +13,8 @@
 #   out/build/cleverfx_take.metallib          .cfxtake BodyPose48 -> dynamic TLAS instance streaming
 #   out/build/cleverfx_skinning.metallib      glTF morph targets + linear-blend skinning (characters)
 #   out/build/cleverfx_volume.metallib        .cfxvol majorant grids + impact dust-puff bake (volumes)
+#   out/build/live/*.metallib                 CleverLang path tracer of the live renderer (wavefront, present)
+#   out/cleverfx-live                         portable warm renderer over hal/ (cleverfx live)
 #   out/cleverfx-rt                           Metal 4 + OIDN/MetalFX + VideoToolbox renderer
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -110,6 +112,25 @@ clang -O2 -fobjc-arc -Wall -Wno-deprecated-declarations -Iruntime runtime/clever
   -framework Metal -framework MetalFX -framework CoreVideo -framework VideoToolbox \
   -framework AVFoundation -framework CoreMedia -framework Foundation -framework CoreGraphics -framework CoreText -framework ImageIO -lz \
   -o out/cleverfx-rt
+
+echo "[live] CleverLang path tracer and out/cleverfx-live..."
+mkdir -p "$B/live"
+for m in wavefront present; do
+  "$CLEVER" metal "engine/src/gpu/$m.clvr" --msl -o "$B/live/$m.metal" --emit-reflection "$B/live/$m.msl.json"
+  xcrun -sdk macosx metal -O3 -c "$B/live/$m.metal" -o "$B/live/$m.air"
+  xcrun -sdk macosx metallib "$B/live/$m.air" -o "$B/live/$m.metallib"
+done
+cp "$B/canvas2d_atlas.bin" "$B/live/"
+JSONC=$(pkg-config --variable=libdir json-c)/libjson-c.a
+[[ -f "$JSONC" ]] || { echo "build.sh: json-c is missing (brew install json-c libpng jpeg-turbo)" >&2; exit 1; }
+LIVE_FLAGS="-O2 -Wall -Wno-misleading-indentation -Ihal/include -Ihal/common $(pkg-config --cflags json-c libpng libturbojpeg)"
+IMAGE_LIBS="$(pkg-config --variable=libdir libpng)/libpng16.a $(pkg-config --variable=libdir libturbojpeg)/libturbojpeg.a"
+clang $LIVE_FLAGS -std=gnu11 -c hal/render/cfxr.c -o "$B/live/cfxr.o"
+clang $LIVE_FLAGS -std=gnu11 -c hal/common/hal_common.c -o "$B/live/hal_common.o"
+clang $LIVE_FLAGS -fobjc-arc -c hal/metal4/hal_metal.m -o "$B/live/hal_metal.o"
+clang -O2 -Wall -fobjc-arc -c hal/render/movie.m -o "$B/live/movie.o"
+clang "$B"/live/{cfxr,movie,hal_common,hal_metal}.o "$JSONC" $IMAGE_LIBS -framework Metal -framework MetalFX -framework AVFoundation \
+  -framework CoreMedia -framework CoreVideo -framework Accelerate -framework CoreText -framework CoreGraphics -framework Foundation -lz -o out/cleverfx-live
 
 echo "[host] out/cleverfx-cli (lint, ask, session, mcp, probe: CleverLang, cli/)..."
 mkdir -p out/build/cli

@@ -16,6 +16,12 @@ typedef struct {
   Obj o;
   uint32_t backend;
   void *oidn;              /* OIDN device, created on first denoise */
+  bool oidn_copies, oidn_cpu; /* its images are copies of the mapped buffers; only its CPU device works here */
+  struct Denoise {         /* recent filters, latest first: creating one costs far more than running it */
+    void *filter, *image[4];
+    cfx_buf buf[4];
+    uint32_t w, h, quality;
+  } denoise[4];
   uint64_t last_gpu_ns;
 } DevBase;
 typedef struct {
@@ -66,6 +72,7 @@ uint32_t cfx_texel_bytes(uint32_t fmt);
 bool cfx_blas_ok(const BufBase *v, const BufBase *ix, uint32_t vertex_count, uint32_t stride,
                  uint32_t triangles);
 cfx_instance *cfx_instances(const uint8_t *records, uint64_t bytes, uint64_t *n); /* free() it */
+bool cfx_copy_ok(const BufBase *s, uint64_t so, const BufBase *d, uint64_t dof, uint64_t n);
 bool cfx_render_ok(PipeBase *p, const TexBase *t); /* graphics pipeline, 2D render target */
 void cfx_groups(const PipeBase *p, uint32_t x, uint32_t y, uint32_t z, uint32_t g[3]);
 /* Parses Clever reflection for target "msl" or "spirv" and selects the entry. */
@@ -92,6 +99,9 @@ typedef struct {
   int (*getDeviceError)(void *, const char **);
   void *(*newSharedBuffer)(void *, void *, size_t);
   void *(*newSharedBufferFromMetal)(void *, void *);
+  void *(*newBuffer)(void *, size_t);
+  void (*writeBuffer)(void *, size_t, size_t, const void *);
+  void (*readBuffer)(void *, size_t, size_t, void *);
   void *(*newFilter)(void *, const char *);
   void (*setFilterImage)(void *, const char *, void *, int, size_t, size_t, size_t, size_t, size_t);
   void (*setFilterBool)(void *, const char *, bool);
@@ -105,5 +115,6 @@ typedef struct {
 void *cfx_be_oidn_device(DevBase *dev, const Oidn *api);
 void *cfx_be_oidn_buffer(const Oidn *api, void *odev, BufBase *buf);
 void cfx_oidn_release(DevBase *dev);
+void cfx_oidn_forget(BufBase *b); /* call before a buffer goes away */
 
 #endif
