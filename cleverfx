@@ -70,6 +70,10 @@ find_clever() {
 
 CLEVER=$(find_clever || true)
 CLI="$BIN_DIR/cleverfx-cli"
+# Read-only assets that ship with CleverFX: sandboxed scenes may read them too.
+SHARED_ASSETS=""
+[[ -d "$SHARE_DIR/assets" ]] && SHARED_ASSETS=$(cd -P "$SHARE_DIR/assets" && pwd -P)
+export CFX_SANDBOX_SHARED="$SHARED_ASSETS"
 RT="$BIN_DIR/cleverfx-rt"
 CORE="$BIN_DIR/cleverfx_core"
 
@@ -418,14 +422,14 @@ cmd_render() {
     echo "cleverfx: compiling $scene$( (( sandbox )) && echo ' [sandboxed]' || true )" >&2
     scene_ir "$scene" "$scene_work/raw.cfx" "$sandbox" || die "could not evaluate $scene"
     local prep_flags=()
-    [[ "$sandbox" == 1 ]] && prep_flags=(--sandbox)
+    [[ "$sandbox" == 1 ]] && prep_flags=(--sandbox ${SHARED_ASSETS:+--shared-assets "$SHARED_ASSETS"})
     run_cli prepare "$(physical "$scene_work/raw.cfx")" "$(physical "$scene_work")" --asset-dir "$asset_dir" ${prep_flags[@]+"${prep_flags[@]}"} || exit 1
     cfx="$scene_work/scene.cfx"
     [[ ! -s "$scene_work/stream.jsonl" ]] || ndj="$scene_work/stream.jsonl"
   else
     need_scene_work
     local prep_flags=()
-    [[ "$sandbox" == 1 ]] && prep_flags=(--sandbox)
+    [[ "$sandbox" == 1 ]] && prep_flags=(--sandbox ${SHARED_ASSETS:+--shared-assets "$SHARED_ASSETS"})
     run_cli prepare "$(physical "$scene")" "$(physical "$scene_work")" --asset-dir "$asset_dir" ${prep_flags[@]+"${prep_flags[@]}"} || exit 1
     cfx="$scene_work/scene.cfx"
     [[ ! -s "$scene_work/stream.jsonl" ]] || ndj="$scene_work/stream.jsonl"

@@ -7,6 +7,7 @@
 static BOOL g_cfx_sandbox = NO;
 static NSString *g_cfx_jail_root = nil;
 static NSString *g_cfx_jail_work = nil;
+static NSString *g_cfx_jail_shared = nil; // bundled read-only assets, from the launcher
 
 static NSString *cfx_canonical_path(NSString *path) {
   if (!path || !path.length) return nil;
@@ -113,12 +114,15 @@ static void cfx_sandbox_configure(BOOL enabled, NSString *assetRoot, NSString *w
     if (envWork && *envWork) workDir = @(envWork);
   }
   g_cfx_jail_work = workDir ? cfx_canonical_path(workDir) : nil;
+  const char *envShared = getenv("CFX_SANDBOX_SHARED");
+  g_cfx_jail_shared = envShared && *envShared ? cfx_canonical_path(@(envShared)) : nil;
 }
 
 static NSString *cfx_jail_check(NSString *path, const char *what) {
   if (!g_cfx_sandbox || !path || !path.length) return path;
   NSString *canon = cfx_canonical_path(path);
-  if (cfx_path_within(g_cfx_jail_root, canon) || cfx_path_within(g_cfx_jail_work, canon)) {
+  if (cfx_path_within(g_cfx_jail_root, canon) || cfx_path_within(g_cfx_jail_work, canon) ||
+      cfx_path_within(g_cfx_jail_shared, canon)) {
     return canon;
   }
   fprintf(stderr, "cleverfx-rt: sandbox: refused %s read of '%s' (resolves to '%s', outside asset root '%s')\n",

@@ -18,7 +18,7 @@ fun usage(o: &mut Out) {
   o.write(b"  init DIR [--template studio|optics|anim] [--name NAME]\n")
   o.write(b"  spec [SCENE] [--json]\n")
   o.write(b"  plugin list|validate|init|fetch-plan|verify-pin ...\n")
-  o.write(b"  prepare RAW_IR WORK_DIR --asset-dir DIR [--sandbox]\n")
+  o.write(b"  prepare RAW_IR WORK_DIR --asset-dir DIR [--shared-assets DIR] [--sandbox]\n")
   o.write(b"  oracle FILE|- [--strict]\n")
   o.write(b"  lint|inspect SCENE [--stream NDJSON|-] [--frames N] [--json] [--strict]\n")
   o.write(b"  session | mcp          (JSON lines / MCP on stdin; replies on the error stream)\n")

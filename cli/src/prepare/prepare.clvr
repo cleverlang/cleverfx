@@ -21,17 +21,19 @@ private fun stripQuery(p: &String): String {
   if (q == null) p.share() else strRange(p.utf8, 0u64, q)
 }
 
-private fun checkSandboxedPath(kind: &String, key: &String, rawPath: &String, assetDir: &String, geoDir: &String): Result<Bool, String> {
+private fun checkSandboxedPath(kind: &String, key: &String, rawPath: &String, assetDir: &String, geoDir: &String, sharedDir: &String): Result<Bool, String> {
   val clean = stripQuery(rawPath)
   if (clean.utf8.len == 0u64) { return Ok(true) }
   if (kind == "take" && isProceduralGeometry(clean)) { return Ok(true) }
   if (clean.startsWith("@cleverfx-obj/")) { return Ok(true) }
   val abs = absFrom(assetDir, clean)
   if (isWithinDir(assetDir, abs) || isWithinDir(geoDir, abs)) { return Ok(true) }
+  // the read-only assets CleverFX ships with (the launcher names them, never the scene)
+  if (sharedDir.utf8.len > 0u64 && isWithinDir(sharedDir, abs)) { return Ok(true) }
   Err("sandbox: ${kind} ${key} path '${rawPath}' resolves to '${abs}', outside allowed asset root '${assetDir}'")
 }
 
-private fun validateSandboxIr(ir: &Bytes, assetDir: &String, geoDir: &String): Result<Bool, String> {
+private fun validateSandboxIr(ir: &Bytes, assetDir: &String, geoDir: &String, sharedDir: &String): Result<Bool, String> {
   val lines = splitLines(ir)
   for (ln in 0u64 until lines.len) {
     val line = lines[ln].trim()
@@ -54,7 +56,7 @@ private fun validateSandboxIr(ir: &Bytes, assetDir: &String, geoDir: &String): R
                 (kind == "take" && (k == "path" || k == "geometry" || k == "fallback" || k == "fallbackgeometry")) ||
                 (kind == "material" && (k == "albedomap" || k == "normalmap" || k == "roughmap"))
               if (isPathKey) {
-                checkSandboxedPath(kind, k, words[i + 1u64], assetDir, geoDir)?
+                checkSandboxedPath(kind, k, words[i + 1u64], assetDir, geoDir, sharedDir)?
                 i = i + 2u64
               } else {
                 i = i + 1u64
@@ -194,6 +196,7 @@ fun prepareMain(out: &mut Out, eout: &mut Out, fs: &mut Fs, paths: &Paths, rest:
   var rawPath = ""
   var workDir = ""
   var assetDir = ""
+  var sharedDir = ""
   var sandbox = false
   var i = 0u64
   while (i < rest.len) decreases (rest.len - i) {
@@ -203,6 +206,9 @@ fun prepareMain(out: &mut Out, eout: &mut Out, fs: &mut Fs, paths: &Paths, rest:
       i = i + 1u64
     } else if (a == "--asset-dir" && i + 1u64 < rest.len) {
       assetDir = rest[i + 1u64].share()
+      i = i + 2u64
+    } else if (a == "--shared-assets" && i + 1u64 < rest.len) {
+      sharedDir = paths.abs(rest[i + 1u64])
       i = i + 2u64
     } else if (rawPath == "") {
       rawPath = a
@@ -216,7 +222,7 @@ fun prepareMain(out: &mut Out, eout: &mut Out, fs: &mut Fs, paths: &Paths, rest:
     }
   }
   if (rawPath == "" || workDir == "") {
-    puts(eout, "usage: cleverfx-cli prepare <raw-ir> <work-dir> --asset-dir <dir> [--sandbox]")
+    puts(eout, "usage: cleverfx-cli prepare <raw-ir> <work-dir> --asset-dir <dir> [--shared-assets <dir>] [--sandbox]")
     return 2u8
   }
   val absRaw = paths.abs(rawPath)
@@ -267,7 +273,7 @@ fun prepareMain(out: &mut Out, eout: &mut Out, fs: &mut Fs, paths: &Paths, rest:
     }
   }
   if (sandbox) {
-    val sbRes = validateSandboxIr(ir, absAsset, geoDir)
+    val sbRes = validateSandboxIr(ir, absAsset, geoDir, sharedDir)
     when (sbRes) {
       is Err -> {
         puts(eout, "cleverfx: ${sbRes.error}")
