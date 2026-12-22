@@ -5,24 +5,24 @@ import cleverfx_dsl.*
 
 // 20-line optical gallery using grid, keyLight, rimLight, gloss, and glow.
 fun main(io: Io): U8 = scene(io.out) {
-  bounces(Bounces(diffuse = 4u32, glossy = 6u32, trans = 10u32, total = 12u32, clamp = 14.0f32))
-  sky(Sky(zenith = hex(0x070A10u32), nadir = hex(0x020305u32)))
-  orbitCam(v3z(0.95f32), dist = 8.2f32, azDeg = -24.0f32, elDeg = 24.0f32, lens = 46.0f32, fstop = 2.8f32)
-  keyLight(v3(4.5f32, -3.8f32, 4.6f32), aim = v3z(0.8f32), power = 22.0f32, size = 3.0f32, col = kelvin(4400.0f32))
-  fillLight(v3(-5.0f32, -2.5f32, 2.8f32), aim = v3z(0.8f32), power = 7.0f32, size = 4.0f32, col = kelvin(6500.0f32))
-  rimLight(v3(-1.8f32, 4.8f32, 3.2f32), aim = v3z(0.9f32), power = 28.0f32, size = 2.6f32, col = kelvin(9000.0f32))
-  val floorMat = matte(hex(0x14171Eu32), rough = 0.65f32)
-  val slate = gloss(hex(0x1E2633u32), rough = 0.20f32, coat = 0.90f32)
+  bounces(Bounces(diffuse = 4, glossy = 6, trans = 10, total = 12, clamp = 14))
+  sky(Sky(zenith = hex(0x070A10), nadir = hex(0x020305)))
+  orbitCam(v3z(0.95), dist = 8.2, azDeg = -24, elDeg = 24, lens = 46, fstop = 2.8)
+  keyLight(v3(4.5, -3.8, 4.6), aim = v3z(0.8), power = 22, size = 3, col = kelvin(4400))
+  fillLight(v3(-5, -2.5, 2.8), aim = v3z(0.8), power = 7, size = 4, col = kelvin(6500))
+  rimLight(v3(-1.8, 4.8, 3.2), aim = v3z(0.9), power = 28, size = 2.6, col = kelvin(9000))
+  val floorMat = matte(hex(0x14171E), rough = 0.65)
+  val slate = gloss(hex(0x1E2633), rough = 0.2, coat = 0.9)
   val crystal = crystalGlass()
   ground(floorMat)
-  grid(4u32, 3u32, 1.35f32, 1.35f32) { ix, iy ->
-    val t = (ix.toF32() + iy.toF32() * 4.0f32) / 11.0f32
-    val tint = lerp3(hex(0xE05A47u32), hex(0x2FA7C9u32), t)
-    val pedH = 0.45f32 + 0.35f32 * ((ix + iy) % 3u32).toF32()
-    val orbMat = if ((ix + iy) % 2u32 == 0u32) { crystal } else { gloss(tint, rough = 0.10f32, coat = 1.0f32) }
-    val sparkMat = glow(tint, 16.0f32)
-    block(v3z(pedH * 0.5f32), v3(0.76f32, 0.76f32, pedH), slate)
-    ball(v3z(pedH + 0.32f32), 0.32f32, orbMat)
-    ball(v3z(pedH + 0.80f32), 0.09f32, sparkMat)
+  grid(4, 3, 1.35, 1.35) { ix, iy ->
+    val t: F32 = (ix.toF32() + iy.toF32() * 4) / 11
+    val tint = lerp3(hex(0xE05A47), hex(0x2FA7C9), t)
+    val pedH: F32 = 0.45 + 0.35 * ((ix + iy) % 3).toF32()
+    val orbMat = if ((ix + iy) % 2 == 0) { crystal } else { gloss(tint, rough = 0.1, coat = 1) }
+    val sparkMat = glow(tint, 16)
+    block(v3z(pedH * 0.5), v3(0.76, 0.76, pedH), slate)
+    ball(v3z(pedH + 0.32), 0.32, orbMat)
+    ball(v3z(pedH + 0.8), 0.09, sparkMat)
   }
 }

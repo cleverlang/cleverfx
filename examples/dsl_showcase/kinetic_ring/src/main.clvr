@@ -5,26 +5,26 @@ import cleverfx_dsl.*
 
 // 20-line procedural sculpture using ring, stack, kelvin, hex, glassMat, and metalMat.
 fun main(io: Io): U8 = scene(io.out) {
-  bounces(Bounces(diffuse = 4u32, glossy = 6u32, trans = 10u32, total = 12u32, clamp = 12.0f32))
-  sky(Sky(zenith = hex(0x0B1020u32), nadir = hex(0x030407u32)))
-  orbitCam(v3z(1.25f32), dist = 8.4f32, azDeg = -32.0f32, elDeg = 22.0f32, lens = 42.0f32, fstop = 3.2f32)
-  studioRig(v3z(1.25f32), keyKelvin = 4200.0f32, rimKelvin = 9200.0f32, scale = 1.35f32)
+  bounces(Bounces(diffuse = 4, glossy = 6, trans = 10, total = 12, clamp = 12))
+  sky(Sky(zenith = hex(0x0B1020), nadir = hex(0x030407)))
+  orbitCam(v3z(1.25), dist = 8.4, azDeg = -32, elDeg = 22, lens = 42, fstop = 3.2)
+  studioRig(v3z(1.25), keyKelvin = 4200, rimKelvin = 9200, scale = 1.35)
   val obsidian = matteObsidian()
   ground(obsidian)
-  val brass = metalMat(hex(0xE8B46Au32), rough = 0.18f32, coat = 0.25f32)
-  val cobalt = metalMat(hex(0x2F5F9Eu32), rough = 0.14f32, coat = 0.45f32)
-  val prism = glassMat(ior = 1.62f32, tint = hex(0xD8F3FFu32), rough = 0.01f32, disp = 26.0f32)
-  val beacon = glow(kelvin(3000.0f32), 18.0f32)
-  pillar(v3z(0.0f32), 0.16f32, 2.32f32, brass)
-  stack(5u32, 0.46f32) { i ->
-    val r = 0.85f32 - i.toF32() * 0.11f32
-    pillar(v3z(0.0f32), r, 0.34f32, if (i % 2u32 == 0u32) { brass } else { prism })
+  val brass = metalMat(hex(0xE8B46A), rough = 0.18, coat = 0.25)
+  val cobalt = metalMat(hex(0x2F5F9E), rough = 0.14, coat = 0.45)
+  val prism = glassMat(ior = 1.62, tint = hex(0xD8F3FF), rough = 0.01, disp = 26)
+  val beacon = glow(kelvin(3000), 18)
+  pillar(v3z(0), 0.16, 2.32, brass)
+  stack(5, 0.46) { i ->
+    val r: F32 = 0.85 - i.toF32() * 0.11
+    pillar(v3z(0), r, 0.34, if (i % 2 == 0) { brass } else { prism })
   }
-  ball(v3z(2.62f32), 0.30f32, beacon)
-  ring(12u32, 2.35f32) { i, ang ->
-    val h = 1.25f32 + 0.65f32 * (ang * 2.0f32).sin()
-    val orbMat = if (i % 2u32 == 0u32) { prism } else { glow(kelvin(2800.0f32 + i.toF32() * 520.0f32), 10.0f32) }
-    pillar(v3z(0.0f32), 0.14f32, h, if (i % 3u32 == 0u32) { brass } else { cobalt })
-    ball(v3z(h + 0.22f32), 0.22f32, orbMat)
+  ball(v3z(2.62), 0.3, beacon)
+  ring(12, 2.35) { i, ang ->
+    val h: F32 = 1.25 + 0.65 * (ang * 2).sin()
+    val orbMat = if (i % 2 == 0) { prism } else { glow(kelvin(2800 + i.toF32() * 520), 10) }
+    pillar(v3z(0), 0.14, h, if (i % 3 == 0) { brass } else { cobalt })
+    ball(v3z(h + 0.22), 0.22, orbMat)
   }
 }

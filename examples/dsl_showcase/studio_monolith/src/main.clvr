@@ -3,21 +3,21 @@ import std.*
 import cleverfx.*
 import cleverfx_dsl.*
 
-// 15-line poster hero shot using cleverfx_dsl.
+// 15-line poster hero shot using cleverfx_dsl (zero numeric suffixes!).
 fun main(io: Io): U8 = scene(io.out) {
-  bounces(Bounces(diffuse = 4u32, glossy = 6u32, trans = 10u32, total = 12u32, clamp = 12.0f32))
-  sky(Sky(zenith = hex(0x090C14u32), nadir = hex(0x040508u32)))
-  orbitCam(v3(0.05f32, 0.0f32, 1.26f32), dist = 7.6f32, azDeg = -28.0f32, elDeg = 16.0f32, lens = 42.0f32, fstop = 2.8f32)
-  studioRig(v3(0.15f32, 0.0f32, 1.25f32), keyKelvin = 3800.0f32, rimKelvin = 8600.0f32, scale = 1.15f32)
+  bounces(Bounces(diffuse = 4, glossy = 6, trans = 10, total = 12, clamp = 12))
+  sky(Sky(zenith = hex(0x090C14), nadir = hex(0x040508)))
+  orbitCam(v3(0.05, 0, 1.26), dist = 7.6, azDeg = -28, elDeg = 16, lens = 42, fstop = 2.8)
+  studioRig(v3(0.15, 0, 1.25), keyKelvin = 3800, rimKelvin = 8600, scale = 1.15)
   val obsidian = matteObsidian()
   val gold = brushedGold()
   val titanium = brushedTitanium()
   val crystal = crystalGlass()
-  val lamp = glow(kelvin(2600.0f32), 14.0f32)
+  val lamp = glow(kelvin(2600), 14)
   ground(obsidian)
-  block(v3z(0.14f32), v3(3.1f32, 2.4f32, 0.28f32), obsidian)
-  block(v3(-0.36f32, 0.16f32, 1.38f32), v3(0.96f32, 0.42f32, 2.20f32), gold)
-  ball(v3(0.76f32, -0.34f32, 0.80f32), 0.52f32, crystal)
-  torus(Torus(c = v3(-0.36f32, 0.72f32, 1.48f32), axis = 121u8, major = 1.08f32, minor = 0.038f32, mat = titanium))
-  ball(v3(-1.12f32, 0.58f32, 0.46f32), 0.18f32, lamp)
+  block(v3z(0.14), v3(3.1, 2.4, 0.28), obsidian)
+  block(v3(-0.36, 0.16, 1.38), v3(0.96, 0.42, 2.2), gold)
+  ball(v3(0.76, -0.34, 0.8), 0.52, crystal)
+  torus(Torus(c = v3(-0.36, 0.72, 1.48), axis = 121, major = 1.08, minor = 0.038, mat = titanium))
+  ball(v3(-1.12, 0.58, 0.46), 0.18, lamp)
 }
