@@ -37,7 +37,7 @@ fun translation(b: &Bytes, k: U64): V3 = V3(real(b, k + 3), real(b, k + 7), real
 fun moves(d: &mut Device, h: &mut GpuDevice, e: &mut GpuEncoder, s: &Scene, b: &mut Buf<U8>): Bool {
   val same = d.history != 0 && d.previous.len == s.instances.len
   if (same) {
-    var delta = Bytes.zeros(s.instances.len / 112 * 48)
+    var delta = Bytes.zeros(s.instances.len / 112 * 64)
     for (i in 0u64 until s.instances.len / 112) {
       val k = i * 28 + 4
       val m = matrixAt(s.instances, k)
@@ -55,11 +55,9 @@ fun moves(d: &mut Device, h: &mut GpuDevice, e: &mut GpuEncoder, s: &Scene, b: &
           matvec(old, vmul(V3(a.z, y.z, z.z), 1.0f64 / det)))
         pos = vsub(translation(d.previous, k), matvec(transform, translation(s.instances, k)))
       }
-      vec(delta, i * 12, transform.c0); vec(
-        delta,
-        i * 12 + 3,
-        transform.c1
-      ); vec(delta, i * 12 + 6, transform.c2); vec(delta, i * 12 + 9, pos)
+      // A Float3 takes 16 bytes in a shader's record.
+      vec(delta, i * 16, transform.c0); vec(delta, i * 16 + 4, transform.c1)
+      vec(delta, i * 16 + 8, transform.c2); vec(delta, i * 16 + 12, pos)
     }
     if (!upload(d, h, e, R_MOVED, delta)) { return false }
     u(b, 11, 32)

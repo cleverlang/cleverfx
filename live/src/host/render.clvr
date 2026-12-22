@@ -113,7 +113,8 @@ fun present(
         !h.bufferWrite(d.ids[R_PARAMS], 512, params.sub(256, 64)) ||
         !bindAt(d, h, STABLE, b"color", src, 0) || !bindAt(d, h, STABLE, b"past", past, 0) ||
         !bindAt(d, h, STABLE, b"stable", next, 0) ||
-        !launch(d, e, cmd, STABLE, q.w, q.h)) { return false }
+        !launch(d, e, cmd, STABLE, q.w, q.h) || !e.copyBuffer(cmd, d.ids[next], 0, d.ids[src], 0, size)) { return false }
+    e.barrier(cmd)
     d.history = (q.w * 8388609 + q.h) * 2 + (if (next == R_STABLEA) 0u64 else 1u64)
     src = next
   } else { d.history = 0 }

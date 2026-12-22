@@ -98,7 +98,7 @@ fun refresh(
       !upload(d, h, e, R_INSTANCES, t.shade) ||
       !upload(d, h, e, R_XFORMS, t.xf) || !upload(d, h, e, R_MATERIALS, t.mat) ||
       !upload(d, h, e, R_OPTICS, t.opt) ||
-      !reserve(d, h, R_MOVED, t.ins.len / 112 * 48, !d.staged)) { return Err(failure(h)) }
+      !reserve(d, h, R_MOVED, t.ins.len / 112 * 64, !d.staged)) { return Err(failure(h)) }
   if (moving || s.instances != t.ins || d.ids[R_ACCEL] == 0) {
     if (!rebuild(d, h, e, cmd, t.ins)) { return Err(failure(h)) }
     s.instances = t.ins.share()

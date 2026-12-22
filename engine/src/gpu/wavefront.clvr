@@ -2031,7 +2031,7 @@ fun wfDeposit(@builtin(global_invocation_id) gid: UInt3, @binding(0) frame: &Fra
 
 // Previous-camera pixel of a world point, for motion vectors (pinhole, lens shift).
 // An instance's motion: this frame's world position to the last frame's.
-@gpu data Moved(val x: Float3, val y: Float3, val z: Float3, val t: Float3) // 48 B
+@gpu data Moved(val x: Float3, val y: Float3, val z: Float3, val t: Float3) // 64 B
 @gpu fun prevPixel(f: FrameUniforms, p: Float3): Float2 {
   val v = p - Float3(f.pPosX, f.pPosY, f.pPosZ)
   val z = max(dot(v, Float3(f.pFwdX, f.pFwdY, f.pFwdZ)), 0.000001)
