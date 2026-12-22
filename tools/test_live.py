@@ -326,4 +326,47 @@ def main(setter):
     return 1 if failed else 0
 
 
-sys.exit(max(main(text) for text in (["platform", "portable"] if sys.platform == "darwin" else ["portable"])))
+def strands():
+    """An export keeps hair in a compact file. It must draw what the text draws, and a broken file must be refused."""
+    cli = ROOT / "out/cleverfx-cli"
+    if not cli.exists():
+        print("skipped: the strand file, which needs out/cleverfx-cli")
+        return 0
+    text = "# CleverFX strands\n"
+    rows, last = [], 0
+    for i in range(400):  # uneven strands, some left of zero
+        n = 2 + i % 5
+        text += "".join(f"v {(i % 20 - 9.7) * .3:.7f} {i % 7 * .05:.7f} {(i // 20 - 10 + k * .7) * .3:.7f} 0.0{4 - k % 3}00000\n" for k in range(n))
+        rows.append("l " + " ".join(str(last + k + 1) for k in range(n)) + "\n")
+        last += n
+    text += "".join(rows)
+    with tempfile.TemporaryDirectory() as t:
+        d = Path(t).resolve()
+        scene = HAIR.format(d=d, sky="sky zenith 1 1 1 nadir 0.2 0.3 0.4", col="0.6 0.4 0.3")
+        (d / "strand.obj").write_text(text)
+        (d / "text.cfx").write_text(scene)
+        (d / "raw.cfx").write_text(scene.replace(f"{d}/strand.obj", "@cleverfx-obj/1.obj") + "#@cleverfx-obj 1\n" + "".join(f"#|{x}\n" for x in text.splitlines()) + "#@cleverfx-end\n")
+        subprocess.run([cli, "prepare", d / "raw.cfx", d / "out", "--asset-dir", d], check=True, env=dict(os.environ, CLEVER_ROOT="/"))
+        whole = (d / "out/geometry/1.strands").read_bytes()
+        broken = {"cut": whole[:-5], "head": whole[:20], "bit": whole[:900] + bytes([whole[900] ^ 4]) + whole[901:], "version": whole[:8] + b"\2" + whole[9:]}
+        shot = {"op": "render", "out": str(d / "a.png"), "w": 64, "h": 64, "spp": 16, "denoise": False}
+        ask = [{"op": "load", "scene": str(d / "text.cfx")}, shot | {"linear": str(d / "text.pfm")}, {"op": "load", "scene": str(d / "out/scene.cfx")}, shot | {"linear": str(d / "file.pfm")}]
+        for name, data in broken.items():
+            (d / f"{name}.strands").write_bytes(data)
+            (d / f"{name}.cfx").write_text(scene.replace("strand.obj", f"{name}.strands"))
+            ask.append({"op": "load", "scene": str(d / f"{name}.cfx")})
+        ask.append(shot | {"linear": str(d / "after.pfm")})
+        run = subprocess.run([ROOT / "cleverfx", "live"], input="\n".join(map(json.dumps, ask)) + "\n", capture_output=True, text=True, cwd=ROOT, timeout=120)
+        replies = [json.loads(x) for x in run.stdout.splitlines() if x.strip()]
+        assert len(replies) == len(ask), (replies, run.stderr[-800:])
+        pixels = [(d / f"{n}.pfm").read_bytes() for n in ("text", "file", "after")]
+    refused = [r.get("error", "") for r in replies[4:-1]]
+    checks = {"strands: the file draws exactly what the text draws": all(r["ok"] for r in replies[:4]) and pixels[0] == pixels[1] and len(set(pixels[0])) > 50,
+              "strands: a cut-off, damaged or newer file is refused": all("strand file" in e for e in refused),
+              "strands: the scene before it stays open": replies[-1]["ok"] and pixels[2] == pixels[1]}
+    for name, ok in checks.items():
+        print("PASS" if ok else "FAIL", name, "" if ok else refused)
+    return 0 if all(checks.values()) else 1
+
+
+sys.exit(max([strands()] + [main(text) for text in (["platform", "portable"] if sys.platform == "darwin" else ["portable"])]))

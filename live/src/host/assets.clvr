@@ -10,7 +10,8 @@ data Shape(val first: U64, val count: U64, val motion: U64)
 data Motion(val film: Bytes, val weld: Buf<U64>, val rig: Rig?, val curves: RigCurves,
   val clip: U64, val speed: F64, val offset: F64, val loop: Bool, val time: F64, val missingLip: Bool, val voice: Bool)
 data Cache(val keys: Buf<String>, val shapes: Buf<Shape>, val parts: Buf<Part>, val motions: Buf<Motion>,
-  val geo: Geo, val heap: Bytes, val ready: U64, val textures: U64, val maps: Buf<MapKey>, val widest: U64)
+  val geo: Geo, val heap: Bytes, val ready: U64, val textures: U64, val maps: Buf<MapKey>, val widest: U64,
+  val marks: Buf<U64>, val moved: Bool)
 fun cache(): Cache =
   Cache(
     Buf<String>(),
@@ -22,7 +23,9 @@ fun cache(): Cache =
     0,
     0,
     Buf<MapKey>(),
-    0
+    0,
+    Buf<U64>(),
+    false
   )
 fun splitAtChar(text: &String, code: U8): Buf<String> {
   var out = Buf<String>()
@@ -71,9 +74,11 @@ fun cached(c: &Cache, key: &String): Shape? {
   for (i in 0u64 until c.keys.len) { if (c.keys[i] == key) { return c.shapes[i] } }
   null
 }
-fun remember(c: &mut Cache, key: &String, start: U64, motion: U64): Shape {
+// What a file's first bytes and its size tell about its contents: enough to guess that it is in the cache.
+fun fileMark(head: &Bytes, size: U64): U64 = if (head.len >= 32 && hasMagic(head, 0, strandMagic())) head.loadLe64(24) else size
+fun remember(c: &mut Cache, key: &String, mark: U64, start: U64, motion: U64): Shape {
   val shape = Shape(start, c.parts.len - start, motion)
-  c.keys.push(key.share()); c.shapes.push(shape)
+  c.keys.push(key.share()); c.marks.push(mark); c.shapes.push(shape)
   shape
 }
 fun solid(c: &mut Cache, kind: U64, size: V3, r: F64, flip: Bool): Shape {
@@ -83,7 +88,7 @@ fun solid(c: &mut Cache, kind: U64, size: V3, r: F64, flip: Bool): Shape {
   if (prev != null) { return prev }
   val start = c.parts.len
   addPart(c, primitive(kind, size, r, flip), plain())
-  remember(c, key, start, 0)
+  remember(c, key, 0, start, 0)
 }
 fun cloth(c: &mut Cache, b: &Bytes): Result<Buf<U64>, String> {
   if (b.len < 64 || !hasMagic(
@@ -274,6 +279,7 @@ fun asset(
   }
   // Not the path: an export writes every mesh to a new folder, and only a changed one is to be built again.
   val key = "${selector}?${query} ${hash} ${b.len} ${curveBytes.len}"
+  val mark = fileMark(b, b.len)
   val found = cached(c, key)
   if (found != null) { return Ok(found) }
   val start = c.parts.len
@@ -370,5 +376,5 @@ fun asset(
     addPart(c, g, plain())
   }
   if (start == c.parts.len) { return Err("empty mesh: ${name}") }
-  Ok(remember(c, key, start, motion))
+  Ok(remember(c, key, mark, start, motion))
 }
