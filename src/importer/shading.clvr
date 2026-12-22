@@ -78,7 +78,47 @@ fun imageMap(d: &Blend, n: Ref, project: &mut Project, field: &String): String {
 }
 
 data Surface(val kind: String, val node: Ref, val col: Vec3, val rough: F32, val glow: Vec3,
-  val extra: String, val flip: Bool = false)
+  val extra: String, val flip: Bool = false,
+  val metallic: F32 = 0.0f32, // the mesh file carries it: a plastic that is metal underneath
+  val ior: F32 = 1.5f32, val gloss: String = "", val maps: String = "")
+
+fun luma(c: Vec3): F32 = 0.2126f32 * c.x + 0.7152f32 * c.y + 0.0722f32 * c.z
+// The refractive index that reflects this share of the light head on.
+fun iorOf(share: F32): F32 {
+  val r = minimum(share, 0.9f32).sqrt()
+  (1.0f32 + r) / (1.0f32 - r)
+}
+
+// (1 - f) a + f b, where one of them is a glossy or metallic lobe, as one surface.
+fun glossyMix(a: &Surface, b: &Surface, f: F32, facing: F32): Surface {
+  if (facing > 0.0f32 && b.kind == "metal") { return coated(a, b, luma(b.col), facing) }
+  val w = if (facing > 0.0f32) 0.04f32 else f
+  if (a.kind == "metal" && b.kind == "metal") {
+    if (w > 0.5f32) { return metalMix(b, a, 1.0f32 - w) }
+    return metalMix(a, b, w)
+  }
+  if (a.kind == "metal") { return bodyMix(b, a, 1.0f32 - w) }
+  bodyMix(a, b, w)
+}
+fun coated(a: &Surface, b: &Surface, coat: F32, facing: F32): Surface =
+  Surface("plastic", a.node, a.col, a.rough, Vec3(),
+    "${a.extra}, coat = ${num(coat)}, coatRough = ${num(b.rough)}, coatFacing = ${num(facing)}",
+    metallic = if (a.kind == "metal") 1.0f32 else 0.0f32)
+fun metalMix(a: &Surface, b: &Surface, f: F32): Surface {
+  // A coat reflects 4 % head on.
+  if (b.rough < 0.5f32 * a.rough) { return coated(a, b, minimum(f / 0.04f32, 1.0f32), 0.0f32) }
+  Surface("metal", a.node, a.col.lerp(b.col, f), a.rough, Vec3(), a.extra.share(), gloss = a.gloss.share(), maps = a.maps.share())
+}
+fun bodyMix(k: &Surface, g: &Surface, w: F32): Surface {
+  val shine = w * (if (g.maps.contains("tex = ")) 0.4f32 else luma(g.col))
+  val light = if (k.maps.contains("tex = ")) 0.4f32 else luma(k.col)
+  if (shine < 0.2f32 && light > shine) {
+    return Surface("plastic", k.node, k.col, g.rough, Vec3(), ", ior = ${num(iorOf(shine))}${g.gloss}${k.maps}")
+  }
+  // As much light from each as in the mix.
+  val metallic = shine / maximum(shine + (1.0f32 - w) * light, 0.000001f32)
+  Surface("plastic", k.node, k.col.lerp(g.col, w), g.rough, Vec3(), ", ior = ${num(k.ior)}${g.gloss}${k.maps}", metallic = metallic)
+}
 
 fun shader(d: &Blend, n: Ref, project: &mut Project, depth: U64): Surface decreases (depth) {
   val kind = d.str(n, "idname")
@@ -119,21 +159,13 @@ fun shader(d: &Blend, n: Ref, project: &mut Project, depth: U64): Surface decrea
       project.loss("Partial transparency reduced to the opaque shader")
       return main
     }
-    if (b.kind == "metal" && (a.kind == "plastic" || a.kind == "metal")) {
+    if ((a.kind == "metal" || b.kind == "metal") && (a.kind == "metal" || a.kind == "plastic") && (b.kind == "metal" || b.kind == "plastic")) {
       var facing = 0.0f32
       if (d.str(control, "idname") == "ShaderNodeLayerWeight" && output == "Facing") {
         val w = scalar(d, control, "Blend", 0.5f32)
         facing = if (w < 0.5f32) 2.0f32 * w else 0.5f32 / maximum(0.001f32, 1.0f32 - w)
       }
-      val coat = (b.col.x + b.col.y + b.col.z) / 3.0f32 * (if (facing > 0.0f32) 1.0f32 else f)
-      return Surface(
-        "plastic",
-        a.node,
-        a.col,
-        a.rough,
-        black,
-        "${a.extra}, coat = ${num(coat)}, coatRough = ${num(b.rough)}, coatFacing = ${num(facing)}"
-      )
+      return glossyMix(a, b, f, facing)
     }
     project.loss("Shader mix approximated by constant interpolation")
     return Surface("plastic", n, a.col.lerp(b.col, f), lerpf(a.rough, b.rough, f), black, "")
@@ -168,7 +200,8 @@ fun shader(d: &Blend, n: Ref, project: &mut Project, depth: U64): Surface decrea
     col,
     1.0f32,
     black,
-    ", ior = 1.0001f32"
+    ", ior = 1.0001f32",
+    ior = 1.0001f32
   ) }
   val glossy = kind == "ShaderNodeBsdfGlossy" || kind == "ShaderNodeBsdfAnisotropic" ||
     kind == "ShaderNodeBsdfMetallic"
@@ -183,8 +216,10 @@ fun shader(d: &Blend, n: Ref, project: &mut Project, depth: U64): Surface decrea
   val r = if (roughMap == "") rough else 1.0f32
   val maps = "$albedo$normal$roughMap"
   if (glossy || scalar(d, n, "Metallic", 0.0f32) > 0.5f32) {
-    val beck = if (glossy && d.number(n, "custom1") == 0u64) ", beckmann = true" else ""
-    return Surface("metal", n, base, r, black, "$maps$beck")
+    val beck = if (glossy && d.number(n, "custom1") == 0u64 && r > 0.05f32) ", beckmann = true" else ""
+    // Blender's plain glossy lobe reflects the same at every angle.
+    val gloss = if (glossy && kind != "ShaderNodeBsdfMetallic") ", edge = 0.0f32$beck" else beck
+    return Surface("metal", n, base, r, black, "$maps$gloss", gloss = gloss, maps = "$albedo$normal")
   }
   val emission = color(
     d,
@@ -199,7 +234,7 @@ fun shader(d: &Blend, n: Ref, project: &mut Project, depth: U64): Surface decrea
   val coat = scalar(d, n, "Coat Weight", 0.0f32)
   val coatR = scalar(d, n, "Coat Roughness", 0.03f32)
   val finish = if (coat > 0.0f32) ", coat = ${num(coat)}, coatRough = ${num(coatR)}" else ""
-  Surface("plastic", n, base, r, black, ", ior = ${num(ior)}$finish$maps")
+  Surface("plastic", n, base, r, black, ", ior = ${num(ior)}$finish$maps", ior = ior, maps = "$albedo$normal")
 }
 
 fun materialRef(d: &Blend, o: Ref, slot: U64): Ref {

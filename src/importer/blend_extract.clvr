@@ -6,6 +6,7 @@ import cleverfx.host.loaders.*
 
 fun smaller(a: U64, b: U64): U64 = if (a < b) a else b
 fun maximum(a: F32, b: F32): F32 = if (a > b) a else b
+fun minimum(a: F32, b: F32): F32 = if (a < b) a else b
 
 impl Blend {
   fun vec(&this, r: Ref, i: U64 = 0u64): Vec3 =
