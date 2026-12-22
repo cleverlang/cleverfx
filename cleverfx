@@ -218,7 +218,7 @@ need_cli() {
   if [[ "$LAYOUT" == "repo" && -n "$CLEVER" && -x "$CLEVER" ]]; then
     echo "cleverfx: building out/cleverfx-cli" >&2
     mkdir -p "$ROOT/out/build/cli"
-    "$CLEVER" build "$ROOT/cli" --target exe --release --no-lock -o "$ROOT/out/build/cli" >&2 || die "could not build cli/"
+    CLEVER_TV=off "$CLEVER" build "$ROOT/cli" --target exe --release --no-lock -o "$ROOT/out/build/cli" >&2 || die "could not build cli/"
     cp "$ROOT/out/build/cli/cleverfx_cli" "$CLI"
     return 0
   fi
