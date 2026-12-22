@@ -1,0 +1,2 @@
+package cleverfx
+public import self.lib.nature.{calmLake, rippledPond, puddleSheet, mountainStream, oceanSwell}
