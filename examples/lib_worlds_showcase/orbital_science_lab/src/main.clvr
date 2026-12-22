@@ -1,0 +1,49 @@
+package orbital_science_lab
+import std.*
+import cleverfx.*
+import cleverfx.lib.sci.*
+import cleverfx.lib.props.*
+
+@limits(heap = 768 MiB)
+fun main(io: Io): U8 {
+  val (sout, _, _, _, _, _, _, _) = io
+  var out = sout
+  runScene(out) {
+    camera(Cam(pos = v3(1.11f32, -11.74f32, 4.91f32), target = v3(0.0f32, 0.0f32, 1.35f32), lens = 49.0f32, fstop = 5.6f32))
+    sky(Sky(zenith = rgb(0.053f32, 0.082f32, 0.14f32), nadir = gray(0.008f32)))
+    bounces(Bounces(glossy = 7u32, trans = 10u32, total = 12u32))
+    val slate = metal(Metal(col = rgb(0.054f32, 0.082f32, 0.122f32), rough = 0.323f32))
+    val edge = emit(Emit(rad = rgb(0.153f32, 1.47f32, 2.16f32)))
+    val gold = metal(Metal(col = rgb(0.93f32, 0.64f32, 0.29f32)))
+    rbox(RBox(c = Vec3(z = -0.107f32), half = v3(21.0f32, 23.0f32, 0.107f32), mat = slate))
+    val wall = plastic(Plastic(col = rgb(0.013f32, 0.024f32, 0.046f32), rough = 0.63f32))
+    for (i in 0u32 until 27u32) {
+      val x = (i.toF32() - 13.0f32) * 0.6f32
+      rbox(RBox(c = Vec3(x = x, y = 4.3f32, z = 3.0f32), half = v3(0.294f32, 0.24f32, 3.0f32), r = 0.073f32, mat = wall))
+      if (i % 4u32 == 0u32 && i != 12u32) {
+        rbox(RBox(c = Vec3(x = x, y = 4.04f32, z = 1.67f32), half = v3(0.011f32, 0.012f32, 1.42f32), r = 0.008f32, mat = edge))
+      }
+    }
+    for (i in 0u32 until 3u32) {
+      val x = (i.toF32() - 1.0f32) * 2.61f32
+      val r = if (i == 1u32) { 1.46f32 } else { 0.78f32 }
+      val p = v3(x, 0.34f32, 0.0f32)
+      cyl(Cyl(a = p, b = p + Vec3(z = 0.39f32), r = r, mat = slate))
+      torus(Torus(c = p + Vec3(z = 0.31f32), major = r, minor = 0.012f32, mat = edge))
+      torus(Torus(c = p + Vec3(z = 0.382f32), major = r, minor = 0.013f32, mat = gold))
+      for (j in 0u32 until 72u32) {
+        val a = j.toF32() * TAU / 72.0f32
+        cyl(Cyl(a = orbit(p, r - 0.04f32, a, 0.391f32), b = orbit(p, r - 0.11f32, a, 0.391f32), r = 0.006f32, mat = gold))
+      }
+    }
+    at(v3(-2.61f32, 0.34f32, 0.39f32)) { dnaDoubleHelix(1.34f32) }
+    at(v3(0.0f32, 0.34f32, 0.39f32)) { planetaryOrrery(2.35f32) }
+    at(v3(2.61f32, 0.34f32, 1.69f32)) { torusKnot(twist = 3u32, scale = 0.86f32, radius = 0.156f32) }
+    at(v3(0.47f32, -1.85f32, 0.0f32)) { glassPrismSet() }
+    rectLight(v3(-3.8f32, 2.6f32, 3.31f32), Vec3(x = 1.65f32), Vec3(z = 2.4f32), rgb(1.76f32, 7.13f32, 13.6f32))
+    rectLight(v3(3.1f32, 2.1f32, 3.16f32), Vec3(x = 1.42f32), Vec3(z = 2.26f32), rgb(9.6f32, 3.12f32, 1.8f32))
+    softbox(Softbox(pos = v3(-2.1f32, -3.6f32, 5.9f32), size = 2.2f32, rad = rgb(5.1f32, 5.53f32, 6.6f32)))
+    rectLight(v3(0.0f32, -4.0f32, 1.19f32), Vec3(z = 0.28f32), Vec3(x = 1.44f32), rgb(4.8f32, 3.7f32, 2.1f32))
+    softbox(Softbox(pos = v3(3.1f32, -4.5f32, 2.9f32), size = 1.37f32, rad = rgb(2.9f32, 3.18f32, 4.81f32)))
+  }
+}

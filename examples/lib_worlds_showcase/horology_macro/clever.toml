@@ -1,0 +1,5 @@
+[package]
+name = "horology_macro"
+
+[deps]
+cleverfx = { path = "../../.." }

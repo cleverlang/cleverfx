@@ -1,0 +1,31 @@
+package horology_macro
+import std.*
+import cleverfx.*
+import cleverfx.lib.sci.*
+import cleverfx.lib.props.*
+
+@limits(heap = 768 MiB)
+fun main(io: Io): U8 {
+  val (sout, _, _, _, _, _, _, _) = io
+  var out = sout
+  runScene(out) {
+    sky(Sky(zenith = rgb(0.18f32, 0.226f32, 0.28f32), nadir = gray(0.039f32)))
+    camera(Cam(pos = v3(1.12f32, -4.16f32, 6.84f32), target = v3(0.41f32, 0.047f32, 0.316f32), lens = 51.0f32,
+      fstop = 9.0f32, focus = v3(-0.22f32, 0.0f32, 0.32f32)))
+    bounces(Bounces(glossy = 7u32, trans = 12u32, total = 14u32, clamp = 16.0f32))
+    val suede = clay(Clay(col = rgb(0.041f32, 0.054f32, 0.077f32), bump = 0.124f32, bumpScale = 75.0f32, sss = 0.0f32))
+    val trim = metal(Metal(col = rgb(0.58f32, 0.319f32, 0.129f32)))
+    rbox(RBox(c = Vec3(z = -0.104f32), half = v3(6.0f32, 6.0f32, 0.104f32), mat = suede))
+    for (i in 0u32 until 2u32) {
+      val x = 0.978f32 + 0.049f32 * i.toF32()
+      cyl(Cyl(a = v3(x, -4.0f32, 0.0f32), b = v3(x, 4.0f32, 0.0f32), r = 0.007f32, mat = trim))
+    }
+    at(Vec3(x = -0.27f32)) { precisionWatch(0.22f32) }
+    at(v3(1.41f32, 0.83f32, 0.0f32)) { cameraLens(0.18f32) }
+    at(v3(1.48f32, -0.72f32, 0.0f32)) { gearTrain(1.06f32, 0.023f32) }
+    rectLight(v3(-3.31f32, 0.1f32, 3.51f32), Vec3(y = 2.4f32), Vec3(x = 0.65f32, z = 0.46f32), rgb(9.6f32, 8.73f32, 7.24f32))
+    rectLight(v3(3.22f32, 0.1f32, 2.35f32), Vec3(y = 1.65f32), Vec3(x = 0.59f32, z = -0.61f32), rgb(6.2f32, 8.13f32, 11.0f32))
+    rectLight(v3(0.0f32, 3.15f32, 1.56f32), Vec3(x = 2.3f32), Vec3(z = 0.27f32), rgb(11.0f32, 5.3f32, 2.74f32))
+    softbox(Softbox(pos = v3(-0.2f32, -2.4f32, 4.21f32), size = 0.91f32, rad = gray(3.35f32)))
+  }
+}

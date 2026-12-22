@@ -1,0 +1,177 @@
+package cleverfx
+import std.*
+import self.math.*
+import self.types.*
+import self.scene.*
+import self.modeling.*
+import self.geo.spatial.*
+import self.geo.ops.*
+import self.geo.mesh.*
+import self.lib.arch.detail.*
+
+private fun servo(sc: &mut Scene, p: Vec3, axis: Vec3, r: F32, paint: Mat, dark: Mat, steel: Mat) {
+  sc.rod(paint, p - axis.scale(r), p + axis.scale(r), r)
+  val reference = if (axis.z.abs() > 0.92f32) { Vec3(x = 1.0f32) } else { Vec3(z = 1.0f32) }
+  val x = axis.cross(reference).norm()
+  val y = axis.cross(x)
+  for (j in 0u32 until 2u32) {
+    val d = axis.scale(side(j) * r)
+    val end = p + d
+    sc.rod(dark, end, end + d.scale(0.103f32), r * 0.831f32)
+    sc.rod(steel, end + d.scale(0.101f32), end + d.scale(0.14f32), r * 0.506f32)
+    for (i in 0u32 until 6u32) {
+      val a = phase(i, 6u32)
+      val screw = end + d.scale(0.104f32) + (x.scale(a.cos()) + y.scale(a.sin())).scale(r * 0.686f32)
+      sc.bead(steel, screw, r * 0.057f32)
+    }
+  }
+}
+
+private fun link(sc: &mut Scene, p: Vec3, q: Vec3, lateral: Vec3, r: F32, paint: Mat, jacket: Mat) {
+  val axis = (q - p).norm()
+  val offset = axis.cross(lateral)
+  var path = Buf<Vec3>()
+  path.push(p); path.push(q)
+  val profile = profileRoundedRect(2.0f32 * r, 1.78f32 * r, 0.59f32 * r, 5u32)
+  sc.triMesh(sweep(path, Buf<F32>(), profile, true, false, true, lateral), paint)
+  var cable = Buf<Vec3>()
+  for (i in 0u32 until 33u32) {
+    val u = i.toF32() / 32.0f32
+    cable.push(p.lerp(q, u) + offset.scale(r * (0.9f32 + 0.95f32 * (u * PI).sin())))
+  }
+  sc.pipe(jacket, cable, 0.024f32)
+  for (j in 0u32 until 2u32) {
+    val c = cable[if (j == 0u32) { 7u64 } else { 25u64 }]
+    sc.rod(jacket, c, c - offset.scale(r), 0.039f32)
+    sc.rod(paint, c - axis.scale(0.036f32), c + axis.scale(0.036f32), 0.044f32)
+  }
+}
+
+// Six serial revolute axes. Angles are in radians, measured relative to
+// the previous link. Roll rotates the wrist hinge, spin rotates both jaws.
+fun Scene.robotArm(&mut this, yaw: F32 = -0.21f32, shoulder: F32 = -0.31f32, elbow: F32 = 1.94f32,
+    roll: F32 = 0.26f32, wrist: F32 = 1.19f32, spin: F32 = 0.49f32, gap: F32 = 0.19f32) {
+  val paint = enamel(rgb(0.94f32, 0.265f32, 0.019f32))
+  val jacket = alloy(gray(0.065f32), 0.47f32)
+  val steel = alloy(gray(0.62f32))
+  val up = Vec3(z = 1.0f32)
+  val radial = polar(1.0f32, yaw)
+  val hinge = up.cross(radial)
+  val p = Vec3(z = 0.63f32)
+  val q = p + radial.scale(1.36f32 * shoulder.sin()) + up.scale(1.36f32 * shoulder.cos())
+  val direction = radial.scale((shoulder + elbow).sin()) + up.scale((shoulder + elbow).cos())
+  val r = q + direction.scale(1.23f32)
+  val handAxis = hinge.scale(roll.cos()) + direction.cross(hinge).scale(roll.sin())
+  val forward = direction.scale(wrist.cos()) + handAxis.cross(direction).scale(wrist.sin())
+  val across = handAxis.scale(spin.cos()) + forward.cross(handAxis).scale(spin.sin())
+  val tip = r + forward.scale(0.41f32)
+  disc(jacket, Vec3(), 0.508f32, 0.14f32)
+  disc(paint, Vec3(z = 0.14f32), 0.396f32, 0.22f32)
+  rim(steel, Vec3(z = 0.216f32), 0.396f32, 0.018f32)
+  disc(jacket, Vec3(z = 0.36f32), 0.296f32, 0.28f32)
+  for (i in 0u32 until 8u32) { disc(steel, polar(0.452f32, phase(i, 8u32), 0.139f32), 0.033f32, 0.028f32) }
+  link(this, p, q, hinge, 0.181f32, paint, jacket)
+  link(this, q, r, hinge, 0.131f32, paint, jacket)
+  servo(this, p, hinge, 0.29f32, paint, jacket, steel)
+  servo(this, q, hinge, 0.235f32, paint, jacket, steel)
+  servo(this, r - direction.scale(0.36f32), direction, 0.166f32, paint, jacket, steel)
+  servo(this, r, handAxis, 0.157f32, paint, jacket, steel)
+  rod(jacket, r, tip, 0.103f32)
+  servo(this, tip - forward.scale(0.117f32), forward, 0.113f32, paint, jacket, steel)
+  rod(steel, tip - across.scale(0.25f32), tip + across.scale(0.25f32), 0.053f32)
+  for (i in 0u32 until 2u32) {
+    val sign = side(i)
+    val base = tip + across.scale(sign * clampf(gap * 0.5f32 + 0.046f32, 0.047f32, 0.236f32))
+    val finger = base + forward.scale(0.318f32)
+    rod(jacket, base, finger, 0.043f32)
+    rod(steel, finger, finger - across.scale(0.039f32 * sign), 0.048f32)
+  }
+}
+
+fun Scene.quadDrone(&mut this, t: F32 = 0.0f32) {
+  val carbon = alloy(rgb(0.047f32, 0.061f32, 0.079f32), 0.47f32)
+  val shell = enamel(rgb(0.81f32, 0.805f32, 0.78f32))
+  val steel = alloy(gray(0.46f32))
+  val optic = metal(Metal(col = rgb(0.036f32, 0.119f32, 0.18f32), filmNm = 326.0f32, rough = 0.06f32))
+  val red = emit(Emit(rad = rgb(5.0f32, 0.05f32, 0.01f32)))
+  val green = emit(Emit(rad = rgb(0.024f32, 4.1f32, 0.67f32)))
+  val body = polyBox(v3(0.88f32, 1.23f32, 0.451f32), Vec3(z = 0.591f32), 2u32)
+  poly(body.subdivided(2u32), shell)
+  slab(carbon, Vec3(z = 0.421f32), 0.7f32, 0.991f32, 0.162f32, 0.073f32)
+  for (i in 0u32 until 4u32) {
+    val a = 0.25f32 * PI + phase(i, 4u32)
+    val p = polar(1.346f32, a, 0.59f32)
+    val spin = side(i % 2u32) * t * 43.0f32
+    rod(carbon, Vec3(z = 0.49f32), p, 0.075f32)
+    rod(carbon, polar(0.498f32, a, 0.47f32), polar(0.716f32, a, 0.028f32), 0.029f32)
+    triMesh(washer(0.548f32, 0.601f32, 0.181f32, 0.017f32), carbon, p - Vec3(z = 0.084f32))
+    disc(steel, p - Vec3(z = 0.082f32), 0.123f32, 0.169f32)
+    bead(if (i < 2u32) { red } else { green }, p + polar(0.594f32, a), 0.047f32)
+    for (j in 0u32 until 3u32) {
+      val angle = phase(j, 3u32)
+      rod(carbon, p - Vec3(z = 0.063f32), p + polar(0.568f32, angle, -0.063f32), 0.019f32)
+      var blade = polyGrid(8u32, 4u32, 1.0f32, 1.0f32)
+      blade.deform { v ->
+        val f = v.x + 0.5f32
+        val chord = 0.043f32 + 0.098f32 * (PI * f).sin()
+        v3(0.074f32 + f * 0.447f32, v.y * chord + 0.071f32 * f * f, 0.034f32 * v.y * (1.0f32 - f) + 0.016f32 * f)
+      }
+      blade.solidify(0.014f32)
+      poly(blade.subdivided(1u32), shell, p + Vec3(z = 0.057f32), Vec3(z = angle + spin))
+    }
+  }
+  rod(steel, Vec3(y = -0.452f32, z = 0.41f32), Vec3(y = -0.452f32, z = 0.258f32), 0.079f32)
+  rod(carbon, v3(-0.22f32, -0.47f32, 0.242f32), v3(0.22f32, -0.47f32, 0.242f32), 0.057f32)
+  bead(carbon, v3(0.0f32, -0.47f32, 0.224f32), 0.184f32)
+  rim(steel, v3(0.0f32, -0.642f32, 0.224f32), 0.117f32, 0.022f32, 121u8)
+  bead(optic, v3(0.0f32, -0.605f32, 0.224f32), 0.122f32)
+}
+
+fun Scene.serverRack(&mut this, seed: U32 = 17u32) {
+  val black = alloy(gray(0.048f32), 0.41f32)
+  val aluminum = alloy(gray(0.224f32))
+  val port = enamel(gray(0.009f32))
+  val cyan = enamel(rgb(0.013f32, 0.395f32, 0.721f32))
+  val orange = enamel(rgb(0.84f32, 0.184f32, 0.026f32))
+  val ok = emit(Emit(rad = rgb(0.021f32, 2.7f32, 0.48f32)))
+  val busy = emit(Emit(rad = rgb(3.6f32, 0.61f32, 0.053f32)))
+  slab(black, Vec3(y = 0.066f32, z = 1.74f32), 1.58f32, 1.21f32, 3.48f32, 0.06f32)
+  // Punch actual rack-mount holes into each flange before standing it upright.
+  var rail = profileRoundedRect(0.109f32, 3.34f32, 0.018f32, 3u32)
+  var ends = Buf<U32>()
+  ends.push(rail.len.truncU32())
+  for (i in 0u32 until 44u32) {
+    for (j in 0u32 until 8u32) {
+      val a = phase(j, 8u32)
+      rail.push(Vec2(0.023f32 * a.cos(), 0.023f32 * a.sin() + (i.toF32() - 21.5f32) * 0.075f32))
+    }
+    ends.push(rail.len.truncU32())
+  }
+  val flange = extrudeContours(rail, ends, 0.075f32, 0.004f32, 1u32)
+  for (s in 0u32 until 2u32) { triMesh(flange, aluminum, v3(side(s) * 0.703f32, -0.536f32, 1.74f32), Vec3(x = HALF_PI)) }
+  for (i in 0u32 until 14u32) {
+    val z = 0.25f32 + i.toF32() * 0.23f32
+    slab(aluminum, Vec3(y = -0.55f32, z = z), 1.284f32, 0.24f32, 0.214f32)
+    for (j in 0u32 until 8u32) {
+      val x = j.toF32() * 0.114f32 - 0.546f32
+      slab(port, v3(x, -0.672f32, z), 0.101f32, 0.026f32, 0.139f32, 0.007f32)
+      slab(black, v3(x, -0.689f32, z + 0.03f32), 0.069f32, 0.018f32, 0.046f32, 0.005f32)
+      val status = if (noiseAt(v3(x, z, 0.0f32).scale(20.0f32), seed) > 0.61f32) { busy } else { ok }
+      bead(status, v3(x, -0.692f32, z - 0.044f32), 0.012f32)
+    }
+    for (j in 0u32 until 9u32) {
+      slab(port, v3(0.348f32 + j.toF32() * 0.031f32, -0.671f32, z), 0.016f32, 0.02f32, 0.126f32)
+    }
+  }
+  for (i in 0u32 until 12u32) {
+    val x = (i % 4u32).toF32() * 0.114f32 - 0.546f32
+    val z = 3.27f32 - (i / 4u32).toF32() * 0.23f32
+    var cable = Buf<Vec3>()
+    for (j in 0u32 until 41u32) {
+      val f = j.toF32() / 40.0f32
+      val bow = (f * PI).sin()
+      cable.push(v3(x + f * 0.456f32, -0.698f32 - (0.39f32 + x * 0.28f32) * bow, z - 1.15f32 * f - 0.417f32 * bow))
+    }
+    pipe(if (i % 3u32 == 0u32) { orange } else { cyan }, cable, 0.015f32)
+  }
+}
