@@ -108,8 +108,7 @@ partial fun Session.resolve(&mut this, scene: &String, clock: &mut Clock, net: &
   if (isDir(fs, paths, abs)) { abs = pathJoin(abs, "src/main.clvr") }
   if (!isFile(fs, paths, abs)) { return Err("no such scene: ${key}") }
   var source = abs.share()
-  if (abs.endsWith(".clvr")) {
-    if (!this.bridge.available()) { return Err(noHelper("compiling ${key}")) }
+  if (abs.endsWith(".clvr") && this.bridge.available()) {
     val reply = tabFields(this.bridge.call(net, "ir\t${abs}")?)
     if (reply.len < 3u64 || reply[0u64] != "ok") {
       return Err(if (reply.len > 1u64) reply[1u64].share() else "scene compilation failed")
@@ -127,7 +126,7 @@ partial fun Session.resolve(&mut this, scene: &String, clock: &mut Clock, net: &
     this.n[4u64] = this.n[4u64] + 1u64
     return Ok(Resolved(index, true, 0.0f64))
   }
-  val raw = readFile(fs, paths, source)?
+  val raw = sceneBytes(fs, paths, source)?
   val parts = splitStream(raw)
   if (isBlank(parts.ir)) { return Err("no scene IR emitted by ${key}") }
   val split = splitAssets(parts.ir)?

@@ -198,7 +198,7 @@ partial fun Mcp.inspect(&mut this, args: &JsonValue, net: &mut Net, fs: &mut Fs,
   if (isDir(fs, paths, file)) { file = pathJoin(file, "src/main.clvr") }
   if (!isFile(fs, paths, file)) { return Err("cleverfx: scene file does not exist: ${file}") }
   val assetRoot = sceneAssetDir(fs, paths, scene)
-  if (file.endsWith(".clvr")) {
+  if (file.endsWith(".clvr") && this.session.bridge.available()) {
     val reply = tabFields(this.session.bridge.call(net, "ir\t${file}")?)
     if (reply.len < 3u64 || reply[0u64] != "ok") {
       return Err(if (reply.len > 1u64) "cleverfx: ${reply[1u64]}" else "inspect failed")

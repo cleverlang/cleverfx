@@ -1,0 +1,326 @@
+package cleverfx_cli
+import std.*
+import self.util.*
+import cleverfx.math.*
+import cleverfx.types.*
+import cleverfx.scene.*
+import cleverfx.presets.*
+
+// The local reader never runs scene code. Only a flat runScene block of
+// literal calls can be interpreted, using the same builders as the DSL.
+// Ranges are byte offsets in the original file, including its comments.
+data Token(val text: String, val start: U64, val end: U64)
+data Literal(val name: String, val value: String, val start: U64, val end: U64, val vec: Vec3?)
+data Call(val name: String, val start: U64, val end: U64, val fields: Buf<Literal>, val object: U64?)
+data Program(val ir: Bytes, val calls: Buf<Call>)
+
+private fun punct(c: U8): Bool =
+  c == 40u8 || c == 41u8 || c == 44u8 || c == 61u8 || c == 123u8 || c == 125u8 || c == 59u8 || c == 58u8
+
+private fun tokenize(b: &Bytes, sandbox: Bool): Result<Buf<Token>, String> {
+  var tokens = Buf<Token>()
+  var i = 0u64
+  while (i < b.len) decreases (b.len - i) {
+    val start = i
+    val c = b[i]
+    i = i + 1u64
+    if (c == 47u8 && i < b.len && b[i] == 47u8) {
+      while (i < b.len && b[i] != 10u8) decreases (b.len - i) { i = i + 1u64 }
+    } else if (c > 32u8) {
+    if (c == 34u8) {
+      while (i < b.len && b[i] != 34u8) decreases (b.len - i) {
+        if (b[i] == 92u8 || b[i] < 32u8 || b[i] == 36u8) { return Err("expected a plain string literal") }
+        i = i + 1u64
+      }
+      if (i == b.len) { return Err("unterminated string") }
+      i = i + 1u64
+    } else if (!punct(c)) {
+      while (i < b.len && b[i] > 32u8 && !punct(b[i]) && b[i] != 34u8 && b[i] != 47u8) decreases (b.len - i) { i = i + 1u64 }
+    }
+    val text = strRange(b, start, i)
+    if (sandbox && (text == "Fs" || text == "Net" || text == "io.fs" || text == "io.net" ||
+        text.startsWith("io.fs.") || text.startsWith("io.net."))) {
+      return Err("sandbox: forbidden capability (Fs or Net)")
+    }
+    tokens.push(Token(text, start, i))
+    }
+  }
+  Ok(tokens)
+}
+
+private fun word(t: &Buf<Token>, i: U64): String = if (i < t.len) t[i].text.share() else ""
+
+private fun number(s: &String): F32? {
+  val text = if (s.endsWith("f32") || s.endsWith("u32")) strRange(s.utf8, 0u64, s.utf8.len - 3u64) else s.share()
+  val n = pyFloat(text) ?: return null
+  if (!finite(n) || n.abs() > 3.40282346e38f64) { return null }
+  n.toF32()
+}
+
+private fun fields(t: &Buf<Token>, index: &mut U64): Result<Buf<Literal>, String> {
+  var result = Buf<Literal>()
+  var i = index
+  while (i < t.len && t[i].text != ")") decreases (t.len - i) {
+    var name = "path"
+    if (word(t, i + 1u64) == "=") {
+      name = t[i].text.share()
+      i = i + 2u64
+    } else if (!t[i].text.startsWith("\"")) { return Err("expected named literal arguments") }
+    if (i >= t.len) { return Err("missing value") }
+    val start = t[i].start
+    var value = t[i].text.share()
+    var v: Vec3? = null
+    i = i + 1u64
+    if (value == "v3" || value == "rgb" || value == "Vec3") {
+      if (word(t,i) != "(" || word(t,i+2u64) != "," || word(t,i+4u64) != "," || word(t,i+6u64) != ")") {
+        return Err("expected three literal components in ${name}")
+      }
+      val x = number(t[i+1u64].text) ?: return Err("computed vector in ${name}")
+      val y = number(t[i+3u64].text) ?: return Err("computed vector in ${name}")
+      val z = number(t[i+5u64].text) ?: return Err("computed vector in ${name}")
+      v = Vec3(x,y,z)
+      i = i + 7u64
+    }
+    for (k in 0u64 until result.len) { if (result[k].name == name) { return Err("duplicate argument ${name}") } }
+    result.push(Literal(name, value, start, t[i-1u64].end, v))
+    if (word(t,i) == ",") { i = i + 1u64 }
+    else if (word(t,i) != ")") { return Err("expected a literal value") }
+  }
+  index = i
+  Ok(result)
+}
+
+fun Call.getField(&this, key: &String): Literal? {
+  for (i in 0u64 until this.fields.len) { if (this.fields[i].name == key) { return this.fields[i].share() } }
+  null
+}
+
+fun Call.vec(&this, key: &String): Vec3? {
+  val f = this.getField(key) ?: return null
+  f.vec
+}
+fun Call.num(&this, key: &String, other: F32): F32 {
+  val f = this.getField(key) ?: return other
+  number(f.value) ?: other
+}
+fun Call.flag(&this, key: &String, other: Bool): Bool {
+  val f = this.getField(key) ?: return other
+  f.value == "true"
+}
+fun Call.string(&this, key: &String): String? {
+  val f = this.getField(key) ?: return null
+  strRange(f.value.utf8, 1u64, f.value.utf8.len - 1u64)
+}
+
+private fun emitCall(sc: &mut Scene, c: &Call, mat: Mat?): Result<Bool, String> {
+  val k = c.name.share()
+  val keys = supported(k) ?: return Err("unsupported scene call '${k}'")
+  for (i in 0u64 until c.fields.len) {
+    val f = c.fields[i].share()
+    val key = f.name.share()
+    if (!keys.contains(" ${key} ")) { return Err("unsupported argument ${k}.${key}") }
+    val s = f.value.share()
+    if (!(k == "floor" && key == "half") && " pos target focus sunDir sunColor zenith nadir col absorb rad aim lightRad c half a b rot scale ".contains(" ${key} ")) {
+      if (f.vec == null) { return Err("expected a literal vector for ${key}") }
+    } else if (" path anim audio tex part normalMap roughMap ".contains(" ${key} ")) {
+      if (!s.startsWith("\"")) { return Err("expected a string for ${key}") }
+    } else if (" loop lipsync nocam oneside caustics noshadow flip norefl ".contains(" ${key} ")) {
+      if (s != "true" && s != "false") { return Err("expected a boolean for ${key}") }
+    } else if (key != "mat" && number(s) == null) { return Err("expected a literal number for ${key}") }
+  }
+  if ((k == "character" || k == "mesh") && c.string("path") == null) { return Err("missing path") }
+  if (k == "camera") {
+    sc.camera(Cam(pos = c.vec("pos"),
+      target = c.vec("target"),
+      lens = c.num("lens", 50.0f32),
+      fstop = c.num("fstop", 0.0f32),
+      focus = c.vec("focus"),
+      shiftX = c.num("shiftX", 0.0f32),
+      shiftY = c.num("shiftY", 0.0f32),
+      roll = c.num("roll", 0.0f32),
+      shutter = c.num("shutter", 0.0f32)))
+  } else if (k == "sky") {
+    sc.sky(Sky(zenith = c.vec("zenith"),
+      nadir = c.vec("nadir")))
+  } else if (k == "sunSky") {
+    sc.sunSky(SunSky(sunDir = c.vec("sunDir"),
+      sunColor = c.vec("sunColor"),
+      sunRadius = c.num("sunRadius", 0.015f32),
+      turbidity = c.num("turbidity", 2.5f32),
+      clouds = c.num("clouds", 0.35f32),
+      exposure = c.num("exposure", 1.0f32)))
+  } else if (k == "bounces") {
+    sc.bounces(Bounces(diffuse = c.num("diffuse", 3.0f32).truncU32(),
+      glossy = c.num("glossy", 4.0f32).truncU32(),
+      trans = c.num("trans", 8.0f32).truncU32(),
+      total = c.num("total", 8.0f32).truncU32(),
+      clamp = c.num("clamp", 8.0f32),
+      direct = c.num("direct", 0.0f32),
+      rr = c.num("rr", 1.0f32).truncU32()))
+  } else if (k == "plastic") {
+    sc.plastic(Plastic(col = c.vec("col"),
+      rough = c.num("rough", 0.35f32),
+      coat = c.num("coat", 0.0f32),
+      coatRough = c.num("coatRough", 0.05f32),
+      ior = c.num("ior", 1.5f32)))
+  } else if (k == "metal") {
+    sc.metal(Metal(col = c.vec("col"),
+      rough = c.num("rough", 0.25f32)))
+  } else if (k == "glass") {
+    sc.glass(Glass(col = c.vec("col"),
+      rough = c.num("rough", 0.0f32),
+      ior = c.num("ior", 1.5f32),
+      absorb = c.vec("absorb"),
+      abbe = c.num("abbe", 0.0f32)))
+  } else if (k == "clay") {
+    sc.clay(Clay(col = c.vec("col"),
+      rough = c.num("rough", 0.72f32)))
+  } else if (k == "emit") {
+    sc.emit(Emit(rad = c.vec("rad"),
+      oneside = c.flag("oneside", false)))
+  } else if (k == "softbox") {
+    sc.softbox(Softbox(pos = c.vec("pos"),
+      aim = c.vec("aim"),
+      size = c.num("size", 1.5f32),
+      rad = c.vec("rad"),
+      nocam = c.flag("nocam", true),
+      oneside = c.flag("oneside", true),
+      caustics = c.flag("caustics", false)))
+  } else if (k == "sphere") {
+    sc.sphere(Sphere(c = c.vec("c"),
+      r = c.num("r", 0.5f32),
+      mat = mat,
+      lightRad = c.vec("lightRad"),
+      nocam = c.flag("nocam", false),
+      noshadow = c.flag("noshadow", false)))
+  } else if (k == "box") {
+    sc.box(Box(c = c.vec("c"),
+      half = c.vec("half"),
+      mat = mat,
+      rib = c.num("rib", 0.0f32),
+      norefl = c.flag("norefl", false),
+      noshadow = c.flag("noshadow", false)))
+  } else if (k == "rbox") {
+    sc.rbox(RBox(c = c.vec("c"),
+      half = c.vec("half"),
+      mat = mat,
+      r = c.num("r", 0.025f32),
+      flip = c.flag("flip", false),
+      rib = c.num("rib", 0.0f32),
+      norefl = c.flag("norefl", false),
+      noshadow = c.flag("noshadow", false)))
+  } else if (k == "torus") {
+    sc.torus(Torus(c = c.vec("c"),
+      major = c.num("major", 0.5f32),
+      minor = c.num("minor", 0.04f32),
+      mat = mat))
+  } else if (k == "cyl") {
+    sc.cyl(Cyl(a = c.vec("a"),
+      b = c.vec("b"),
+      r = c.num("r", 0.1f32),
+      mat = mat,
+      noshadow = c.flag("noshadow", false)))
+  } else if (k == "floor") {
+    sc.floor(z = c.num("z", 0.0f32),
+      half = c.num("half", 40.0f32),
+      mat = mat)
+  } else if (k == "darkStudioFloor") {
+    sc.darkStudioFloor(z = c.num("z", 0.0f32),
+      rough = c.num("rough", 0.22f32))
+  } else if (k == "mesh") {
+    sc.mesh(Mesh(path = c.string("path") ?: "",
+      pos = c.vec("pos"),
+      rot = c.vec("rot"),
+      scale = c.vec("scale"),
+      mat = mat,
+      tex = c.string("tex"),
+      normalMap = c.string("normalMap"),
+      roughMap = c.string("roughMap"),
+      part = c.string("part"),
+      nocam = c.flag("nocam", false),
+      noshadow = c.flag("noshadow", false)))
+  } else if (k == "character") {
+    sc.character(path = c.string("path") ?: "",
+      anim = c.string("anim"),
+      audio = c.string("audio"),
+      lipsync = c.flag("lipsync", false),
+      pos = c.vec("pos"),
+      rot = c.vec("rot"),
+      scale = c.vec("scale"),
+      mat = mat,
+      start = c.num("start", 0.0f32),
+      speed = c.num("speed", 1.0f32),
+      loop = c.flag("loop", true))
+  }
+  Ok(true)
+}
+
+private fun supported(k: &String): String? {
+  if (k == "camera") { return " pos target lens fstop focus shiftX shiftY roll shutter " }
+  if (k == "sky") { return " zenith nadir " }
+  if (k == "sunSky") { return " sunDir sunColor sunRadius turbidity clouds exposure " }
+  if (k == "bounces") { return " diffuse glossy trans total clamp direct rr " }
+  if (k == "plastic") { return " col rough coat coatRough ior " }
+  if (k == "metal") { return " col rough " }
+  if (k == "glass") { return " col rough ior absorb abbe " }
+  if (k == "clay") { return " col rough " }
+  if (k == "emit") { return " rad oneside " }
+  if (k == "softbox") { return " pos aim size rad nocam oneside caustics " }
+  if (k == "sphere") { return " c r mat lightRad nocam noshadow " }
+  if (k == "box") { return " c half mat rib norefl noshadow " }
+  if (k == "rbox") { return " c half mat r flip rib norefl noshadow " }
+  if (k == "torus") { return " c major minor mat " }
+  if (k == "cyl") { return " a b r mat noshadow " }
+  if (k == "floor") { return " z half mat " }
+  if (k == "darkStudioFloor") { return " z rough " }
+  if (k == "mesh") { return " path pos rot scale mat tex normalMap roughMap part nocam noshadow " }
+  if (k == "character") { return " path anim audio lipsync pos rot scale mat start speed loop " }
+  null
+}
+
+fun literalScene(src: &Bytes, sandbox: Bool): Result<Program, String> {
+  val t = tokenize(src, sandbox)?
+  var i = 0u64
+  while (i < t.len && t[i].text != "runScene") decreases (t.len - i) { i = i + 1u64 }
+  if (word(t,i+1u64) != "(" || word(t,i+3u64) != ")" || word(t,i+4u64) != "{") { return Err("expected runScene(out) { ... }") }
+  i = i + 5u64
+  var sc = newScene()
+  var calls = Buf<Call>()
+  var names = Buf<String>()
+  var ids = Buf<U32>()
+  while (i < t.len && t[i].text != "}") decreases (t.len - i) {
+    if (t[i].text == ";") { i = i + 1u64 } else {
+    var binding = ""
+    if (t[i].text == "val" && word(t,i+2u64) == "=") { binding = t[i+1u64].text.share(); i = i + 3u64 }
+    if (word(t,i+1u64) != "(") { return Err("only flat literal scene calls can be read locally") }
+    val k = t[i].text.share()
+    val start = t[i].start
+    i = i + 2u64
+    val nested = word(t,i+1u64) == "("
+    if (nested) {
+      val typ = t[i].text.toLowerAscii()
+      if (typ != k.toLowerAscii() && !(k == "camera" && typ == "cam")) { return Err("unexpected record in ${k}") }
+      i = i + 2u64
+    }
+    val args = fields(t, i)?
+    if (word(t,i) != ")") { return Err("missing closing parenthesis") }
+    if (nested) { i = i + 1u64 }
+    if (word(t,i) != ")") { return Err("missing closing parenthesis in ${k}") }
+    val c = Call(k, start, t[i].end, args, null)
+    i = i + 1u64
+    var mat: Mat? = null
+    val ref = c.getField("mat")
+    if (ref != null) {
+      for (m in 0u64 until names.len) { if (names[m] == ref.value) { mat = Mat(ids[m]) } }
+      if (mat == null) { return Err("unknown material ${ref.value}") }
+    }
+    val before = sc.meta[1u64]
+    val mats = sc.meta[0u64]
+    emitCall(sc, c, mat)?
+    if (binding != "" && sc.meta[0u64] > mats && before == sc.meta[1u64]) { names.push(binding); ids.push(mats) }
+    if (before < sc.meta[1u64]) { calls.push(c.copy(object = before.toU64())) } else { calls.push(c) }
+    }
+  }
+  if (i >= t.len) { return Err("unclosed scene block") }
+  Ok(Program(sc.ir.share(), calls))
+}
