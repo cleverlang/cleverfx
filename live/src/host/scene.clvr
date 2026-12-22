@@ -241,6 +241,7 @@ fun load(
   dir: &String,
   jail: &AssetRoots
 ): Result<Scene, String> {
+  c.most = c.heap.len + d.most
   val b = readFile(fs, paths, path)?
   val pen = parsePen(b, 1920, 1080, true)
   if (pen.err.len > 0) { return Err(str(pen.err)) }

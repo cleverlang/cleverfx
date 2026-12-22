@@ -11,7 +11,9 @@ data Motion(val film: Bytes, val weld: Buf<U64>, val rig: Rig?, val curves: RigC
   val clip: U64, val speed: F64, val offset: F64, val loop: Bool, val time: F64, val missingLip: Bool, val voice: Bool)
 data Cache(val keys: Buf<String>, val shapes: Buf<Shape>, val parts: Buf<Part>, val motions: Buf<Motion>,
   val geo: Geo, val heap: Bytes, val ready: U64, val textures: U64, val maps: Buf<MapKey>, val widest: U64,
-  val marks: Buf<U64>, val moved: Bool)
+  val marks: Buf<U64>, val moved: Bool,
+  // the size that `heap` may reach while the present scene loads
+  val most: U64)
 fun cache(): Cache =
   Cache(
     Buf<String>(),
@@ -25,7 +27,8 @@ fun cache(): Cache =
     Buf<MapKey>(),
     0,
     Buf<U64>(),
-    false
+    false,
+    0
   )
 fun splitAtChar(text: &String, code: U8): Buf<String> {
   var out = Buf<String>()

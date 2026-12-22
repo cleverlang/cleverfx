@@ -81,7 +81,9 @@ data Device(val dev: U64, val name: String, val binary: Bytes, val reflection: B
   val history: U64, val gpuNs: U64, val limit: U64, val atlas: Bytes, val previous: Bytes, val camera: Bytes, val rgba: Bytes, val png: Bytes, val rows: Bytes, val compressed: Bytes, val tree: LightTree, val caustic: Bool,
   val staged: Bool,
   // the scene file, open for as long as the scene is loaded: `cleverfx export` deletes no export that is in use
-  val hold: U64 = 0u64)
+  val hold: U64 = 0u64,
+  // bytes that the textures of a scene may take: loading needs up to three times as much for a moment
+  val most: U64 = 0u64)
 
 fun smaller(a: U64, b: U64): U64 = if (a < b) a else b
 fun larger(a: U64, b: U64): U64 = if (a > b) a else b
@@ -175,6 +177,7 @@ fun startup(
   val n = h.describe(dev, desc)
   var d = Device(dev, strRange(desc, 0, smaller(n, desc.len)), x.wave.share(), x.waveJson.share(), [0u64; 18], Buf<Variant>(),
     0xffffffffu32, [0u64; 47], [0u64; 47], true, 0, 0, 0, 0, 0, 4194304, Bytes(), Bytes(), Bytes.zeros(76), Bytes(), Bytes(), Bytes(), Bytes(), emptyTree(), true, !metal)
+  d.most = h.info(dev, GPU_INFO_MAX_BUFFER) / 4
   for (i in 0u64 until FIXED) {
     val (slot, name) = fixed(i)
     d.pipes[slot] = loadFixed(h, dev, x, name)
