@@ -12,9 +12,23 @@ fun channel(img: &Image8, i: U64, c: U64): U8 {
   if (c == 3) { return if (n % 2 == 0) img.px[i * n + n - 1] else 255u8 }
   img.px[i * n + (if (n < 3) 0u64 else c)]
 }
+data MapKey(val hash: U64, val len: U64, val kind: U64, val offset: U64)
+fun decodePicture(b: &Bytes): Result<Image8, String> =
+  if (hasMagic(b, 0, x"ffd8")) jpegDecode(b) else pngDecode(b)
+fun addMap(c: &mut Cache, b: &Bytes, kind: U64): Result<U64, String> {
+  var hash = 0u64
+  for (i in 0u64 until b.len) { hash = (hash ^ b[i].toU64()) *% 1099511628211u64 }
+  for (i in 0u64 until c.maps.len) {
+    val m = c.maps[i]
+    if (m.hash == hash && m.len == b.len && m.kind == kind) { return Ok(m.offset) }
+  }
+  val offset = packMap(c.heap, b, kind)?
+  c.maps.push(MapKey(hash, b.len, kind, offset))
+  Ok(offset)
+}
 // A reference points to a 16-word header. Mip offsets are relative to that header.
-fun addMap(heap: &mut Buf<U8>, b: &Bytes, kind: U64): Result<U64, String> {
-  val img = pngDecode(b)?
+fun packMap(heap: &mut Buf<U8>, b: &Bytes, kind: U64): Result<U64, String> {
+  val img = decodePicture(b)?
   var w = img.w.toU64()
   var h = img.h.toU64()
   if (w > 8192 || h > 8192) { return Err("texture exceeds 8192 pixels per side") }
@@ -68,7 +82,7 @@ fun addMap(heap: &mut Buf<U8>, b: &Bytes, kind: U64): Result<U64, String> {
   }
   Ok(at)
 }
-fun glbMap(heap: &mut Buf<U8>, b: &Bytes, doc: &GlbDoc, node: U64, kind: U64): Result<U64, String> {
+fun glbMap(cache: &mut Cache, b: &Bytes, doc: &GlbDoc, node: U64, kind: U64): Result<U64, String> {
   if (node == GLB_NONE) { return Ok(0) }
   val j = doc.json.share()
   val textures = glbElements(j, glbGet(j, j.node(), "textures"))
@@ -79,14 +93,14 @@ fun glbMap(heap: &mut Buf<U8>, b: &Bytes, doc: &GlbDoc, node: U64, kind: U64): R
   val off = glbNum(j, glbGet(j, view, "byteOffset"), 0)
   val size = glbNum(j, glbGet(j, view, "byteLength"), 0)
   if (off > doc.binLen || size == 0 || size > doc.binLen - off) { return Err("invalid embedded texture") }
-  addMap(heap, b.sub(doc.binAt + off, size), kind)
+  addMap(cache, b.sub(doc.binAt + off, size), kind)
 }
 fun factor(j: &JsonValue, a: U64, def: V3): V3 {
   val v = glbElements(j, a)
   if (v.len < 3) { return def }
   V3(glbF64(j, v[0], def.x), glbF64(j, v[1], def.y), glbF64(j, v[2], def.z))
 }
-fun glbSurface(heap: &mut Buf<U8>, b: &Bytes, doc: &GlbDoc, id: U32): Result<Surface, String> {
+fun glbSurface(cache: &mut Cache, b: &Bytes, doc: &GlbDoc, id: U32): Result<Surface, String> {
   if (id.toU64() >= doc.materials.len) { return Ok(plain()) }
   val m = doc.materials[id.toU64()]
   val j = doc.json.share()
@@ -110,7 +124,7 @@ fun glbSurface(heap: &mut Buf<U8>, b: &Bytes, doc: &GlbDoc, id: U32): Result<Sur
       if (opacity < cutoff) { opacity = 0.0f64 }
       else {
         if (cutoff > 0.0f64) { alpha = glbMap(
-          heap,
+          cache,
           b,
           doc,
           color,
@@ -118,12 +132,12 @@ fun glbSurface(heap: &mut Buf<U8>, b: &Bytes, doc: &GlbDoc, id: U32): Result<Sur
         )? }
         opacity = 1.0f64
       }
-    } else { alpha = glbMap(heap, b, doc, color, 3)? }
+    } else { alpha = glbMap(cache, b, doc, color, 3)? }
   }
-  val albedo = glbMap(heap, b, doc, color, 0)?
-  val norm = glbMap(heap, b, doc, normal, 1)?
-  val orm = glbMap(heap, b, doc, glbGet(j, p, "metallicRoughnessTexture"), 1)?
-  val emit = glbMap(heap, b, doc, glbGet(j, m, "emissiveTexture"), 0)?
+  val albedo = glbMap(cache, b, doc, color, 0)?
+  val norm = glbMap(cache, b, doc, normal, 1)?
+  val orm = glbMap(cache, b, doc, glbGet(j, p, "metallicRoughnessTexture"), 1)?
+  val emit = glbMap(cache, b, doc, glbGet(j, m, "emissiveTexture"), 0)?
   Ok(Surface(factor(j, base, vone()), glbF64(j, glbGet(j, p, "roughnessFactor"), 1.0f64),
     glbF64(
       j,

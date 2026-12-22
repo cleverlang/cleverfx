@@ -10,9 +10,19 @@ data Shape(val first: U64, val count: U64, val motion: U64)
 data Motion(val film: Bytes, val weld: Buf<U64>, val rig: Rig?, val curves: RigCurves,
   val clip: U64, val speed: F64, val offset: F64, val loop: Bool, val time: F64)
 data Cache(val keys: Buf<String>, val shapes: Buf<Shape>, val parts: Buf<Part>, val motions: Buf<Motion>,
-  val geo: Geo, val heap: Bytes, val ready: U64, val textures: U64)
+  val geo: Geo, val heap: Bytes, val ready: U64, val textures: U64, val maps: Buf<MapKey>)
 fun cache(): Cache =
-  Cache(Buf<String>(), Buf<Shape>(), Buf<Part>(), Buf<Motion>(), geometry(), Bytes.zeros(64), 0, 0)
+  Cache(
+    Buf<String>(),
+    Buf<Shape>(),
+    Buf<Part>(),
+    Buf<Motion>(),
+    geometry(),
+    Bytes.zeros(64),
+    0,
+    0,
+    Buf<MapKey>()
+  )
 fun splitAtChar(text: &String, code: U8): Buf<String> {
   var out = Buf<String>()
   val b = text.utf8
@@ -226,7 +236,7 @@ fun asset(
       val p = mesh.prims[i]
       val mat = glbMaterialName(doc, p.material)
       if (selector == "" || glbPartMatches(mat.share() ?: "", mat != null, selector)?) {
-        val surf = glbSurface(c.heap, b, doc, p.material)?
+        val surf = glbSurface(c, b, doc, p.material)?
         val g = meshGeo(
           mesh,
           p.firstVertex.toU64(),

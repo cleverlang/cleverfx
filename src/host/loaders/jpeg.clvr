@@ -1,0 +1,291 @@
+package cleverfx
+import std.*
+
+// Eight-bit Huffman JPEG for live textures and canvas pictures. Coefficients
+// stay in scan order through progressive refinement and restart intervals.
+data JpegBits(val at: U64, val bits: U64, val left: U64, val skip: U64)
+data JpegPlane(
+  val id: U64,
+  val h: U64,
+  val v: U64,
+  val q: U64,
+  val first: U64,
+  val stride: U64,
+  val rows: U64
+)
+data JpegFrame(
+  val w: U64,
+  val h: U64,
+  val sx: U64,
+  val sy: U64,
+  val planes: Buf<JpegPlane>,
+  val count: U64
+)
+private fun jpegRead(b: &Bytes, s: &mut JpegBits, n: U64): Result<U64, String> {
+  for (i in 0u64 until 2u64) {
+    if (s.left >= n) { break }
+    if (s.at >= b.len) { return Err("truncated JPEG scan") }
+    val x = b[s.at].toU64(); s.at = s.at + 1
+    if (x == 255) {
+      if (s.at >= b.len || b[s.at] != 0u8) { return Err("unexpected JPEG marker") }
+      s.at = s.at + 1
+    }
+    s.bits = (s.bits << 8u64) | x
+    s.left = s.left + 8
+  }
+  s.left = s.left - n
+  Ok((s.bits >> s.left) & ((1u64 << n) - 1))
+}
+private fun jpegCode(b: &Bytes, s: &mut JpegBits, table: U64): Result<U64, String> {
+  if (table == 0) { return Err("missing JPEG Huffman table") }
+  var offset = table + 16
+  var code = 0u64
+  for (k in 0u64 until 16u64) {
+    val count = b[table + k].toU64()
+    code = code * 2 + jpegRead(b, s, 1)?
+    if (code < count) { return Ok(b[offset + code].toU64()) }
+    code = code - count
+    offset = offset + count
+  }
+  Err("invalid JPEG Huffman code")
+}
+private fun jpegValue(b: &Bytes, s: &mut JpegBits, n: U64): Result<I64, String> {
+  if (n == 0) { return Ok(0i64) }
+  if (n > 11) { return Err("invalid JPEG amplitude") }
+  val x = jpegRead(b, s, n)?
+  val span = 1u64 << n
+  Ok(if (x < span / 2) x.truncI64() + 1i64 - span.truncI64() else x.truncI64())
+}
+data JpegBand(val start: U64, val end: U64, val refine: Bool, val bit: I64)
+private fun jpegBlock(b: &Bytes, s: &mut JpegBits, coef: &mut Buf<I32>, base: U64, dc: U64, ac: U64,
+  band: JpegBand, predict: I64): Result<I64, String> {
+  var pred = predict
+  var k = band.start
+  val bit = band.bit
+  if (k == 0) {
+    if (band.refine) {
+      if (jpegRead(b, s, 1)? != 0) { coef[base] = (coef[base].toI64() | bit).truncI32() }
+    } else {
+      val n = jpegCode(b, s, dc)?
+      pred = pred + jpegValue(b, s, n)?
+      if (pred < -32768i64 || pred > 32767i64) { return Err("invalid JPEG DC coefficient") }
+      coef[base] = (pred * bit).truncI32()
+    }
+    k = 1
+  }
+  var run = 0u64
+  var value = 0i64
+  var pending = false
+  for (j in k until band.end + 1) {
+    if (s.skip == 0 && !pending) {
+      val sym = jpegCode(b, s, ac)?
+      val size = sym % 16
+      run = sym / 16
+      pending = true
+      if (size == 0 && run < 15) {
+        s.skip = (1u64 << run) + jpegRead(b, s, run)?
+      } else {
+        if (band.refine && size > 1) { return Err("invalid JPEG refinement") }
+        value = jpegValue(b, s, size)? * bit
+      }
+    }
+    val old = coef[base + j].toI64()
+    if (band.refine && old != 0i64) {
+      if (jpegRead(b, s, 1)? != 0 && (old & bit) == 0i64) {
+        coef[base + j] = (if (old < 0i64) old - bit else old + bit).truncI32()
+      }
+    } else if (s.skip == 0) {
+      if (run == 0) { coef[base + j] = value.truncI32(); pending = false }
+      else { run = run - 1 }
+    }
+  }
+  if (s.skip > 0) { s.skip = s.skip - 1 }
+  Ok(pred)
+}
+private fun jpegFrame(b: &Bytes): Result<JpegFrame, String> {
+  if (b.len < 6 || b[0] != 8u8) { return Err("expected eight-bit JPEG") }
+  val h = beU16(b, 1).toU64(); val w = beU16(b, 3).toU64()
+  val n = b[5].toU64()
+  if ((n != 1 && n != 3) || b.len != 6 + n * 3 || w == 0 || h == 0 || w > 8192 || h > 8192) {
+    return Err("expected grey or RGB JPEG up to 8192 pixels per side")
+  }
+  var sx = 1u64; var sy = 1u64
+  for (i in 0u64 until n) {
+    val v = b[7 + 3 * i].toU64()
+    if (v / 16 > sx) { sx = v / 16 }
+    if (v % 16 > sy) { sy = v % 16 }
+  }
+  var planes = Buf<JpegPlane>()
+  var count = 0u64
+  for (i in 0u64 until n) {
+    val v = b[7 + 3 * i].toU64()
+    val x = v / 16; val y = v % 16
+    val q = b[8 + 3 * i].toU64()
+    if (x < 1 || x > 4 || y < 1 || y > 4 || q >= 4) { return Err("invalid JPEG sampling factors") }
+    val stride = ((w + 8 * sx - 1) / (8 * sx)) * x
+    val rows = ((h + 8 * sy - 1) / (8 * sy)) * y
+    planes.push(JpegPlane(b[6 + 3 * i].toU64(), x, y, q, count, stride, rows))
+    count = count + rows * stride * 64
+  }
+  Ok(JpegFrame(w, h, sx, sy, planes, count))
+}
+private fun jpegScan(b: &Bytes, at: U64, end: U64, frame: &JpegFrame, tables: &Array<U64, 8>,
+  restart: U64, coef: &mut Buf<I32>): Result<U64, String> {
+  if (end - at < 6) { return Err("short JPEG scan header") }
+  val n = b[at].toU64()
+  if (n < 1 || n > frame.planes.len || end - at != n * 2 + 4) { return Err("bad JPEG scan length") }
+  val start = b[end - 3].toU64(); val last = b[end - 2].toU64(); val approx = b[end - 1].toU64()
+  if (last > 63 || start > last || approx % 16 > 13) { return Err("bad JPEG band") }
+  val band = JpegBand(start, last, approx >= 16, (1u64 << (approx % 16)).truncI64())
+  var ids = [0u64; 3]
+  var dc = [0u64; 3]; var ac = [0u64; 3]
+  for (i in 0u64 until n) {
+    val id = b[at + 1 + 2 * i].toU64(); val sel = b[at + 2 + 2 * i].toU64()
+    var plane = frame.planes.len
+    for (k in 0u64 until frame.planes.len) { if (frame.planes[k].id == id) { plane = k } }
+    if (plane >= frame.planes.len || sel / 16 >= 4 || sel % 16 >= 4) { return Err("bad JPEG scan selector") }
+    ids[i] = plane; dc[i] = tables[sel / 16]; ac[i] = tables[4 + sel % 16]
+  }
+  val p = frame.planes[ids[0]]
+  val cols = ((if (n == 1) frame.w * p.h else frame.w) + 8 * frame.sx - 1) / (8 * frame.sx)
+  val rows = ((if (n == 1) frame.h * p.v else frame.h) + 8 * frame.sy - 1) / (8 * frame.sy)
+  var pred = [0i64; 3]
+  var bits = JpegBits(end, 0, 0, 0)
+  for (m in 0u64 until cols * rows) {
+    if (restart > 0 && m > 0 && m % restart == 0) {
+      val k = bits.at
+      if (k + 2 > b.len || b[k] != 255u8 || b[k + 1].toU64() != 208 + (m / restart - 1) % 8) { return Err("bad JPEG restart") }
+      bits = JpegBits(k + 2, 0, 0, 0); pred = [0i64; 3]
+    }
+    for (i in 0u64 until n) {
+      val plane = frame.planes[ids[i]]
+      val w = if (n == 1) 1u64 else plane.h
+      val h = if (n == 1) 1u64 else plane.v
+      for (j in 0u64 until w * h) {
+        val x = m % cols * w + j % w; val y = m / cols * h + j / w
+        val base = plane.first + (y * plane.stride + x) * 64
+        pred[i] = jpegBlock(b, bits, coef, base, dc[i], ac[i], band, pred[i])?
+      }
+    }
+  }
+  Ok(bits.at)
+}
+private fun jpegByte(v: F64): U8 =
+  if (v < 0.0f64) 0u8 else if (v >= 255.0f64) 255u8 else (v + 0.5f64).truncU64().truncU8()
+
+private fun jpegPixels(
+  frame: &JpegFrame,
+  coef: &Buf<I32>,
+  quant: &Array<U64, 256>
+): Result<Image8, String> {
+  val order =
+    x"000108100902030a11182019120b04050c131a21283029221b140d06070e151c232a313839322b241d160f171e252c333a3b342d261f272e353c3d362f373e3f"
+  var basis = [0.0f64; 64]
+  for (i in 0u64 until 64u64) {
+    val x = i / 8; val k = i % 8
+    basis[i] = if (k == 0) 0.3535533905932738f64 else 0.5f64 *
+      ((2 * x + 1).toF64() * k.toF64() * 0.19634954084936207f64).cos()
+  }
+  var pixels = Bytes.zeros(frame.count)
+  for (i in 0u64 until frame.planes.len) {
+    val p = frame.planes[i]
+    if (quant[p.q * 64] == 0) { return Err("missing JPEG quantization table") }
+    for (block in 0u64 until p.rows * p.stride) {
+      var freq = [0.0f64; 64]; var tmp = [0.0f64; 64]
+      for (k in 0u64 until 64u64) {
+        freq[order[k].toU64()] =
+          coef[p.first + block * 64 + k].toF64() * quant[p.q * 64 + k].toF64()
+      }
+      val row = p.first + (block / p.stride) * p.stride * 64 + (block % p.stride) * 8
+      for (y in 0u64 until 8u64) {
+        for (x in 0u64 until 8u64) {
+          var v = 0.0f64
+          for (k in 0u64 until 8u64) { v = v + basis[x * 8 + k] * freq[y * 8 + k] }
+          tmp[y * 8 + x] = v
+        }
+      }
+      for (y in 0u64 until 8u64) {
+        for (x in 0u64 until 8u64) {
+          var v = 128.0f64
+          for (k in 0u64 until 8u64) { v = v + basis[y * 8 + k] * tmp[k * 8 + x] }
+          pixels[row + y * p.stride * 8 + x] = jpegByte(v)
+        }
+      }
+    }
+  }
+  val n = frame.planes.len
+  var out = Bytes.withCapacity(frame.w * frame.h * n)
+  for (i in 0u64 until frame.w * frame.h) {
+    var v = [0.0f64; 3]
+    for (k in 0u64 until n) {
+      val p = frame.planes[k]
+      val x = i % frame.w * p.h / frame.sx; val y = i / frame.w * p.v / frame.sy
+      v[k] = pixels[p.first + y * p.stride * 8 + x].toF64()
+    }
+    if (n == 1) { out.push(jpegByte(v[0])) }
+    else if (frame.planes[0].id == 82) { for (k in 0u64 until 3u64) { out.push(jpegByte(v[k])) } }
+    else {
+      val u = v[1] - 128.0f64; val z = v[2] - 128.0f64
+      out.push(jpegByte(v[0] + 1.402f64 * z))
+      out.push(jpegByte(v[0] - 0.344136f64 * u - 0.714136f64 * z))
+      out.push(jpegByte(v[0] + 1.772f64 * u))
+    }
+  }
+  Ok(Image8(frame.w.truncU32(), frame.h.truncU32(), n.truncU32(), out))
+}
+
+fun jpegDecode(b: &Bytes): Result<Image8, String> {
+  if (!hasMagic(b, 0, x"ffd8")) { return Err("expected JPEG signature") }
+  var frame = JpegFrame(0, 0, 0, 0, Buf<JpegPlane>(), 0)
+  var coef = Buf<I32>()
+  var quant = [0u64; 256]; var tables = [0u64; 8]
+  var restart = 0u64; var scans = 0u64
+  var at = 2u64
+  while (at + 1 < b.len) decreases (b.len - at) {
+    if (b[at] != 255u8) { return Err("expected JPEG marker") }
+    at = at + 1
+    while (at < b.len && b[at] == 255u8) decreases (b.len - at) { at = at + 1 }
+    if (at == b.len) { break }
+    val marker = b[at].toU64(); at = at + 1
+    if (marker == 217) {
+      if (scans == 0) { return Err("JPEG has no scans") }
+      return jpegPixels(frame, coef, quant)
+    }
+    if (at + 2 > b.len) { return Err("truncated JPEG length") }
+    val end = at + beU16(b, at).toU64()
+    at = at + 2
+    if (end > b.len || end < at) { return Err("invalid JPEG segment length") }
+    var pos = at
+    at = end
+    if (marker == 219) {
+      while (pos < end) decreases (end - pos) {
+        val id = b[pos].toU64(); pos = pos + 1
+        if (id >= 4 || pos + 64 > end) { return Err("invalid JPEG quantization table") }
+        for (k in 0u64 until 64u64) { quant[id * 64 + k] = b[pos + k].toU64() }
+        pos = pos + 64
+      }
+    } else if (marker == 196) {
+      while (pos < end) decreases (end - pos) {
+        val id = b[pos].toU64(); pos = pos + 1
+        if (id / 16 > 1 || id % 16 > 3 || pos + 16 > end) { return Err("invalid JPEG Huffman table") }
+        tables[id / 16 * 4 + id % 16] = pos
+        var size = 0u64
+        for (k in 0u64 until 16u64) { size = size + b[pos + k].toU64() }
+        if (size > 256 || pos + 16 + size > end) { return Err("invalid JPEG Huffman symbols") }
+        pos = pos + 16 + size
+      }
+    } else if (marker == 192 || marker == 193 || marker == 194) {
+      if (frame.count != 0) { return Err("multiple JPEG frames") }
+      frame = jpegFrame(b.sub(pos, end - pos))?
+      coef = Buf<I32>.zeros(frame.count)
+    } else if (marker == 221) {
+      if (end - pos != 2) { return Err("invalid JPEG restart interval") }
+      restart = beU16(b, pos).toU64()
+    } else if (marker == 218) {
+      scans = scans + 1
+      if (scans > 256) { return Err("JPEG has too many scans") }
+      at = jpegScan(b, pos, end, frame, tables, restart, coef)?
+    }
+  }
+  Err("missing JPEG end marker")
+}

@@ -92,7 +92,7 @@ fun overlay(canvas: &mut Canvas2D, t: &Buf<String>, q: Shot, time: F64, length: 
 }
 data Picture(val at: U64, val w: U64, val h: U64)
 fun addPicture(ink: &mut Buf<U8>, base: U64, b: &Bytes): Result<Picture, String> {
-  val img = pngDecode(b)?
+  val img = decodePicture(b)?
   val p = Picture(base + ink.len / 4, img.w.toU64(), img.h.toU64())
   if (p.at + p.w * p.h > 16777216) { return Err("canvas atlas too large") }
   for (i in 0u64 until p.w * p.h) {

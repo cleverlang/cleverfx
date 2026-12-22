@@ -60,7 +60,7 @@ fun mapFile(
 ): Result<U64, String> {
   if (file == "") { return Ok(0) }
   val b = readFile(fs, paths, assetPath(dir, file, jail)?)?
-  addMap(c.heap, b, kind)
+  addMap(c, b, kind)
 }
 fun maps(
   c: &mut Cache,
