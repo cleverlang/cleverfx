@@ -336,6 +336,7 @@ impl Scene {
     putBytes(this.ir, b" transmission "); putU32(this.ir, b.trans)
     putBytes(this.ir, b" total "); putU32(this.ir, b.total)
     putBytes(this.ir, b" clamp "); putF32(this.ir, b.clamp)
+    if (b.direct > 0.0f32) { putBytes(this.ir, b" direct "); putF32(this.ir, b.direct) }
     putBytes(this.ir, b" rr "); putU32(this.ir, b.rr)
     this.ir.push(10u8)
   }
@@ -390,6 +391,9 @@ impl Scene {
     putBytes(this.ir, b" ior "); putF32(this.ir, p.ior)
     putBytes(this.ir, b" coat "); putF32(this.ir, p.coat)
     putBytes(this.ir, b" coatrough "); putF32(this.ir, p.coatRough)
+    if (p.coatFacing > 0.0f32) { putBytes(this.ir, b" coatfacing "); putF32(this.ir, p.coatFacing) }
+    if (p.beckmann) { putBytes(this.ir, b" beckmann") }
+    if (p.edge != 1.0f32) { putBytes(this.ir, b" edge "); putF32(this.ir, p.edge) }
     putOpticsMaterial(this.ir, p.pattern, p.patScale, p.patCol2, p.wetness, p.filmNm)
     putFilm(this.ir, p.filmNm, p.filmIor, p.filmVar)
     putMaps(this.ir, p.tex.share(), p.normalMap.share(), p.roughMap.share(), p.texScale, p.triplanar)
@@ -414,12 +418,36 @@ impl Scene {
     m
   }
 
+  fun hairMat(&mut this, h: HairMat): Mat {
+    // The colour that this much pigment gives (Chiang et al. 2016, inverted by the renderer).
+    val b = h.radial
+    val fit = 5.969f32 - 0.215f32 * b + 2.532f32 * b * b - 10.73f32 * b * b * b + 5.574f32 * b * b * b * b + 0.245f32 * b * b * b * b * b
+    val left = 1.0f32 - h.melanin
+    val amount = -(if (left > 0.0001f32) { left } else { 0.0001f32 }).ln()
+    val dark = amount * (1.0f32 - h.redness)
+    val red = amount * h.redness
+    val natural = Vec3((-(0.506f32 * dark + 0.343f32 * red).sqrt() * fit).exp(), (-(0.841f32 * dark + 0.733f32 * red).sqrt() * fit).exp(),
+      (-(1.653f32 * dark + 1.924f32 * red).sqrt() * fit).exp())
+    val m = this.nextMat()
+    putBytes(this.ir, b"material "); putMatName(this.ir, m.id)
+    putBytes(this.ir, b" hair col "); putVec3Ir(this.ir, h.col ?: natural)
+    putBytes(this.ir, b" rough "); putF32(this.ir, h.rough)
+    putBytes(this.ir, b" radial "); putF32(this.ir, h.radial)
+    putBytes(this.ir, b" ior "); putF32(this.ir, h.ior)
+    putBytes(this.ir, b" tilt "); putF32(this.ir, h.tilt)
+    putBytes(this.ir, b" vary "); putF32(this.ir, h.vary)
+    this.ir.push(10u8)
+    m
+  }
+
   fun metal(&mut this, p: Metal): Mat {
     val col = p.col ?: Vec3(0.75f32, 0.75f32, 0.75f32)
     val m = this.nextMat()
     putBytes(this.ir, b"material "); putMatName(this.ir, m.id)
     putBytes(this.ir, b" metal col "); putVec3Ir(this.ir, col)
     putBytes(this.ir, b" rough "); putF32(this.ir, p.rough)
+    if (p.beckmann) { putBytes(this.ir, b" beckmann") }
+    if (p.edge != 1.0f32) { putBytes(this.ir, b" edge "); putF32(this.ir, p.edge) }
     putOpticsMaterial(this.ir, p.pattern, p.patScale, p.patCol2, p.wetness, p.filmNm)
     putFilm(this.ir, p.filmNm, p.filmIor, p.filmVar)
     putMaps(this.ir, p.tex.share(), p.normalMap.share(), p.roughMap.share(), p.texScale, p.triplanar)
@@ -434,6 +462,7 @@ impl Scene {
     val m = this.nextMat()
     putBytes(this.ir, b"material "); putMatName(this.ir, m.id)
     putBytes(this.ir, b" glass col "); putVec3Ir(this.ir, col)
+    if (g.clear > 0.0f32) { putBytes(this.ir, b" clear "); putF32(this.ir, g.clear) }
     putBytes(this.ir, b" rough "); putF32(this.ir, g.rough)
     putBytes(this.ir, b" ior "); putF32(this.ir, g.ior)
     putBytes(this.ir, b" absorb "); putVec3Ir(this.ir, abs)
@@ -448,6 +477,7 @@ impl Scene {
     val m = this.nextMat()
     putBytes(this.ir, b"material "); putMatName(this.ir, m.id)
     putBytes(this.ir, b" emit emit "); putVec3Ir(this.ir, rad)
+    if (e.oneside) { putBytes(this.ir, b" oneside") }
     this.ir.push(10u8)
     m
   }
@@ -507,6 +537,8 @@ impl Scene {
     if (normalMap != null) { putBytes(this.ir, b" norm "); putPath(this.ir, normalMap) }
     if (roughMap != null) { putBytes(this.ir, b" rough "); putPath(this.ir, roughMap) }
     if (!m.smooth) { putBytes(this.ir, b" nosmooth") }
+    if (m.nocam) { putBytes(this.ir, b" nocam") }
+    if (m.noshadow) { putBytes(this.ir, b" noshadow") }
     this.ir.push(10u8)
     id
   }
@@ -652,7 +684,7 @@ impl Scene {
   }
 
   fun sphere(&mut this, s: Sphere): Obj {
-    val mi = this.resolveMat(s.mat)
+    val mi = if (s.mat == null && s.lightRad != null) { this.emit(Emit(rad = s.lightRad)).id } else { this.resolveMat(s.mat) }
     val c = this.origin() + (s.c ?: Vec3(0.0f32, 0.0f32, 0.0f32))
     val id = this.nextPrim()
     putBytes(this.ir, b"sphere c "); putVec3Ir(this.ir, c)
@@ -660,6 +692,16 @@ impl Scene {
     putBytes(this.ir, b" mat "); putMatName(this.ir, mi)
     if (s.lightRad != null) { putBytes(this.ir, b" light rad "); putVec3Ir(this.ir, s.lightRad!!) }
     if (s.noshadow) { putBytes(this.ir, b" noshadow") }
+    if (s.nocam) { putBytes(this.ir, b" nocam") }
+    if (s.soft) { putBytes(this.ir, b" soft") }
+    if (s.unshadowed) { putBytes(this.ir, b" unshadowed") }
+    if (s.smooth > 0.0f32) { putBytes(this.ir, b" smooth "); putF32(this.ir, s.smooth) }
+    if (s.reach < 1024u32) { putBytes(this.ir, b" reach "); putU32(this.ir, s.reach) }
+    if (s.aim != null) {
+      putBytes(this.ir, b" aim "); putVec3Ir(this.ir, s.aim!!)
+      putBytes(this.ir, b" cone "); putF32(this.ir, s.cone)
+      putBytes(this.ir, b" blend "); putF32(this.ir, s.blend)
+    }
     this.ir.push(10u8)
     id
   }
@@ -718,7 +760,7 @@ impl Scene {
 
   // A rect emitter whose lit side is u x v (u and v are half-extent vectors).
   fun rectLight(&mut this, c: Vec3, u: Vec3, v: Vec3, rad: Vec3, oneside: Bool = true,
-                nocam: Bool = true, caustics: Bool = false): Obj {
+                nocam: Bool = true, caustics: Bool = false, unshadowed: Bool = false, reach: U32 = 1024u32, smooth: F32 = 0.0f32): Obj {
     val em = this.emit(Emit(rad = rad))
     val id = this.nextPrim()
     putBytes(this.ir, b"rect c "); putVec3Ir(this.ir, this.origin() + c)
@@ -728,6 +770,9 @@ impl Scene {
     putBytes(this.ir, b" light rad "); putVec3Ir(this.ir, rad)
     if (nocam) { putBytes(this.ir, b" nocam") }
     if (oneside) { putBytes(this.ir, b" oneside") }
+    if (unshadowed) { putBytes(this.ir, b" unshadowed") }
+    if (smooth > 0.0f32) { putBytes(this.ir, b" smooth "); putF32(this.ir, smooth) }
+    if (reach < 1024u32) { putBytes(this.ir, b" reach "); putU32(this.ir, reach) }
     if (caustics) { putBytes(this.ir, b" caustics") }
     this.ir.push(10u8)
     id
@@ -783,7 +828,21 @@ impl Scene {
     if (p.col != null) { putBytes(this.stream, b",\"col\":"); putVec3Json(this.stream, p.col!!) }
     if (p.em != null) { putBytes(this.stream, b",\"em\":"); putVec3Json(this.stream, p.em!!) }
     if (p.rough != null) { putBytes(this.stream, b",\"rough\":"); putF32(this.stream, p.rough!!) }
+    if (p.visible != null) { if (p.visible!!) { putBytes(this.stream, b",\"visible\":true") } else { putBytes(this.stream, b",\"visible\":false") } }
     this.stream.push(125u8)
+  }
+
+  // Moves `obj` along a track whose rows are: time, position, rotation, scale (10 numbers). The
+  // object stands at the first row's position in the scene; a scale of 0 hides it.
+  fun play(&mut this, obj: Obj, track: &Keys, t: F32) {
+    val r = track.at(t)
+    if (r.len < 10u64) { return }
+    if (r[7u64] == 0.0f32 && r[8u64] == 0.0f32 && r[9u64] == 0.0f32) {
+      this.set(obj, Pose(visible = false))
+    } else {
+      this.set(obj, Pose(pos = Vec3(r[1u64] - track.v[1u64], r[2u64] - track.v[2u64], r[3u64] - track.v[3u64]),
+        rot = Vec3(r[4u64], r[5u64], r[6u64]), scale = Vec3(r[7u64], r[8u64], r[9u64]), visible = true))
+    }
   }
 
   fun setHollow(&mut this, h: HollowObj, p: Pose) {
@@ -813,7 +872,7 @@ impl Scene {
 
 data Overlay(val out: Buf<U8>, val meta: Buf<U32>) // meta[0] = JSON mode, meta[1] = items
 
-private fun putJsonText(b: &mut Buf<U8>, s: &String) {
+fun putJsonText(b: &mut Buf<U8>, s: &String) {
   b.push(34u8)
   val bs = s.utf8
   for (i in 0u64 until bs.len) {

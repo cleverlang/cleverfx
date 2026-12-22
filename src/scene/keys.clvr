@@ -1,0 +1,51 @@
+package cleverfx
+// Keyframe tracks: rows of numbers with the time first, straight lines between them.
+import std.*
+
+data Keys(val v: Buf<F32>, val stride: U64)
+
+// A track from text: `stride` numbers a row, separated by blanks or line ends.
+fun keys(text: String, stride: U32 = 10u32): Keys {
+  val b = text.utf8
+  val n = b.len
+  var v = Buf<F32>()
+  var i = 0u64
+  while (i < n) decreases (n - i) {
+    var j = i
+    while (j < n && b[j] > 32u8) decreases (n - j) { j = j + 1u64 }
+    if (j > i) {
+      val r = parseF32In(b, i, j)
+      val x = when (r) {
+        is Ok -> r.value
+        is Err -> 0.0f32
+      }
+      v.push(x)
+      i = j
+    } else {
+      i = i + 1u64
+    }
+  }
+  Keys(v, stride.toU64())
+}
+
+impl Keys {
+  // The row at time t: the first before the track starts, the last after it ends.
+  fun at(&this, t: F32): Buf<F32> {
+    val s = this.stride
+    var out = Buf<F32>()
+    if (s == 0u64 || this.v.len < s) { return out }
+    val rows = this.v.len / s
+    var k = 0u64
+    while (k + 1u64 < rows && this.v[(k + 1u64) * s] <= t) decreases (rows - k) { k = k + 1u64 }
+    val next = if (k + 1u64 < rows) k + 1u64 else k
+    val t0 = this.v[k * s]
+    val t1 = this.v[next * s]
+    var w = if (t1 > t0) (t - t0) / (t1 - t0) else 0.0f32
+    if (w < 0.0f32) { w = 0.0f32 }
+    for (c in 0u64 until s) {
+      val a = this.v[k * s + c]
+      out.push(a + (this.v[next * s + c] - a) * w)
+    }
+    out
+  }
+}

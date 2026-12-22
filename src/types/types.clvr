@@ -110,7 +110,8 @@ data Bounces(
   val glossy: U32 = 4u32,
   val trans: U32 = 8u32,
   val total: U32 = 8u32,
-  val clamp: F32 = 8.0f32,
+  val clamp: F32 = 8.0f32,  // of light that has bounced; 0: none
+  val direct: F32 = 0.0f32, // of light straight from a lamp; 0: none
   val rr: U32 = 1u32
 )
 
@@ -119,9 +120,12 @@ data Bounces(
 data Plastic(
   val col: Vec3? = null,
   val rough: F32 = 0.35f32,
+  val edge: F32 = 1.0f32, // reflectance at a grazing angle; 0: the same as head on
+  val beckmann: Bool = false, // highlights that end sooner than the usual GGX ones, as older renderers drew them
   val ior: F32 = 1.5f32,
   val coat: F32 = 0.0f32,
   val coatRough: F32 = 0.05f32,
+  val coatFacing: F32 = 0.0f32, // above 0, the coat covers 1 - cos^this by the angle it is seen at, not as Fresnel has it
   val pattern: U32 = 0u32,
   val patScale: F32 = 1.0f32,
   val patCol2: Vec3? = null,
@@ -160,6 +164,8 @@ data Plastic(
 data Metal(
   val col: Vec3? = null,
   val rough: F32 = 0.25f32,
+  val edge: F32 = 1.0f32, // reflectance at a grazing angle; 0: the same as head on
+  val beckmann: Bool = false, // highlights that end sooner than the usual GGX ones, as older renderers drew them
   val pattern: U32 = 0u32,
   val patScale: F32 = 1.0f32,
   val patCol2: Vec3? = null,
@@ -188,6 +194,7 @@ data Metal(
 data Glass(
   val col: Vec3? = null,
   val rough: F32 = 0.0f32,
+  val clear: F32 = 0.0f32,    // share of the light that passes as if nothing were there
   val ior: F32 = 1.5f32,
   val absorb: Vec3? = null,
   val abbe: F32 = 0.0f32,     // Abbe number V_d: 25 flint/crystal, 55 crown/diamond, 0 non-dispersive
@@ -207,7 +214,8 @@ data Water(
 )
 
 data Emit(
-  val rad: Vec3? = null
+  val rad: Vec3? = null,
+  val oneside: Bool = false // shine only from the front of each face
 )
 
 data Clay(
@@ -252,6 +260,22 @@ data Foliage(
   val leafVar: F32 = 0.6f32
 )
 
+// Hair and fur, for `Scene.hair`. `col` is the colour of a thick head of it; without one,
+// `melanin` (0 white, 0.3 blond, 0.6 brown, 1 black) and `redness` (0 to 1) set it, as in Blender's
+// Principled Hair. `rough` blurs highlights along the strand and `radial` around it, `tilt` is the
+// angle of the cuticle scales in radians, and `vary` (0 to 1) tells strands apart. Pale hair is lit
+// through many strands: give it `Bounces(total = 16, trans = 16, glossy = 16)` or more.
+data HairMat(
+  val col: Vec3? = null,
+  val melanin: F32 = 0.5f32,
+  val redness: F32 = 0.3f32,
+  val rough: F32 = 0.3f32,
+  val radial: F32 = 0.3f32,
+  val ior: F32 = 1.55f32,
+  val tilt: F32 = 0.0349f32,
+  val vary: F32 = 0.15f32
+)
+
 // ── Primitives & Lights ────────────────────────────────────────────────────
 
 data Mesh(
@@ -267,7 +291,9 @@ data Mesh(
   // Keep only triangles whose glTF material name contains `part` ("!x" keeps the others; a
   // leading "*", as in "*-leaf", matches only the end of the name), so one asset can take two
   // scene materials (e.g. bark and Foliage leaves).
-  val part: String? = null
+  val part: String? = null,
+  val nocam: Bool = false, // hide it from the camera, not from reflections: a lamp of any shape
+  val noshadow: Bool = false
 )
 
 data Box(
@@ -303,7 +329,17 @@ data Sphere(
   val r: F32 = 0.5f32,
   val mat: Mat? = null,
   val lightRad: Vec3? = null,
-  val noshadow: Bool = false
+  val noshadow: Bool = false,
+  val nocam: Bool = false, // hide it from the camera, not from reflections
+  val soft: Bool = false,  // as a lamp, fall off like a disk that faces what it lights: no hot spot where it touches
+  val unshadowed: Bool = false, // as a lamp, shine through walls
+  val smooth: F32 = 0.0f32, // as a lamp, dim what is near: t^2 / (smooth + t^2) at distance t
+  val reach: U32 = 1024u32, // as a lamp, light only what it meets within this many bounces
+  // A spot: `aim` is the direction it shines in, `cone` its half angle in radians, `blend` the soft
+  // part of the edge, 0 to 1.
+  val aim: Vec3? = null,
+  val cone: F32 = 0.4f32,
+  val blend: F32 = 0.15f32
 )
 
 data Cyl(
@@ -362,5 +398,6 @@ data Pose(
   val scale: Vec3? = null,
   val col: Vec3? = null,
   val em: Vec3? = null,
-  val rough: F32? = null
+  val rough: F32? = null,
+  val visible: Bool? = null
 )
