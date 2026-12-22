@@ -1,0 +1,98 @@
+package cleverfx
+import std.*
+import self.math.*
+import self.modeling.*
+import self.geo.mesh.*
+import self.host.loaders.*
+
+private fun emptyField(): Sdf = Sdf(Buf<SdfOp>())
+
+private fun pendulum(out: &mut Out): Bool {
+  var s = xpbd()
+  val a = s.particle(Vec3(), 0.0f32)
+  val b = s.particle(Vec3(1.0f32), 1.0f32)
+  s.distance(a, b, 0.0f32)
+  val empty = emptyField()
+  for (i in 0u64 until 960u64) {
+    s.step(1.0f32 / 480.0f32, 4u32, Vec3(0.0f32, 0.0f32, -9.81f32), empty)
+    val energy = 0.5f32 * s.v[b].dot(s.v[b]) + 9.81f32 * s.p[b].z
+    if (i == 959u64) { val msg = "step $i energy(mJ) ${(energy * 1000.0f32).truncI32()} length(um) ${(s.p[b].len() * 1000000.0f32).truncI32()}"; out.println(msg.utf8) }
+    if (!(energy <= 0.01f32 && energy >= -1.5f32 && (s.p[b].len() - 1.0f32).abs() < 0.00001f32)) { return false }
+  }
+  s.p[a].len() == 0.0f32
+}
+
+private fun coupled(): Bool {
+  var s = xpbd()
+  val cloth = polyGrid(1u32, 1u32, 1.0f32, 1.0f32).toTriMesh()
+  s.cloth(cloth, 1.0f32, 0.01f32, 0.0f32, 0.0001f32)
+  if (s.hinges.len != 1u64 || s.links.len != 5u64) { return false }
+  s.w[0u64] = 0.0f32
+  var hair = newStrands()
+  for (j in 0u64 until 4u64) { hair.addPoint(Vec3(2.0f32, 0.0f32, j.toF32() * 0.1f32)) }
+  hair.closeStrand()
+  val root = s.groom(hair, 0.2f32, 0.000001f32, 0.02f32)
+  s.v[root + 3u64] = Vec3(1.0f32)
+  val a = s.particle(Vec3(4.0f32), 0.0f32)
+  val b = s.particle(Vec3(5.0f32), 0.0f32)
+  val c = s.particle(Vec3(4.0f32, 1.0f32), 0.0f32)
+  val d = s.particle(Vec3(4.0f32, 0.0f32, 1.0f32), 1.0f32)
+  if (!s.tetrahedron(a,b,c,d, 1000.0f32, 5000.0f32)) { return false }
+  s.p[d] = Vec3(4.0f32, 0.0f32, 0.6f32)
+  s.step(0.02f32, 12u32, Vec3(), emptyField(), wind = Vec3(0.0f32, 0.0f32, 3.0f32), drag = 1.0f32)
+  s.writeGroom(hair, root)
+  hair.x[0u64] == 2.0f32 && hair.x[3u64] > 2.0f32 && s.p[d].z > 0.6f32 &&
+    (hair.point(3u64) - hair.point(2u64)).len() < 0.102f32 && s.p[1u64].z > 0.0f32 && s.p[0u64].z == 0.0f32
+}
+
+private fun take(): Bytes {
+  var s = xpbd()
+  val a = s.rigid(Vec3(0.0f32, 0.0f32, 0.51f32), 1.0f32, gray(0.1f32), 0.5f32)
+  val b = s.particle(Vec3(2.0f32), 0.0f32)
+  s.joint(a,b,Vec3(),Vec3(),0.1f32,0.0f32,1.0f32)
+  s.v[a] = Vec3(1.0f32, 0.0f32, -2.0f32)
+  var bytes = Bytes()
+  val writer = s.beginTake(bytes, 2u32, 50u32)
+  when (writer) { is Err -> { return Bytes() } is Ok -> {} }
+  s.appendFrame(bytes)
+  val floor = sdfBox(Vec3(0.0f32, 0.0f32, -1.0f32), gray(1.0f32))
+  s.step(0.02f32, 4u32, Vec3(), floor, restitution = 0.5f32)
+  if (!s.broken[0u64] || s.v[a].x >= 1.0f32 || s.omega[a].len() <= 0.0f32) { return Bytes() }
+  s.step(0.02f32, 4u32, Vec3(), floor)
+  s.appendFrame(bytes)
+  bytes
+}
+
+private fun replay(): Bool {
+  val a = take()
+  val b = take()
+  if (a.len != 192u64 || a.len != b.len) { return false }
+  for (i in 0u64 until a.len) { if (a[i] != b[i]) { return false } }
+  val file = cfxtOpen(a)
+  when (file) {
+    is Err -> false
+    is Ok -> {
+      val pose = cfxtPose(a, file.value, 1u32, 0u32)
+      file.value.poseStride == 48u32 && (pose.v.z - 1.0f32).abs() < 0.0001f32 && pose.qy.abs() > 0.0f32 &&
+        (pose.qy * pose.qy + pose.qw * pose.qw - 1.0f32).abs() < 0.00001f32
+    }
+  }
+}
+
+private fun contacts(): Bool {
+  var s = xpbd()
+  s.particle(Vec3(), 1.0f32, 0.5f32)
+  s.particle(Vec3(0.8f32), 2.0f32, 0.5f32)
+  s.step(0.01f32, 2u32, Vec3(), emptyField())
+  (s.p[1u64] - s.p[0u64]).len() >= 0.99999f32 &&
+    (s.p[0u64].x + 2.0f32 * s.p[1u64].x - 1.6f32).abs() < 0.00001f32
+}
+
+private fun main(io: Io): U8 {
+  if (!pendulum(io.out)) { io.out.println(b"FAIL pendulum"); return 1u8 }
+  if (!coupled()) { io.out.println(b"FAIL coupled"); return 2u8 }
+  if (!replay()) { io.out.println(b"FAIL take"); return 3u8 }
+  if (!contacts()) { io.out.println(b"FAIL contact"); return 4u8 }
+  io.out.println(b"PASS energy, cloth, hair, tetrahedron, contacts, breakage, deterministic BodyPose48")
+  0u8
+}
