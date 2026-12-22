@@ -13,8 +13,12 @@ fun channel(img: &Image8, i: U64, c: U64): U8 {
   img.px[i * n + (if (n < 3) 0u64 else c)]
 }
 data MapKey(val hash: U64, val len: U64, val kind: U64, val offset: U64)
-fun decodePicture(b: &Bytes): Result<Image8, String> =
-  if (hasMagic(b, 0, x"ffd8")) jpegDecode(b) else pngDecode(b)
+// `most` pixels: a PNG that says it has more is refused before a gigabyte is unpacked for it.
+fun decodePicture(b: &Bytes, most: U64): Result<Image8, String> {
+  if (hasMagic(b, 0, x"ffd8")) { return jpegDecode(b) }
+  if (b.len >= 24 && beU32(b, 16).toU64() * beU32(b, 20).toU64() > most) { return Err("picture has more than ${most} pixels") }
+  pngDecode(b)
+}
 fun addMap(c: &mut Cache, b: &Bytes, kind: U64): Result<U64, String> {
   var hash = 0u64
   for (i in 0u64 until b.len) { hash = (hash ^ b[i].toU64()) *% 1099511628211u64 }
@@ -28,7 +32,7 @@ fun addMap(c: &mut Cache, b: &Bytes, kind: U64): Result<U64, String> {
 }
 // A reference points to a 16-word header. Mip offsets are relative to that header.
 fun packMap(heap: &mut Buf<U8>, b: &Bytes, kind: U64): Result<U64, String> {
-  val img = decodePicture(b)?
+  val img = decodePicture(b, 8192 * 8192)?
   var w = img.w.toU64()
   var h = img.h.toU64()
   if (w > 8192 || h > 8192) { return Err("texture exceeds 8192 pixels per side") }
