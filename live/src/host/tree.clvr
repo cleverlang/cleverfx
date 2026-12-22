@@ -1,0 +1,160 @@
+package cleverfx_live
+import std.*
+import cleverfx_cli.util.*
+import cleverfx.hal.*
+import cleverfx.host.loaders.*
+// Light bounds and the 12-bin surface-area orientation heuristic from PBRT v4.
+// Each child pair is contiguous. Reverse traversal refits a cached topology.
+data Cone(val lo: V3, val hi: V3, val dir: V3, val cosine: F64, val flux: F64, val two: Bool)
+data Branch(val parent: U64, val child: U64, val first: U64, val end: U64)
+data LightTree(val nodes: Buf<Branch>, val quality: F64)
+fun emptyTree(): LightTree = LightTree(Buf<Branch>(), 0.0f64)
+fun angle(c: F64): F64 = fmax(0.0f64, 1.0f64 - c * c).sqrt().atan2(c)
+fun unionCone(a: Cone, b: Cone): Cone {
+  val lo = vmin(a.lo, b.lo); val hi = vmax(a.hi, b.hi)
+  if (a.flux <= 0.0f64) { return b.copy(lo = lo, hi = hi) }
+  if (b.flux <= 0.0f64) { return a.copy(lo = lo, hi = hi) }
+  val x = angle(a.cosine); val y = angle(b.cosine)
+  val dist = angle(vdot(a.dir, b.dir))
+  val flux = a.flux + b.flux
+  val two = a.two || b.two
+  if (fmin(PI, dist + y) <= x) { return Cone(lo, hi, a.dir, a.cosine, flux, two) }
+  if (fmin(PI, dist + x) <= y) { return Cone(lo, hi, b.dir, b.cosine, flux, two) }
+  val half = (x + y + dist) * 0.5f64
+  val r = vcross(a.dir, b.dir)
+  if (half >= PI || vlen(r) == 0.0f64) { return Cone(lo, hi, a.dir, -1.0f64, flux, two) }
+  val dir = vadd(vmul(a.dir, (half - x).cos()), vmul(vcross(vnorm(r), a.dir), (half - x).sin()))
+  Cone(lo, hi, dir, half.cos(), flux, two)
+}
+fun costArea(b: Cone): F64 {
+  val d = vsub(b.hi, b.lo)
+  b.flux * (d.x * d.y + d.y * d.z + d.z * d.x)
+}
+fun splitCost(b: Cone): F64 {
+  if (b.flux <= 0.0f64) { return 0.0f64 }
+  val x = angle(b.cosine)
+  val w = fmin(PI, x + PI * 0.5f64)
+  val factor =
+    4.0f64 * (1.0f64 - b.cosine) + 2.0f64 * (w - x) * x.sin() - (x - 2.0f64 * w).cos() + b.cosine
+  costArea(b) * factor
+}
+fun midpoint(b: Cone): V3 = vmul(vadd(b.lo, b.hi), 0.5f64)
+fun bucket(b: Cone, a: U32, lo: V3, ext: V3): U64 =
+  fclamp(12.0f64 * vget(vsub(midpoint(b), lo), a) / vget(ext, a), 0.0f64, 11.0f64).truncU64()
+fun divide(order: &mut Buf<U64>, bounds: &Buf<Cone>, p: Branch): U64 {
+  val middle = (p.first + p.end) / 2
+  if (p.end - p.first == 2) { return middle }
+  var lo = midpoint(bounds[order[p.first]])
+  var hi = lo
+  for (i in p.first + 1 until p.end) {
+    val m = midpoint(bounds[order[i]])
+    lo = vmin(lo, m); hi = vmax(hi, m)
+  }
+  val ext = vsub(hi, lo)
+  var best = INF; var split = 0u64; var dir = 3u32
+  val empty = Cone(vmul(vone(), INF), vmul(vone(), -INF), axis(2), -1.0f64, 0.0f64, false)
+  for (j in 0u64 until 3u64) {
+    val a = j.truncU32()
+    if (vget(ext, a) > 0.0f64) {
+      var bins = [empty; 12]
+      for (i in p.first until p.end) {
+        val b = bounds[order[i]]
+        val k = bucket(b, a, lo, ext)
+        bins[k] = unionCone(bins[k], b)
+      }
+      var right = [0.0f64; 12]
+      var acc = empty
+      for (i in 1u64 until 12u64) {
+        val k = 12 - i
+        acc = unionCone(acc, bins[k])
+        right[k] = splitCost(acc)
+      }
+      acc = empty
+      for (k in 0u64 until 11u64) {
+        acc = unionCone(acc, bins[k])
+        val cost = (splitCost(acc) + right[k + 1]) / fmax(1.0e-12f64, vget(ext, a))
+        if (cost < best) { best = cost; dir = a; split = k }
+      }
+    }
+  }
+  if (dir == 3u32) { return middle }
+  var mid = p.first
+  for (i in p.first until p.end) {
+    val id = order[i]
+    if (bucket(bounds[id], dir, lo, ext) <= split) {
+      order[i] = order[mid]; order[mid] = id; mid = mid + 1
+    }
+  }
+  if (mid > p.first && mid < p.end) mid else middle
+}
+fun partition(tree: &mut LightTree, bounds: &Buf<Cone>) {
+  var order = Buf<U64>()
+  for (i in 0u64 until bounds.len) { order.push(i) }
+  tree.nodes.clear()
+  tree.nodes.push(Branch(4294967295, 0, 0, bounds.len))
+  for (i in 0u64 until 2 * bounds.len - 1) {
+    val p = tree.nodes[i]
+    if (p.end == p.first + 1) { tree.nodes[i].child = 2147483648 + order[p.first] }
+    else {
+      val mid = divide(order, bounds, p)
+      tree.nodes[i].child = tree.nodes.len
+      tree.nodes.push(Branch(i, 0, p.first, mid))
+      tree.nodes.push(Branch(i, 0, mid, p.end))
+    }
+  }
+}
+fun fitLights(tree: &mut LightTree, bounds: &Buf<Cone>, emit: &mut Buf<U8>): Bytes {
+  val n = 2 * bounds.len - 1
+  var nodes = Bytes.zeros(n * 64)
+  var merged = Buf<Cone>.withCapacity(n)
+  for (i in 0u64 until n) { merged.push(bounds[0]) }
+  for (pass in 0u64 until 2u64) {
+    val fresh = pass == 1 || tree.nodes.len != n
+    if (fresh) { partition(tree, bounds) }
+    var cost = 0.0f64
+    for (k in 1u64 until n + 1) {
+      val i = n - k
+      val child = tree.nodes[i].child
+      val b = if (child >= 2147483648) bounds[child - 2147483648] else unionCone(
+        merged[child],
+        merged[child + 1]
+      )
+      merged[i] = b
+      cost = cost + costArea(b)
+    }
+    if (fresh) { tree.quality = cost }
+    if (fresh || cost <= 1.2f64 * tree.quality) { break }
+  }
+  for (i in 0u64 until n) {
+    val b = merged[i]; val p = tree.nodes[i]; val k = i * 16
+    if (p.child >= 2147483648) { u(emit, (p.child - 2147483648) * 16 + 15, i) }
+    vec(nodes, k, b.lo); f(nodes, k + 3, b.flux); vec(nodes, k + 4, b.hi); f(nodes, k + 7, b.cosine)
+    vec(nodes, k + 8, b.dir); u(nodes, k + 12, p.child); u(nodes, k + 13, p.parent); u(
+      nodes,
+      k + 14,
+      if (b.two) 1 else 0
+    )
+  }
+  nodes
+}
+
+law treeRefits(): {
+  var tree = emptyTree()
+  var bounds = Buf<Cone>()
+  var emit = Bytes.zeros(33 * 64)
+  for (i in 0u64 until 33u64) {
+    val lo = vmul(axis(0), (i * 7 % 33).toF64())
+    bounds.push(Cone(lo, vadd(lo, vone()), axis(1), 1.0f64, 1.0f64, false))
+  }
+  val nodes = fitLights(tree, bounds, emit)
+  var valid = nodes.len == 65 * 64 && real(nodes, 3) == 33.0f64 && real(nodes, 4) == 33.0f64
+  for (i in 0u64 until 33u64) {
+    val leaf = word(emit, i * 16 + 15)
+    val parent = word(nodes, leaf * 16 + 13)
+    val l = word(nodes, parent * 16 + 12)
+    valid = valid && word(nodes, leaf * 16 + 12) == 2147483648 + i && (leaf == l || leaf == l + 1)
+  }
+  bounds[0].flux = 3.0f64
+  val refit = fitLights(tree, bounds, emit)
+  valid && real(refit, 3) == 35.0f64 && word(refit, 13) == 4294967295
+}

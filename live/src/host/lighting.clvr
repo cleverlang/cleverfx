@@ -25,73 +25,49 @@ fun emitTriangles(t: &mut Tables, c: &Cache, p: Part, x: Placement, id: U64) {
   }
 }
 // Consecutive children and explicit parent links support both descent and reverse MIS.
-fun lightTree(t: &mut Tables): Bytes {
+fun lightTree(t: &mut Tables, tree: &mut LightTree): Bytes {
   val n = t.emit.len / 64
   if (n <= 16 && n == t.lights.len / 96) { return Bytes() }
   t.bits = t.bits | 8; t.mask = t.mask | 8
-  var nodes = Bytes.zeros((2 * n - 1) * 64)
-  u(nodes, 13, 4294967295)
-  for (i in 0u64 until 2 * n - 1) {
-    val k = i * 16
-    if (i + 1 < n) {
-      u(nodes, k + 12, 2 * i + 1); u(
-        nodes,
-        (2 * i + 1) * 16 + 13,
-        i
-      ); u(nodes, (2 * i + 2) * 16 + 13, i)
-    } else {
-      val j = i + 1 - n
-      val a = j * 16
-      val l = j * 24
-      var lo = vector(t.emit, a)
-      var hi = lo
-      var normal = axis(2)
-      var cone = 1.0f64
-      var two = word(t.emit, a + 3) == 1
-      if (j < t.lights.len / 96) {
-        val center = vector(t.lights, l + 8)
-        val sphere = word(t.lights, l) == 0
-        val r = real(t.lights, l + 11)
-        val half = if (sphere) vmul(vone(), r) else vadd(
-          vabs(vector(t.lights, l + 12)),
-          vabs(vector(t.lights, l + 16))
-        )
-        lo = vsub(center, half); hi = vadd(center, half)
-        two = word(t.lights, l) == 1
-        if (sphere) { cone = -1.0f64 } else { normal = vector(t.lights, l + 20) }
-        vec(t.emit, a, center); u(t.emit, a + 7, j); vec(t.emit, a + 12, vector(t.lights, l + 4))
-        f(
-          t.emit,
-          a + 11,
-          if (sphere) 4.0f64 * PI * r * r else 1.0f64 / fmax(0.000000001f64, real(t.lights, l + 15))
-        )
-      } else {
-        val b = vector(t.emit, a + 4); val z = vector(t.emit, a + 8)
-        normal = vnorm(vcross(b, z))
-        hi = vadd(hi, vmax(vzero(), vmax(b, z))); lo = vadd(lo, vmin(vzero(), vmin(b, z)))
-      }
-      val lum = if (j < t.lights.len / 96 && real(
-        t.lights,
-        l + 7
-      ) <= 0.0f64) 0.0f64 else luminance(vector(t.emit, a + 12))
-      u(
+  var bounds = Buf<Cone>.withCapacity(n)
+  for (j in 0u64 until n) {
+    val a = j * 16
+    val l = j * 24
+    var lo = vector(t.emit, a)
+    var hi = lo
+    var normal = axis(2)
+    var cone = 1.0f64
+    var two = word(t.emit, a + 3) == 1
+    if (j < t.lights.len / 96) {
+      val center = vector(t.lights, l + 8)
+      val sphere = word(t.lights, l) == 0
+      val r = real(t.lights, l + 11)
+      val half = if (sphere) vmul(vone(), r) else vadd(
+        vabs(vector(t.lights, l + 12)),
+        vabs(vector(t.lights, l + 16))
+      )
+      lo = vsub(center, half); hi = vadd(center, half)
+      two = word(t.lights, l) == 1
+      if (sphere) { cone = -1.0f64 } else { normal = vector(t.lights, l + 20) }
+      vec(t.emit, a, center); u(t.emit, a + 7, j); vec(t.emit, a + 12, vector(t.lights, l + 4))
+      f(
         t.emit,
-        a + 15,
-        i
-      ); vec(nodes, k, lo); vec(nodes, k + 4, hi); vec(nodes, k + 8, normal); f(nodes, k + 7, cone)
-      f(nodes, k + 3, PI * real(t.emit, a + 11) * lum * (if (two) 2.0f64 else 1.0f64))
-      u(nodes, k + 12, 2147483648 + j); u(nodes, k + 14, if (two) 1 else 0)
+        a + 11,
+        if (sphere) 4.0f64 * PI * r * r else 1.0f64 / fmax(0.000000001f64, real(t.lights, l + 15))
+      )
+    } else {
+      val b = vector(t.emit, a + 4); val z = vector(t.emit, a + 8)
+      if (real(t.emit, a + 11) > 0.0f64) { normal = vnorm(vcross(b, z)) }
+      hi = vadd(hi, vmax(vzero(), vmax(b, z))); lo = vadd(lo, vmin(vzero(), vmin(b, z)))
     }
+    val lum = if (j < t.lights.len / 96 && real(
+      t.lights,
+      l + 7
+    ) <= 0.0f64) 0.0f64 else luminance(vector(t.emit, a + 12))
+    val flux = PI * real(t.emit, a + 11) * fmax(lum, 0.0f64) * (if (two) 2.0f64 else 1.0f64)
+    bounds.push(Cone(lo, hi, normal, cone, flux, two))
   }
-  for (i in 1u64 until n) {
-    val k = (n - 1 - i) * 16
-    val l = k * 2 + 16
-    vec(nodes, k, vmin(vector(nodes, l), vector(nodes, l + 16)))
-    vec(nodes, k + 4, vmax(vector(nodes, l + 4), vector(nodes, l + 20)))
-    f(nodes, k + 3, real(nodes, l + 3) + real(nodes, l + 19))
-    f(nodes, k + 7, -1.0f64); vec(nodes, k + 8, axis(2)); u(nodes, k + 14, 1)
-  }
-  nodes
+  fitLights(tree, bounds, t.emit)
 }
 fun photons(t: &mut Tables, s: &Scene, c: &Cache): Bytes {
   var out = Bytes.zeros(800)

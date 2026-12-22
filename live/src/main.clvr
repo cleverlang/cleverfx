@@ -158,6 +158,7 @@ partial fun main(io: Io, h: &mut GpuDevice, e: &mut GpuEncoder): U8 {
     is Err -> { puts(err, result.error); return 1u8 }
     is Ok -> result.value.share()
   }
+  d.caustic = (args.envString("CFXR_CAUSTIC") ?: "1") != "0"
   val limit = toUint(args.envString("CFXR_PATHS") ?: "") ?: 0u64
   if (limit >= 65536 && limit <= 4194304) { d.limit = limit / 32 * 32 }
   var s = blank(); var c = cache()

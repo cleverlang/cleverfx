@@ -4,6 +4,76 @@ import cleverfx_cli.util.*
 import cleverfx.hal.*
 import cleverfx.host.loaders.*
 
+// Impact reports and inline particles feed the same procedural density field.
+fun puffTable(s: &mut Scene, bytes: &Bytes): Result<Bool, String> {
+  val parsed = parseJson(str(bytes))
+  val doc = when (parsed) {
+    is Ok -> parsed.value.share()
+    is Err -> return Err("invalid dust table")
+  }
+  val list = doc.get("puffs") ?: doc.get("impacts") ?: doc.share()
+  if (!jIsArr(list)) { return Err("dust table needs a list of puffs") }
+  for (i in 0u64 until list.size()) {
+    val item = list.at(i) ?: break
+    val pos = item.get("pos") ?: item.get("position") ?: item.get("world_pos") ?: item.share()
+    if (jVec3(pos) != null) {
+      val p = jVec3(pos) ?: vzero()
+      val hit = jNum(item, "impulse") ?: jNum(item, "impulse_magnitude") ?: -1.0f64
+      val r = if (hit > 0.0f64) 0.7f64 +
+        0.45f64 * (1.0f64 + hit / 400.0f64).log() / 10.0f64.log() else 1.2f64
+      var t = Buf<String>()
+      t.push("dustpuff"); t.push("pos")
+      t.push(pyRepr(p.x)); t.push(pyRepr(p.y)); t.push(pyRepr(p.z))
+      t.push("radius"); t.push(pyRepr(fmax(0.05f64, jNum(item, "radius") ?: r)))
+      t.push("time"); t.push(pyRepr(jNum(item, "time") ?: jNum(item, "t") ?: 0.0f64))
+      val keys = splitAtChar("density,growth,life,rise", 44)
+      for (k in 0u64 until keys.len) {
+        val x = jNum(item, keys[k])
+        if (x != null) { t.push(keys[k].share()); t.push(pyRepr(x)) }
+      }
+      val drift = item.get("drift")
+      if (drift != null && drift.size() == 2) {
+        t.push("drift")
+        for (j in 0u64 until 2u64) { val v = drift.at(j) ?: break; t.push(pyRepr(v.asF64() ?: 0.0f64)) }
+      }
+      s.media.push(Layer(t))
+      if (s.media.len > 520) { return Err("more than 512 dust puffs") }
+    }
+  }
+  Ok(true)
+}
+fun checkMedia(s: &Scene): Result<Bool, String> {
+  var puffs = 0u64
+  var dust = false
+  for (i in 0u64 until s.media.len) {
+    val t = s.media[i].tokens.share()
+    if (number(t, "density", 1.0f64) < 0.0f64) { return Err("density must be nonnegative") }
+    if (t[0] != "volume") { dust = true }
+    if (t[0] == "dustpuff") {
+      puffs = puffs + 1
+      if (field(t, "pos") + 2 >= t.len || number(
+        t,
+        "life",
+        3.5f64
+      ) <= 0.0f64 || number(t, "radius", 1.2f64) <= 0.0f64) {
+        return Err("a dust puff needs pos, positive life and positive radius")
+      }
+    } else {
+      val res = number(t, "res", 128.0f64)
+      if (number(
+        t,
+        "g",
+        0.55f64
+      ).abs() >= 0.99f64 || number(t, "speed", 1.0f64) <= 0.0f64 || res < 16.0f64 ||
+          res > 256.0f64) {
+        return Err("invalid volume anisotropy, speed or resolution")
+      }
+    }
+  }
+  if (s.archives.len + (if (dust) 1u64 else 0u64) > 4) { return Err("more than four volumes") }
+  if (puffs > 512 || (dust && puffs == 0)) { return Err("dustpuffs needs 1 to 512 puffs") }
+  Ok(true)
+}
 data Grid(val dims: Array<U64, 3>, val lo: V3, val hi: V3, val zup: Bool, val values: Buf<F32>)
 fun density(b: &Bytes, t: &Buf<String>, time: F64): Result<Grid, String> {
   val doc = cfxvOpen(b)?

@@ -346,11 +346,16 @@ fun load(
           }
         } else { cfxvOpen(bytes)?; s.archives.push(bytes) }
       }
+      if (k == "dustpuffs" && arg(t, "path") != "") {
+        val table = readFile(fs, paths, assetPath(dir, arg(t, "path"), jail)?)?
+        puffTable(s, table)?
+      }
       if (k == "volume" || k == "dustpuff" || k == "dustpuffs") { s.media.push(Layer(t.share())) }
       if (k == "overlay" || k == "#@canvas2d" || k == "#@picture") { s.layers.push(Layer(t.share())) }
     }
   }
   if (s.objects.len != sc[0].truncU64() || s.mats.len != sc[2].truncU64() || s.mats.len == 0) { return Err("inconsistent scene tables") }
+  checkMedia(s)?
   s.original = s.mats.len
   Ok(s)
 }
