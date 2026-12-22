@@ -226,7 +226,8 @@ fun asset(
     curveBytes = readFile(fs, paths, assetPath(dir, lip, jail)?)?
     for (i in 0u64 until curveBytes.len) { hash = (hash ^ curveBytes[i].toU64()) *% 1099511628211u64 }
   }
-  val key = "${name} ${hash} ${b.len} ${curveBytes.len}"
+  // Not the path: an export writes every mesh to a new folder, and only a changed one is to be built again.
+  val key = "${selector}?${query} ${hash} ${b.len} ${curveBytes.len}"
   val found = cached(c, key)
   if (found != null) { return Ok(found) }
   val start = c.parts.len
