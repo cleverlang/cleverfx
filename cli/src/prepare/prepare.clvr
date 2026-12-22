@@ -16,7 +16,7 @@ private fun escapeQuoted(s: &String): String {
   str(o)
 }
 
-private fun rewriteObjRefs(ir: &Bytes, assets: &IrAssets, geoDir: &String): Bytes {
+private fun rewriteObjRefs(ir: &Bytes, assets: &IrAssets, packed: &Buf<Bytes>, geoDir: &String): Bytes {
   if (assets.ids.len == 0u64) {
     var same = Bytes()
     same.append(ir)
@@ -36,8 +36,10 @@ private fun rewriteObjRefs(ir: &Bytes, assets: &IrAssets, geoDir: &String): Byte
       val id = strRange(ir, at + needle.len, end)
       val closes = bytesAt(ir, end, b".obj\"")
       out.append(ir.sub(from, at - from))
-      if (closes && assets.find(id) != null) {
-        val target = "\"${escapeQuoted(geoDir)}/${id}.obj\""
+      val asset = assets.find(id)
+      if (closes && asset != null) {
+        val kind = if (packed[asset].len > 0u64) "strands" else "obj"
+        val target = "\"${escapeQuoted(geoDir)}/${id}.${kind}\""
         out.append(target.utf8)
         from = end + 5u64
       } else {
@@ -200,13 +202,16 @@ fun prepareParts(fs: &mut Fs, paths: &Paths, split: &SplitIr, stream: &Bytes, wo
   if (sandbox && isWithinDir(shared,work)) { return Err("sandbox: shared assets are read-only") }
   val geo = pathJoin(work, "geometry")
   if (sandbox) { validateSandboxIr(split.ir, assets, "", shared)? }
-  val ir = rewriteObjRefs(split.ir, split.assets, geo)
+  var packed = Buf<Bytes>() // strands go into a compact file, which loads much faster than text
+  for (k in 0u64 until split.assets.ids.len) { packed.push(packStrands(split.assets.texts[k]) ?: Bytes()) }
+  val ir = rewriteObjRefs(split.ir, split.assets, packed, geo)
   var tracks = Buf<String>()
   val text = rewriteCharacterAudio(ir, assets, geo, shared, sandbox, fs, paths, tracks)?
   if (sandbox) { validateSandboxIr(text, assets, geo, shared)? }
   for (k in 0u64 until split.assets.ids.len) {
     val id = split.assets.ids[k].share()
-    writeIfChanged(fs, paths, "${geo}/${id}.obj", split.assets.texts[k])?
+    if (packed[k].len > 0u64) { writeIfChanged(fs, paths, "${geo}/${id}.strands", packed[k])? }
+    else { writeIfChanged(fs, paths, "${geo}/${id}.obj", split.assets.texts[k])? }
   }
   var audio = Bytes()
   for (i in 0u64 until tracks.len) { audio.append(tracks[i].utf8); audio.push(10u8) }

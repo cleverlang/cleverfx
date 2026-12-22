@@ -12,14 +12,14 @@ fun readPixels(d: &mut Device, h: &mut GpuDevice, q: Shot): Result<Bool, String>
   Ok(true)
 }
 fun picture(fs: &mut Fs, paths: &Paths, name: &String, rgba: &Bytes, w: U64, height: U64,
-  encoded: &mut Buf<U8>, rows: &mut Buf<U8>, compressed: &mut Buf<U8>, work: &mut DeflateWork): Result<Bool, String> {
+  encoded: &mut Buf<U8>, rows: &mut Buf<U8>, compressed: &mut Buf<U8>): Result<Bool, String> {
   encoded.clear()
   if (name.endsWith(".ppm")) {
     val header = "P6\n${w} ${height}\n255\n"
     encoded.append(header.utf8)
     for (i in 0u64 until w * height) { encoded.append(rgba.sub(i * 4, 3)) }
   } else {
-    pngEncodeDisplay(encoded, rows, compressed, work, rgba, w, height)?
+    pngEncodeDisplay(encoded, rows, compressed, rgba, w, height)?
   }
   writeFile(fs, paths, paths.abs(name), encoded)?
   Ok(true)
@@ -38,7 +38,7 @@ fun savePicture(
   d.rows = Bytes(); d.compressed = Bytes()
   var png = d.png.share()
   d.png = Bytes()
-  val result = picture(fs, paths, name, rgba, w, height, png, rows, compressed, d.deflate)
+  val result = picture(fs, paths, name, rgba, w, height, png, rows, compressed)
   d.png = png
   d.rows = rows; d.compressed = compressed
   result
@@ -115,7 +115,6 @@ fun describeLoad(j: &mut Json, s: &Scene, c: &Cache, built: U64) {
 // Reusing the same encoder must not carry a previous frame's dictionary,
 // including across a resize. The display path discards alpha.
 fun displayRoundTrip(): Bool {
-  var work = deflateWork()
   var z = Bytes()
   var rows = Bytes()
   var out = Bytes()
@@ -131,7 +130,7 @@ fun displayRoundTrip(): Bool {
       rgba.push(x.truncU8())
     }
     out.clear()
-    val result = pngEncodeDisplay(out, rows, z, work, rgba, width, 3)
+    val result = pngEncodeDisplay(out, rows, z, rgba, width, 3)
     when (result) { is Err -> return false
       is Ok -> {} }
     val decoded = pngDecode(out)

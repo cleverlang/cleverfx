@@ -7,7 +7,7 @@ import cleverfx.host.loaders.*
 // Ordinary rigid edits leave all shading and geometry tables intact. Only the
 // changed transform ranges and the compact HAL instance list need submitting.
 fun patchTransforms(t: &mut Tables, objects: &Buf<Object3>, pending: &Buf<U64>,
-  d: &Device, h: &mut GpuDevice): Bool {
+  d: &mut Device, h: &mut GpuDevice, e: &mut GpuEncoder): Bool {
   for (i in 0u64 until pending.len) {
     val k = pending[i]
     val o = objects[k]
@@ -19,7 +19,7 @@ fun patchTransforms(t: &mut Tables, objects: &Buf<Object3>, pending: &Buf<U64>,
     if (!(det.abs() > 1.0e-30f64)) { return false }
     val x = Placement(m, vadd(o.origin, o.pose.pos), o.shape.first, 0, o.pose.scale)
     writeTransform(t, o, x, k, true, 1.0f64 / det)
-    if (!h.bufferWrite(d.ids[R_XFORMS], k * 208, t.xf.sub(k * 208, 208))) { return false }
+    if (!patch(d, h, e, R_XFORMS, k * 208, t.xf.sub(k * 208, 208))) { return false }
   }
   true
 }
@@ -46,7 +46,7 @@ fun refresh(
     val objects = s.objects.share()
     s.pending.clear()
     s.instances = Bytes()
-    if (patchTransforms(s.retained, objects, pending, d, h)) {
+    if (patchTransforms(s.retained, objects, pending, d, h, e)) {
       if (!rebuild(d, h, e, cmd, s.retained.ins)) { return Err(failure(h)) }
       val placed = s.retained.ins.share()
       s.instances = placed
@@ -85,19 +85,20 @@ fun refresh(
   if (t.ins.len == 0 || t.ins.len / 112 > 65536) { return Err("scene needs 1 to 65536 visible instances") }
   val q = if (d.caustic) photons(t, s, c) else Bytes.zeros(800)
   val nodes = lightTree(t, d.tree)
-  volumes(t, s, d, h)?
+  volumes(t, s, d, h, e)?
   if (t.mat.len / 160 > 4096) { return Err("too many distinct materials") }
-  if (!upload(d, h, R_PHOTONS, q) || !upload(d, h, R_LTNODES, nodes) || !upload(
+  if (!upload(d, h, e, R_PHOTONS, q) || !upload(d, h, e, R_LTNODES, nodes) || !upload(
     d,
     h,
+    e,
     R_LTEMITTERS,
     t.emit
   ) ||
-      !upload(d, h, R_LIGHTS, t.lights) || !upload(d, h, R_SKY, s.sky) ||
-      !upload(d, h, R_INSTANCES, t.shade) ||
-      !upload(d, h, R_XFORMS, t.xf) || !upload(d, h, R_MATERIALS, t.mat) ||
-      !upload(d, h, R_OPTICS, t.opt) ||
-      !reserve(d, h, R_MOVED, t.ins.len / 112 * 48, true)) { return Err(failure(h)) }
+      !upload(d, h, e, R_LIGHTS, t.lights) || !upload(d, h, e, R_SKY, s.sky) ||
+      !upload(d, h, e, R_INSTANCES, t.shade) ||
+      !upload(d, h, e, R_XFORMS, t.xf) || !upload(d, h, e, R_MATERIALS, t.mat) ||
+      !upload(d, h, e, R_OPTICS, t.opt) ||
+      !reserve(d, h, R_MOVED, t.ins.len / 112 * 48, !d.staged)) { return Err(failure(h)) }
   if (moving || s.instances != t.ins || d.ids[R_ACCEL] == 0) {
     if (!rebuild(d, h, e, cmd, t.ins)) { return Err(failure(h)) }
     s.instances = t.ins.share()

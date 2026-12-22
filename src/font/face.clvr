@@ -11,10 +11,12 @@ import self.math.*
 // Encoding of one face (hex text, all numbers fixed width):
 //   header  95 x 6 hex: offset of the glyph record for chars 32..126, from the blob start
 //           6 hex kerning offset, 4 hex kerning pair count
-//   glyph   4 hex advance, 2 hex contour count, then per contour 3 hex point count and per
-//           point 4 hex x, 4 hex y, 1 char corner flag ('1' sharp, '0' smooth)
+//   glyph   4 hex advance, 2 hex contour count, then per contour 3 hex node count and per node
+//           5 hex x, 5 hex y, 1 char kind (bit 0: a corner; bit 1: a quadratic curve leaves here,
+//           and 5 hex x, 5 hex y of its control point follow; a straight line otherwise)
 //   kerning 2 hex left char, 2 hex right char, 4 hex adjustment; sorted by (left, right)
-// Coordinates are glyph units (cap height = 14, baseline 0) in thousandths, biased by 32768.
+// Units are glyph units (cap height = 14, baseline 0): 4 digits in thousandths, biased by 32768;
+// 5 digits in 16000ths, biased by 524288. Overlapping contours are already one outline.
 // ============================================================================
 
 const FACE_GEO: U8 = 0u8            // the original built-in geometric capitals
@@ -33,6 +35,8 @@ private fun faceHexAt(b: &Bytes, o: U64, n: U64): U32 {
 }
 private fun faceCoordAt(b: &Bytes, o: U64): F32 = (faceHexAt(b, o, 4u64).toF32() - 32768.0f32) / 1000.0f32
 
+private fun faceFineAt(b: &Bytes, o: U64): F32 = (faceHexAt(b, o, 5u64).toF32() - 524288.0f32) / 16000.0f32
+
 private fun faceRecord(blob: &Bytes, c: U8): U64 {
   if (c < 32u8 || c > 126u8 || blob.len < 580u64) { return 0u64 }
   faceHexAt(blob, (c - 32u8).toU64() * 6u64, 6u64).toU64()
@@ -49,26 +53,35 @@ fun faceHasGlyphIn(blob: &Bytes, c: U8): Bool {
   at != 0u64 && faceHexAt(blob, at + 4u64, 2u64) > 0u32
 }
 
-// Flattened outline of a character in glyph units.
-fun faceGlyphIn(blob: &Bytes, c: U8): TtfGlyph {
+// Outline of a character in glyph units, as lines and curves.
+fun faceCurvesIn(blob: &Bytes, c: U8): TtfCurves {
   val at = faceRecord(blob, c)
-  if (at == 0u64) { return emptyTtfGlyph(0.0f32) }
-  var g = emptyTtfGlyph(faceCoordAt(blob, at))
+  if (at == 0u64) { return emptyTtfCurves(0.0f32) }
+  var g = emptyTtfCurves(faceCoordAt(blob, at))
   val contours = faceHexAt(blob, at + 4u64, 2u64)
   var o = at + 6u64
   for (k in 0u32 until contours) {
     val n = faceHexAt(blob, o, 3u64).toU64()
     o += 3u64
     for (p in 0u64 until n) {
-      g.xs.push(faceCoordAt(blob, o))
-      g.ys.push(faceCoordAt(blob, o + 4u64))
-      g.corner.push(if (blob[o + 8u64] == 49u8) { 1u8 } else { 0u8 })
-      o += 9u64
+      val x = faceFineAt(blob, o)
+      val y = faceFineAt(blob, o + 5u64)
+      val kind = faceHex(blob[o + 10u64])
+      val quad = (kind & 2u32) != 0u32
+      o += 11u64
+      g.xs.push(x); g.ys.push(y)
+      g.sharp.push((kind & 1u32).truncU8()); g.quad.push(if (quad) { 1u8 } else { 0u8 })
+      g.cx.push(if (quad) { faceFineAt(blob, o) } else { x })
+      g.cy.push(if (quad) { faceFineAt(blob, o + 5u64) } else { y })
+      if (quad) { o += 10u64 }
     }
     g.ends.push(g.xs.len.truncU32())
   }
   g
 }
+
+// The same as a polyline fine enough for the 2D atlas.
+fun faceGlyphIn(blob: &Bytes, c: U8): TtfGlyph = flattenCurves(faceCurvesIn(blob, c), 0.024f32)
 
 // Pair kerning between two characters in glyph units (usually negative).
 fun faceKernIn(blob: &Bytes, a: U8, b: U8): F32 {

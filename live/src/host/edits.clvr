@@ -147,6 +147,8 @@ fun shot(s: &Scene, c: &Cache, r: &JsonValue, width: U64, height: U64): Result<S
   if (w == 0 || h == 0 || w > 8388608 || h > 8388608 || w * h > 8388608) { return Err("invalid dimensions") }
   val view = r.get("view")
   val v = if (view != null) look(s, c, s.view, view, w.toF64() / h.toF64())? else s.view
+  val photons = uint(r, "photons", 1)
+  if (photons == 0 || photons > 1024) { return Err("photons must be from 1 to 1024") }
   val exposure =
     if ((jStr(r, "exposure") ?: "") == "auto") 0.0f64 else jNum(r, "exposure") ?: 1.0f64
   Ok(Shot(w, h, uint(
@@ -154,5 +156,5 @@ fun shot(s: &Scene, c: &Cache, r: &JsonValue, width: U64, height: U64): Result<S
     "spp",
     16
   ), jBool(r, "denoise") ?: true, grade.startsWith("film"), grade.endsWith("agx"),
-    exposure, uint(r, "seed", 0), v, jNum(r, "temporal") ?: 0.0f64, uint(r, "see", 0)))
+    exposure, uint(r, "seed", 0), v, jNum(r, "temporal") ?: 0.0f64, uint(r, "see", 0), photons))
 }

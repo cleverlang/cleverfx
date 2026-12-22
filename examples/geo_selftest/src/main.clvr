@@ -102,7 +102,8 @@ private fun generate(out: &mut Out, err: &mut Out, fs: &mut Fs, clock: &mut Cloc
   val start = clock.now()
   val mesh = build()
   val ns = clock.now() - start
-  val report = mesh.validate()
+  // Lettering has creased edges, whose vertices are double: weld those to see that it is closed.
+  val report = mesh.validate(weldPositions = name == "logo")
   val ms = (ns.toF64() / 1000000.0f64).toFixed(3u32)
   val label = "$name ${mesh.vertexCount()} v ${mesh.triangleCount()} t ${ms} ms"
   out.println(label.utf8)

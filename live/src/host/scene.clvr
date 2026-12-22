@@ -176,6 +176,7 @@ fun environment(
   s: &mut Scene,
   d: &mut Device,
   h: &mut GpuDevice,
+  e: &mut GpuEncoder,
   b: &Bytes,
   strength: F64
 ): Result<Bool, String> {
@@ -220,7 +221,7 @@ fun environment(
     img.h,
     GPU_FMT_RGBA32F,
     rgba
-  ) || !upload(d, h, R_HDRICDF, cdf)) { return Err(failure(h)) }
+  ) || !upload(d, h, e, R_HDRICDF, cdf)) { return Err(failure(h)) }
   u(s.sky, 0, word(s.sky, 0) | 2); u(s.sky, 1, w); u(s.sky, 2, height); f(s.sky, 15, strength)
   vec(s.sky, 32, vmul(avg, strength / weight))
   Ok(true)
@@ -232,6 +233,7 @@ fun objectName(k: U64): String {
 fun load(
   d: &mut Device,
   h: &mut GpuDevice,
+  e: &mut GpuEncoder,
   c: &mut Cache,
   fs: &mut Fs,
   paths: &Paths,
@@ -328,7 +330,7 @@ fun load(
       }
       if (k == "hdri" && number(t, "strength", 1.0f64) > 0.0f64) {
         val hdr = readFile(fs, paths, assetPath(dir, arg(t, "path"), jail)?)?
-        environment(s, d, h, hdr, number(t, "strength", 1.0f64))?
+        environment(s, d, h, e, hdr, number(t, "strength", 1.0f64))?
         f(s.sky, 14, number(t, "rot", 0.0f64))
       }
       if (k == "take" || k == "volume") {

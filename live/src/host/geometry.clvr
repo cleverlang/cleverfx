@@ -5,11 +5,11 @@ import cleverfx.hal.*
 import cleverfx.host.loaders.*
 
 // The GPU ABI is expressed in 32-bit words. No native struct packing is involved.
-fun u(b: &mut Buf<U8>, i: U64, x: U64) { b.storeLe32(i * 4, x.truncU32()) }
-fun f(b: &mut Buf<U8>, i: U64, x: F64) { b.storeLe32(i * 4, x.toF32().toBits()) }
+fun u(b: &mut Bytes, i: U64, x: U64) { b.storeLe32(i * 4, x.truncU32()) }
+fun f(b: &mut Bytes, i: U64, x: F64) { b.storeLe32(i * 4, x.toF32().toBits()) }
 fun word(b: &Bytes, i: U64): U64 = b.loadLe32(i * 4).toU64()
 fun real(b: &Bytes, i: U64): F64 = F32.fromBits(b.loadLe32(i * 4)).toF64()
-fun vec(b: &mut Buf<U8>, i: U64, x: V3) { f(b, i, x.x); f(b, i + 1, x.y); f(b, i + 2, x.z) }
+fun vec(b: &mut Bytes, i: U64, x: V3) { f(b, i, x.x); f(b, i + 1, x.y); f(b, i + 2, x.z) }
 fun vector(b: &Bytes, i: U64): V3 = V3(real(b, i), real(b, i + 1), real(b, i + 2))
 fun pushVec(
   b: &mut Buf<U8>,

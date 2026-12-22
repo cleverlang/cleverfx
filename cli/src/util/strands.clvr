@@ -1,0 +1,146 @@
+package cleverfx_cli
+import std.*
+
+// Strands in a compact file. An export writes it in place of the OBJ text whenever the text can be kept
+// exactly; the live renderer reads both. All numbers are little-endian words of 32 bits:
+//   0  "CFXSTRND"          2  version, 1
+//   3  runs                4  points            5  strands
+//   6  contentHash of everything after this header (two words)
+//   8  each run: points per strand, strands in a row that have as many
+//      each point, root first: x, y, z in units of 1e-7, radius in units of 1e-8; -2^31 stands for -0.0
+// n / 10^k rounds to the same number as the decimal text of it, so both files give the same picture.
+const STRAND_HEAD: U64 = 32u64
+const STRAND_POINTS: U64 = 33554432u64 // 8 GiB of mesh
+fun strandMagic(): Bytes = b"CFXSTRND"
+data StrandTable(val runs: Buf<U32>, val points: U64, val strands: U64, val at: U64)
+
+// 64 bits for telling contents apart, eight bytes at a time in four lanes. Not for security.
+fun contentHash(b: &Bytes, from: U64): U64 {
+  var h = [0x9e3779b97f4a7c15u64, 0xc2b2ae3d27d4eb4fu64, 0x165667b19e3779f9u64, 0x27d4eb2f165667c5u64]
+  var at = if (from < b.len) from else b.len
+  while (b.len - at >= 32u64) decreases (b.len - at) {
+    for (k in 0u64 until 4u64) {
+      val x = (h[k] ^ b.loadLe64(at + k * 8u64)) *% 0x9fb21c651e98df25u64
+      h[k] = (x << 29u64) | (x >> 35u64)
+    }
+    at = at + 32u64
+  }
+  var out = b.len *% 0x9e3779b97f4a7c15u64
+  while (at < b.len) decreases (b.len - at) { out = (out ^ b[at].toU64()) *% 0x100000001b3u64; at = at + 1u64 }
+  for (k in 0u64 until 4u64) {
+    out = (out ^ h[k]) *% 0x9fb21c651e98df25u64
+    out = out ^ (out >> 32u64)
+  }
+  out
+}
+
+// The table of a strand file, after checking all of it. The points start at byte `at`.
+fun readStrands(b: &Bytes): Result<StrandTable, String> {
+  if (b.len < STRAND_HEAD) { return Err("strand file is cut off: ${b.len} bytes are too few for its header") }
+  val version = b.loadLe32(8u64)
+  if (version != 1u32) { return Err("strand file has version ${version}; this CleverFX reads version 1") }
+  val count = b.loadLe32(12u64).toU64()
+  val points = b.loadLe32(16u64).toU64()
+  val strands = b.loadLe32(20u64).toU64()
+  val size = STRAND_HEAD + count * 8u64 + points * 16u64
+  if (b.len < size) { return Err("strand file is cut off: it has ${b.len} of ${size} bytes") }
+  if (b.len > size) { return Err("strand file is damaged: it has ${b.len} bytes, not ${size}") }
+  if (contentHash(b, STRAND_HEAD) != b.loadLe64(24u64)) { return Err("strand file is damaged: its contents do not match its checksum") }
+  if (points > STRAND_POINTS) { return Err("strand file has ${points} points; at most ${STRAND_POINTS} fit") }
+  var runs = Buf<U32>()
+  var p = 0u64
+  var s = 0u64
+  for (i in 0u64 until count) {
+    val per = b.loadLe32(STRAND_HEAD + i * 8u64)
+    val n = b.loadLe32(STRAND_HEAD + i * 8u64 + 4u64)
+    // two factors below 2^32 and sums that stop above 2^32 stay within 64 bits
+    p = p + per.toU64() * n.toU64()
+    s = s + n.toU64()
+    if (per < 2u32 || n == 0u32 || p > points || s > strands) { return Err("strand file is damaged: its strands do not add up") }
+    runs.push(per); runs.push(n)
+  }
+  if (p != points || s != strands || strands == 0u64) { return Err("strand file is damaged: its strands do not add up") }
+  Ok(StrandTable(runs, points, strands, STRAND_HEAD + count * 8u64))
+}
+
+// The strand file for an OBJ text of strands, or null if the text says anything this cannot keep exactly.
+fun packStrands(text: &Bytes): Bytes? {
+  val mark = b"# CleverFX strands\n"
+  if (text.len < mark.len) { return null }
+  for (i in 0u64 until mark.len) { if (text[i] != mark[i]) { return null } }
+  var runs = Buf<U32>()
+  var body = Bytes()
+  var points = 0u64   // read so far
+  var used = 0u64     // of these, in a strand
+  var strands = 0u64
+  var at = mark.len
+  while (at < text.len) decreases (text.len - at) {
+    val kind = text[at]
+    if (at + 1u64 >= text.len || text[at + 1u64] != 32u8) { return null }
+    at = at + 1u64
+    if (kind == 118u8) {
+      for (k in 0u64 until 4u64) {
+        val n = strandNumber(text, at, if (k < 3u64) 7u64 else 8u64) ?: return null
+        putWord(body, n.bits)
+        at = n.end
+      }
+      points = points + 1u64
+      if (points > STRAND_POINTS) { return null }
+    } else if (kind == 108u8) {
+      var per = 0u32
+      while (at < text.len && text[at] == 32u8) decreases (text.len - at) {
+        val n = strandNumber(text, at, 0u64) ?: return null
+        if (n.bits.toU64() != used + 1u64 || used >= points) { return null }
+        used = used + 1u64
+        per = per + 1u32
+        at = n.end
+      }
+      if (per < 2u32) { return null }
+      if (runs.len > 0u64 && runs[runs.len - 2u64] == per) { runs[runs.len - 1u64] = runs[runs.len - 1u64] + 1u32 }
+      else { runs.push(per); runs.push(1u32) }
+      strands = strands + 1u64
+    } else { return null }
+    if (at >= text.len || text[at] != 10u8) { return null }
+    at = at + 1u64
+  }
+  if (strands == 0u64 || used != points) { return null }
+  var out = Bytes.withCapacity(STRAND_HEAD + runs.len * 4u64 + body.len)
+  out.append(strandMagic())
+  putWord(out, 1u32); putWord(out, (runs.len / 2u64).truncU32())
+  putWord(out, points.truncU32()); putWord(out, strands.truncU32())
+  putWord(out, 0u32); putWord(out, 0u32)
+  for (i in 0u64 until runs.len) { putWord(out, runs[i]) }
+  out.append(body)
+  out.storeLe64(24u64, contentHash(out, STRAND_HEAD))
+  out
+}
+
+private data StrandNumber(val bits: U32, val end: U64)
+// " -12.345" at `at`, as a whole number of units of 10^-digits.
+private fun strandNumber(b: &Bytes, at: U64, digits: U64): StrandNumber? {
+  if (at >= b.len || b[at] != 32u8) { return null }
+  var i = at + 1u64
+  val minus = i < b.len && b[i] == 45u8
+  if (minus) { i = i + 1u64 }
+  var n = 0u64
+  var seen = 0u64
+  var places = 0u64
+  var dot = false
+  while (i < b.len && ((b[i] >= 48u8 && b[i] <= 57u8) || (b[i] == 46u8 && !dot && digits > 0u64))) decreases (b.len - i) {
+    if (b[i] == 46u8) { dot = true } else {
+      n = n * 10u64 + (b[i] - 48u8).toU64()
+      seen = seen + 1u64
+      if (dot) { places = places + 1u64 }
+      if (n > 0x7fffffffu64 || places > digits) { return null }
+    }
+    i = i + 1u64
+  }
+  if (seen == 0u64 || b[i - 1u64] == 46u8 || b[at + (if (minus) 2u64 else 1u64)] == 46u8) { return null }
+  for (k in places until digits) { n = n * 10u64; if (n > 0x7fffffffu64) { return null } }
+  val low = n.truncU32()
+  StrandNumber(if (!minus) low else if (n == 0u64) 0x80000000u32 else 0u32 -% low, i)
+}
+private fun putWord(out: &mut Buf<U8>, v: U32) {
+  out.push((v & 255u32).truncU8()); out.push(((v >> 8u32) & 255u32).truncU8())
+  out.push(((v >> 16u32) & 255u32).truncU8()); out.push((v >> 24u32).truncU8())
+}

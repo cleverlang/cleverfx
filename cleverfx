@@ -17,6 +17,7 @@
 #   cleverfx mcp                                          serve eight agent tools over stdio (JSON-RPC 2.0)
 #   cleverfx viewport <scene> [--port N]                  live viewport at http://127.0.0.1:8765
 #   cleverfx plugin init|list|validate|fetch ...          create, inspect and verify CleverFX plugins
+#   cleverfx warm [--engines N]                           compile common kernels ahead (after install or a driver update)
 #   cleverfx version                                      print version
 #
 # Sandboxing is ON by default: scenes compile with CleverLang's kernel Seatbelt sandbox (`--sandbox`),
@@ -213,6 +214,23 @@ run_cli() {
   CLEVER_ROOT=/ CFX_CWD="$(pwd -P)" CFX_ROOT="$(cd -P "$ROOT" && pwd -P)" CFX_PKG_ROOT="$(cd -P "$PKG_ROOT" && pwd -P)" "$CLI" "$@"
 }
 
+# Whether a compiled scene confines itself: it must call `_sandbox_init` with a profile that denies by
+# default and allows neither files nor network. No pipe into `grep -q`: it closes the pipe at its first
+# match, and under pipefail the writer's SIGPIPE then hides the match.
+sandbox_check() {
+  local exe=$1 syms prof
+  syms=$(nm "$exe" 2>/dev/null || true)
+  prof=$(strings "$exe" 2>/dev/null | grep -E '^\(version 1\)\(deny default\)|^\(allow (file-|network)' || true)
+  if [[ "$syms" != *_sandbox_init* || "$prof" != *'(version 1)(deny default)'* ]]; then
+    echo "cleverfx: sandbox: compiled scene binary is missing kernel Seatbelt profile (_sandbox_init)" >&2
+    return 1
+  fi
+  if [[ "$prof" == *'(allow file-'* || "$prof" == *'(allow network'* ]]; then
+    echo "cleverfx: sandbox: scene requested forbidden capability (Fs or Net); pure scenes may only emit IR via Out (pass --no-sandbox to override)" >&2
+    return 1
+  fi
+}
+
 # Compile a .clvr scene package or standalone .clvr file and emit its raw IR into `$2`.
 # Under sandbox=1 (default), builds with CleverLang's kernel Seatbelt `--sandbox`, rejects
 # binaries that link Fs or Net capabilities, verifies `_sandbox_init`, and executes confined.
@@ -245,17 +263,7 @@ scene_ir() {
   fi
   [[ -n "$exe" && -x "$exe" ]] || { echo "expected one executable from $scene" >&2; rm -rf -- "$work"; return 1; }
   if [[ "$sandbox" == 1 ]]; then
-    local syms prof
-    syms=$(nm "$exe" 2>/dev/null || true)
-    prof=$(strings "$exe" 2>/dev/null | grep -E '^\(version 1\)\(deny default\)|^\(allow (file-|network)' || true)
-    if ! printf '%s\n' "$syms" | grep -q '_sandbox_init' || ! printf '%s\n' "$prof" | grep -q '(version 1)(deny default)'; then
-      echo "cleverfx: sandbox: compiled scene binary is missing kernel Seatbelt profile (_sandbox_init)" >&2
-      rm -rf -- "$work"; return 1
-    fi
-    if printf '%s\n' "$prof" | grep -Eq '\(allow (file-|network)'; then
-      echo "cleverfx: sandbox: scene requested forbidden capability (Fs or Net); pure scenes may only emit IR via Out (pass --no-sandbox to override)" >&2
-      rm -rf -- "$work"; return 1
-    fi
+    sandbox_check "$exe" || { rm -rf -- "$work"; return 1; }
   fi
   "$exe" > "$out" || { rm -rf -- "$work"; return 1; }
   rm -rf -- "$work"
@@ -338,6 +346,28 @@ cmd_doctor() {
   [[ "$ok" == 1 ]] || return 1
 }
 
+# Compiles the kernels of common scenes once, so that later first pictures find them in the driver's cache.
+# On NVIDIA a running engine holds one cache file until it exits, and the next engine uses another file, so
+# --engines N fills one for each of N engines that will run at the same time. Metal shares one cache.
+# Exit codes: 0 done, 1 not possible here (the reason is on stderr), 130 interrupted. Nothing needs undoing
+# after a failure, but NVIDIA's driver keeps nothing of an interrupted run.
+cmd_warm() {
+  need_live
+  local n=1 i status=0 pids=()
+  [[ "$(uname -s)" == "Darwin" ]] || n=2
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --engines) [[ $# -ge 2 && "$2" =~ ^[1-9][0-9]?$ ]] || die "--engines takes 1 to 99"; n=$2; shift 2 ;;
+      *) die "usage: cleverfx warm [--engines N]" ;;
+    esac
+  done
+  echo "cleverfx: compiling kernels for the GPU driver's cache, once. This can take two minutes..." >&2
+  trap 'kill "${pids[@]}" 2>/dev/null; exit 130' INT TERM
+  for ((i = 0; i < n; i++)); do CLEVER_ROOT=/ "$LIVE" --warm & pids+=($!); done
+  for i in "${pids[@]}"; do wait "$i" || status=1; done
+  return $status
+}
+
 cmd_install_skill() {
   [[ -f "$SKILL_FILE" ]] || die "SKILL.md not found at $SKILL_FILE"
   local target_dir=""
@@ -393,18 +423,18 @@ live_request() {
       --no-overlay) extra+=',"overlay":false'; continue ;;
       --motion-blur) extra+=',"shutter":0.5'; continue ;;
       --no-fx) extra+=',"denoise":false'; continue ;;
-      --w|--h|--spp|--fps|--frames|--exposure|--temporal|--bitrate|--adaptive|--oidn-q|--denoiser|--grade|--codec|--dump-frame|--dump-linear) ;;
+      --w|--h|--spp|--fps|--frames|--exposure|--temporal|--bitrate|--photons|--adaptive|--oidn-q|--denoiser|--grade|--codec|--dump-frame|--dump-linear) ;;
       *) echo "$a"; return 1 ;;
     esac
     [[ $# -ge 1 ]] || { echo "$a without a value"; return 1; }
     case "$a" in
       --denoiser|--grade|--codec|--oidn-q) ;;
-      --w|--h|--spp|--fps|--frames|--bitrate|--dump-frame|--dump-linear) [[ "$1" =~ ^[0-9]+$ ]] || { echo "$a $1"; return 1; } ;;
+      --w|--h|--spp|--fps|--frames|--bitrate|--photons|--dump-frame|--dump-linear) [[ "$1" =~ ^[0-9]+$ ]] || { echo "$a $1"; return 1; } ;;
       *) [[ "$1" =~ ^[0-9]*\.?[0-9]+$ ]] || { echo "$a $1"; return 1; } ;;
     esac
     case "$a" in
       --w) w=$1 ;; --h) h=$1 ;; --spp) spp=$1 ;; --fps) fps=$1 ;; --frames) frames=$1 ;;
-      --exposure|--temporal|--bitrate) extra+=",\"${a#--}\":$(awk -v x="$1" 'BEGIN { printf "%g", x }')" ;;
+      --exposure|--temporal|--bitrate|--photons) extra+=",\"${a#--}\":$(awk -v x="$1" 'BEGIN { printf "%g", x }')" ;;
       --adaptive|--oidn-q) ;; # every pixel gets all of its samples, at the best denoiser quality
       --denoiser) case "$1" in oidn) ;; none) extra+=',"denoise":false' ;; *) echo "--denoiser $1"; return 1 ;; esac ;;
       --grade) case "$1" in none|agx|film|film-agx) grade=$1 ;; *) echo "--grade $1"; return 1 ;; esac ;;
@@ -428,26 +458,32 @@ live_request() {
 json_string() { local s=${1//\\/\\\\}; printf '"%s"' "${s//\"/\\\"}"; }
 
 # Renders with cleverfx-live. Status 1: it cannot (live_why says what), and nothing was written.
+# live_broke=1 when it gave no reason: it crashed or answered nonsense, which another renderer must not hide.
 render_live() {
-  local cfx=$1 asset=$2 stream=$3 frames=$4 request=$5 line work ok=0 pid
+  local cfx=$1 asset=$2 stream=$3 frames=$4 request=$5 line work ok=0 pid status=0
   work=$(mktemp -d "$scene_work/live.XXXXXX"); mkfifo "$work/in" "$work/out"
   CLEVER_ROOT=/ CFX_CWD="$PWD" CFX_SANDBOX=$sandbox CFX_SANDBOX_WORK=$(physical "$scene_work") "$LIVE" --serve < "$work/in" > "$work/out" 2> "$work/err" & pid=$!
   exec 7> "$work/in" 8< "$work/out"
-  printf '{"op":"load","scene":%s,"asset_dir":%s}\n' "$(json_string "$cfx")" "$(json_string "$asset")" >&7
+  trap '' PIPE  # a renderer that has already died is reported below; writing to it must not end the launcher
+  printf '{"op":"load","scene":%s,"asset_dir":%s}\n' "$(json_string "$cfx")" "$(json_string "$asset")" >&7 2>/dev/null || true
   line=""; IFS= read -r line <&8 || true
-  if [[ "$line" != *'"ok":true'* ]]; then live_why=$(sed -n 's/.*"error":"\(.*\)","ms".*/\1/p' <<< "$line"); live_why=${live_why:-it stopped}
+  if [[ "$line" != *'"ok":true'* ]]; then live_why=$(sed -n 's/.*"error":"\(.*\)","ms".*/\1/p' <<< "$line"); [[ -n "$live_why" ]] || { live_broke=1; live_why="it stopped while loading the scene"; }
   elif [[ "$line" == *'"not_rendered"'* ]]; then live_why=$(sed -n 's/.*"not_rendered":"\([^"]*\)".*/\1/p' <<< "$line")
   else
     if [[ -n "$stream" ]]; then
       request="${request%\}},\"stream\":$(json_string "$stream")}"
       [[ -n "$frames" ]] || request=$(sed 's/"to":-1/"to":4000000000/' <<< "$request")
     elif [[ -z "$frames" ]]; then request=$(sed 's/"to":-1/"to":71/' <<< "$request"); fi
-    printf '%s\n' "$request" >&7
+    printf '%s\n' "$request" >&7 2>/dev/null || true
     line=""; IFS= read -r line <&8 || true
     if [[ "$line" == *'"ok":true'* && "$line" != *'"not_rendered"'* ]]; then ok=1; echo "cleverfx-live: $line" >&2
-    else live_why=$(sed -n 's/.*"\(error\|not_rendered\)":"\(.*\)".*/\2/p' <<< "$line"); [[ -n "$live_why" ]] || live_why="it stopped: $(tail -c 300 "$work/err")"; fi
+    else live_why=$(sed -nE 's/.*"(error|not_rendered)":"(([^"\\]|\\.)*)".*/\2/p' <<< "$line"); [[ -n "$live_why" ]] || { live_broke=1; live_why="it stopped while rendering"; }; fi
   fi
-  exec 7>&- 8<&-; wait "$pid" 2>/dev/null || true
+  exec 7>&- 8<&-; trap - PIPE; wait "$pid" 2>/dev/null || status=$?
+  if [[ "$live_broke" == 1 ]]; then
+    live_why+=" (exit status $status; it answered: ${line:-nothing})"
+    [[ ! -s "$work/err" ]] || live_why+=$'\n'"$(tail -c 600 "$work/err")"
+  fi
   [[ "$ok" == 1 ]]
 }
 
@@ -460,7 +496,7 @@ cmd_render() {
 
   # Pre-scan flags so we know sandbox / strict / output / frames before preparing IR.
   local args=() convert_to=() convert_from=() a frames_limit="" strict=0 show_help=0 conversions=0
-  local sandbox=1 output="" explicit_asset="" engine=${CLEVERFX_ENGINE:-auto} live_why=""
+  local sandbox=1 output="" explicit_asset="" engine=${CLEVERFX_ENGINE:-auto} live_why="" live_broke=0
   local raw_args=("$@")
   while [[ $# -gt 0 ]]; do
     a=$1; shift
@@ -610,6 +646,8 @@ cmd_render() {
     elif ! request=$(live_request "$rt_out" "$still_out" ${final_args[@]+"${final_args[@]}"}); then live_why=$request
     elif render_live "$(physical "$cfx")" "$asset_dir" "$ndj" "$frames_limit" "$request"; then rendered=1; fi
     if [[ "$rendered" == 0 ]]; then
+      [[ "$live_broke" == 0 ]] || die "the live renderer failed: $live_why
+  This is a fault in CleverFX, not in your scene. --engine classic renders it with the older renderer meanwhile."
       [[ "$engine" == auto ]] || die "the live renderer cannot do this: $live_why"
       echo "cleverfx: using the classic renderer (the live one does not take: $live_why)" >&2
     fi
@@ -968,6 +1006,7 @@ case "$sub" in
   init)    cmd_init "$@" ;;
   import)  cmd_import "$@" ;;
   install-skill) cmd_install_skill "$@" ;;
+  warm)    cmd_warm "$@" ;;
   build)   [[ "$LAYOUT" == "repo" ]] || die "build is only available in a source checkout"; exec "$ROOT/tools/build.sh" "$@" ;;
   check)   [[ "$LAYOUT" == "repo" ]] || die "check is only available in a source checkout"; cmd_check ;;
   spec)    cmd_spec "$@" ;;

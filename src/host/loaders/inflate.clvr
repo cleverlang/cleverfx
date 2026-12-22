@@ -341,7 +341,7 @@ private fun deflReverse(code: U32, bits: U32): U32 {
 //   [0, 288)      fixed literal/length code, bit-reversed, | bits << 16
 //   [288, 547)    for a match length 3..258 at [288 + len]: symbol | extra bits << 16 | extra value << 24  (index 288+len, len >= 3)
 //   [547, 1059)   zlib's distance-code lookup (dist - 1 < 256 direct, else 256 + ((dist - 1) >> 7))
-private fun deflTables(): Buf<U32> {
+fun deflTables(): Buf<U32> {
   var t = Buf<U32>()
   for (s in 0u32 until 288u32) {
     val e = if (s < 144u32) (0x30u32 + s) | (8u32 << 16u32)
@@ -384,20 +384,6 @@ private fun deflHash(b: &Bytes, i: U64): U64 {
 fun deflateFixed(out: &mut Buf<U8>, src: &Bytes, from: U64, to: U64) {
   var head = Buf<U32>.zeros(32768)
   deflateBlock(out, src, from, to, deflTables(), head)
-}
-
-// The renderer encodes consecutive independent PNG frames. Keep the fixed
-// codes and hash storage across frames, but never a previous frame's matches.
-data DeflateWork(val codes: Buf<U32>, val head: Buf<U32>)
-fun deflateWork(): DeflateWork = DeflateWork(deflTables(), Buf<U32>.zeros(32768))
-fun zlibFrame(out: &mut Buf<U8>, src: &Bytes, work: &mut DeflateWork) {
-  if (work.codes.len != 1059 || work.head.len != 32768) { work = deflateWork() }
-  val codes = work.codes.share()
-  work.head.fill(0u32)
-  out.push(0x78u8)
-  out.push(0x01u8)
-  deflateBlock(out, src, 0, src.len, codes, work.head)
-  putBeU32(out, zlibAdler(1u32, src, 0, src.len))
 }
 
 private fun deflateBlock(out: &mut Buf<U8>, src: &Bytes, from: U64, to: U64,
@@ -459,6 +445,162 @@ private fun deflateBlock(out: &mut Buf<U8>, src: &Bytes, from: U64, to: U64,
   val eob = t[256u64]
   deflPut(out, acc, cnt, (eob & 0xffffu32).toU64(), (eob >> 16u32).toU64())
   if (cnt > 0u64) { deflPut(out, acc, cnt, 0u64, 8u64 - cnt) }
+}
+
+// Code lengths, at most 15 bits, for the symbols of `count` that occur; at least two must.
+private fun huffLengths(count: &Array<U32, 286>): Array<U32, 286> {
+  var order = [0u64; 286]
+  var n = 0u64
+  for (s in 0u64 until 286u64) {
+    if (count[s] != 0u32) {
+      var k = n
+      while (k > 0u64 && count[order[k - 1u64]] > count[s]) decreases (k) { order[k] = order[k - 1u64]; k = k - 1u64 }
+      order[k] = s
+      n = n + 1u64
+    }
+  }
+  var lengths = [0u32; 286]
+  // Halving the counts flattens the tree, so a few rounds always fit the limit.
+  for (round in 0u32 until 32u32) {
+    var weight = [0u64; 572]
+    var parent = [0u64; 572]
+    for (i in 0u64 until n) { weight[i] = ((count[order[i]] >> round) | 1u32).toU64() }
+    var leaf = 0u64
+    var node = n
+    for (i in n until 2u64 * n - 1u64) {
+      for (side in 0u64 until 2u64) {
+        val takeLeaf = leaf < n && (node >= i || weight[leaf] <= weight[node])
+        val k = if (takeLeaf) leaf else node
+        if (takeLeaf) { leaf = leaf + 1u64 } else { node = node + 1u64 }
+        weight[i] = weight[i] + weight[k]
+        parent[k] = i
+      }
+    }
+    var depth = [0u32; 572]
+    var deepest = 0u32
+    for (i in 1u64 until 2u64 * n - 1u64) {
+      val k = 2u64 * n - 2u64 - i
+      depth[k] = depth[parent[k]] + 1u32
+      if (depth[k] > deepest) { deepest = depth[k] }
+    }
+    if (deepest <= 15u32) {
+      for (i in 0u64 until n) { lengths[order[i]] = depth[i] }
+      break
+    }
+  }
+  lengths
+}
+
+// How many bytes from `i` on repeat the byte before them: 0, or 4 to 258.
+private inline fun runLength(src: &Bytes, i: U64): U64 {
+  if (i == 0u64 || i + 4u64 > src.len || src.loadLe32(i) != src.loadLe32(i - 1u64)) { return 0u64 }
+  val b = src[i]
+  val max = if (src.len - i < 258u64) src.len - i else 258u64
+  var n = 4u64
+  while (n < max && src[i + n] == b) decreases (max - n) { n = n + 1u64 }
+  n
+}
+
+// `src` as one DEFLATE block written at out[at..]: where it ends. The block has its own Huffman code, and
+// its only matches are runs of one byte, which is what filtered renders repeat. Unless it is the `last`, it
+// ends with a sync flush, so that blocks made apart join into one stream. `out` needs src.len / 4 + 1024 bytes
+// more than `src`, and `src` one byte. `t` is `deflTables()`.
+fun deflateRuns(out: &mut Bytes, at: U64, src: &Bytes, t: &Buf<U32>, last: Bool): U64 {
+  var count = [0u32; 286]
+  count[256] = 1u32
+  var i = 0u64
+  while (i < src.len) decreases (src.len - i) {
+    val run = runLength(src, i)
+    val s = if (run == 0u64) src[i].toU64() else (t[288u64 + run] & 0xffffu32).toU64()
+    count[s] = count[s] + 1u32
+    i = i + (if (run == 0u64) 1u64 else run)
+  }
+  val lengths = huffLengths(count)
+  var next = [0u32; 17]
+  for (s in 0u64 until 286u64) { if (lengths[s] != 0u32) { val l = lengths[s].toU64() + 1u64; next[l] = next[l] + 1u32 } }
+  for (l in 1u64 until 17u64) { next[l] = (next[l] + next[l - 1u64]) << 1u32 }
+  var codes = [0u64; 286] // the reversed code | its bits << 16
+  for (s in 0u64 until 286u64) {
+    val l = lengths[s]
+    if (l != 0u32) {
+      codes[s] = (deflReverse(next[l.toU64()], l) | (l << 16u32)).toU64()
+      next[l.toU64()] = next[l.toU64()] + 1u32
+    }
+  }
+  var p = at
+  var acc = (if (last) 1u64 else 0u64) | 4u64 | (29u64 << 3u64) | (15u64 << 13u64) // 286 lengths, one distance
+  var cnt = 17u64
+  // Lengths are sent as plain 4-bit numbers: 16, 17 and 18 are unused, 0 to 15 take four bits each.
+  for (k in 0u64 until 19u64) {
+    if (k > 2u64) { acc = acc | (4u64 << cnt) }
+    cnt = cnt + 3u64
+    if (cnt >= 32u64) { out.storeLe32(p, acc.truncU32()); p = p + 4u64; acc = acc >> 32u64; cnt = cnt - 32u64 }
+  }
+  for (s in 0u64 until 287u64) {
+    acc = acc | (deflReverse(if (s < 286u64) lengths[s] else 1u32, 4u32).toU64() << cnt)
+    cnt = cnt + 4u64
+    if (cnt >= 32u64) { out.storeLe32(p, acc.truncU32()); p = p + 4u64; acc = acc >> 32u64; cnt = cnt - 32u64 }
+  }
+  i = 0u64
+  while (i < src.len) decreases (src.len - i) {
+    val run = runLength(src, i)
+    if (run == 0u64) {
+      val c = codes[src[i].toU64()]
+      acc = acc | ((c & 0xffffu64) << cnt)
+      cnt = cnt + (c >> 16u64)
+      i = i + 1u64
+    } else {
+      val e = t[288u64 + run]
+      val c = codes[(e & 0xffffu32).toU64()]
+      acc = acc | ((c & 0xffffu64) << cnt)
+      cnt = cnt + (c >> 16u64)
+      acc = acc | ((e >> 24u32).toU64() << cnt)
+      cnt = cnt + ((e >> 16u32) & 255u32).toU64() + 1u64 // and distance 1, a single zero bit
+      i = i + run
+    }
+    if (cnt >= 32u64) { out.storeLe32(p, acc.truncU32()); p = p + 4u64; acc = acc >> 32u64; cnt = cnt - 32u64 }
+  }
+  acc = acc | ((codes[256] & 0xffffu64) << cnt)
+  cnt = cnt + (codes[256] >> 16u64)
+  if (!last) { cnt = cnt + 3u64 } // an empty stored block
+  out.storeLe64(p, acc)
+  p = p + (cnt + 7u64) / 8u64
+  if (!last) { out.storeLe32(p, 0xffff0000u32); p = p + 4u64 }
+  p
+}
+
+// The product of two polynomials modulo CRC-32's, in its bit order (the top bit is 1).
+private fun crcTimes(a: U32, b: U32): U32 {
+  var sum = 0u32
+  var x = b
+  for (i in 0u32 until 32u32) {
+    if ((a & (0x80000000u32 >> i)) != 0u32) { sum = sum ^ x }
+    x = if ((x & 1u32) != 0u32) 0xedb88320u32 ^ (x >> 1u32) else x >> 1u32
+  }
+  sum
+}
+
+// The CRC-32 of two byte strings joined: `a` of the first, `b` of the second, which has `n` bytes.
+// The first moves up by 8n bits, a multiplication by x to the 8n.
+fun crcJoin(a: U32, b: U32, n: U64): U32 {
+  var moved = a
+  var power = 0x00800000u32 // x^8
+  var k = n
+  while (k > 0u64) decreases (k) {
+    if ((k & 1u64) != 0u64) { moved = crcTimes(moved, power) }
+    power = crcTimes(power, power)
+    k = k >> 1u64
+  }
+  moved ^ b
+}
+
+// The Adler-32 of two byte strings joined: `a` of the first, `b` of the second, which has `n` bytes.
+fun adlerJoin(a: U32, b: U32, n: U64): U32 {
+  val m = 65521u64
+  val a1 = (a & 0xffffu32).toU64()
+  val low = (a1 + (b & 0xffffu32).toU64() + m - 1u64) % m
+  val high = ((a >> 16u32).toU64() + (b >> 16u32).toU64() + (n % m) * ((a1 + m - 1u64) % m)) % m
+  ((high << 16u64) | low).truncU32()
 }
 
 // A zlib stream of `src` [from, to) appended to `out`, compressed with `deflateFixed`.

@@ -15,7 +15,7 @@ fun request(a: &Session, s: &mut Scene, c: &mut Cache, d: &mut Device, h: &mut G
     ); j.kUint(
       "renders",
       d.renders
-    ); j.kUint("blas_built", d.builds); j.kUint("tlas_built", d.topBuilds)
+    ); j.kUint("blas_built", d.builds); j.kUint("tlas_built", d.topBuilds); j.kUint("features", s.features.toU64())
     return Ok(true)
   }
   if (op == "load" || (op == "reset" && s.path != "")) {
@@ -26,32 +26,7 @@ fun request(a: &Session, s: &mut Scene, c: &mut Cache, d: &mut Device, h: &mut G
     val assets = if (op == "reset") s.dir.share() else jStr(r, "asset_dir") ?: ""
     val dir = if (assets == "") pathParent(file) ?: a.paths.cwd.share() else a.paths.abs(assets)
     val before = d.builds
-    val switching = s.path != "" && (file != s.path || dir != s.dir)
-    val cacheBytes = c.geo.v.len + c.geo.t.len + c.heap.len
-    if (switching || cacheBytes > 268435456u64) {
-      var fresh = cache()
-      val loaded = load(d, h, fresh, fs, a.paths, file, dir, a.jail)?
-      disposeCache(c, h)
-      resetSceneBuffers(d, h)
-      val res = resident(fresh, d, h, e)
-      when (res) {
-        is Err -> {
-          disposeCache(fresh, h)
-          c = cache()
-          s = blank()
-          d.history = 0
-          return Err(res.error.share())
-        }
-        is Ok -> {
-          c = fresh
-          s = loaded
-        }
-      }
-    } else {
-      val loaded = load(d, h, c, fs, a.paths, file, dir, a.jail)?
-      resident(c, d, h, e)?
-      s = loaded
-    }
+    openScene(d, h, e, c, fs, a.paths, s, file, dir, a.jail)?
     d.history = 0
     if (op == "load") { describeLoad(j, s, c, d.builds - before)
       if (s.missingLip) { j.kStr("not_rendered", "lipsync from audio") } }
@@ -171,12 +146,23 @@ partial fun main(io: Io, h: &mut GpuDevice, e: &mut GpuEncoder): U8 {
   val (sout, serr, sin, fs0, clock0, _, _, args) = io
   var out = sout; var err = serr; var inp = sin; var fs = fs0; var clock = clock0
   val serve = args.len() == 1 && args.bytes(0) == b"--serve"
-  if (!serve && args.len() < 2) { err.println(b"usage: cfxr SCENE.cfx OUT.png [options] or cfxr --serve"); return 2u8 }
+  val warming = args.len() > 0 && args.bytes(0) == b"--warm"
+  if (!serve && !warming && args.len() < 2) { err.println(b"usage: cfxr SCENE.cfx OUT.png [options], cfxr --serve or cfxr --warm [FEATURES..]"); return 2u8 }
   val dev = h.init(0)
   val paths = pathsOf(args)
   val fallback = if (isFile(fs, paths, paths.abs("out/build/live/wavefront.metallib")) ||
       isFile(fs, paths, paths.abs("out/build/live/wavefront.spv"))) "out/build/live" else "live/out"
   val dir = paths.abs(args.envString("CFXR_SHADERS") ?: fallback)
+  if (warming) {
+    var names = Buf<String>()
+    for (i in 1u64 until args.len()) { names.push(str(args.bytes(i))) }
+    val made = warm(h, dev, fs, paths, dir, names)
+    h.shutdown(dev)
+    return when (made) {
+      is Err -> { puts(err, made.error); 1u8 }
+      is Ok -> { puts(err, "${made.value} programs ready"); 0u8 }
+    }
+  }
   val result = startup(h, dev, fs, paths, dir)
   var d = when (result) {
     is Err -> { puts(err, result.error); return 1u8 }

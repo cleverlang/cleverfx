@@ -106,6 +106,21 @@ fun readFile(fs: &mut Fs, p: &Paths, abs: &String): Result<Bytes, String> {
   Ok(buf)
 }
 
+// size of a regular file and its first `n` bytes (fewer if it is shorter)
+data FileHead(val size: U64, val bytes: Bytes)
+fun readHead(fs: &mut Fs, p: &Paths, abs: &String, n: U64): FileHead? {
+  val f = p.fs(abs) ?: return null
+  val sz = fs.fileSize(f)
+  val size = when (sz) { is FileSize.Found -> sz.bytes; else -> return null }
+  val h = fs.open(f, 0u64)
+  if (h == 0u64) { return null }
+  var buf = Bytes.zeros(if (size < n) size else n)
+  val got = if (buf.len > 0u64) fs.read(h, buf) else 0u64
+  fs.close(h)
+  if (got != buf.len) { return null }
+  FileHead(size, buf)
+}
+
 // create the directories of `abs` (a directory path) that are missing
 fun makeDirs(fs: &mut Fs, p: &Paths, abs: &String) {
   val comps = pathComponents(abs)

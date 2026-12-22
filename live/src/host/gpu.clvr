@@ -70,14 +70,16 @@ const R_PARAMS: U64 = 42u64
 const R_STABLEA: U64 = 43u64
 const R_STABLEB: U64 = 44u64
 const R_SCRATCH: U64 = 45u64
+const R_STAGE: U64 = 46u64
 const CAUSTICS: U32 = 268435456u32
 
 data Variant(val bits: U32, val pipes: Array<U64, 5>)
 data Device(val dev: U64, val name: String, val binary: Bytes, val reflection: Bytes,
   val pipes: Array<U64, 18>, val variants: Buf<Variant>, val bits: U32,
-  val ids: Array<U64, 46>, val capacity: Array<U64, 46>,
+  val ids: Array<U64, 47>, val capacity: Array<U64, 47>,
   val dirty: Bool, val builds: U64, val topBuilds: U64, val renders: U64,
-  val history: U64, val gpuNs: U64, val limit: U64, val atlas: Bytes, val previous: Bytes, val camera: Bytes, val rgba: Bytes, val png: Bytes, val rows: Bytes, val compressed: Bytes, val deflate: DeflateWork, val tree: LightTree, val caustic: Bool)
+  val history: U64, val gpuNs: U64, val limit: U64, val atlas: Bytes, val previous: Bytes, val camera: Bytes, val rgba: Bytes, val png: Bytes, val rows: Bytes, val compressed: Bytes, val tree: LightTree, val caustic: Bool,
+  val staged: Bool)
 
 fun smaller(a: U64, b: U64): U64 = if (a < b) a else b
 fun larger(a: U64, b: U64): U64 = if (a > b) a else b
@@ -97,10 +99,22 @@ fun reserve(d: &mut Device, h: &mut GpuDevice, slot: U64, size: U64, host: Bool)
   d.dirty = true
   true
 }
-fun upload(d: &mut Device, h: &mut GpuDevice, slot: U64, b: &Bytes): Bool {
-  if (!reserve(d, h, slot, b.len, true)) { return false }
-  if (b.len == 0) { return h.bufferWrite(d.ids[slot], 0, Bytes.zeros(16)) }
-  h.bufferWrite(d.ids[slot], 0, b)
+// Overwrite part of a slot. On Vulkan a buffer the CPU can write is system memory, which the card would
+// read over the bus at every ray hit, so tables live on the card and are filled through a staging buffer.
+fun patch(d: &mut Device, h: &mut GpuDevice, e: &mut GpuEncoder, slot: U64, at: U64, b: &Bytes): Bool {
+  if (!d.staged) { return h.bufferWrite(d.ids[slot], at, b) }
+  val bytes = (b.len + 3) / 4 * 4
+  if (!reserve(d, h, R_STAGE, bytes, true) || !h.bufferWrite(d.ids[R_STAGE], 0, b)) { return false }
+  val cmd = e.begin(d.dev)
+  if (cmd == 0) { return false }
+  if (!e.copyBuffer(cmd, d.ids[R_STAGE], 0, d.ids[slot], at, bytes)) { h.release(cmd); return false }
+  e.barrier(cmd)
+  e.submitWait(cmd)
+}
+fun upload(d: &mut Device, h: &mut GpuDevice, e: &mut GpuEncoder, slot: U64, b: &Bytes): Bool {
+  if (!reserve(d, h, slot, if (d.staged) (b.len + 3) / 4 * 4 else b.len, !d.staged)) { return false }
+  if (b.len == 0) { return patch(d, h, e, slot, 0, Bytes.zeros(16)) }
+  patch(d, h, e, slot, 0, b)
 }
 fun texture(
   d: &mut Device,
@@ -119,6 +133,32 @@ fun texture(
   d.dirty = true
   true
 }
+// The programs every scene needs, and the pipeline slot each one fills.
+const FIXED: U64 = 13u64
+fun fixed(i: U64): (U64, String) {
+  val slots = [BEGIN, ADVANCE, GATHER, PRIMARY, SPLAT, DEPOSIT, PACK, RGB, STABLE, GLARE, BLUR, GRADE, CANVAS]
+  val names = ["wfBegin", "wfAdvance", "wfGather", "wfPrimaryGbuf", "wfSplat", "wfDeposit", "presentPack", "presentRgb",
+    "presentStable", "presentGlare", "presentBlur", "presentGrade", "presentCanvas"]
+  (slots[i], names[i].share())
+}
+data Shaders(val wave: Bytes, val waveJson: Bytes, val present: Bytes, val presentJson: Bytes)
+fun shaders(h: &GpuDevice, dev: U64, fs: &mut Fs, paths: &Paths, dir: &String): Result<Shaders, String> {
+  val metal = h.info(dev, GPU_INFO_BACKEND) == GPU_BACKEND_METAL.toU64()
+  val ext = if (metal) "metallib" else "spv"
+  val json = if (metal) "msl.json" else "spv.json"
+  Ok(Shaders(readFile(fs, paths, "${dir}/wavefront.${ext}")?, readFile(fs, paths, "${dir}/wavefront.${json}")?,
+    readFile(fs, paths, "${dir}/present.${ext}")?, readFile(fs, paths, "${dir}/present.${json}")?))
+}
+fun loadFixed(h: &mut GpuDevice, dev: U64, x: &Shaders, name: &String): U64 =
+  if (name.startsWith("wf")) h.pipelineLoad(dev, x.wave, x.waveJson, name.utf8)
+  else h.pipelineLoad(dev, x.present, x.presentJson, name.utf8)
+// A combination of scene features has up to four programs of its own: the first bounce, the later ones,
+// and with caustics the photons' flight and landing.
+fun parts(bits: U32): U64 = if ((bits & CAUSTICS) != 0u32) 4 else 2
+fun loadPart(h: &mut GpuDevice, dev: U64, wave: &Bytes, json: &Bytes, bits: U32, part: U64): U64 {
+  val flags = [bits | 1073741824u32, bits, bits, (bits & 0xffffffe4u32) | 536870912u32]
+  h.pipelineSpecialize(dev, wave, json, if (part == 2) b"wfPhoton" else b"wfBounce", [flags[part]], 1)
+}
 fun startup(
   h: &mut GpuDevice,
   dev: U64,
@@ -128,42 +168,16 @@ fun startup(
 ): Result<Device, String> {
   if (dev == 0) { return Err(failure(h)) }
   val metal = h.info(dev, GPU_INFO_BACKEND) == GPU_BACKEND_METAL.toU64()
-  val ext = if (metal) "metallib" else "spv"
-  val json = if (metal) "msl.json" else "spv.json"
-  val wf = readFile(fs, paths, "${dir}/wavefront.${ext}")?
-  val wj = readFile(fs, paths, "${dir}/wavefront.${json}")?
-  val pb = readFile(fs, paths, "${dir}/present.${ext}")?
-  val pj = readFile(fs, paths, "${dir}/present.${json}")?
+  val x = shaders(h, dev, fs, paths, dir)?
   var desc = Bytes.zeros(256)
   val n = h.describe(dev, desc)
-  var d = Device(dev, strRange(desc, 0, smaller(n, desc.len)), wf, wj, [0u64; 18], Buf<Variant>(),
-    0xffffffffu32, [0u64; 46], [0u64; 46], true, 0, 0, 0, 0, 0, 4194304, Bytes(), Bytes(), Bytes.zeros(76), Bytes(), Bytes(), Bytes(), Bytes(), deflateWork(), emptyTree(), true)
-  d.pipes[BEGIN] = h.pipelineLoad(dev, d.binary, d.reflection, b"wfBegin")
-  if (d.pipes[BEGIN] == 0) { return Err(failure(h)) }
-  d.pipes[ADVANCE] = h.pipelineLoad(dev, d.binary, d.reflection, b"wfAdvance")
-  if (d.pipes[ADVANCE] == 0) { return Err(failure(h)) }
-  d.pipes[GATHER] = h.pipelineLoad(dev, d.binary, d.reflection, b"wfGather")
-  if (d.pipes[GATHER] == 0) { return Err(failure(h)) }
-  d.pipes[PRIMARY] = h.pipelineLoad(dev, d.binary, d.reflection, b"wfPrimaryGbuf")
-  if (d.pipes[PRIMARY] == 0) { return Err(failure(h)) }
-  d.pipes[SPLAT] = h.pipelineLoad(dev, d.binary, d.reflection, b"wfSplat")
-  if (d.pipes[SPLAT] == 0) { return Err(failure(h)) }
-  d.pipes[DEPOSIT] = h.pipelineLoad(dev, d.binary, d.reflection, b"wfDeposit")
-  if (d.pipes[DEPOSIT] == 0) { return Err(failure(h)) }
-  d.pipes[PACK] = h.pipelineLoad(dev, pb, pj, b"presentPack")
-  if (d.pipes[PACK] == 0) { return Err(failure(h)) }
-  d.pipes[RGB] = h.pipelineLoad(dev, pb, pj, b"presentRgb")
-  if (d.pipes[RGB] == 0) { return Err(failure(h)) }
-  d.pipes[STABLE] = h.pipelineLoad(dev, pb, pj, b"presentStable")
-  if (d.pipes[STABLE] == 0) { return Err(failure(h)) }
-  d.pipes[GLARE] = h.pipelineLoad(dev, pb, pj, b"presentGlare")
-  if (d.pipes[GLARE] == 0) { return Err(failure(h)) }
-  d.pipes[BLUR] = h.pipelineLoad(dev, pb, pj, b"presentBlur")
-  if (d.pipes[BLUR] == 0) { return Err(failure(h)) }
-  d.pipes[GRADE] = h.pipelineLoad(dev, pb, pj, b"presentGrade")
-  if (d.pipes[GRADE] == 0) { return Err(failure(h)) }
-  d.pipes[CANVAS] = h.pipelineLoad(dev, pb, pj, b"presentCanvas")
-  if (d.pipes[CANVAS] == 0) { return Err(failure(h)) }
+  var d = Device(dev, strRange(desc, 0, smaller(n, desc.len)), x.wave.share(), x.waveJson.share(), [0u64; 18], Buf<Variant>(),
+    0xffffffffu32, [0u64; 47], [0u64; 47], true, 0, 0, 0, 0, 0, 4194304, Bytes(), Bytes(), Bytes.zeros(76), Bytes(), Bytes(), Bytes(), Bytes(), emptyTree(), true, !metal)
+  for (i in 0u64 until FIXED) {
+    val (slot, name) = fixed(i)
+    d.pipes[slot] = loadFixed(h, dev, x, name)
+    if (d.pipes[slot] == 0) { return Err(failure(h)) }
+  }
   var words = [0u32; 65568]
   fillBlueNoise(words)
   var noise = Bytes.zeros(4096)
@@ -176,8 +190,58 @@ fun startup(
       !texture(d, h, R_HDRI, 1, 1, GPU_FMT_RGBA32F, Bytes.zeros(16)) ||
       !reserve(d, h, R_CONTROL, 256, false) || !reserve(d, h, R_ADAPTIVEARGS, 16, false) ||
       !reserve(d, h, R_PARAMS, 8192, true) ||
-      !upload(d, h, R_HDRICDF, Bytes.zeros(16))) { return Err(failure(h)) }
+      !reserve(d, h, R_HDRICDF, 16, true) || !h.bufferWrite(d.ids[R_HDRICDF], 0, Bytes.zeros(16))) { return Err(failure(h)) }
   Ok(d)
+}
+// The feature combinations of 224 films, demos and tests, most frequent first.
+const COMMON: U64 = 43u64
+fun common(i: U64): U32 {
+  val bits = [
+    0x10004078u32, 0x4038u32, 0xc038u32, 0x18588u32, 0x4438u32, 0x8400au32,
+    0x19c498u32, 0x4008u32, 0xc008u32, 0xc408u32, 0xd448u32, 0x81408u32,
+    0x84418u32, 0x10004010u32, 0xd048u32, 0x8611au32, 0x9d6c8u32, 0x4018u32,
+    0x4238u32, 0x8u32, 0x4010u32, 0x84008u32, 0x8481au32, 0x8960au32,
+    0x8c038u32, 0x104008u32, 0x30u32, 0x8000au32, 0x8560au32, 0x10004030u32,
+    0x1000c030u32, 0x0u32, 0x4000u32, 0x4418u32, 0xd058u32, 0xd818u32,
+    0x14088u32, 0x1c088u32, 0x1c0b0u32, 0x8081au32, 0x80a1au32, 0x84a1au32,
+    0x104038u32
+  ]
+  bits[i]
+}
+// Compiles programs and keeps none: the driver stores them on disk, and the next start finds them there.
+// Without names it takes the fixed programs and every common combination; a name is BITS or BITS:PART.
+fun warm(h: &mut GpuDevice, dev: U64, fs: &mut Fs, paths: &Paths, dir: &String, names: &Buf<String>): Result<U64, String> {
+  if (dev == 0) { return Err(failure(h)) }
+  val x = shaders(h, dev, fs, paths, dir)?
+  var made = 0u64
+  if (names.len == 0) {
+    for (i in 0u64 until FIXED) {
+      val (_, name) = fixed(i)
+      val pipe = loadFixed(h, dev, x, name)
+      if (pipe == 0) { return Err(failure(h)) }
+      h.release(pipe); made = made + 1
+    }
+    for (i in 0u64 until COMMON) { made = made + warmParts(h, dev, x, common(i), 4)? }
+  }
+  for (i in 0u64 until names.len) {
+    val words = names[i].split(":")
+    val bits = toUint(words.at(0)) ?: return Err("--warm takes BITS or BITS:PART, not ${names[i]}")
+    val only = if (words.size() > 1) toUint(words.at(1)) ?: return Err("no part ${names[i]}") else 4u64
+    made = made + warmParts(h, dev, x, bits.truncU32(), only)?
+  }
+  Ok(made)
+}
+// One part of a combination, or all of them for 4.
+fun warmParts(h: &mut GpuDevice, dev: U64, x: &Shaders, bits: U32, only: U64): Result<U64, String> {
+  var made = 0u64
+  for (k in 0u64 until parts(bits)) {
+    if (only == 4 || only == k) {
+      val pipe = loadPart(h, dev, x.wave, x.waveJson, bits, k)
+      if (pipe == 0) { return Err(failure(h)) }
+      h.release(pipe); made = made + 1
+    }
+  }
+  Ok(made)
 }
 fun choose(d: &mut Device, h: &mut GpuDevice, bits: U32): Bool {
   if (d.bits == bits) { return true }
@@ -185,19 +249,18 @@ fun choose(d: &mut Device, h: &mut GpuDevice, bits: U32): Bool {
   for (i in 0u64 until index) { if (d.variants[i].bits == bits) { index = i; break } }
   if (index == d.variants.len) {
     var pipes = [0u64; 5]
-    val flags = [bits | 1073741824u32, bits, bits, bits, (bits & 0xffffffe4u32) | 536870912u32]
-    for (i in 0u64 until 5u64) {
-      if (i >= 3 && (bits & CAUSTICS) == 0u32) { break }
-      val name = if (i == 3) "wfPhoton" else "wfBounce"
-      pipes[i] = h.pipelineSpecialize(d.dev, d.binary, d.reflection, name.utf8, [flags[i]], 1)
+    // Even and odd bounces bind the queues the other way round: the same part twice.
+    val part = [0u64, 1u64, 1u64, 2u64, 3u64]
+    for (i in 0u64 until parts(bits) + 1) {
+      pipes[i] = loadPart(h, d.dev, d.binary, d.reflection, bits, part[i])
       if (pipes[i] == 0) {
         for (k in 0u64 until i) { h.release(pipes[k]) }
         return false
       }
     }
-    if (index < 24) { d.variants.push(Variant(bits, pipes)) }
+    if (index < 64) { d.variants.push(Variant(bits, pipes)) }
     else {
-      index = (d.renders % 24)
+      index = (d.renders % 64)
       for (i in 0u64 until 5u64) { if (d.variants[index].pipes[i] != 0) { h.release(d.variants[index].pipes[i]) } }
       d.variants[index] = Variant(bits, pipes)
     }
@@ -415,12 +478,12 @@ fun shrinkSlot(d: &mut Device, h: &mut GpuDevice, slot: U64, host: Bool) {
 }
 fun resetSceneBuffers(d: &mut Device, h: &mut GpuDevice) {
   if (d.ids[R_ACCEL] != 0) { h.release(d.ids[R_ACCEL]); d.ids[R_ACCEL] = 0; d.dirty = true }
-  shrinkSlot(d, h, R_VERTS, true)
-  shrinkSlot(d, h, R_TRIS, true)
-  shrinkSlot(d, h, R_TEXELS, true)
-  shrinkSlot(d, h, R_VOXELS, true)
-  shrinkSlot(d, h, R_INSTANCES, true)
-  shrinkSlot(d, h, R_XFORMS, true)
+  shrinkSlot(d, h, R_VERTS, !d.staged)
+  shrinkSlot(d, h, R_TRIS, !d.staged)
+  shrinkSlot(d, h, R_TEXELS, !d.staged)
+  shrinkSlot(d, h, R_VOXELS, !d.staged)
+  shrinkSlot(d, h, R_INSTANCES, !d.staged)
+  shrinkSlot(d, h, R_XFORMS, !d.staged)
 }
 // Variant pipelines are aliased by the active slots. Release their owners once.
 fun dispose(d: &Device, c: &Cache, h: &mut GpuDevice) {
@@ -430,7 +493,7 @@ fun dispose(d: &Device, c: &Cache, h: &mut GpuDevice) {
   for (i in 0u64 until d.variants.len) {
     for (k in 0u64 until 5u64) { h.release(d.variants[i].pipes[k]) }
   }
-  for (k in 0u64 until 46u64) { h.release(d.ids[k]) }
+  for (k in 0u64 until 47u64) { h.release(d.ids[k]) }
   disposeCache(c, h)
 }
 fun submit(d: &mut Device, h: &GpuDevice, e: &mut GpuEncoder, cmd: U64): Bool {
