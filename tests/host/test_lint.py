@@ -25,6 +25,7 @@ BAD = [  # (name, IR, expected message fragment)
     ("open-group", "group lo 0 0 0 hi 1 1 1\n", "close group with 'end'"),
     ("quote", 'material m plastic col "1 1 1\n', "No closing quotation"),
     ("shutter", "camera pos 0 0 0 target 1 0 0 shutter 2\n", "shutter must be between 0 and 1"),
+    ("orthographic", "camera pos 0 0 0 target 1 0 0 ortho 4\n", "orthographic cameras are not rendered yet"),
     ("mesh-missing", 'material m plastic\nmesh path "nope.obj" mat m\n', "mesh asset does not exist: 'nope.obj'"),
 ]
 
