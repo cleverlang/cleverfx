@@ -2,6 +2,37 @@ import std.*
 import cleverfx.*
 import cleverfx.lib.materials.*
 import cleverfx.lib.studio.*
+import cleverfx.lib.motion.*
+
+fun motionChecks(): Bool {
+  if (easeOutExpo(-1.0f32) != 0.0f32 || (easeOutExpo(1.0f32) - 1.0f32).abs() > 0.0001f32) { return false }
+  if (easeInOutCubic(0.5f32) != 0.5f32 || springEase(1.0f32) != 1.0f32 || whipCurve(0.5f32) != 0.5f32) { return false }
+  if (beatSnap(0.5f32) != 1.0f32 || stepPulse(0.5f32) != 1.0f32 || stepPulse(-1.0f32) != 0.0f32) { return false }
+  val subject = v3(0.0f32, 0.0f32, 1.0f32)
+  val start = v3(0.0f32, -8.0f32, 1.0f32)
+  val zoom = dollyZoomCam(0.5f32, subject, start, 4.0f32, 48.0f32)
+  val eye = zoom.pos ?: Vec3()
+  if ((zoom.lens / (eye - subject).len() - 6.0f32).abs() > 0.0001f32) { return false }
+  val hero = heroRevealCam(0.6f32, subject, shiftX = -0.2f32)
+  val focus = rackFocus(handheldMicroShake(hero, 0.8f32), subject, start, 0.5f32)
+  val point = focus.focus ?: Vec3()
+  if (focus.shiftX != -0.2f32 || point.y != -4.0f32) { return false }
+  val turn = turntablePose(0.25f32, v3(1.0f32, 0.0f32, 0.0f32))
+  val delta = turn.pos ?: Vec3()
+  if ((delta - v3(-1.0f32, 1.0f32, 0.0f32)).len() > 0.0001f32) { return false }
+  var canvas = newCanvas2D()
+  canvas.titleCard("Test", "SORA", 1.0f32)
+  canvas.specBadge("MONO", 1.0f32)
+  canvas.lowerThird("Test", "CUE", 1.0f32)
+  canvas.beatSlamHeadline("Test", 1.0f32)
+  var stage = newScene()
+  val ink = stage.gold24k()
+  stage.raisedTitle("A", subject, ink)
+  stage.camera(whipPanCam(0.5f32, start, subject, Vec3()))
+  stage.camera(craneSweepCam(0.5f32, subject))
+  stage.camera(macroDriftCam(0.5f32, subject))
+  canvas.itemCount() > 20u64 && stage.meta[1u64] == 1u32
+}
 
 fun studioChecks(): Bool {
   for (i in 0u32 until 12u32) {
@@ -40,5 +71,6 @@ fun main(io: Io): U8 {
   if (materialSwatch(scene, "Gold24K") != null) { return 5u8 }
   if (scene.meta[0u64].toU64() != catalog.len) { return 6u8 }
   if (!studioChecks()) { return 7u8 }
+  if (!motionChecks()) { return 8u8 }
   0u8
 }
