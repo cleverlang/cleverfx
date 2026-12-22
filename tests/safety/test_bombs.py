@@ -75,4 +75,9 @@ def test_jpeg_with_many_scans():
     ask({"m.obj": TRIANGLE, "a.jpg": jpeg(6144, 250)}, textured("a.jpg"), 15)
 
 
+def test_obj_with_many_corners_at_one_point():
+    n = 120000
+    ask({"m.obj": b"v 0 0 0\nv 1 0 0\nv 0 0 1\n" + b"".join(b"vt %d 0\n" % k for k in range(n)) + b"".join(b"f 1/%d 2/1 3/1\n" % (k + 1) for k in range(n))}, MESH)
+
+
 main(globals())
