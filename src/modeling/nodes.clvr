@@ -1,0 +1,152 @@
+package cleverfx
+import std.*
+import self.math.*
+import self.geo.mesh.*
+import self.geo.ops.*
+import self.geo.spatial.*
+
+// Topologically ordered DAG. Inputs are earlier node numbers. Scatter
+// retains the prototype and point cloud so alignment can reuse both.
+const GEO_BOX: U8 = 0u8
+const GEO_CYLINDER: U8 = 1u8
+const GEO_MESH: U8 = 2u8
+const GEO_FIELD: U8 = 3u8
+const CURVE_SWEEP: U8 = 4u8
+const SCATTER: U8 = 5u8
+const ALIGN_TO_NORMAL: U8 = 6u8
+const NOISE_DISPLACE: U8 = 7u8
+const BOOLEAN_CSG: U8 = 8u8
+const SUBDIVIDE: U8 = 9u8
+const BEVEL: U8 = 10u8
+const MIRROR: U8 = 11u8
+const GEO_ARRAY: U8 = 12u8
+const AUTO_UV: U8 = 13u8
+
+data GeoNode(val kind: U8, val a: U64, val b: U64, val origin: Vec3, val vector: Vec3,
+    val amount: F32, val frequency: F32, val count: U32, val seed: U32, val mode: U8,
+    val source: TriMesh, val field: Sdf, val path: Buf<Vec3>, val profile: Buf<Vec2>)
+
+fun geoNode(kind: U8, a: U64 = 0u64, b: U64 = 0u64, origin: Vec3? = null, vector: Vec3? = null,
+    amount: F32 = 1.0f32, frequency: F32 = 1.0f32, count: U32 = 1u32, seed: U32 = 1u32,
+    mode: U8 = 0u8, source: TriMesh? = null, field: Sdf? = null, path: Buf<Vec3>? = null,
+    profile: Buf<Vec2>? = null): GeoNode =
+  GeoNode(kind, a, b, origin ?: Vec3(), vector ?: gray(1.0f32), amount, frequency, count,
+    seed, mode, source ?: TriMesh(), field ?: Sdf(Buf<SdfOp>()), path ?: Buf<Vec3>(), profile ?: Buf<Vec2>())
+
+private fun nodeCage(mesh: &TriMesh): Poly {
+  val soup = cadWeld(mesh)
+  var cage = newPoly()
+  for (i in 0u64 until soup.px.len) {
+    cage.addPoint(Vec3(soup.px[i].toF32(), soup.py[i].toF32(), soup.pz[i].toF32()))
+  }
+  for (t in 0u64 until soup.ta.len) {
+    cage.corner.push(soup.ta[t]); cage.corner.push(soup.tb[t]); cage.corner.push(soup.tc[t])
+    cage.closeFace(0u8)
+  }
+  for (i in 0u64 until soup.src.len) {
+    val t = soup.src[i].toU64()
+    val ids = [mesh.ia[t], mesh.ib[t], mesh.ic[t]]
+    for (j in 0u64 until 3u64) {
+      val k = ids[j].toU64()
+      cage.uv.push(Vec2(mesh.u[k], mesh.v[k]))
+    }
+  }
+  cage
+}
+
+private fun nodeInstances(proto: &TriMesh, points: &Buf<ScatterPoint>, align: Bool): TriMesh {
+  var out = TriMesh()
+  for (i in 0u64 until points.len) {
+    val p = points[i]
+    val z = if (align) { p.normal.norm() } else { Vec3(0.0f32, 0.0f32, 1.0f32) }
+    val ref = if (z.y.abs() < 0.99f32) { Vec3(0.0f32, 1.0f32) } else { Vec3(1.0f32) }
+    val x = ref.cross(z).norm()
+    val y = z.cross(x)
+    val base = out.vertexCount().truncU32()
+    for (k in 0u64 until proto.vertexCount()) {
+      val q = proto.position(k)
+      val n = proto.normal(k)
+      val id = out.addVertex(p.pos + x.scale(q.x) + y.scale(q.y) + z.scale(q.z), proto.u[k], proto.v[k])
+      out.setNormal(id.toU64(), x.scale(n.x) + y.scale(n.y) + z.scale(n.z))
+    }
+    for (t in 0u64 until proto.triangleCount()) { out.addTriangle(base + proto.ia[t], base + proto.ib[t], base + proto.ic[t]) }
+  }
+  out
+}
+
+fun evaluateGeo(nodes: &Buf<GeoNode>, root: U64): Result<TriMesh, String> {
+  if (root >= nodes.len) { return Err("Missing graph output") }
+  var meshes = Buf<TriMesh>()
+  var clouds = Buf<Buf<ScatterPoint>>()
+  for (i in 0u64 until root + 1u64) {
+    val op = nodes[i].share()
+    val kind = op.kind
+    if ((kind >= SCATTER && op.a >= i) || ((kind == SCATTER || kind == BOOLEAN_CSG) && op.b >= i)) {
+      return Err("Node input must precede its consumer")
+    }
+    var cloud = Buf<ScatterPoint>()
+    var out = TriMesh()
+    if (kind == GEO_BOX) { out = boxMesh(op.origin, op.vector) }
+    else if (kind == GEO_CYLINDER) { out = cylinderMesh(op.origin, op.amount, op.vector.z, op.count) }
+    else if (kind == GEO_MESH) { out = op.source.share() }
+    else if (kind == GEO_FIELD) { out = sdfMesh(op.field, op.origin, op.vector, op.count) }
+    else if (kind == CURVE_SWEEP) { out = sweep(op.path, Buf<F32>(), op.profile, true, false, true) }
+    else if (kind == SCATTER) {
+      cloud = scatterPoisson(meshes[op.a], op.count, op.amount, op.seed, ScatterFilter(maxSlope = PI))
+      out = nodeInstances(meshes[op.b], cloud, false)
+    } else if (kind == ALIGN_TO_NORMAL) {
+      if (nodes[op.a].kind != SCATTER) { return Err("Alignment requires Scatter") }
+      out = nodeInstances(meshes[nodes[op.a].b], clouds[op.a], true)
+    } else if (kind == BOOLEAN_CSG) {
+      if (op.mode > CSG_INTERSECT) { return Err("Unknown CSG operation") }
+      val cut = csgBoolean(meshes[op.a], meshes[op.b], op.mode)
+      if (!cut.ok) { return Err("Could not close Boolean surface") }
+      out = cut.mesh.share()
+    } else if (kind == BEVEL) {
+      if (!isConvex(meshes[op.a])) { return Err("Bevel requires a convex input") }
+      out = bevel(meshes[op.a], op.amount, op.count)
+    } else {
+      var cage = nodeCage(meshes[op.a])
+      if (kind == SUBDIVIDE) { cage = cage.subdivided(op.count) }
+      else if (kind == MIRROR) { cage.mirror(op.mode) }
+      else if (kind == GEO_ARRAY) {
+        if (op.count == 0u32) { cage = newPoly() } else { cage.array(op.count, op.vector) }
+      } else if (kind == AUTO_UV && op.amount > 0.0f32) { cage.mapBox(op.amount) }
+      else if (kind == NOISE_DISPLACE) {
+        val scale = op.frequency
+        val amplitude = op.amount
+        val seed = op.seed
+        cage.displace { p, n -> amplitude * noiseAt(p.scale(scale), seed) }
+      } else { return Err("Invalid modifier") }
+      out = cage.toTriMesh()
+    }
+    meshes.push(out); clouds.push(cloud)
+  }
+  Ok(meshes[root].share())
+}
+
+// Dispatch X over prototype vertices and Y over placements. Use the same
+// basis for positions and normals. A zero align flag realizes plain Scatter.
+@gpu data Placement(val point: Float3, val normal: Float3)
+@gpu data InstancePass(val vertices: U32, val copies: U32, val align: U32)
+@gpu fun nodeCross(a: Float3, b: Float3): Float3 { a.yzx * b.zxy - a.zxy * b.yzx }
+
+@compute @workgroup_size(64)
+fun realizeInstances(@builtin(global_invocation_id) gid: UInt3,
+    @binding(0) cfg: &InstancePass, @binding(1) proto: &Array<Placement, 1048576>,
+    @binding(2) sites: &Array<Placement, 1048576>, @binding(3) out: &mut Array<Placement, 4194304>) {
+  if (gid.x < cfg.vertices && gid.y < cfg.copies) {
+    val pt = sites[gid.y]
+    val vert = proto[gid.x]
+    var z = Float3(0.0, 0.0, 1.0)
+    if (cfg.align != 0u32 && dot(pt.normal, pt.normal) > 0.000000000001) { z = normalize(pt.normal) }
+    var axis = Float3(0.0, 1.0, 0.0)
+    if (abs(z.y) >= 0.99) { axis = Float3(1.0, 0.0, 0.0) }
+    val x = normalize(nodeCross(axis, z))
+    val y = nodeCross(z, x)
+    val q = vert.point
+    val n = vert.normal
+    val id = gid.y *% cfg.vertices +% gid.x
+    out[id] = Placement(pt.point + x * q.x + y * q.y + z * q.z, x * n.x + y * n.y + z * n.z)
+  }
+}

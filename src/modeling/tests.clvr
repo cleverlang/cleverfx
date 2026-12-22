@@ -2,6 +2,7 @@ package cleverfx
 import std.*
 import self.math.*
 import self.geo.mesh.*
+import self.geo.spatial.*
 
 private fun oceanChecks(): Bool {
   var waves = Buf<OceanWave>()
@@ -54,6 +55,47 @@ private fun fractureChecks(): Bool {
 private fun main(io: Io): U8 {
   if (!oceanChecks()) { io.out.println(b"FAIL ocean"); return 1u8 }
   if (!fractureChecks()) { io.out.println(b"FAIL fracture"); return 2u8 }
+  if (!fieldChecks()) { io.out.println(b"FAIL field"); return 3u8 }
+  if (!graphChecks()) { io.out.println(b"FAIL nodes"); return 4u8 }
+  io.out.println(b"PASS closed CSG, shell, gyroid and geometry graph replay")
   io.out.println(b"PASS ocean replay, seams, foam and shard topology, volume, mass, inertia")
   0u8
+}
+private fun fieldChecks(): Bool {
+  val ball = sdfSphere(Vec3(), 0.8f32)
+  val box = sdfBox(Vec3(), gray(0.7f32), 0.12f32)
+  val bore = sdfSphere(Vec3(0.6f32), 0.42f32)
+  val solid = ball.combine(box, CSG_UNION, 0.12f32).combine(bore, CSG_DIFF, 0.06f32)
+  if (solid.distance(Vec3(0.6f32)) <= 0.0f32 || ball.distance(Vec3()) != -0.8f32) { return false }
+  val mesh = sdfMesh(solid, gray(-1.0f32), gray(1.0f32), 20u32)
+  if (!mesh.validate().watertight || meshVolume(mesh) < 1.0f64) { return false }
+  val shell = sdfMesh(ball.shell(0.12f32), gray(-1.0f32), gray(1.0f32), 20u32)
+  if (!shell.validate().watertight || meshVolume(shell) <= 0.0f64) { return false }
+  val lattice = sdfGyroid(Vec3(), 5.0f32, 0.08f32).combine(box, CSG_INTERSECT, 0.03f32)
+  sdfMesh(lattice, gray(-1.0f32), gray(1.0f32), 24u32).validate().watertight
+}
+
+private fun graphChecks(): Bool {
+  var nodes = Buf<GeoNode>()
+  nodes.push(geoNode(GEO_BOX, origin = Vec3(1.5f32)))
+  nodes.push(geoNode(GEO_BOX, vector = gray(0.03f32)))
+  nodes.push(geoNode(SCATTER, a = 0u64, b = 1u64, count = 8u32, amount = 0.2f32))
+  nodes.push(geoNode(ALIGN_TO_NORMAL, a = 2u64))
+  nodes.push(geoNode(MIRROR, a = 3u64))
+  nodes.push(geoNode(GEO_ARRAY, a = 4u64, count = 2u32, vector = Vec3(8.0f32)))
+  nodes.push(geoNode(SUBDIVIDE, a = 5u64))
+  nodes.push(geoNode(NOISE_DISPLACE, a = 6u64, amount = 0.002f32))
+  nodes.push(geoNode(AUTO_UV, a = 7u64))
+  val r = evaluateGeo(nodes, 8u64)
+  when (r) {
+    is Err -> false
+    is Ok -> {
+      val repeat = evaluateGeo(nodes, 8u64)
+      when (repeat) {
+        is Err -> false
+        is Ok -> r.value.triangleCount() == 2304u64 && r.value.validate(true).watertight &&
+          repeat.value.vx[5u64] == r.value.vx[5u64] && nodes[0u64].origin.x == 1.5f32
+      }
+    }
+  }
 }
