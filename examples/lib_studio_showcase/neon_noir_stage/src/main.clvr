@@ -1,0 +1,122 @@
+import std.*
+import cleverfx.*
+import cleverfx.lib.materials.*
+import cleverfx.lib.studio.*
+import cleverfx.lib.motion.*
+
+// Pleats change phase and amplitude towards the hem. Keep them continuous
+// so the velvet's grazing sheen rolls unbroken through each fold.
+fun curtain(): TriMesh {
+  var cloth = TriMesh()
+  for (j in 0u32 until 25u32) {
+    val v = j.toF32() / 24.0f32
+    for (i in 0u32 until 449u32) {
+      val x = i.toF32() / 32.0f32 - 7.0f32
+      val phase = 11.0f32 * x + 0.34f32 * (x * 6.0f32 + v * 3.0f32).sin() + 0.67f32 * v * (2.0f32 * x).cos()
+      val depth = (0.17f32 - 0.06f32 * v) * (phase.sin() + 0.22f32 * (2.0f32 * phase).sin())
+      val p = cloth.addVertex(v3(x, 3.7f32 + depth, 0.001f32 + 4.7f32 * v + 0.0008f32 * phase.cos()))
+      if (i > 0u32 && j > 0u32) {
+        cloth.addTriangle(p - 450u32, p - 449u32, p)
+        cloth.addTriangle(p - 450u32, p, p - 1u32)
+      }
+    }
+  }
+  cloth.recomputeSmoothNormals()
+  cloth
+}
+
+fun Scene.ribbonMic(&mut this) {
+  val chrome = metal(Metal(col = rgb(0.55f32, 0.556f32, 0.554f32), rough = 0.218f32,
+    aniso = 0.69f32, anisoAxis = v3(1.0f32, 0.0f32, 0.0f32)))
+  val mirror = chromeMirror()
+  val black = anodizedAluminumBlack()
+  val grille = carbonFiberWeave()
+  val gold = brassMachined()
+  val light = neonCrimson()
+
+  cyl(Cyl(a = Vec3(), b = v3(0.0f32, 0.0f32, 0.078f32), r = 0.54f32, mat = black))
+  torus(Torus(c = v3(0.0f32, 0.0f32, 0.064f32), major = 0.522f32, minor = 0.021f32, mat = mirror))
+  cyl(Cyl(a = v3(0.0f32, 0.0f32, 0.078f32), b = v3(0.0f32, 0.0f32, 0.105f32), r = 0.458f32, mat = chrome))
+  cyl(Cyl(a = v3(0.0f32, 0.0f32, 0.105f32), b = v3(0.0f32, 0.0f32, 0.24f32), r = 0.137f32, mat = black))
+  cyl(Cyl(a = v3(0.0f32, 0.0f32, 0.24f32), b = v3(0.0f32, 0.0f32, 0.82f32), r = 0.073f32, mat = mirror))
+  for (i in 0u32 until 3u32) {
+    torus(Torus(c = v3(0.0f32, 0.0f32, 0.185f32 + i.toF32() * 0.024f32), major = 0.136f32, minor = 0.006f32, mat = gold))
+  }
+  rbox(RBox(c = v3(0.0f32, 0.0f32, 0.848f32), half = v3(0.545f32, 0.094f32, 0.063f32), r = 0.058f32, mat = chrome))
+  for (i in 0u32 until 2u32) {
+    val s = if (i == 0u32) { -1.0f32 } else { 1.0f32 }
+    rbox(RBox(c = v3(0.496f32 * s, 0.0f32, 1.249f32), half = v3(0.05f32, 0.094f32, 0.452f32), r = 0.049f32, mat = chrome))
+    cyl(Cyl(a = v3(0.389f32 * s, 0.0f32, 1.596f32), b = v3(0.583f32 * s, 0.0f32, 1.596f32), r = 0.091f32, mat = gold))
+    cyl(Cyl(a = v3(0.583f32 * s, 0.0f32, 1.596f32), b = v3(0.611f32 * s, 0.0f32, 1.596f32), r = 0.077f32, mat = mirror))
+  }
+  // Rounded slats wrap past the sides of the recessed dark grille.
+  rbox(RBox(c = v3(0.0f32, 0.0f32, 1.597f32), half = v3(0.382f32, 0.233f32, 0.584f32), r = 0.167f32, mat = grille))
+  for (i in 0u32 until 13u32) {
+    val d = i.toF32() - 6.0f32
+    val taper = 0.075f32 * (d / 6.0f32) * (d / 6.0f32)
+    val z = 1.597f32 + 0.083f32 * d
+    rbox(RBox(c = v3(0.0f32, 0.0f32, z), half = v3(0.416f32 - taper, 0.276f32 - taper * 0.48f32, 0.022f32),
+      r = 0.021f32, mat = chrome))
+  }
+  for (i in 0u32 until 2u32) {
+    val s = if (i == 0u32) { -1.0f32 } else { 1.0f32 }
+    rbox(RBox(c = v3(0.0f32, 0.0f32, 1.597f32 + s * 0.549f32), half = v3(0.304f32, 0.206f32, 0.056f32), r = 0.054f32, mat = chrome))
+  }
+  rbox(RBox(c = v3(0.0f32, -0.265f32, 1.597f32), half = v3(0.05f32, 0.027f32, 0.503f32), r = 0.023f32, mat = mirror))
+  cyl(Cyl(a = v3(0.0f32, -0.29f32, 1.597f32), b = v3(0.0f32, -0.322f32, 1.597f32), r = 0.102f32, mat = black))
+  torus(Torus(c = v3(0.0f32, -0.324f32, 1.597f32), axis = 121u8, major = 0.091f32, minor = 0.009f32, mat = gold))
+  for (i in 0u32 until 5u32) {
+    val d = i.toF32() - 2.0f32
+    val h = 0.053f32 - 0.015f32 * d.abs()
+    cyl(Cyl(a = v3(0.021f32 * d, -0.327f32, 1.597f32 - h), b = v3(0.021f32 * d, -0.327f32, 1.597f32 + h),
+      r = 0.005f32, mat = light))
+  }
+}
+
+fun main(io: Io): U8 {
+  val (stdout, _, _, _, _, _, _, _) = io
+  var out = stdout
+  runScene(out) {
+    camera(Cam(pos = v3(1.28f32, -6.9f32, 1.64f32), target = v3(0.0f32, 0.0f32, 1.04f32),
+      lens = 48.0f32, focus = v3(0.0f32, -0.26f32, 1.59f32), fstop = 2.4f32))
+    neonRainNoir()
+    bounces(Bounces(glossy = 7u32, total = 10u32, clamp = 24.0f32))
+    val red = velvetCrimson()
+    val cyan = neonCyan()
+    val hot = neonCrimson()
+    val steel = gunmetalSatin()
+    triMesh(curtain(), red)
+    ribbonMic()
+    studioBank(v3(-0.52f32, -3.8f32, 1.41f32), v3(0.0f32, 0.0f32, 1.59f32), 0.16f32, 2.8f32, rgb(5.4f32, 6.9f32, 8.8f32))
+    studioBank(v3(2.14f32, -2.58f32, 1.4f32), v3(0.0f32, 0.0f32, 1.25f32), 0.24f32, 2.8f32, rgb(6.0f32, 2.1f32, 1.65f32))
+    // A few grazing concentric wavelets break up the reflected tubes.
+    val rain = waterClear()
+    val drops = [v3(-1.34f32, -0.46f32, 0.002f32), v3(1.64f32, 0.66f32, 0.002f32), v3(-0.94f32, 0.91f32, 0.002f32),
+      v3(0.91f32, -0.81f32, 0.002f32), v3(2.12f32, -0.29f32, 0.002f32)]
+    for (i in 0u64 until 5u64) {
+      val r = 0.087f32 + 0.031f32 * i.toF32()
+      torus(Torus(c = drops[i], major = r, minor = 0.004f32, mat = rain))
+      torus(Torus(c = drops[i], major = r + 0.058f32, minor = 0.003f32, mat = rain))
+    }
+    studioBank(v3(-1.2f32, -3.1f32, 3.3f32), v3(0.0f32, 0.0f32, 1.52f32), 1.32f32, 1.2f32, rgb(3.6f32, 3.4f32, 3.7f32))
+    studioBank(v3(-0.48f32, 1.72f32, 1.98f32), v3(0.0f32, 0.0f32, 1.68f32), 0.48f32, 1.1f32, rgb(0.15f32, 6.4f32, 9.1f32))
+    for (i in 0u32 until 2u32) {
+      val s = if (i == 0u32) { -1.0f32 } else { 1.0f32 }
+      val tube = if (i == 0u32) { cyan } else { hot }
+      for (j in 0u32 until 4u32) {
+        val d = j.toF32()
+        val p = v3(-0.42f32 + s * (1.52f32 + d * 0.284f32), 2.31f32, 0.0f32)
+        val h = 1.06f32 + d * 0.48f32
+        cyl(Cyl(a = p, b = p + v3(0.0f32, 0.0f32, 0.13f32), r = 0.058f32, mat = steel))
+        cyl(Cyl(a = p + v3(0.0f32, 0.0f32, 0.13f32), b = p + v3(0.0f32, 0.0f32, h), r = 0.018f32, mat = tube))
+      }
+    }
+    // Small stage-fog banks sit behind the grille to retain a crisp silhouette.
+    dustPuffs(DustPuffs(density = 0.31f32, albedo = rgb(0.56f32, 0.74f32, 0.85f32),
+      g = 0.54f32, multiScatter = 0.48f32, res = 96u32, noiseFreq = 2.1f32))
+    dustPuff(DustPuff(pos = v3(-0.88f32, 1.28f32, 1.42f32), time = -0.52f32, radius = 1.2f32,
+      growth = 0.15f32, rise = 0.28f32, life = 4.0f32))
+    dustPuff(DustPuff(pos = v3(0.79f32, 0.98f32, 0.43f32), time = -0.63f32, radius = 0.98f32,
+      growth = 0.24f32, rise = 0.19f32, life = 4.0f32))
+  }
+}

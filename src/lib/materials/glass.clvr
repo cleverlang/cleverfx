@@ -1,0 +1,55 @@
+package cleverfx
+import self.math.*
+import self.scene.*
+import self.types.*
+
+// Use closed, consistently wound solids. Absorption is per metre, leaving
+// the interface neutral so the tint builds with path length. Zero roughness
+// preserves the specular path through dispersive optics.
+
+fun Scene.crownGlass(&mut this): Mat =
+  this.glass(Glass(col = gray(1.0f32), ior = 1.5168f32, abbe = 64.17f32,
+    absorb = rgb(0.016f32, 0.008f32, 0.021f32)))
+
+fun Scene.flintDispersionGlass(&mut this): Mat =
+  this.glass(Glass(col = gray(1.0f32), ior = 1.72f32, abbe = 20.0f32,
+    absorb = rgb(0.006f32, 0.008f32, 0.017f32)))
+
+fun Scene.sapphireCrystal(&mut this): Mat =
+  this.glass(Glass(col = gray(1.0f32), ior = 1.768f32, abbe = 72.2f32,
+    absorb = rgb(0.105f32, 0.046f32, 0.014f32)))
+
+fun Scene.diamondOptical(&mut this): Mat =
+  this.glass(Glass(col = gray(1.0f32), ior = 2.417f32, abbe = 55.3f32))
+
+fun Scene.frostedGlass(&mut this): Mat =
+  this.glass(Glass(col = gray(1.0f32), ior = 1.52f32, rough = 0.29f32,
+    absorb = rgb(0.065f32, 0.018f32, 0.032f32)))
+
+fun Scene.smokedGlass(&mut this): Mat =
+  this.glass(Glass(col = gray(1.0f32), ior = 1.51f32, rough = 0.014f32,
+    absorb = rgb(2.45f32, 2.27f32, 2.05f32)))
+
+fun Scene.amberBottleGlass(&mut this): Mat =
+  this.glass(Glass(col = gray(1.0f32), ior = 1.518f32, abbe = 59.0f32,
+    absorb = rgb(0.78f32, 5.7f32, 18.5f32)))
+
+fun Scene.emeraldCrystal(&mut this): Mat =
+  this.glass(Glass(col = gray(1.0f32), ior = 1.583f32, abbe = 43.0f32,
+    absorb = rgb(6.8f32, 0.48f32, 3.4f32)))
+
+fun Scene.dichroicGlass(&mut this): Mat =
+  this.glass(Glass(col = gray(1.0f32), ior = 1.517f32, abbe = 64.0f32,
+    filmNm = 476.0f32, filmIor = 2.3f32, filmVar = 0.018f32))
+
+fun Scene.iceClear(&mut this): Mat =
+  this.glass(Glass(col = gray(1.0f32), ior = 1.309f32, abbe = 65.0f32, rough = 0.019f32,
+    absorb = rgb(0.38f32, 0.092f32, 0.03f32)))
+
+fun Scene.waterClear(&mut this): Mat =
+  this.water(Water(col = gray(1.0f32), ior = 1.333f32, rough = 0.003f32,
+    absorb = rgb(0.28f32, 0.055f32, 0.025f32), waveAmp = 0.0f32))
+
+fun Scene.acrylicClear(&mut this): Mat =
+  this.glass(Glass(col = gray(1.0f32), ior = 1.49f32, abbe = 57.0f32, rough = 0.008f32,
+    absorb = rgb(0.023f32, 0.012f32, 0.018f32)))

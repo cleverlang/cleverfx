@@ -1,0 +1,82 @@
+package cleverfx
+import self.math.*
+import self.scene.*
+import self.types.*
+
+// Fuzz is a grazing sheen. Silk uses an anisotropic, lightly scattering
+// surface approximation. Hair and foliage need strands and thin sheets.
+
+fun Scene.silkSheer(&mut this): Mat =
+  this.plastic(Plastic(col = rgb(0.73f32, 0.626f32, 0.53f32), rough = 0.26f32, aniso = 0.73f32,
+    sheen = 0.53f32, sheenCol = rgb(1.0f32, 0.879f32, 0.775f32), sheenRough = 0.28f32,
+    subsurface = 0.21f32, sssRadius = rgb(1.0f32, 0.91f32, 0.82f32), sssScale = 0.001f32))
+
+fun Scene.velvetCrimson(&mut this): Mat =
+  this.plastic(Plastic(col = rgb(0.244f32, 0.004f32, 0.014f32), rough = 0.79f32, ior = 1.32f32,
+    sheen = 0.94f32, sheenCol = rgb(0.82f32, 0.119f32, 0.164f32), sheenRough = 0.46f32))
+
+fun Scene.velvetEmerald(&mut this): Mat =
+  this.plastic(Plastic(col = rgb(0.005f32, 0.131f32, 0.06f32), rough = 0.76f32, ior = 1.33f32,
+    sheen = 0.87f32, sheenCol = rgb(0.117f32, 0.63f32, 0.36f32), sheenRough = 0.42f32))
+
+fun Scene.denimIndigo(&mut this): Mat =
+  this.plastic(Plastic(col = rgb(0.025f32, 0.056f32, 0.133f32), rough = 0.74f32, aniso = 0.27f32,
+    pattern = PAT_STRIPE, patScale = 180.0f32, patCol2 = rgb(0.066f32, 0.117f32, 0.205f32),
+    sheen = 0.35f32, sheenCol = rgb(0.406f32, 0.511f32, 0.69f32), sheenRough = 0.68f32))
+
+fun Scene.linenWarm(&mut this): Mat =
+  this.plastic(Plastic(col = rgb(0.592f32, 0.467f32, 0.307f32), rough = 0.81f32,
+    pattern = PAT_CHECKER, patScale = 210.0f32, patCol2 = rgb(0.49f32, 0.368f32, 0.26f32),
+    sheen = 0.28f32, sheenCol = rgb(0.85f32, 0.747f32, 0.572f32), sheenRough = 0.69f32))
+
+fun Scene.woolFelt(&mut this): Mat =
+  this.plastic(Plastic(col = rgb(0.18f32, 0.168f32, 0.149f32), rough = 0.91f32,
+    sheen = 0.72f32, sheenCol = rgb(0.528f32, 0.487f32, 0.441f32), sheenRough = 0.81f32))
+
+fun Scene.carbonFiberWeave(&mut this): Mat =
+  this.plastic(Plastic(col = rgb(0.011f32, 0.013f32, 0.016f32), rough = 0.36f32, aniso = 0.74f32, anisoRot = 0.7854f32,
+    pattern = PAT_CHECKER, patScale = 92.0f32, patCol2 = rgb(0.046f32, 0.054f32, 0.059f32),
+    coat = 0.84f32, coatRough = 0.12f32))
+
+fun Scene.leatherBlackMatte(&mut this): Mat =
+  this.plastic(Plastic(col = rgb(0.019f32, 0.016f32, 0.015f32), rough = 0.56f32,
+    pattern = PAT_CONCRETE, patScale = 22.0f32, patCol2 = rgb(0.008f32, 0.007f32, 0.006f32),
+    sheen = 0.12f32, sheenCol = gray(0.17f32)))
+
+fun Scene.leatherCognac(&mut this): Mat =
+  this.plastic(Plastic(col = rgb(0.307f32, 0.073f32, 0.019f32), rough = 0.455f32, coat = 0.23f32, coatRough = 0.32f32,
+    pattern = PAT_CONCRETE, patScale = 16.0f32, patCol2 = rgb(0.146f32, 0.031f32, 0.008f32)))
+
+fun Scene.walnutOiled(&mut this): Mat =
+  this.plastic(Plastic(col = rgb(0.232f32, 0.081f32, 0.031f32), rough = 0.38f32, coat = 0.37f32, coatRough = 0.23f32,
+    pattern = PAT_WOOD, patScale = 3.4f32, patCol2 = rgb(0.061f32, 0.02f32, 0.009f32)))
+
+fun Scene.hinokiCedar(&mut this): Mat =
+  this.plastic(Plastic(col = rgb(0.697f32, 0.475f32, 0.269f32), rough = 0.53f32, aniso = 0.18f32,
+    pattern = PAT_WOOD, patScale = 2.1f32, patCol2 = rgb(0.477f32, 0.247f32, 0.117f32)))
+
+fun Scene.charredWood(&mut this): Mat =
+  this.clay(Clay(col = rgb(0.024f32, 0.02f32, 0.018f32), rough = 0.84f32, bump = 0.05f32, bumpScale = 38.0f32,
+    sss = 0.0f32, pattern = PAT_WOOD, patScale = 3.8f32, patCol2 = gray(0.006f32)))
+
+fun Scene.bambooNatural(&mut this): Mat =
+  this.plastic(Plastic(col = rgb(0.495f32, 0.383f32, 0.142f32), rough = 0.41f32, aniso = 0.42f32,
+    pattern = PAT_WOOD, patScale = 7.0f32, patCol2 = rgb(0.257f32, 0.163f32, 0.053f32)))
+
+fun Scene.waxCandle(&mut this): Mat =
+  this.plastic(Plastic(col = rgb(0.89f32, 0.75f32, 0.546f32), rough = 0.4f32, ior = 1.44f32,
+    subsurface = 0.91f32, sssRadius = rgb(1.0f32, 0.54f32, 0.243f32), sssScale = 0.028f32, sssAniso = 0.42f32))
+
+fun Scene.rubberMatte(&mut this): Mat =
+  this.plastic(Plastic(col = rgb(0.018f32, 0.019f32, 0.02f32), rough = 0.78f32, ior = 1.52f32))
+
+fun Scene.siliconeSoft(&mut this): Mat =
+  this.plastic(Plastic(col = rgb(0.436f32, 0.617f32, 0.572f32), rough = 0.58f32, ior = 1.41f32,
+    subsurface = 0.47f32, sssRadius = rgb(0.8f32, 1.0f32, 0.9f32), sssScale = 0.005f32))
+
+fun Scene.chestnutHair(&mut this): Mat =
+  this.hairMat(HairMat(melanin = 0.57f32, redness = 0.46f32, rough = 0.31f32, radial = 0.36f32, vary = 0.21f32))
+
+fun Scene.laurelLeaf(&mut this): Mat =
+  this.foliage(Foliage(col = rgb(0.036f32, 0.143f32, 0.032f32), rough = 0.27f32, translucency = 0.84f32,
+    transTint = rgb(0.8f32, 1.0f32, 0.48f32), leafVar = 0.42f32))

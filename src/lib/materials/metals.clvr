@@ -1,0 +1,57 @@
+package cleverfx
+import self.math.*
+import self.scene.*
+import self.types.*
+
+// Linear RGB reflectance at normal incidence. The brush axis follows world Z.
+// Anodising, tarnish and patina use effective colours for the finished surface.
+// The opaque oxide on verdigris is predominantly diffuse.
+
+fun Scene.titaniumBrushed(&mut this): Mat =
+  this.metal(Metal(col = rgb(0.542f32, 0.497f32, 0.449f32), rough = 0.34f32,
+    aniso = 0.74f32, anisoAxis = v3(0.0f32, 0.0f32, 1.0f32)))
+
+fun Scene.anodizedAluminumSilver(&mut this): Mat =
+  this.metal(Metal(col = rgb(0.79f32, 0.814f32, 0.84f32), rough = 0.29f32,
+    aniso = 0.32f32, anisoAxis = v3(1.0f32, 0.0f32, 0.0f32)))
+
+fun Scene.anodizedAluminumBlack(&mut this): Mat =
+  this.metal(Metal(col = rgb(0.053f32, 0.059f32, 0.071f32), rough = 0.28f32,
+    aniso = 0.38f32, anisoAxis = v3(0.0f32, 0.0f32, 1.0f32)))
+
+fun Scene.gold24k(&mut this): Mat =
+  this.metal(Metal(col = rgb(1.0f32, 0.766f32, 0.336f32), rough = 0.135f32))
+
+fun Scene.roseGold(&mut this): Mat =
+  this.metal(Metal(col = rgb(0.978f32, 0.586f32, 0.458f32), rough = 0.18f32))
+
+fun Scene.copperPolished(&mut this): Mat =
+  this.metal(Metal(col = rgb(0.955f32, 0.638f32, 0.538f32), rough = 0.095f32))
+
+fun Scene.copperPatina(&mut this): Mat =
+  this.plastic(Plastic(col = rgb(0.046f32, 0.266f32, 0.188f32), rough = 0.59f32, ior = 1.62f32,
+    pattern = PAT_CONCRETE, patScale = 4.8f32, patCol2 = rgb(0.17f32, 0.09f32, 0.045f32)))
+
+fun Scene.bronzeAged(&mut this): Mat =
+  this.metal(Metal(col = rgb(0.472f32, 0.254f32, 0.103f32), rough = 0.41f32,
+    pattern = PAT_CONCRETE, patScale = 3.2f32, patCol2 = rgb(0.125f32, 0.084f32, 0.044f32)))
+
+fun Scene.chromeMirror(&mut this): Mat =
+  this.metal(Metal(col = rgb(0.55f32, 0.556f32, 0.554f32), rough = 0.022f32))
+
+fun Scene.gunmetalSatin(&mut this): Mat =
+  this.metal(Metal(col = rgb(0.156f32, 0.182f32, 0.216f32), rough = 0.31f32, aniso = 0.22f32))
+
+fun Scene.stainlessBrushed(&mut this): Mat =
+  this.metal(Metal(col = rgb(0.566f32, 0.577f32, 0.592f32), rough = 0.27f32,
+    aniso = 0.81f32, anisoAxis = v3(1.0f32, 0.0f32, 0.0f32)))
+
+fun Scene.brassMachined(&mut this): Mat =
+  this.metal(Metal(col = rgb(0.91f32, 0.655f32, 0.296f32), rough = 0.23f32,
+    aniso = 0.72f32, anisoMode = ANISO_CIRCULAR, anisoAxis = v3(0.0f32, 0.0f32, 1.0f32)))
+
+fun Scene.iridiumDark(&mut this): Mat =
+  this.metal(Metal(col = rgb(0.324f32, 0.317f32, 0.343f32), rough = 0.205f32, aniso = 0.14f32))
+
+fun Scene.platinumPolished(&mut this): Mat =
+  this.metal(Metal(col = rgb(0.673f32, 0.637f32, 0.585f32), rough = 0.08f32))

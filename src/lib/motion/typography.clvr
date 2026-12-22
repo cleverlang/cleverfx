@@ -1,0 +1,63 @@
+package cleverfx
+import self.math.*
+import self.types.*
+import self.scene.*
+import self.canvas2d.*
+import self.font.*
+import self.geo.text3d.*
+import self.modeling.*
+
+// Times are seconds since cue. Coordinates are on the 1920 x 1080 artboard,
+// measured from the lower left. x, y locate the display line's baseline.
+fun Canvas2D.titleCard(&mut this, title: String, kicker: String, t: F32,
+    x: F32 = 128.0f32, y: F32 = 505.0f32, size: F32 = 112.0f32, accent: Vec3? = null) {
+  if (t <= 0.0f32) { return }
+  val ink = accent ?: rgb(0.72f32, 0.81f32, 0.92f32)
+  val p = easeOutExpo(t / 0.62f32)
+  this.rect(x, y + size * 1.13f32, 55.0f32 * p, 3.0f32, ink, p)
+  this.text(kicker, x + 78.0f32, y + size * 1.13f32 - 7.0f32, 22.0f32, ink, p,
+    tracking = 3.0f32, face = FACE_MONO)
+  this.kineticText(title, x, y, size, t, start = 0.09f32, stagger = 0.034f32,
+    rise = 0.25f32, tracking = -size * 0.04f32, shadow = 0.24f32, face = FACE_SANS)
+}
+
+fun Canvas2D.specBadge(&mut this, label: String, t: F32, x: F32 = 128.0f32, y: F32 = 360.0f32,
+    accent: Vec3? = null) {
+  if (t <= 0.0f32) { return }
+  val ink = accent ?: rgb(0.72f32, 0.81f32, 0.92f32)
+  val p = easeOutExpo(t / 0.49f32)
+  val width = this.textWidth(label, 23.0f32, 1.0f32, FACE_MONO) + 60.0f32
+  val left = x - 20.0f32 * (1.0f32 - p)
+  this.rect(left, y, width, 55.0f32, ink, 0.54f32 * p, 9.0f32, 1.6f32)
+  this.circle(left + 19.0f32, y + 27.5f32, 4.0f32, ink, p)
+  this.text(label, left + 36.0f32, y + 19.0f32, 23.0f32, ink, p, tracking = 1.0f32, face = FACE_MONO)
+}
+
+fun Canvas2D.beatSlamHeadline(&mut this, title: String, t: F32, bpm: F32 = 120.0f32,
+    x: F32 = 960.0f32, y: F32 = 480.0f32, size: F32 = 146.0f32) {
+  if (t < 0.0f32) { return }
+  val hit = stepPulse(t, bpm)
+  val h = size * (1.0f32 + 0.17f32 * hit)
+  this.text(title, x, y - 0.36f32 * (h - size), h, align = ALIGN_MIDDLE,
+    tracking = -h * 0.046f32, shadow = 0.38f32, face = FACE_SANS_BOLD)
+}
+
+fun Canvas2D.lowerThird(&mut this, name: String, detail: String, t: F32,
+    x: F32 = 112.0f32, y: F32 = 116.0f32, accent: Vec3? = null) {
+  if (t <= 0.0f32) { return }
+  val ink = accent ?: rgb(0.85f32, 0.68f32, 0.42f32)
+  val p = easeOutExpo(t / 0.55f32)
+  val q = easeOutExpo((t - 0.12f32) / 0.55f32)
+  this.rect(x, y - 5.0f32, 4.0f32, 97.0f32 * p, ink, p)
+  this.text(name, x + 28.0f32 * p, y + 46.0f32, 54.0f32, gray(1.0f32), p, shadow = 0.32f32, face = FACE_SANS)
+  this.text(detail, x + 28.0f32 * q, y, 23.0f32, ink, q, tracking = 2.0f32, shadow = 0.28f32, face = FACE_MONO)
+}
+
+// Build the mesh once outside animate. Its baseline runs along X and its
+// bevel faces the camera at -Y. Use the returned handle with set(...).
+fun Scene.raisedTitle(&mut this, text: String, baseline: Vec3, mat: Mat,
+    size: F32 = 0.18f32, font: U8 = 1u8): Obj {
+  var letters = text3d(text, size, size * 0.12f32, size * 0.012f32, font)
+  letters.rotateEuler(v3(HALF_PI, 0.0f32, 0.0f32))
+  this.triMesh(letters, mat, pos = baseline, smooth = false)
+}

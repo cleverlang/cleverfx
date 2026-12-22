@@ -1,0 +1,5 @@
+[package]
+name = "material_vault"
+
+[deps]
+cleverfx = { path = "../../.." }

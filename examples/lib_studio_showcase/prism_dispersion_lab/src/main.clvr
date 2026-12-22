@@ -1,0 +1,93 @@
+import std.*
+import cleverfx.*
+import cleverfx.lib.materials.*
+import cleverfx.lib.studio.*
+import cleverfx.lib.motion.*
+
+// A faceted reference stone. Alternating table and girdle angles give
+// distinct crown facets. Keep all normals flat for specular transport.
+fun brilliant(): TriMesh {
+  var stone = TriMesh()
+  val tip = stone.addVertex(Vec3())
+  for (k in 0u32 until 16u32) {
+    val a = TAU * k.toF32() / 16.0f32
+    stone.addVertex(v3(0.214f32 * a.cos(), 0.214f32 * a.sin(), 0.178f32))
+    val b = a + PI / 16.0f32
+    stone.addVertex(v3(0.125f32 * b.cos(), 0.125f32 * b.sin(), 0.254f32))
+  }
+  val table = stone.addVertex(v3(0.0f32, 0.0f32, 0.254f32))
+  for (k in 0u32 until 16u32) {
+    val i = 1u32 + 2u32 * k
+    val j = 1u32 + 2u32 * ((k + 1u32) % 16u32)
+    stone.addTriangle(tip, j, i)
+    stone.addTriangle(i, j, i + 1u32)
+    stone.addTriangle(i + 1u32, j, j + 1u32)
+    stone.addTriangle(i + 1u32, j + 1u32, table)
+  }
+  stone.recomputeFlatNormals()
+  stone
+}
+
+fun main(io: Io): U8 {
+  val (stdout, _, _, _, _, _, _, _) = io
+  var out = stdout
+  runScene(out) {
+    prismOpticsBench()
+    camera(Cam(pos = v3(1.34f32, -2.7f32, 1.36f32), target = v3(0.085f32, 0.48f32, 0.143f32), lens = 40.0f32))
+    val flint = flintDispersionGlass()
+    val diamond = diamondOptical()
+    val gold = gold24k()
+    val black = anodizedAluminumBlack()
+    studioBank(v3(-0.65f32, -1.4f32, 0.75f32), v3(-0.72f32, 0.12f32, 0.19f32), 0.28f32, 1.6f32, rgb(2.5f32, 2.64f32, 3.1f32))
+    // Brass ferrule on the outside of the collimator, clear of its aperture.
+    box(Box(c = v3(-1.031f32, -0.063f32, 0.166f32), half = v3(0.012f32, 0.005f32, 0.165f32), mat = gold))
+    box(Box(c = v3(-1.031f32, -0.02f32, 0.341f32), half = v3(0.012f32, 0.044f32, 0.005f32), mat = gold))
+    val screen = clay(Clay(col = gray(0.84f32), rough = 0.95f32, sss = 0.0f32, bump = 0.0f32))
+
+    var plan = Buf<Vec2>()
+    for (i in 0u32 until 3u32) {
+      val a = (62.0f32 + 120.0f32 * i.toF32()) * PI / 180.0f32
+      plan.push(Vec2(0.288675f32 * a.cos(), 0.288675f32 * a.sin()))
+    }
+    triMesh(extrude(plan, 0.36f32, bevel = 0.003f32, bevelSegs = 2u32), flint, smooth = false)
+    torus(Torus(c = v3(0.0f32, 0.0f32, 0.003f32), major = 0.336f32, minor = 0.003f32, mat = gold))
+    torus(Torus(c = v3(0.0f32, 0.0f32, 0.002f32), major = 0.35f32, minor = 0.002f32, mat = gold))
+
+    // The receiver is normal to the nominal exit ray. Its scale is marked
+    // in 20 mm increments with long ticks every tenth of a metre.
+    val centre = v3(0.75f32, 1.36f32, 0.0f32)
+    val tangent = v3(0.87462f32, -0.48481f32, 0.0f32)
+    val normal = v3(-0.48481f32, -0.87462f32, 0.0f32)
+    var card = Buf<Vec2>()
+    for (i in 0u32 until 4u32) {
+      val u = if (i == 0u32 || i == 3u32) { -0.58f32 } else { 0.58f32 }
+      val v = if (i < 2u32) { 0.016f32 } else { -0.016f32 }
+      val p = centre + tangent.scale(u) + normal.scale(v)
+      card.push(Vec2(p.x, p.y))
+    }
+    triMesh(extrude(card, 0.61f32, bevel = 0.006f32, bevelSegs = 2u32), screen, smooth = false)
+    for (i in 0u32 until 55u32) {
+      val p = centre + tangent.scale((i.toF32() - 27.0f32) * 0.02f32) + normal.scale(0.017f32)
+      val h = if (i % 5u32 == 2u32) { 0.056f32 } else { 0.022f32 }
+      cyl(Cyl(a = p + v3(0.0f32, 0.0f32, 0.588f32 - h), b = p + v3(0.0f32, 0.0f32, 0.588f32), r = 0.0028f32, mat = black))
+    }
+    for (i in 0u32 until 2u32) {
+      val p = centre + tangent.scale(if (i == 0u32) { -0.595f32 } else { 0.595f32 })
+      cyl(Cyl(a = p, b = p + v3(0.0f32, 0.0f32, 0.621f32), r = 0.02f32, mat = gold))
+      cyl(Cyl(a = p, b = p + v3(0.0f32, 0.0f32, 0.028f32), r = 0.078f32, mat = black))
+    }
+
+    at(v3(-0.775f32, 0.54f32, 0.0f32)) {
+      cyl(Cyl(a = Vec3(), b = v3(0.0f32, 0.0f32, 0.105f32), r = 0.25f32, mat = black))
+      torus(Torus(c = v3(0.0f32, 0.0f32, 0.104f32), major = 0.242f32, minor = 0.008f32, mat = gold))
+      torus(Torus(c = v3(0.0f32, 0.0f32, 0.194f32), major = 0.127f32, minor = 0.019f32, mat = gold))
+      for (i in 0u32 until 4u32) {
+        val a = HALF_PI * i.toF32()
+        val p = v3(0.13f32 * a.cos(), 0.13f32 * a.sin(), 0.0f32)
+        cyl(Cyl(a = p + v3(0.0f32, 0.0f32, 0.105f32), b = p + v3(0.0f32, 0.0f32, 0.19f32), r = 0.012f32, mat = gold))
+      }
+      triMesh(brilliant(), diamond, pos = v3(0.0f32, 0.0f32, 0.13f32), smooth = false)
+    }
+    studioBank(v3(-1.0f32, 0.99f32, 1.0f32), v3(-0.775f32, 0.54f32, 0.34f32), 0.46f32, 0.16f32, rgb(4.6f32, 5.7f32, 8.0f32))
+  }
+}

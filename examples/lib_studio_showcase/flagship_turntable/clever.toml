@@ -1,0 +1,5 @@
+[package]
+name = "flagship_turntable"
+
+[deps]
+cleverfx = { path = "../../.." }

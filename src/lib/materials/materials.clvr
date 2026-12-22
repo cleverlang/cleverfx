@@ -1,0 +1,158 @@
+package cleverfx
+import std.*
+import self.scene.*
+import self.types.*
+
+// Iterate without mutating a scene or allocating any renderer material IDs.
+data MaterialInfo(val name: String, val family: String, val shader: String)
+
+fun materialCatalog(): Buf<MaterialInfo> {
+  var entries = Buf<MaterialInfo>()
+  entries.push(MaterialInfo("titaniumBrushed", "Metal", "metal"))
+  entries.push(MaterialInfo("anodizedAluminumSilver", "Metal", "metal"))
+  entries.push(MaterialInfo("anodizedAluminumBlack", "Metal", "metal"))
+  entries.push(MaterialInfo("gold24k", "Metal", "metal"))
+  entries.push(MaterialInfo("roseGold", "Metal", "metal"))
+  entries.push(MaterialInfo("copperPolished", "Metal", "metal"))
+  entries.push(MaterialInfo("copperPatina", "Metal", "plastic"))
+  entries.push(MaterialInfo("bronzeAged", "Metal", "metal"))
+  entries.push(MaterialInfo("chromeMirror", "Metal", "metal"))
+  entries.push(MaterialInfo("gunmetalSatin", "Metal", "metal"))
+  entries.push(MaterialInfo("stainlessBrushed", "Metal", "metal"))
+  entries.push(MaterialInfo("brassMachined", "Metal", "metal"))
+  entries.push(MaterialInfo("iridiumDark", "Metal", "metal"))
+  entries.push(MaterialInfo("platinumPolished", "Metal", "metal"))
+  entries.push(MaterialInfo("crownGlass", "Optical", "glass"))
+  entries.push(MaterialInfo("flintDispersionGlass", "Optical", "glass"))
+  entries.push(MaterialInfo("sapphireCrystal", "Optical", "glass"))
+  entries.push(MaterialInfo("diamondOptical", "Optical", "glass"))
+  entries.push(MaterialInfo("frostedGlass", "Optical", "glass"))
+  entries.push(MaterialInfo("smokedGlass", "Optical", "glass"))
+  entries.push(MaterialInfo("amberBottleGlass", "Optical", "glass"))
+  entries.push(MaterialInfo("emeraldCrystal", "Optical", "glass"))
+  entries.push(MaterialInfo("dichroicGlass", "Optical", "glass"))
+  entries.push(MaterialInfo("iceClear", "Optical", "glass"))
+  entries.push(MaterialInfo("waterClear", "Optical", "water"))
+  entries.push(MaterialInfo("acrylicClear", "Optical", "glass"))
+  entries.push(MaterialInfo("carraraMarble", "Mineral", "plastic"))
+  entries.push(MaterialInfo("neroMarquinaMarble", "Mineral", "plastic"))
+  entries.push(MaterialInfo("terrazzoWarm", "Mineral", "plastic"))
+  entries.push(MaterialInfo("rawConcrete", "Mineral", "clay"))
+  entries.push(MaterialInfo("architecturalConcrete", "Mineral", "clay"))
+  entries.push(MaterialInfo("terracottaMatte", "Mineral", "clay"))
+  entries.push(MaterialInfo("obsidianVolcanic", "Mineral", "plastic"))
+  entries.push(MaterialInfo("porcelainGlazed", "Mineral", "plastic"))
+  entries.push(MaterialInfo("matteCeramicWhite", "Mineral", "plastic"))
+  entries.push(MaterialInfo("jadeSubsurface", "Mineral", "plastic"))
+  entries.push(MaterialInfo("alabasterGlow", "Mineral", "plastic"))
+  entries.push(MaterialInfo("sandstoneWarm", "Mineral", "clay"))
+  entries.push(MaterialInfo("basaltDark", "Mineral", "clay"))
+  entries.push(MaterialInfo("silkSheer", "Organic & textile", "plastic"))
+  entries.push(MaterialInfo("velvetCrimson", "Organic & textile", "plastic"))
+  entries.push(MaterialInfo("velvetEmerald", "Organic & textile", "plastic"))
+  entries.push(MaterialInfo("denimIndigo", "Organic & textile", "plastic"))
+  entries.push(MaterialInfo("linenWarm", "Organic & textile", "plastic"))
+  entries.push(MaterialInfo("woolFelt", "Organic & textile", "plastic"))
+  entries.push(MaterialInfo("carbonFiberWeave", "Organic & textile", "plastic"))
+  entries.push(MaterialInfo("leatherBlackMatte", "Organic & textile", "plastic"))
+  entries.push(MaterialInfo("leatherCognac", "Organic & textile", "plastic"))
+  entries.push(MaterialInfo("walnutOiled", "Organic & textile", "plastic"))
+  entries.push(MaterialInfo("hinokiCedar", "Organic & textile", "plastic"))
+  entries.push(MaterialInfo("charredWood", "Organic & textile", "clay"))
+  entries.push(MaterialInfo("bambooNatural", "Organic & textile", "plastic"))
+  entries.push(MaterialInfo("waxCandle", "Organic & textile", "plastic"))
+  entries.push(MaterialInfo("rubberMatte", "Organic & textile", "plastic"))
+  entries.push(MaterialInfo("siliconeSoft", "Organic & textile", "plastic"))
+  entries.push(MaterialInfo("chestnutHair", "Organic & textile", "hairMat"))
+  entries.push(MaterialInfo("laurelLeaf", "Organic & textile", "foliage"))
+  entries.push(MaterialInfo("carPaintCrimson", "Finish & light", "plastic"))
+  entries.push(MaterialInfo("carPaintMidnight", "Finish & light", "plastic"))
+  entries.push(MaterialInfo("carPaintPearlWhite", "Finish & light", "plastic"))
+  entries.push(MaterialInfo("carPaintStealthMatte", "Finish & light", "plastic"))
+  entries.push(MaterialInfo("carPaintBritishGreen", "Finish & light", "plastic"))
+  entries.push(MaterialInfo("neonCyan", "Finish & light", "emit"))
+  entries.push(MaterialInfo("neonCrimson", "Finish & light", "emit"))
+  entries.push(MaterialInfo("neonAmber", "Finish & light", "emit"))
+  entries.push(MaterialInfo("warmTungsten", "Finish & light", "emit"))
+  entries.push(MaterialInfo("coolDaylightPanel", "Finish & light", "emit"))
+  entries.push(MaterialInfo("oledScreen", "Finish & light", "emit"))
+  entries.push(MaterialInfo("lavaEmissive", "Finish & light", "emit"))
+  entries.push(MaterialInfo("laserBeam", "Finish & light", "emit"))
+  entries
+}
+
+// Exact, case-sensitive names. A miss allocates nothing. Reuse the returned
+// handle for instances in the same scene.
+fun materialSwatch(scene: &mut Scene, name: &String): Mat? {
+  if (name == "titaniumBrushed") { return scene.titaniumBrushed() }
+  if (name == "anodizedAluminumSilver") { return scene.anodizedAluminumSilver() }
+  if (name == "anodizedAluminumBlack") { return scene.anodizedAluminumBlack() }
+  if (name == "gold24k") { return scene.gold24k() }
+  if (name == "roseGold") { return scene.roseGold() }
+  if (name == "copperPolished") { return scene.copperPolished() }
+  if (name == "copperPatina") { return scene.copperPatina() }
+  if (name == "bronzeAged") { return scene.bronzeAged() }
+  if (name == "chromeMirror") { return scene.chromeMirror() }
+  if (name == "gunmetalSatin") { return scene.gunmetalSatin() }
+  if (name == "stainlessBrushed") { return scene.stainlessBrushed() }
+  if (name == "brassMachined") { return scene.brassMachined() }
+  if (name == "iridiumDark") { return scene.iridiumDark() }
+  if (name == "platinumPolished") { return scene.platinumPolished() }
+  if (name == "crownGlass") { return scene.crownGlass() }
+  if (name == "flintDispersionGlass") { return scene.flintDispersionGlass() }
+  if (name == "sapphireCrystal") { return scene.sapphireCrystal() }
+  if (name == "diamondOptical") { return scene.diamondOptical() }
+  if (name == "frostedGlass") { return scene.frostedGlass() }
+  if (name == "smokedGlass") { return scene.smokedGlass() }
+  if (name == "amberBottleGlass") { return scene.amberBottleGlass() }
+  if (name == "emeraldCrystal") { return scene.emeraldCrystal() }
+  if (name == "dichroicGlass") { return scene.dichroicGlass() }
+  if (name == "iceClear") { return scene.iceClear() }
+  if (name == "waterClear") { return scene.waterClear() }
+  if (name == "acrylicClear") { return scene.acrylicClear() }
+  if (name == "carraraMarble") { return scene.carraraMarble() }
+  if (name == "neroMarquinaMarble") { return scene.neroMarquinaMarble() }
+  if (name == "terrazzoWarm") { return scene.terrazzoWarm() }
+  if (name == "rawConcrete") { return scene.rawConcrete() }
+  if (name == "architecturalConcrete") { return scene.architecturalConcrete() }
+  if (name == "terracottaMatte") { return scene.terracottaMatte() }
+  if (name == "obsidianVolcanic") { return scene.obsidianVolcanic() }
+  if (name == "porcelainGlazed") { return scene.porcelainGlazed() }
+  if (name == "matteCeramicWhite") { return scene.matteCeramicWhite() }
+  if (name == "jadeSubsurface") { return scene.jadeSubsurface() }
+  if (name == "alabasterGlow") { return scene.alabasterGlow() }
+  if (name == "sandstoneWarm") { return scene.sandstoneWarm() }
+  if (name == "basaltDark") { return scene.basaltDark() }
+  if (name == "silkSheer") { return scene.silkSheer() }
+  if (name == "velvetCrimson") { return scene.velvetCrimson() }
+  if (name == "velvetEmerald") { return scene.velvetEmerald() }
+  if (name == "denimIndigo") { return scene.denimIndigo() }
+  if (name == "linenWarm") { return scene.linenWarm() }
+  if (name == "woolFelt") { return scene.woolFelt() }
+  if (name == "carbonFiberWeave") { return scene.carbonFiberWeave() }
+  if (name == "leatherBlackMatte") { return scene.leatherBlackMatte() }
+  if (name == "leatherCognac") { return scene.leatherCognac() }
+  if (name == "walnutOiled") { return scene.walnutOiled() }
+  if (name == "hinokiCedar") { return scene.hinokiCedar() }
+  if (name == "charredWood") { return scene.charredWood() }
+  if (name == "bambooNatural") { return scene.bambooNatural() }
+  if (name == "waxCandle") { return scene.waxCandle() }
+  if (name == "rubberMatte") { return scene.rubberMatte() }
+  if (name == "siliconeSoft") { return scene.siliconeSoft() }
+  if (name == "chestnutHair") { return scene.chestnutHair() }
+  if (name == "laurelLeaf") { return scene.laurelLeaf() }
+  if (name == "carPaintCrimson") { return scene.carPaintCrimson() }
+  if (name == "carPaintMidnight") { return scene.carPaintMidnight() }
+  if (name == "carPaintPearlWhite") { return scene.carPaintPearlWhite() }
+  if (name == "carPaintStealthMatte") { return scene.carPaintStealthMatte() }
+  if (name == "carPaintBritishGreen") { return scene.carPaintBritishGreen() }
+  if (name == "neonCyan") { return scene.neonCyan() }
+  if (name == "neonCrimson") { return scene.neonCrimson() }
+  if (name == "neonAmber") { return scene.neonAmber() }
+  if (name == "warmTungsten") { return scene.warmTungsten() }
+  if (name == "coolDaylightPanel") { return scene.coolDaylightPanel() }
+  if (name == "oledScreen") { return scene.oledScreen() }
+  if (name == "lavaEmissive") { return scene.lavaEmissive() }
+  if (name == "laserBeam") { return scene.laserBeam() }
+  null
+}

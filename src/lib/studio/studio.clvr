@@ -1,0 +1,167 @@
+package cleverfx
+import self.math.*
+import self.types.*
+import self.scene.*
+import self.geo.mesh.*
+import self.modeling.*
+import self.lib.materials.*
+
+// Metres, +Z up, camera on the -Y side. The cross product of the half
+// extents must point into the set for one-sided emitters.
+fun Scene.studioBank(&mut this, p: Vec3, aim: Vec3, w: F32, h: F32, light: Vec3) {
+  val n = (aim - p).norm()
+  val ref = if (n.z.abs() > 0.98f32) { v3(0.0f32, 1.0f32, 0.0f32) } else { v3(0.0f32, 0.0f32, 1.0f32) }
+  val u = ref.cross(n).norm()
+  this.rectLight(p, u.scale(w * 0.5f32), n.cross(u).scale(h * 0.5f32), light)
+}
+
+fun Scene.studioSpotPool(&mut this, p: Vec3, aim: Vec3, angle: F32, light: Vec3) {
+  this.sphere(Sphere(c = p, r = 0.126f32, lightRad = light, nocam = true,
+    aim = (aim - p).norm(), cone = angle, blend = 0.32f32))
+}
+
+// One continuous ribbon from apron to wall. Analytic normals keep the flat
+// floor tangent to the quarter circle despite the unequal segment lengths.
+fun Scene.studioCove(&mut this, surface: Mat) {
+  var mesh = TriMesh()
+  for (i in 0u32 until 35u32) {
+    val a = HALF_PI * clampf((i.toF32() - 1.0f32) / 32.0f32, 0.0f32, 1.0f32)
+    val y = if (i == 0u32) { -14.0f32 } else { 3.0f32 + 2.0f32 * a.sin() }
+    val z = if (i == 34u32) { 12.0f32 } else { 2.0f32 - 2.0f32 * a.cos() }
+    val n = v3(0.0f32, -a.sin(), a.cos())
+    val l = mesh.addVertex(v3(-14.0f32, y, z))
+    val r = mesh.addVertex(v3(14.0f32, y, z))
+    mesh.setNormal(l.toU64(), n)
+    mesh.setNormal(r.toU64(), n)
+    if (i > 0u32) {
+      mesh.addTriangle(l - 2u32, r - 2u32, r)
+      mesh.addTriangle(l - 2u32, r, l)
+    }
+  }
+  this.triMesh(mesh, surface)
+}
+
+fun Scene.studioThreePoint(&mut this, aim: Vec3? = null) {
+  val target = aim ?: v3(0.0f32, 0.0f32, 1.0f32)
+  this.sky(Sky(gray(0.07f32), gray(0.02f32)))
+  val sweep = this.plastic(Plastic(col = gray(0.28f32), rough = 0.74f32))
+  this.studioCove(sweep)
+  this.studioBank(v3(-3.8f32, -3.0f32, 4.6f32), target, 3.0f32, 2.5f32, rgb(8.0f32, 7.25f32, 6.46f32))
+  this.studioBank(v3(3.6f32, -2.0f32, 2.6f32), target, 2.0f32, 3.0f32, rgb(2.4f32, 2.8f32, 3.52f32))
+  this.studioBank(v3(0.7f32, 2.8f32, 3.7f32), target, 2.7f32, 0.68f32, rgb(9.0f32, 9.7f32, 11.0f32))
+}
+
+fun Scene.rembrandtDramatic(&mut this, aim: Vec3? = null) {
+  val target = aim ?: v3(0.0f32, 0.0f32, 1.5f32)
+  this.sky(Sky(gray(0.009f32), gray(0.003f32)))
+  this.studioBank(target + v3(-2.7f32, -2.7f32, 2.6f32), target, 1.6f32, 2.2f32, rgb(14.0f32, 10.7f32, 7.4f32))
+  this.studioBank(target + v3(3.2f32, -0.3f32, -0.4f32), target, 2.6f32, 2.0f32, rgb(0.27f32, 0.39f32, 0.58f32))
+}
+
+fun Scene.productCyclorama(&mut this, aim: Vec3? = null) {
+  val target = aim ?: v3(0.0f32, 0.0f32, 1.0f32)
+  this.sky(Sky(gray(0.18f32), gray(0.08f32)))
+  val sweep = this.matteCeramicWhite()
+  this.studioCove(sweep)
+  this.studioBank(v3(-2.2f32, -0.4f32, 4.2f32), target, 0.47f32, 5.6f32, rgb(12.0f32, 11.7f32, 11.3f32))
+  this.studioBank(v3(2.4f32, 0.3f32, 3.8f32), target, 0.31f32, 4.7f32, rgb(8.0f32, 9.0f32, 10.0f32))
+  this.studioBank(v3(0.0f32, -4.1f32, 2.6f32), target, 4.0f32, 3.0f32, gray(1.55f32))
+  this.studioBank(v3(0.0f32, 2.7f32, 3.1f32), v3(0.0f32, 5.0f32, 1.4f32), 6.0f32, 1.1f32, gray(3.0f32))
+}
+
+// The upper disc is flush at z = 0.32 m.
+fun Scene.appleKeynotePedestal(&mut this, aim: Vec3? = null) {
+  val target = aim ?: v3(0.0f32, 0.0f32, 1.45f32)
+  this.sky(Sky(rgb(0.026f32, 0.034f32, 0.057f32), rgb(0.003f32, 0.004f32, 0.009f32)))
+  val glassy = this.obsidianVolcanic()
+  val slate = this.gunmetalSatin()
+  val trim = this.stainlessBrushed()
+  this.cyl(Cyl(a = Vec3(), b = v3(0.0f32, 0.0f32, 0.235f32), r = 1.63f32, mat = glassy))
+  this.cyl(Cyl(a = v3(0.0f32, 0.0f32, 0.235f32), b = v3(0.0f32, 0.0f32, 0.252f32), r = 1.60f32, mat = trim))
+  this.cyl(Cyl(a = v3(0.0f32, 0.0f32, 0.252f32), b = v3(0.0f32, 0.0f32, 0.32f32), r = 1.63f32, mat = slate))
+  this.torus(Torus(c = v3(0.0f32, 0.0f32, 0.306f32), major = 1.63f32, minor = 0.009f32, mat = trim))
+  this.studioBank(v3(1.7f32, 1.6f32, 2.9f32), target, 0.16f32, 4.2f32, rgb(24.0f32, 30.0f32, 42.0f32))
+  this.studioBank(v3(-3.2f32, -2.7f32, 3.6f32), target, 1.5f32, 3.8f32, rgb(4.7f32, 5.1f32, 6.0f32))
+  this.studioSpotPool(v3(0.25f32, -0.6f32, 5.0f32), v3(0.0f32, 0.0f32, 0.32f32), 0.35f32, rgb(670.0f32, 746.0f32, 870.0f32))
+}
+
+fun Scene.goldenHourBacklit(&mut this, aim: Vec3? = null) {
+  val target = aim ?: v3(0.0f32, 0.0f32, 1.0f32)
+  this.sunSky(SunSky(sunDir = v3(-0.42f32, 0.89f32, 0.16f32), sunColor = rgb(1.0f32, 0.53f32, 0.22f32),
+    sunRadius = 0.012f32, turbidity = 4.3f32, clouds = 0.13f32, exposure = 0.75f32))
+  this.haze(Haze(density = 0.013f32, color = rgb(0.81f32, 0.56f32, 0.35f32), heightFalloff = 0.33f32, sunScatter = 0.68f32))
+  this.studioBank(v3(2.0f32, -3.0f32, 4.6f32), target, 5.0f32, 4.0f32, rgb(0.41f32, 0.61f32, 1.0f32))
+  this.studioBank(v3(-2.0f32, 3.0f32, 2.0f32), target, 0.6f32, 3.0f32, rgb(8.0f32, 3.22f32, 0.91f32))
+}
+
+fun Scene.neonRainNoir(&mut this, aim: Vec3? = null) {
+  val target = aim ?: v3(0.0f32, 0.0f32, 1.25f32)
+  this.sky(Sky(rgb(0.009f32, 0.015f32, 0.031f32), gray(0.001f32)))
+  val wet = this.plastic(Plastic(col = rgb(0.022f32, 0.029f32, 0.043f32), rough = 0.24f32,
+    pattern = PAT_CONCRETE, patScale = 2.7f32, patCol2 = gray(0.008f32),
+    wetness = 0.86f32, coat = 0.58f32, coatRough = 0.093f32))
+  this.floor(mat = wet)
+  this.studioBank(v3(-3.0f32, 0.3f32, 2.4f32), target, 0.38f32, 4.6f32, rgb(0.09f32, 9.2f32, 14.0f32))
+  this.studioBank(v3(2.9f32, -0.8f32, 2.1f32), target, 0.42f32, 3.9f32, rgb(15.0f32, 0.11f32, 0.74f32))
+  this.studioBank(v3(0.4f32, 2.6f32, 4.4f32), target, 3.0f32, 0.47f32, rgb(2.3f32, 4.7f32, 8.0f32))
+  this.studioSpotPool(v3(-2.0f32, 2.0f32, 3.4f32), v3(-1.4f32, -0.3f32, 0.0f32), 0.31f32, rgb(1.0f32, 162.0f32, 267.0f32))
+  this.studioSpotPool(v3(2.0f32, 2.0f32, 3.4f32), v3(1.4f32, -0.3f32, 0.0f32), 0.31f32, rgb(279.0f32, 2.0f32, 21.0f32))
+  this.haze(Haze(density = 0.021f32, color = rgb(0.125f32, 0.193f32, 0.33f32), heightFalloff = 0.27f32, sunScatter = 0.13f32))
+}
+
+fun Scene.architecturalDaylight(&mut this, aim: Vec3? = null) {
+  val target = aim ?: v3(0.0f32, 0.0f32, 1.0f32)
+  this.sunSky(SunSky(sunDir = v3(-0.8f32, 0.32f32, 0.51f32), sunRadius = 0.008f32,
+    clouds = 0.12f32, turbidity = 2.2f32, exposure = 0.68f32))
+  this.studioBank(v3(-3.0f32, 1.2f32, 2.4f32), target, 2.6f32, 3.6f32, rgb(2.16f32, 2.54f32, 3.2f32))
+  this.haze(Haze(density = 0.007f32, heightFalloff = 0.06f32, sunScatter = 0.44f32))
+}
+
+// Matte plinth top at z = 0.9 m.
+fun Scene.museumGallery(&mut this, aim: Vec3? = null) {
+  val target = aim ?: v3(0.0f32, 0.0f32, 1.46f32)
+  this.sky(Sky(gray(0.09f32), gray(0.024f32)))
+  val plinth = this.matteCeramicWhite()
+  this.rbox(RBox(c = v3(0.0f32, 0.0f32, 0.45f32), half = v3(0.73f32, 0.73f32, 0.45f32), r = 0.012f32, mat = plinth))
+  this.studioSpotPool(v3(-1.5f32, -1.0f32, 4.7f32), target, 0.26f32, rgb(389.0f32, 317.0f32, 246.0f32))
+  this.studioSpotPool(v3(1.4f32, 1.0f32, 4.3f32), target, 0.22f32, rgb(194.0f32, 214.0f32, 241.0f32))
+}
+
+// Keep the existing environment when layering blades over another rig.
+fun Scene.darkChromeRim(&mut this, aim: Vec3? = null,
+    blackout: Bool = true, span: F32 = 3.3f32, power: F32 = 1.0f32) {
+  val target = aim ?: v3(0.0f32, 0.0f32, 1.2f32)
+  if (blackout) { this.sky(Sky(Vec3(), Vec3())) }
+  this.studioBank(target + v3(-span, 0.8f32, 0.6f32), target, 0.26f32, 5.0f32, rgb(11.0f32, 14.0f32, 19.0f32).scale(power))
+  this.studioBank(target + v3(span, 1.2f32, 0.3f32), target, 0.19f32, 5.0f32, rgb(19.0f32, 16.0f32, 13.0f32).scale(power))
+}
+
+fun Scene.overcastSoftbox(&mut this, aim: Vec3? = null) {
+  val target = aim ?: v3(0.0f32, 0.0f32, 1.0f32)
+  this.sky(Sky(rgb(0.71f32, 0.76f32, 0.84f32), rgb(0.09f32, 0.094f32, 0.101f32)))
+  this.studioBank(target + v3(-2.0f32, -3.0f32, 5.8f32), target, 8.0f32, 6.3f32, rgb(1.87f32, 1.84f32, 1.8f32))
+  this.studioBank(target + v3(4.8f32, 0.5f32, 3.0f32), target, 3.5f32, 5.0f32, rgb(0.82f32, 0.92f32, 1.12f32))
+}
+
+fun Scene.sunsetSilhouette(&mut this) {
+  this.sky(Sky(rgb(0.105f32, 0.022f32, 0.052f32), rgb(0.008f32, 0.002f32, 0.005f32)))
+  val ground = this.basaltDark()
+  this.floor(mat = ground)
+  this.rectLight(v3(0.0f32, 12.0f32, 0.82f32), v3(19.0f32, 0.0f32, 0.0f32), v3(0.0f32, 0.0f32, 0.82f32),
+    rgb(5.1f32, 0.58f32, 0.062f32), nocam = false)
+  this.haze(Haze(density = 0.018f32, heightFalloff = 0.86f32, color = rgb(0.86f32, 0.17f32, 0.024f32)))
+}
+
+// For a 0.5 m equilateral flint prism at the origin, apex rotated -28 degrees.
+// A high indirect clamp keeps the narrow source's spectral caustics intact.
+fun Scene.prismOpticsBench(&mut this, power: F32 = 1.0f32) {
+  this.sky(Sky(gray(0.004f32), gray(0.001f32)))
+  this.bounces(Bounces(diffuse = 3u32, glossy = 8u32, trans = 14u32, total = 16u32, clamp = 100000.0f32))
+  val velvet = this.plastic(Plastic(col = rgb(0.009f32, 0.011f32, 0.018f32), rough = 0.92f32,
+    sheen = 0.68f32, sheenCol = rgb(0.046f32, 0.055f32, 0.083f32), sheenRough = 0.73f32))
+  this.floor(mat = velvet)
+  this.stripLight(StripLight(pos = v3(-1.75f32, -0.02f32, 0.012f32), aim = v3(0.0f32, -0.02f32, 0.012f32),
+    width = 0.03f32, height = 0.30f32, length = 0.75f32, rad = rgb(3600.0f32, 3540.0f32, 3440.0f32).scale(power)))
+  this.studioBank(v3(-1.6f32, -1.8f32, 2.1f32), v3(0.0f32, 0.0f32, 0.2f32), 1.4f32, 1.9f32, rgb(0.86f32, 1.05f32, 1.46f32))
+  this.studioBank(v3(1.8f32, 1.5f32, 1.7f32), v3(0.0f32, 0.0f32, 0.2f32), 0.21f32, 1.8f32, rgb(3.6f32, 2.6f32, 1.8f32))
+}
