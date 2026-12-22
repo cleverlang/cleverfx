@@ -1,0 +1,96 @@
+package cleverfx_cli
+import std.*
+import self.util.*
+import self.ir.*
+import self.prepare.*
+
+partial fun Session.gpuCall(&mut this, net: &mut Net, line: &String): Result<String, String> {
+  if (this.classic.available()) {
+    val reply = this.classic.call(net, line)?
+    return Ok(reply)
+  }
+  this.bridge.call(net, "gpu\t${line}")
+}
+
+partial fun Session.liveCall(&mut this, net: &mut Net, req: &JsonValue): Result<JsonValue, String> {
+  val line = req.stringify()
+  if (!this.live.available() && !this.bridge.available()) { return Err("connect a running cleverfx-live --serve via CFX_LIVE_PORT") }
+  val reply = if (this.live.available()) this.live.call(net, line)? else this.bridge.call(net, "live\t${line}")?
+  val p = parseJson(reply)
+  when (p) {
+    is Ok -> Ok(p.value.share())
+    is Err -> Err("invalid live renderer reply")
+  }
+}
+
+fun requireOk(v: &JsonValue): Result<Bool, String> {
+  if (!(jBool(v, "ok") ?: false)) { return Err(jStr(v, "error") ?: "renderer failed") }
+  if (jHas(v,"not_rendered")) { return Err(jStr(v,"not_rendered") ?: "unsupported scene features") }
+  Ok(true)
+}
+
+data Exported(val dir: String, val assets: String, val stream: String)
+
+fun exportScene(fs: &mut Fs, p: &Paths, scene: &String, assetDir: &String): Result<Exported, String> {
+  val abs = p.abs(scene)
+  val src = if (isDir(fs,p,abs)) pathJoin(abs,"src/main.clvr") else abs.share()
+  val assets = if (assetDir == "") sceneAssetDir(fs,p,src) else p.abs(assetDir)
+  val raw = sceneBytes(fs,p,src)?
+  val digest = hex64(fnv64(raw))
+  val key = hex64(fnv64("${src}|${assets}|${p.sandbox}".utf8))
+  val dir = "${p.work}/scenes/live/${key}/${digest}"
+  val shared = pathJoin(p.pkgRoot,"assets")
+  prepareFile(fs,p,src,dir,assets,shared,p.sandbox)?
+  val stream = if (isBlank(splitStream(raw).stream)) "" else pathJoin(dir,"stream.jsonl")
+  Ok(Exported(dir, assets, stream))
+}
+
+partial fun Session.liveLoad(&mut this, fs: &mut Fs, paths: &Paths, net: &mut Net, clock: &mut Clock,
+    scene: &String, assetDir: &String): Result<JsonValue, String> {
+  val resolved = this.resolve(scene,clock,net,fs,paths)?
+  val index = resolved.index
+  val assets = if (assetDir == "") this.assetDirs[index].share() else paths.abs(assetDir)
+  val req = jsonObject().with("op",jsonStr("load")).with("scene",jsonStr(this.cfx[index].share())).with("asset_dir",jsonStr(assets))
+  val res = this.liveCall(net,req)?
+  requireOk(res)?
+  this.n[0u64] = index + 1u64
+  this.n[6u64] = index + 1u64
+  Ok(res)
+}
+
+partial fun Session.liveRequest(&mut this, req: &JsonValue, fs: &mut Fs, p: &Paths, clock: &mut Clock, net: &mut Net): Result<JsonValue, String> {
+  val op = jStr(req,"op") ?: return Err("missing op")
+  if (op == "load") {
+    val scene = jStr(req,"scene") ?: return Err("load requires a scene")
+    return this.liveLoad(fs,p,net,clock,p.abs(scene),jStr(req,"asset_dir") ?: "")
+  }
+  if (op == "ask") {
+    val reply = this.ask(req,clock,net,fs,p)?
+    val parsed = parseJson(reply)
+    when (parsed) {
+      is Ok -> return Ok(parsed.value.share())
+      is Err -> return Err("bad ask reply")
+    }
+  }
+  this.liveCall(net,req)
+}
+
+partial fun liveMain(out: &mut Out, inp: &mut In, fs: &mut Fs, paths: &Paths, clock: &mut Clock, net: &mut Net, args: &Args): U8 {
+  var session = sessionNew(args)
+  var line = Bytes()
+  while (readLine(inp,line)) {
+    val parsed = parseJsonBytes(line)
+    when (parsed) {
+      is Err -> puts(out,"{\"ok\":false,\"error\":\"invalid JSON\"}")
+      is Ok -> {
+        if ((jStr(parsed.value,"op") ?: "") == "quit") { return 0u8 }
+        val r = session.liveRequest(parsed.value,fs,paths,clock,net)
+        when (r) {
+          is Ok -> puts(out,r.value.stringify())
+          is Err -> puts(out,sessionError(parsed.value,r.error))
+        }
+      }
+    }
+  }
+  0u8
+}

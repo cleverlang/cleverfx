@@ -177,81 +177,33 @@ fun prepareMain(out: &mut Out, eout: &mut Out, fs: &mut Fs, paths: &Paths, rest:
   val absRaw = paths.abs(rawPath)
   val absWork = paths.abs(workDir)
   val absAsset = if (assetDir != "") paths.abs(assetDir) else (pathParent(absRaw) ?: "/")
-  val geoDir = pathJoin(absWork, "geometry")
+  val res = prepareFile(fs, paths, absRaw, absWork, absAsset, sharedDir, sandbox)
+  when (res) {
+    is Ok -> 0u8
+    is Err -> { puts(eout, "cleverfx: ${res.error}"); 1u8 }
+  }
+}
 
-  val readRes = readFile(fs, paths, absRaw)
-  val raw = when (readRes) {
-    is Ok -> readRes.value.share()
-    is Err -> {
-      puts(eout, "cleverfx: ${readRes.error}")
-      return 1u8
-    }
-  }
+fun prepareFile(fs: &mut Fs, paths: &Paths, source: &String, work: &String, assets: &String,
+    shared: &String, sandbox: Bool): Result<Bool, String> {
+  val raw = sceneBytes(fs, paths, source)?
   val parts = splitStream(raw)
-  if (isBlank(parts.ir)) {
-    puts(eout, "cleverfx: no scene IR emitted by ${absRaw}")
-    return 1u8
-  }
-  val splitRes = splitAssets(parts.ir)
-  val split = when (splitRes) {
-    is Ok -> splitRes.value.share()
-    is Err -> {
-      puts(eout, "cleverfx: ${splitRes.error}")
-      return 1u8
-    }
-  }
+  if (isBlank(parts.ir)) { return Err("no scene IR emitted by ${source}") }
+  val split = splitAssets(parts.ir)?
+  val geo = pathJoin(work, "geometry")
+  if (sandbox) { validateSandboxIr(split.ir, assets, "", shared)? }
+  val ir = rewriteObjRefs(split.ir, split.assets, geo)
+  var tracks = Buf<String>()
+  val text = rewriteCharacterAudio(ir, assets, geo, sandbox, fs, paths, tracks)?
+  if (sandbox) { validateSandboxIr(text, assets, geo, shared)? }
   for (k in 0u64 until split.assets.ids.len) {
     val id = split.assets.ids[k].share()
-    val wRes = writeFile(fs, paths, "${geoDir}/${id}.obj", split.assets.texts[k])
-    when (wRes) {
-      is Err -> {
-        puts(eout, "cleverfx: ${wRes.error}")
-        return 1u8
-      }
-      is Ok -> {}
-    }
+    writeFile(fs, paths, "${geo}/${id}.obj", split.assets.texts[k])?
   }
-  var ir = rewriteObjRefs(split.ir, split.assets, geoDir)
-  var audioList = Buf<String>()
-  val charRes = rewriteCharacterAudio(ir, absAsset, geoDir, sandbox, fs, paths, audioList)
-  when (charRes) {
-    is Ok -> { ir = charRes.value.share() }
-    is Err -> {
-      puts(eout, "cleverfx: ${charRes.error}")
-      return 1u8
-    }
-  }
-  if (sandbox) {
-    val sbRes = validateSandboxIr(ir, absAsset, geoDir, sharedDir)
-    when (sbRes) {
-      is Err -> {
-        puts(eout, "cleverfx: ${sbRes.error}")
-        return 1u8
-      }
-      is Ok -> {}
-    }
-  }
-  val w1 = writeFile(fs, paths, pathJoin(absWork, "scene.cfx"), ir)
-  when (w1) {
-    is Err -> { puts(eout, "cleverfx: ${w1.error}"); return 1u8 }
-    is Ok -> {}
-  }
-  val w2 = writeFile(fs, paths, pathJoin(absWork, "stream.jsonl"), parts.stream)
-  when (w2) {
-    is Err -> { puts(eout, "cleverfx: ${w2.error}"); return 1u8 }
-    is Ok -> {}
-  }
-  if (audioList.len > 0u64) {
-    var ab = Bytes()
-    for (k in 0u64 until audioList.len) {
-      ab.append(audioList[k].utf8)
-      ab.push(10u8)
-    }
-    val w3 = writeFile(fs, paths, pathJoin(absWork, "audio.list"), ab)
-    when (w3) {
-      is Err -> { puts(eout, "cleverfx: ${w3.error}"); return 1u8 }
-      is Ok -> {}
-    }
-  }
-  0u8
+  var audio = Bytes()
+  for (i in 0u64 until tracks.len) { audio.append(tracks[i].utf8); audio.push(10u8) }
+  writeFile(fs, paths, pathJoin(work, "scene.cfx"), text)?
+  writeFile(fs, paths, pathJoin(work, "stream.jsonl"), parts.stream)?
+  writeFile(fs, paths, pathJoin(work, "audio.list"), audio)?
+  Ok(true)
 }
