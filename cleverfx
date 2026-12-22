@@ -825,12 +825,32 @@ cmd_plugin() {
 
 # ---- loopback helper for session / mcp / viewport (100% pure CleverLang + bash, zero Python/Perl) ----
 
+# These packages and all that they name by path, and those by theirs, each once.
+package_closure() {
+  local todo=("$@") seen=$'\n' at line path="^[^#]*path[[:space:]]*=[[:space:]]*[\"']([^\"']*)[\"']"
+  while (( ${#todo[@]} )); do
+    at=$(cd -P -- "${todo[0]}" 2>/dev/null && pwd -P) || at=""
+    todo=(${todo[@]+"${todo[@]:1}"})
+    [[ -n "$at" && "$seen" != *$'\n'"$at"$'\n'* ]] || continue
+    seen+="$at"$'\n'; printf '%s\n' "$at"
+    [[ -f "$at/clever.toml" ]] || continue
+    while IFS= read -r line || [[ -n "$line" ]]; do
+      [[ "$line" =~ $path ]] || continue
+      line=${BASH_REMATCH[1]}; [[ "$line" == /* ]] || line="$at/$line"
+      todo+=("$line")
+    done < "$at/clever.toml"
+  done
+}
+
 # Changes whenever a source file, mesh or compiler that can alter the scene's IR does.
 scene_fingerprint() {
-  local pkg=$1
+  local pkg=$1 at sources=()
   [[ $(basename "$(dirname "$1")") == src ]] && pkg=$(dirname "$(dirname "$1")")
-  find "$pkg" "$PKG_ROOT/src" ${CLEVER:+"$CLEVER"} "$CLI" -type f \( -name '*.clvr' -o -name '*.toml' -o -name '*.obj' -o -name '*.glb' -o -name '*.cfx' -o -perm +111 \) \
-    -exec stat -f '%N|%z|%Fm' {} + 2>/dev/null | sort | shasum | cut -c1-40
+  while IFS= read -r at; do sources+=("$at/src" "$at/clever.toml"); done < <(package_closure "$pkg" "$PKG_ROOT")
+  { find "$pkg" ${CLEVER:+"$CLEVER"} "$CLI" -type f \( -name '*.clvr' -o -name '*.toml' -o -name '*.obj' -o -name '*.glb' -o -name '*.cfx' -o -perm +111 \) \
+      -exec stat -f '%N|%z|%Fm' {} + 2>/dev/null || true
+    find -L "${sources[@]}" ${CLEVER_HOME:+"$CLEVER_HOME/lib"} -type f \( -name '*.clvr' -o -name '*.toml' \) -exec stat -L -f '%N|%z|%Fm' {} + 2>/dev/null || true
+  } | sort -u | shasum | cut -c1-40
 }
 
 # Exports take space. Of each scene the three newest stay, and all that were asked for in the last hour. An older one
