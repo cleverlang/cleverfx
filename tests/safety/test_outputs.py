@@ -174,7 +174,38 @@ def test_plugin_fetch_stays_inside():
             assert not (y.t / "newowned").exists(), f"{path}: written outside the plugin"
             assert (home.parent / "newdata/w.bin.part").read_text() == "mine", "removed a file of the user's"
             assert (r.returncode == 0) == good and (not good or (home.parent / "newdata/w.bin").read_bytes() == b"payload"), f"{path}: {r}"
-        y.check("fetch")
+        # a line break in the address or the name must not add a file of the manifest's choice, new or there already
+        sha = hashlib.sha256(b"payload").hexdigest(); good = f"http://127.0.0.1:{web.server_port}/w"
+        def manifest(name="probe", path="newdata/two.bin", url=good):
+            home.write_text(f'[package]\nname = "probe"\n#: [cleverfx.plugin]\n#: name = "{name}"\n#: version = "0.1.0"\n#: api = 1\n#: kind = ["sim"]\n#: doc = "d"\n#: gpu = []\n#: caps = []\n#:\n'
+                            f'#: [[cleverfx.plugin.assets]]\n#: path = "{path}"\n#: url = "{url}"\n#: sha256 = "{sha}"\n#: size = 7\n')
+        for owned in (y.t / "newowned", y.file):
+            row = f"\\nfetch\\tprobe\\tx\\t{owned}\\t{good}\\t{sha}\\t7"
+            for bad in (dict(url=f"{good}\\t{sha}\\t7{row}"), dict(name=f"probe\\tw\\t{owned}\\t{good}\\t{sha}\\t7{row}")):
+                manifest(**bad); r = launch("plugin", "fetch", home.parent)
+                y.check(f"fetch plan with {bad}"); assert not (y.t / "newowned").exists() and r.returncode, r
+        manifest(url=(y.t / "newlocal").as_uri()); (y.t / "newlocal").write_bytes(b"payload")
+        r = launch("plugin", "fetch", home.parent); assert r.returncode and not (home.parent / "newdata/two.bin").exists(), f"read a local file: {r}"
+        # a file of the plugin that is not the pinned one stays, unless the user says otherwise; a link is never followed
+        two = home.parent / "newdata/two.bin"; two.write_text("mine"); manifest()
+        r = launch("plugin", "fetch", home.parent); assert r.returncode and two.read_text() == "mine", r
+        r = launch("plugin", "fetch", home.parent, "--force"); assert r.returncode == 0 and two.read_bytes() == b"payload", r
+        (home.parent / "way").symlink_to(y.sibling); manifest(path="way/w.bin")
+        for force in ([], ["--force"]): r = launch("plugin", "fetch", home.parent, *force); y.check("fetch through a link"); assert r.returncode, r
+        # the plugin of a scene
+        manifest(); two.unlink(); scene = y.t / "newscene"; (scene / "src").mkdir(parents=True); (scene / "src/main.clvr").write_text("")
+        (scene / "clever.toml").write_text('[package]\nname = "s"\n\n[deps]\nprobe = { path = "../newplugin" }\n')
+        for target in (scene, scene / "src/main.clvr"):
+            r = launch("plugin", "fetch", target); assert r.returncode == 0 and two.read_bytes() == b"payload", r; two.unlink()
+        # the launcher checks for itself, whatever plan it is given
+        for case, (d, path, address) in dict(folder=(y.dir, "newfile", good), up=(home.parent, "../newowned", good), root=(home.parent, str(y.t / "newowned"), good),
+                                             link=(home.parent, "way/newfile", good), file=(home.parent, "newdata/three", (y.t / "newlocal").as_uri()),
+                                             line=(home.parent, "newdata/a\nb", good)).items():
+            plan = y.t / "newplan"; plan.write_bytes(b"".join(x.encode() + b"\0" for x in ("fetch", "probe", str(d), path, address, sha, "7")))
+            r = shell("cleanup", "die", "draft", "place_drafts", "physical", "package_closure", "fetch_assets", args=[plan, home.parent, CLI],
+                      then='made=(); draft_from=(); draft_to=(); PLAN=$1 CLI=$3\nrun_cli() { case "$*" in *fetch-plan*) cat "$PLAN" ;; *) CLEVER_ROOT=/ "$CLI" "$@" ;; esac; }\nfetch_assets "$2" --force')
+            y.check(f"plan with {case}"); assert r.returncode and not (y.t / "newowned").exists() and not (home.parent / "newdata/three").exists(), (case, r)
+        y.check("fetch plan")
     web.shutdown()
 
 

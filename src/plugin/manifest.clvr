@@ -21,7 +21,7 @@ import std.*
 //
 //   [[cleverfx.plugin.assets]]            # a pinned download (weights, textures, tables)
 //   path   = "assets/weights.bin"         # relative, inside the package
-//   url    = "https://host/weights.bin"   # https://, http:// or file://
+//   url    = "https://host/weights.bin"   # https:// or http://
 //   sha256 = "<64 lowercase hex digits>"
 //   size   = 1048576                      # bytes; optional
 //
@@ -186,10 +186,13 @@ fun isPackagePath(s: &String): Bool {
   true
 }
 
-/// `https://`, `http://` or `file://` followed by something.
-fun isAssetUrl(s: &String): Bool =
-  (s.startsWith("https://") && s.utf8.len > 8u64) || (s.startsWith("http://") && s.utf8.len > 7u64) ||
-  (s.startsWith("file://") && s.utf8.len > 7u64)
+/// `https://` or `http://` followed by something, without control characters. Never `file://`: a manifest may be a
+/// stranger's, and has no business reading files here.
+fun isAssetUrl(s: &String): Bool {
+  val b = s.utf8
+  for (i in 0u64 until b.len) { if (b[i] < 32u8 || b[i] == 127u8) { return false } }
+  (s.startsWith("https://") && s.utf8.len > 8u64) || (s.startsWith("http://") && s.utf8.len > 7u64)
+}
 
 /// KIND_* bit of a manifest kind word; 0 when unknown.
 fun pluginKindBit(s: &String): U32 =
@@ -266,7 +269,7 @@ private fun flushAsset(assets: &mut Buf<AssetPin>, errors: &mut StringList, path
                        sha: &String, size: U64) {
   val i = assets.len
   if (!isPackagePath(path)) { addIndexed(errors, "assets", i, "path: expected a relative path inside the package") }
-  if (!isAssetUrl(url)) { addIndexed(errors, "assets", i, "url: expected https://, http:// or file://") }
+  if (!isAssetUrl(url)) { addIndexed(errors, "assets", i, "url: expected https:// or http://") }
   if (!isSha256Hex(sha)) { addIndexed(errors, "assets", i, "sha256: expected 64 lowercase hex digits") }
   assets.push(AssetPin(path.share(), url.share(), sha.share(), size))
 }

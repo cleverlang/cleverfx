@@ -1327,7 +1327,7 @@ partial fun pluginMain(out: &mut Out, eout: &mut Out, fs: &mut Fs, paths: &Paths
         val dest = absFrom(p.dir, ps.pin.path)
         val action = if (ps.status == "verified" && !force) "verified" else "fetch"
         // The manifest may be a stranger's, and its hash says nothing about where the file goes.
-        if (!isPackagePath(ps.pin.path) || !isWithinDir(p.dir,dest) || !isSha256Hex(ps.pin.sha256)) {
+        if (!isPluginName(p.manifest.name) || !isAssetUrl(ps.pin.url) || !isPackagePath(ps.pin.path) || !isWithinDir(p.dir,dest) || !isSha256Hex(ps.pin.sha256)) {
           puts(eout,"cleverfx: invalid asset pin in ${p.manifest.name}: ${ps.pin.path}"); return 2u8
         }
         if (sub == "fetch") {
@@ -1350,7 +1350,16 @@ partial fun pluginMain(out: &mut Out, eout: &mut Out, fs: &mut Fs, paths: &Paths
             }
           }
           puts(out,"${p.manifest.name}: ${ps.pin.path} verified")
-        } else { puts(out, "${action}\t${p.manifest.name}\t${ps.pin.path}\t${dest}\t${ps.pin.url}\t${ps.pin.sha256}\t${ps.pin.size}") }
+        } else {
+          // Seven values, each ended by a zero byte, which none of them can hold: no text becomes a value of its own.
+          val size = "${ps.pin.size}"
+          var plan = Bytes()
+          plan.append(action.utf8); plan.push(0u8); plan.append(p.manifest.name.utf8); plan.push(0u8)
+          plan.append(p.dir.utf8); plan.push(0u8); plan.append(ps.pin.path.utf8); plan.push(0u8)
+          plan.append(ps.pin.url.utf8); plan.push(0u8); plan.append(ps.pin.sha256.utf8); plan.push(0u8)
+          plan.append(size.utf8); plan.push(0u8)
+          out.write(plan)
+        }
       }
     }
     return 0u8

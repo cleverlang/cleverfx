@@ -226,7 +226,7 @@ doc   = "what the answer holds"
 
 [[cleverfx.plugin.assets]]            # a pinned download: weights, textures, tables
 path   = "assets/weights.bin"         # relative, inside the package
-url    = "https://host/weights.bin"   # https://, http:// or file://
+url    = "https://host/weights.bin"   # https:// or http://
 sha256 = "<64 lowercase hex digits>"
 size   = 1048576                      # bytes; optional
 ```
