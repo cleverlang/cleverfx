@@ -152,6 +152,17 @@ rect c 0 0 2 u 0 0.02 0 v 0.02 0 0 mat lamp light rad 2500 2500 2500 nocam onesi
 """
 
 
+# A lamp ten times over the clamp, seen through red glass with and without dispersion.
+STAINED = """sky zenith 0 0 0 nadir 0 0 0
+bounces diffuse 2 glossy 8 transmission 8 total 12 clamp 10 rr 31
+camera pos 0 -20 0 target 0 0 0 lens 180 fstop 0 focus 0 0 0
+material glass glass col 1 1 1 rough 0 ior 1.5 absorb 0.1 2 3 abbe {0}
+material lamp emit emit 100 100 100
+box lo -4 0 -4 hi 4 1 4 mat glass
+box lo -4 4 -4 hi 4 5 4 mat lamp
+"""
+
+
 HAIR = """{sky}
 bounces diffuse 8 glossy 8 transmission 8 total 8 clamp 0 rr 31
 camera pos 0 -20 0 target 0 0 0 lens 180 fstop 0 focus 0 0 0
@@ -202,6 +213,9 @@ def main(setter):
             (d / f"{name}.cfx").write_text(text)
             ask.append({"op": "load", "scene": str(d / f"{name}.cfx")})
             ask += [{"op": "render", "out": str(d / f"{name}{t}.png"), "linear": str(d / f"{name}{t}.pfm"), "w": 64, "h": 64, "spp": spp, "denoise": False, "time": t} for t in times]
+        for name, abbe in ("red", 0), ("reddisp", 20):
+            (d / f"{name}.cfx").write_text(STAINED.format(abbe))
+            ask += [{"op": "load", "scene": str(d / f"{name}.cfx")}, {"op": "render", "out": str(d / "a.png"), "linear": str(d / f"{name}.pfm"), "w": 64, "h": 64, "spp": 1024, "denoise": False}]
         (d / "flag.cfxdeform").write_bytes(flag())
         (d / "quad.png").write_bytes(quad())
         (d / "cloth.cfx").write_text(CLOTH.format(canvas_rect(), canvas_picture()))
@@ -232,13 +246,14 @@ def main(setter):
         head, size, _, data = (d / "a.pfm").read_bytes().split(b"\n", 3)
         px = struct.unpack(f"<{W * H * 3}f", data)
 
-        def centre(name, r=10):
+        def centre(name, r=10, k=0):
             v = struct.unpack("<12288f", (d / name).read_bytes().split(b"\n", 3)[3])
-            return [sum(v[(j * 64 + i) * 3] for j in range(32 - r, 32 + r) for i in range(32 - r, 32 + r)) / (4 * r * r)]
+            return [sum(v[(j * 64 + i) * 3 + k] for j in range(32 - r, 32 + r) for i in range(32 - r, 32 + r)) / (4 * r * r)]
         cubes = {k: centre(k + ".pfm") for k in ("absorb0", "absorb0.5", "scatter0", "scatter0.5")}
         bodies = centre("bodies.pfm", 3)
         dust = {k: centre(k + ".pfm") for k in ("dark0.5", "dark2", "white2")}
         floor = {k: centre(k + ".pfm", 16) for k in ("lamp0", "slab0", "clear0")}
+        red = {k: [centre(k + ".pfm", 16, c)[0] for c in range(3)] for k in ("red", "reddisp")}
         cloth = {k: centre(k + ".pfm", 4) for k in ("cloth0.25", "cloth0.75")}
         shown = zlib.decompressobj().decompress((d / "cloth0.25.png").read_bytes().split(b"IDAT", 1)[1])
         undo = lambda y: [[sum(shown[y * 193 + 1 + k: y * 193 + 1 + k + 3 * (x + 1): 3]) & 255 for k in range(3)] for x in range(64)]  # each pixel is stored less its left neighbour
@@ -288,6 +303,7 @@ def main(setter):
     near = lambda v, by: ([v[0] * (1 - by)], [v[0] * (1 + by)])
     check("caustics: the same light, carried by photons through glass", floor["clear0"], *near(floor["lamp0"], .01))
     check("caustics: the same, one wavelength a photon", floor["slab0"], *near(floor["lamp0"], .02))
+    check("dispersion keeps the colour of a clamped lamp", red["reddisp"], [v * .97 for v in red["red"]], [v * 1.03 for v in red["red"]])
     check("cloth: a quarter of the way up, below the centre", cloth["cloth0.25"], [.9999], [1.0001])
     check("cloth: three quarters, in front of it", cloth["cloth0.75"], [0], [.0001])
     check("hair: a clear strand in a white sky is invisible", hair["hairclear"], [.9995], [1.0005])
