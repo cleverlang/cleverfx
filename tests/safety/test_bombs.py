@@ -89,4 +89,8 @@ def test_cloth_of_points_that_are_no_numbers():
     ask({"m.obj": deform([(float("nan"),) * 3] * 100000, [(0, 1, 2)])}, MESH)
 
 
+def test_dust_of_many_large_puffs():
+    ask({"m.obj": TRIANGLE}, MESH + "".join(f"dustpuff pos {k % 7} 0 1 radius 2 time -1 density 1\n" for k in range(512)) + "dustpuffs res 256 density 1\n", 20)
+
+
 main(globals())

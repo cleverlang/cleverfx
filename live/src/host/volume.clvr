@@ -195,9 +195,21 @@ fun dust(s: &Scene, t: &Buf<String>): Result<Grid, String> {
     hi = vset(hi, i.truncU32(), vget(lo, i.truncU32()) + dims[i].toF64() * step)
   }
   var values = Buf<F32>.zeros(dims[0] * dims[1] * dims[2])
+  var cells = 0u64
   for (j in 0u64 until puffs.len) {
     val p = puffs[j]
-    for (i in 0u64 until values.len) {
+    // the cells that the puff can reach
+    var from = [0u64; 3]; var to = [0u64; 3]
+    for (i in 0u64 until 3u64) {
+      val a = i.truncU32(); val mid = (vget(p.center, a) - vget(lo, a)) / step; val reach = 1.6f64 * p.radius / step + 2.0f64
+      from[i] = fclamp(mid - reach, 0.0f64, dims[i].toF64()).truncU64(); to[i] = fclamp(mid + reach, 0.0f64, dims[i].toF64()).truncU64()
+    }
+    val wide = to[0] - from[0]; val deep = to[1] - from[1]
+    val count = wide * deep * (to[2] - from[2])
+    cells = cells + count
+    if (cells > 268435456) { return Err("dustpuffs overlap too much: use fewer or smaller puffs, or a lower res") }
+    for (n in 0u64 until count) {
+      val i = from[0] + n % wide + dims[0] * (from[1] + n / wide % deep + dims[1] * (from[2] + n / wide / deep))
       val cell =
         V3((i % dims[0]).toF64(), (i / dims[0] % dims[1]).toF64(), (i / dims[0] / dims[1]).toF64())
       val w = vadd(lo, vmul(vadd(cell, vmul(vone(), 0.5f64)), step))
