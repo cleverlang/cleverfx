@@ -205,4 +205,14 @@ def test_installer():
         y.check("install")
 
 
+def test_simulation_names():
+    """`#@cleverfx-sim PLUGIN ID` comes from a stranger's file and becomes part of a path."""
+    with scratch() as t:
+        y = Yard(t); root = y.t / "newroot"; (root / "plugins/p").mkdir(parents=True); (root / "plugins/p/cleverfx-plugin.toml").write_text('id = "x"\nbaker = "bake"\n')
+        bake = root / "plugins/p/bake"; bake.write_text("#!/bin/sh\n"); bake.chmod(0o755); work = y.t / "newwork"; work.mkdir()
+        (work / "scene.cfx").write_text('#@cleverfx-sim x"|a/../../../../sibling/owned|" id {}\n')
+        shell("bake_sims", then='ROOT=$1; bake_sims "$2"', args=[root, work])
+        y.check("simulation name")
+
+
 main(globals())

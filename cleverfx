@@ -139,7 +139,7 @@ bake_sims() {
   grep -q '^#@cleverfx-sim[[:blank:]]' "$dir/scene.cfx" || return 0
   field() { sed -nE "s/^$1[[:space:]]*=[[:space:]]*\"([^\"]*)\".*/\1/p" "$toml" | head -1; }
   while read -r _ plugin id spec; do
-    [[ "$id" =~ ^[A-Za-z0-9_-]+$ ]] || { echo "cleverfx: bad simulation name: $id" >&2; return 1; }
+    [[ "$id" =~ ^[A-Za-z0-9_-]+$ && "$plugin" =~ ^[A-Za-z0-9_-]+$ ]] || { echo "cleverfx: bad simulation name: $plugin $id" >&2; return 1; }
     toml=$(grep -lE "^id[[:space:]]*=[[:space:]]*\"$plugin\"" "$ROOT"/plugins/*/cleverfx-plugin.toml 2>/dev/null | head -1)
     [[ -n "$toml" ]] || { echo "cleverfx: simulation $id needs the $plugin plugin (plugins/*/cleverfx-plugin.toml)" >&2; return 1; }
     home=$(dirname "$toml"); baker="$home/$(field baker)"; build=$(field build)
