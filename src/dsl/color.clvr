@@ -1,0 +1,78 @@
+package cleverfx_dsl
+import std.*
+import cleverfx.*
+
+// ============================================================================
+// cleverfx_dsl :: color
+// Physically accurate sRGB->linear hex colors, blackbody Kelvin temperatures,
+// degree/radian unit sugar, and concise vector constructors.
+// Note: `hsv(h, s, v)` is already exported by `cleverfx` (h in [0, 1]).
+// ============================================================================
+
+/// IEC 61966-2-1 exact sRGB channel transfer function to scene-linear light.
+private fun srgbToLinear(c0: F32): F32 {
+  val c = clampf(c0, 0.0f32, 1.0f32)
+  if (c <= 0.04045f32) {
+    c / 12.92f32
+  } else {
+    ((c + 0.055f32) / 1.055f32).pow(2.4f32)
+  }
+}
+
+/// Convert a 0xRRGGBB hex literal to physically accurate scene-linear RGB.
+fun hex(code: U32): Vec3 {
+  val r = ((code >> 16u32) & 255u32).toF32() / 255.0f32
+  val g = ((code >> 8u32) & 255u32).toF32() / 255.0f32
+  val b = (code & 255u32).toF32() / 255.0f32
+  Vec3(srgbToLinear(r), srgbToLinear(g), srgbToLinear(b))
+}
+
+/// Approximate blackbody color temperature in linear RGB (clamped to 1500K-12000K).
+/// Uses Tanner Helland's sRGB fit converted to linear, normalized so max channel <= 1.0.
+fun kelvin(k: F32): Vec3 {
+  val temp = clampf(k, 1500.0f32, 12000.0f32) / 100.0f32
+  val rSrgb = if (temp <= 66.0f32) {
+    1.0f32
+  } else {
+    clampf((329.698727446f32 * (temp - 60.0f32).pow(-0.1332047592f32)) / 255.0f32, 0.0f32, 1.0f32)
+  }
+  val gSrgb = if (temp <= 66.0f32) {
+    clampf((99.4708025861f32 * temp.ln() - 161.1195681661f32) / 255.0f32, 0.0f32, 1.0f32)
+  } else {
+    clampf((288.1221695283f32 * (temp - 60.0f32).pow(-0.0755148492f32)) / 255.0f32, 0.0f32, 1.0f32)
+  }
+  val bSrgb = if (temp >= 66.0f32) {
+    1.0f32
+  } else if (temp <= 19.0f32) {
+    0.0f32
+  } else {
+    clampf((138.5177312231f32 * (temp - 10.0f32).ln() - 305.0447927307f32) / 255.0f32, 0.0f32, 1.0f32)
+  }
+  val rl = srgbToLinear(rSrgb)
+  val gl = srgbToLinear(gSrgb)
+  val bl = srgbToLinear(bSrgb)
+  var m = rl
+  if (gl > m) { m = gl }
+  if (bl > m) { m = bl }
+  if (m > 0.0001f32) {
+    Vec3(rl / m, gl / m, bl / m)
+  } else {
+    Vec3(1.0f32, 1.0f32, 1.0f32)
+  }
+}
+
+/// Convert degrees to radians.
+fun deg(d: F32): F32 = d * (PI / 180.0f32)
+
+/// Linear interpolation between two Vec3 values.
+fun lerp3(a: Vec3, b: Vec3, t: F32): Vec3 =
+  Vec3(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t, a.z + (b.z - a.z) * t)
+
+/// Shorthand for a Z-axis vector `(0, 0, z)`.
+fun v3z(z: F32): Vec3 = Vec3(0.0f32, 0.0f32, z)
+
+/// Shorthand for a Y-axis vector `(0, y, 0)`.
+fun v3y(y: F32): Vec3 = Vec3(0.0f32, y, 0.0f32)
+
+/// Shorthand for an X-axis vector `(x, 0, 0)`.
+fun v3x(x: F32): Vec3 = Vec3(x, 0.0f32, 0.0f32)

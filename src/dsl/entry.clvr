@@ -1,0 +1,30 @@
+package cleverfx_dsl
+import std.*
+import cleverfx.*
+
+// ============================================================================
+// cleverfx_dsl :: entry
+// Zero-ceremony scene and animated film entry points.
+// CleverLang (SPEC-v3 §4.5) restricts `Io` to `main(io: Io)` so helper functions
+// take only the `&mut Out` capability they actually need — call as `scene(io.out) { ... }`.
+// ============================================================================
+
+/// Opens a CleverFX scene with only the `&mut Out` capability (no Io destructuring).
+/// Call from `main(io: Io)` as `scene(io.out) { ... }`.
+fun scene(out: &mut Out, body: (&mut Scene).() -> Unit): U8 =
+  runScene(out, body)
+
+/// Builds an animated film: runs `setup` once for geometry/materials/lights,
+/// then invokes `each(frameIndex, timeSeconds)` for every frame.
+/// Call from `main(io: Io)` as `film(io.out, frames = 60u32, fps = 30u32, setup = { ... }) { f, t -> ... }`.
+fun film(
+  out: &mut Out,
+  frames: U32,
+  fps: U32 = 30u32,
+  setup: (&mut Scene).() -> Unit,
+  each: (&mut Scene).(U32, F32) -> Unit
+): U8 =
+  runScene(out) {
+    setup(this)
+    this.animate(frames, fps, each)
+  }

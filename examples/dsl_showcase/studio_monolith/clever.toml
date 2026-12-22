@@ -1,0 +1,6 @@
+[package]
+name = "studio_monolith"
+
+[deps]
+cleverfx = { path = "../../.." }
+cleverfx_dsl = { path = "../../../src/dsl" }

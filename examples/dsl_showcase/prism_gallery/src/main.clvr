@@ -1,0 +1,28 @@
+package prism_gallery
+import std.*
+import cleverfx.*
+import cleverfx_dsl.*
+
+// 20-line optical gallery using grid, keyLight, rimLight, gloss, and glow.
+fun main(io: Io): U8 = scene(io.out) {
+  bounces(Bounces(diffuse = 4u32, glossy = 6u32, trans = 10u32, total = 12u32, clamp = 14.0f32))
+  sky(Sky(zenith = hex(0x070A10u32), nadir = hex(0x020305u32)))
+  orbitCam(v3z(0.95f32), dist = 8.2f32, azDeg = -24.0f32, elDeg = 24.0f32, lens = 46.0f32, fstop = 2.8f32)
+  keyLight(v3(4.5f32, -3.8f32, 4.6f32), aim = v3z(0.8f32), power = 22.0f32, size = 3.0f32, col = kelvin(4400.0f32))
+  fillLight(v3(-5.0f32, -2.5f32, 2.8f32), aim = v3z(0.8f32), power = 7.0f32, size = 4.0f32, col = kelvin(6500.0f32))
+  rimLight(v3(-1.8f32, 4.8f32, 3.2f32), aim = v3z(0.9f32), power = 28.0f32, size = 2.6f32, col = kelvin(9000.0f32))
+  val floorMat = matte(hex(0x14171Eu32), rough = 0.65f32)
+  val slate = gloss(hex(0x1E2633u32), rough = 0.20f32, coat = 0.90f32)
+  val crystal = crystalGlass()
+  ground(floorMat)
+  grid(4u32, 3u32, 1.35f32, 1.35f32) { ix, iy ->
+    val t = (ix.toF32() + iy.toF32() * 4.0f32) / 11.0f32
+    val tint = lerp3(hex(0xE05A47u32), hex(0x2FA7C9u32), t)
+    val pedH = 0.45f32 + 0.35f32 * ((ix + iy) % 3u32).toF32()
+    val orbMat = if ((ix + iy) % 2u32 == 0u32) { crystal } else { gloss(tint, rough = 0.10f32, coat = 1.0f32) }
+    val sparkMat = glow(tint, 16.0f32)
+    block(v3z(pedH * 0.5f32), v3(0.76f32, 0.76f32, pedH), slate)
+    ball(v3z(pedH + 0.32f32), 0.32f32, orbMat)
+    ball(v3z(pedH + 0.80f32), 0.09f32, sparkMat)
+  }
+}

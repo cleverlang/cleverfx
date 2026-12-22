@@ -1,0 +1,6 @@
+[package]
+name = "kinetic_ring"
+
+[deps]
+cleverfx = { path = "../../.." }
+cleverfx_dsl = { path = "../../../src/dsl" }

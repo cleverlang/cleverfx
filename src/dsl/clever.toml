@@ -1,0 +1,5 @@
+[package]
+name = "cleverfx_dsl"
+
+[deps]
+cleverfx = { path = "../.." }
