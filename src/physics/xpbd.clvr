@@ -1,0 +1,400 @@
+package cleverfx
+import std.*
+import self.math.*
+import self.geo.detail.*
+import self.geo.mesh.*
+import self.geo.spatial.*
+import self.modeling.*
+import self.host.loaders.*
+
+// Frames map body-local coordinates into world space. Angular velocities
+// and small rotation corrections are in world coordinates.
+data Rotor(val v: Vec3, val w: F32)
+private fun conjugate(q: Rotor): Rotor = Rotor(q.v.neg(), q.w)
+private fun compose(a: Rotor, b: Rotor): Rotor =
+  Rotor(a.v.scale(b.w) + b.v.scale(a.w) + a.v.cross(b.v), a.w * b.w - a.v.dot(b.v))
+private fun rotateBy(q: Rotor, p: Vec3): Vec3 =
+  p + q.v.cross(p.scale(q.w) + q.v.cross(p)).scale(2.0f32)
+private fun turn(q: Rotor, delta: Vec3): Rotor {
+  val a = compose(Rotor(delta.scale(0.5f32), 1.0f32), q)
+  val s = 1.0f32 / (a.w * a.w + a.v.dot(a.v)).sqrt()
+  Rotor(a.v.scale(s), a.w * s)
+}
+private fun rotationDelta(a: Rotor, b: Rotor): Vec3 {
+  val q = compose(a, conjugate(b))
+  q.v.scale(if (q.w < 0.0f32) { -2.0f32 } else { 2.0f32 })
+}
+private fun reciprocal(a: F32): F32 = if (a > 0.0f32) { 1.0f32 / a } else { 0.0f32 }
+
+data Link(val a: U64, val b: U64, val ra: Vec3, val rb: Vec3, val rest: F32,
+    val compliance: F32, val breakForce: F32)
+data Hinge(val ids: Array<U64, 4>, val k: Array<F32, 4>, val rest: F32, val compliance: F32)
+data FrameBend(val a: U64, val b: U64, val compliance: F32)
+data Tet(val ids: Array<U64, 4>, val gradients: Array<Vec3, 4>, val volume: F32,
+    val shear: F32, val bulk: F32)
+data Sail(val a: U64, val b: U64, val c: U64)
+
+data Xpbd(val p: Buf<Vec3>, val v: Buf<Vec3>, val w: Buf<F32>, val radius: Buf<F32>,
+    val q: Buf<Rotor>, val omega: Buf<Vec3>, val invI: Buf<Vec3>, val links: Buf<Link>,
+    val broken: Buf<Bool>, val hinges: Buf<Hinge>, val rods: Buf<FrameBend>, val tets: Buf<Tet>,
+    val faces: Buf<Sail>, val bodies: Buf<U64>)
+
+fun xpbd(): Xpbd = Xpbd(Buf<Vec3>(), Buf<Vec3>(), Buf<F32>(), Buf<F32>(), Buf<Rotor>(),
+  Buf<Vec3>(), Buf<Vec3>(), Buf<Link>(), Buf<Bool>(), Buf<Hinge>(), Buf<FrameBend>(),
+  Buf<Tet>(), Buf<Sail>(), Buf<U64>())
+
+private fun cot(a: Vec3, b: Vec3): F32 = a.dot(b) * reciprocal(a.cross(b).len())
+
+impl Xpbd {
+  fun particle(&mut this, p: Vec3, mass: F32, radius: F32 = 0.0f32): U64 {
+    val i = this.p.len
+    this.p.push(p); this.v.push(Vec3()); this.w.push(reciprocal(mass))
+    this.radius.push(geoMax(0.0f32, radius))
+    this.q.push(Rotor(Vec3(), 1.0f32)); this.omega.push(Vec3()); this.invI.push(Vec3())
+    i
+  }
+  fun rigid(&mut this, center: Vec3, mass: F32, inertia: Vec3, radius: F32): U64 {
+    val i = this.particle(center, mass, radius)
+    if (mass > 0.0f32) { this.invI[i] = Vec3(reciprocal(inertia.x), reciprocal(inertia.y), reciprocal(inertia.z)) }
+    this.bodies.push(i)
+    i
+  }
+  fun shard(&mut this, s: &Shard): U64 {
+    val h = s.mesh.bounds().size().scale(0.5f32)
+    this.rigid(s.center, s.mass.toF32(), s.inertia, geoMin(h.x, geoMin(h.y, h.z)))
+  }
+  fun joint(&mut this, a: U64, b: U64, ra: Vec3, rb: Vec3, rest: F32, compliance: F32,
+      breakForce: F32 = 0.0f32) {
+    this.links.push(Link(a, b, ra, rb, rest, compliance, breakForce))
+    this.broken.push(false)
+  }
+  fun distance(&mut this, a: U64, b: U64, compliance: F32) {
+    val length = (this.p[a] - this.p[b]).len()
+    this.joint(a, b, Vec3(), Vec3(), length, compliance)
+  }
+
+  // Cotangent discretization of integrated mean curvature on the two
+  // triangles sharing ab. Cache rest weights and intrinsic curvature.
+  fun hinge(&mut this, a: U64, b: U64, c: U64, d: U64, compliance: F32) {
+    val e = this.p[b] - this.p[a]
+    val u = this.p[c] - this.p[a]
+    val v = this.p[d] - this.p[a]
+    val area = e.cross(u).len() + e.cross(v).len()
+    if (area <= 1.0e-12f32) { return }
+    val s = (6.0f32 / area).sqrt()
+    val ac = cot(e, u) * s
+    val ad = cot(e, v) * s
+    val bc = cot(e.neg(), u - e) * s
+    val bd = cot(e.neg(), v - e) * s
+    val k = [bc + bd, ac + ad, -ac - bc, -ad - bd]
+    val rest = (e.scale(k[1u64]) + u.scale(k[2u64]) + v.scale(k[3u64])).len()
+    this.hinges.push(Hinge([a,b,c,d], k, rest, compliance))
+  }
+
+  // Use indexed topology. Weld split render seams before adding cloth.
+  fun cloth(&mut this, mesh: &TriMesh, mass: F32, radius: F32, stretch: F32, bend: F32): U64 {
+    val start = this.p.len
+    for (i in 0u64 until mesh.vertexCount()) { this.particle(mesh.position(i), mass, radius) }
+    var opposite = hashMapOf<U64, U64>()
+    for (t in 0u64 until mesh.triangleCount()) {
+      val ids = [mesh.ia[t], mesh.ib[t], mesh.ic[t]]
+      this.faces.push(Sail(start + ids[0u64].toU64(), start + ids[1u64].toU64(), start + ids[2u64].toU64()))
+      for (j in 0u64 until 3u64) {
+        val x = ids[j]
+        val y = ids[(j + 1u64) % 3u64]
+        val z = start + ids[(j + 2u64) % 3u64].toU64()
+        val a = start + x.toU64()
+        val b = start + y.toU64()
+        val key = geoEdgeKey(x, y)
+        val last = opposite.get(key) ?: GEO_NONE
+        if (last == GEO_NONE) { opposite.set(key, z); this.distance(a, b, stretch) }
+        else { this.hinge(a, b, last, z, bend) }
+      }
+    }
+    start
+  }
+
+  // Discrete Cosserat rod. Store the initial edge in its material frame,
+  // constrain endpoint shear/stretch and adjacent relative rotations.
+  fun groom(&mut this, hair: &Strands, mass: F32, stretch: F32, bend: F32): U64 {
+    val start = this.p.len
+    for (s in 0u64 until hair.count()) {
+      val root = hair.first[s]
+      for (k in root until hair.first[s + 1u64]) {
+        val id = this.particle(hair.point(k), if (k == root) { 0.0f32 } else { mass }, hair.radius[k])
+        if (k > root) {
+          val edge = hair.point(k) - hair.point(k - 1u64)
+          this.invI[id] = gray(reciprocal(mass * edge.dot(edge) / 12.0f32))
+          this.joint(id - 1u64, id, Vec3(), edge.neg(), 0.0f32, stretch)
+          this.rods.push(FrameBend(id - 1u64, id, bend))
+        }
+      }
+    }
+    start
+  }
+  fun writeGroom(&this, hair: &mut Strands, start: U64) {
+    for (i in 0u64 until hair.pointCount()) { hair.move(i, this.p[start + i]) }
+  }
+
+  fun tetrahedron(&mut this, a: U64, b: U64, c: U64, d: U64, shear: F32, bulk: F32): Bool {
+    val x = this.p[b] - this.p[a]
+    val y = this.p[c] - this.p[a]
+    val z = this.p[d] - this.p[a]
+    val det = x.dot(y.cross(z))
+    if (det.abs() < 1.0e-12f32 || shear <= 0.0f32 || bulk <= 0.0f32) { return false }
+    val u = y.cross(z).scale(1.0f32 / det)
+    val v = z.cross(x).scale(1.0f32 / det)
+    val w = x.cross(y).scale(1.0f32 / det)
+    this.tets.push(Tet([a,b,c,d], [(u + v + w).neg(),u,v,w], det.abs() / 6.0f32, shear, bulk))
+    true
+  }
+}
+private fun angular(s: &Xpbd, i: U64, g: Vec3): Vec3 =
+  rotateBy(s.q[i], s.invI[i].mul(rotateBy(conjugate(s.q[i]), g)))
+
+private fun multiplier(error: F32, weight: F32, alpha: F32, lambda: F32): F32 =
+  -(error + alpha * lambda) * reciprocal(weight + alpha)
+
+private fun solveLink(s: &mut Xpbd, j: U64, invDt2: F32, lambda: F32): F32 {
+  if (s.broken[j]) { return 0.0f32 }
+  val l = s.links[j]
+  val a = l.a
+  val b = l.b
+  val ra = rotateBy(s.q[a], l.ra)
+  val rb = rotateBy(s.q[b], l.rb)
+  val delta = s.p[a] + ra - s.p[b] - rb
+  val n = geoUnit(delta)
+  val ga = ra.cross(n)
+  val gb = n.cross(rb)
+  val ia = angular(s, a, ga)
+  val ib = angular(s, b, gb)
+  val w = s.w[a] + s.w[b] + ga.dot(ia) + gb.dot(ib)
+  val dl = multiplier(delta.len() - l.rest, w, l.compliance * invDt2, lambda)
+  if (l.breakForce > 0.0f32 && (lambda + dl).abs() * invDt2 > l.breakForce) {
+    s.broken[j] = true
+    return 0.0f32
+  }
+  s.p[a] = s.p[a] + n.scale(s.w[a] * dl)
+  s.p[b] = s.p[b] - n.scale(s.w[b] * dl)
+  s.q[a] = turn(s.q[a], ia.scale(dl))
+  s.q[b] = turn(s.q[b], ib.scale(dl))
+  lambda + dl
+}
+
+private fun solveRod(s: &mut Xpbd, rod: FrameBend, invDt2: F32, lambda: F32): F32 {
+  val a = rod.a
+  val b = rod.b
+  val diff = rotationDelta(s.q[a], s.q[b])
+  val n = geoUnit(diff)
+  val ia = angular(s, a, n)
+  val ib = angular(s, b, n)
+  val dl = multiplier(diff.len(), n.dot(ia + ib), rod.compliance * invDt2, lambda)
+  s.q[a] = turn(s.q[a], ia.scale(dl))
+  s.q[b] = turn(s.q[b], ib.scale(-dl))
+  lambda + dl
+}
+
+private fun projectFour(s: &mut Xpbd, ids: Array<U64, 4>, g: Array<Vec3, 4>, error: F32,
+    alpha: F32, lambda: F32): F32 {
+  var w = 0.0f32
+  for (j in 0u64 until 4u64) { w += s.w[ids[j]] * g[j].dot(g[j]) }
+  val dl = multiplier(error, w, alpha, lambda)
+  for (j in 0u64 until 4u64) {
+    val i = ids[j]
+    s.p[i] = s.p[i] + g[j].scale(s.w[i] * dl)
+  }
+  lambda + dl
+}
+
+private fun solveHinge(s: &mut Xpbd, h: Hinge, invDt2: F32, lambda: F32): F32 {
+  var v = Vec3()
+  for (i in 1u64 until 4u64) { v = v + (s.p[h.ids[i]] - s.p[h.ids[0u64]]).scale(h.k[i]) }
+  val n = geoUnit(v)
+  val g = [n.scale(h.k[0u64]), n.scale(h.k[1u64]), n.scale(h.k[2u64]), n.scale(h.k[3u64])]
+  projectFour(s, h.ids, g, v.len() - h.rest, h.compliance * invDt2, lambda)
+}
+
+// Stable Neo-Hookean energy. F = Ds Dm^-1. The cofactor form has no
+// inverse of F, so the gradient remains defined even through inversion.
+private fun solveTet(s: &mut Xpbd, t: Tet, invDt2: F32, lambda: F32): F32 {
+  var x = Vec3()
+  var y = Vec3()
+  var z = Vec3()
+  for (j in 1u64 until 4u64) {
+    val v = s.p[t.ids[j]] - s.p[t.ids[0u64]]
+    val r = t.gradients[j]
+    x = x + v.scale(r.x); y = y + v.scale(r.y); z = z + v.scale(r.z)
+  }
+  val dj = x.dot(y.cross(z)) - 1.0f32
+  val strain = x.dot(x) + y.dot(y) + z.dot(z) - 3.0f32 - 2.0f32 * dj
+  val energy2 = t.volume * (t.shear * strain + t.bulk * dj * dj)
+  if (energy2 <= 1.0e-12f32) { return 0.0f32 }
+  val error = energy2.sqrt()
+  val pressure = t.bulk * dj - t.shear
+  val px = x.scale(t.shear) + y.cross(z).scale(pressure)
+  val py = y.scale(t.shear) + z.cross(x).scale(pressure)
+  val pz = z.scale(t.shear) + x.cross(y).scale(pressure)
+  var g = [Vec3(),Vec3(),Vec3(),Vec3()]
+  for (j in 0u64 until 4u64) {
+    val r = t.gradients[j]
+    g[j] = (px.scale(r.x) + py.scale(r.y) + pz.scale(r.z)).scale(t.volume / error)
+  }
+  projectFour(s, t.ids, g, error, invDt2, lambda)
+}
+
+private fun zeros(n: U64): Buf<F32> {
+  var out = Buf<F32>()
+  for (i in 0u64 until n) { out.push(0.0f32) }
+  out
+}
+
+private fun windForce(s: &mut Xpbd, wind: Vec3, drag: F32, dt: F32) {
+  val v = s.v.share()
+  for (i in 0u64 until s.faces.len) {
+    val f = s.faces[i]
+    val cross = (s.p[f.b] - s.p[f.a]).cross(s.p[f.c] - s.p[f.a])
+    val speed = geoUnit(cross).dot(wind - (v[f.a] + v[f.b] + v[f.c]).scale(1.0f32 / 3.0f32))
+    val kick = cross.scale(dt * drag * speed * speed.abs() / 6.0f32)
+    val ids = [f.a, f.b, f.c]
+    for (k in 0u64 until 3u64) {
+      val j = ids[k]
+      s.v[j] = s.v[j] + kick.scale(s.w[j])
+    }
+  }
+}
+
+data Contact(val a: U64, val b: U64, val n: Vec3)
+private fun collide(s: &mut Xpbd, obstacle: &Sdf, pairs: Bool, hits: &mut Buf<Contact>) {
+  for (a in 0u64 until s.p.len) {
+    if (pairs && s.radius[a] > 0.0f32) {
+      for (b in a + 1u64 until s.p.len) {
+        val d = s.p[a] - s.p[b]
+        val radius = s.radius[a] + s.radius[b]
+        val w = s.w[a] + s.w[b]
+        if (s.radius[b] > 0.0f32 && d.dot(d) <= radius * radius && w > 0.0f32) {
+          val n = geoUnit(d)
+          val dl = (radius - d.len()) / w
+          s.p[a] = s.p[a] + n.scale(dl * s.w[a])
+          s.p[b] = s.p[b] - n.scale(dl * s.w[b])
+          hits.push(Contact(a,b,n))
+        }
+      }
+    }
+    if (s.w[a] > 0.0f32 && obstacle.ops.len > 0u64) {
+      val depth = s.radius[a] - obstacle.distance(s.p[a])
+      if (depth >= 0.0f32) {
+        val normal = obstacle.gradient(s.p[a], 0.0001f32)
+        s.p[a] = s.p[a] + normal.scale(depth)
+        hits.push(Contact(a, GEO_NONE, normal))
+      }
+    }
+  }
+}
+
+// Resolve closing speed from the pre-projection velocity. Subtract the
+// positional correction already included in the reconstructed velocity.
+private fun bounce(s: &mut Xpbd, hit: Contact, before: &Buf<Vec3>, friction: F32, restitution: F32) {
+  val a = hit.a
+  val b = hit.b
+  val n = hit.n
+  val ra = n.scale(-s.radius[a])
+  var rb = Vec3()
+  var closing = before[a]
+  var v = s.v[a] + s.omega[a].cross(ra)
+  var w = s.w[a]
+  if (b != GEO_NONE) {
+    rb = n.scale(s.radius[b])
+    closing = closing - before[b]
+    v = v - s.v[b] - s.omega[b].cross(rb)
+    w += s.w[b]
+  }
+  val normal = geoMax(0.0f32, -closing.dot(n))
+  val impulse = (normal * restitution - v.dot(n)) / w
+  val tangent = v - n.scale(v.dot(n))
+  val u = geoUnit(tangent)
+  val ga = ra.cross(u)
+  val gb = rb.cross(u)
+  var weight = w + ga.dot(angular(s, a, ga))
+  if (b != GEO_NONE) { weight += gb.dot(angular(s, b, gb)) }
+  val slide = geoMin(tangent.len() / weight, friction * normal * (1.0f32 + restitution) / w)
+  val j = n.scale(impulse) - u.scale(slide)
+  s.v[a] = s.v[a] + j.scale(s.w[a])
+  s.omega[a] = s.omega[a] + angular(s, a, ra.cross(j))
+  if (b != GEO_NONE) {
+    s.v[b] = s.v[b] - j.scale(s.w[b])
+    s.omega[b] = s.omega[b] - angular(s, b, rb.cross(j))
+  }
+}
+fun Xpbd.step(&mut this, dt: F32, iterations: U32, gravity: Vec3, obstacle: &Sdf,
+    pairs: Bool = true, wind: Vec3? = null, drag: F32 = 0.0f32,
+    friction: F32 = 0.4f32, restitution: F32 = 0.0f32) {
+  if (dt <= 0.0f32 || iterations == 0u32) { return }
+  val inv = 1.0f32 / dt
+  val inv2 = inv * inv
+  val old = this.p.share()
+  val frames = this.q.share()
+  if (drag > 0.0f32) { windForce(this, wind ?: Vec3(), drag, dt) }
+  for (i in 0u64 until this.p.len) {
+    if (this.w[i] > 0.0f32) {
+      this.v[i] = this.v[i] + gravity.scale(dt)
+      this.p[i] = old[i] + this.v[i].scale(dt)
+      this.q[i] = turn(frames[i], this.omega[i].scale(dt))
+    }
+  }
+  val before = this.v.share()
+  var links = zeros(this.links.len)
+  var bends = zeros(this.hinges.len)
+  var rods = zeros(this.rods.len)
+  var volumes = zeros(this.tets.len)
+  var hits = Buf<Contact>()
+  for (k in 0u32 until iterations) {
+    for (j in 0u64 until links.len) { links[j] = solveLink(this, j, inv2, links[j]) }
+    for (j in 0u64 until bends.len) {
+      val h = this.hinges[j]
+      bends[j] = solveHinge(this, h, inv2, bends[j])
+    }
+    for (j in 0u64 until rods.len) {
+      val rod = this.rods[j]
+      rods[j] = solveRod(this, rod, inv2, rods[j])
+    }
+    for (j in 0u64 until volumes.len) {
+      val tet = this.tets[j]
+      volumes[j] = solveTet(this, tet, inv2, volumes[j])
+    }
+    collide(this, obstacle, pairs, hits)
+  }
+  for (i in 0u64 until this.p.len) {
+    this.v[i] = (this.p[i] - old[i]).scale(inv)
+    this.omega[i] = rotationDelta(this.q[i], frames[i]).scale(inv)
+  }
+  var seen = hashMapOf<U64, Bool>()
+  for (i in 0u64 until hits.len) {
+    val hit = hits[hits.len - i - 1u64]
+    val key = (hit.a << 32) | (hit.b & 0xffffffffu64)
+    if (!(seen.get(key) ?: false)) {
+      bounce(this, hit, before, geoMax(friction, 0.0f32), clampf(restitution, 0.0f32, 1.0f32))
+      seen.set(key, true)
+    }
+  }
+}
+
+private fun packedVector(v: Vec3): Vec3f = Vec3f(v.x, v.y, v.z)
+
+// Start once, append exactly one pose block per frame in insertion order.
+fun Xpbd.beginTake(&this, out: &mut Buf<U8>, frames: U32, fps: U32): Result<CfxtWriter, String> {
+  var table = Buf<CfxtBody>()
+  for (j in 0u64 until this.bodies.len) {
+    val r = this.radius[this.bodies[j]]
+    table.push(CfxtBody(j.truncU32(), j.truncU32(), 0u32, 0u32, Vec3f(r,r,r), 0u32))
+  }
+  cfxtBegin(out, table, frames, fps, 1u32, false)
+}
+
+fun Xpbd.appendFrame(&this, out: &mut Buf<U8>) {
+  for (j in 0u64 until this.bodies.len) {
+    val i = this.bodies[j]
+    val q = this.q[i]
+    cfxtAppendPose(out, BodyPose(packedVector(this.p[i]), q.v.x, q.v.y, q.v.z, q.w,
+      packedVector(this.v[i]), 1.0f32, POSE_VISIBLE))
+  }
+}

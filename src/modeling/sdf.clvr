@@ -1,0 +1,220 @@
+package cleverfx
+import std.*
+import self.math.*
+import self.geo.detail.*
+import self.geo.mesh.*
+
+// Negative inside. Rounded box dimensions include the fillet. A gyroid
+// is an implicit level set with length scaling, not a Euclidean distance.
+data SdfOp(val kind: U32, val center: Vec3, val extent: Vec3, val radius: F32)
+data Sdf(val ops: Buf<SdfOp>)
+
+private fun primitive(op: SdfOp): Sdf {
+  var out = Sdf(Buf<SdfOp>())
+  out.ops.push(op)
+  out
+}
+
+fun sdfSphere(center: Vec3, radius: F32): Sdf = primitive(SdfOp(0u32, center, Vec3(), radius))
+fun sdfBox(center: Vec3, halfSize: Vec3, fillet: F32 = 0.0f32): Sdf =
+  primitive(SdfOp(1u32, center, halfSize, fillet))
+fun sdfGyroid(center: Vec3, frequency: F32, thickness: F32): Sdf =
+  primitive(SdfOp(2u32, center, gray(geoMax(0.000001f32, frequency)), thickness))
+
+private fun sdfMin(a: F32, b: F32, k: F32): F32 {
+  if (k <= 0.0f32) { return geoMin(a, b) }
+  val h = clampf(0.5f32 + 0.5f32 * (b - a) / k, 0.0f32, 1.0f32)
+  lerpf(b, a, h) - k * h * (1.0f32 - h)
+}
+
+impl Sdf {
+  fun combine(&this, b: &Sdf, op: U8, blend: F32 = 0.0f32): Sdf {
+    var out = this.share()
+    for (i in 0u64 until b.ops.len) { out.ops.push(b.ops[i]) }
+    out.ops.push(SdfOp(4u32 + op.toU32(), Vec3(), Vec3(), blend))
+    out
+  }
+  fun shell(&this, halfWidth: F32): Sdf {
+    var out = this.share()
+    out.ops.push(SdfOp(3u32, Vec3(), Vec3(), halfWidth))
+    out
+  }
+  fun distance(&this, p: Vec3): F32 {
+    var stack = Buf<F32>()
+    for (i in 0u64 until this.ops.len) {
+      val op = this.ops[i]
+      val r = op.radius
+      val q = p - op.center
+      if (op.kind == 0u32) { stack.push(q.len() - r) }
+      else if (op.kind == 1u32) {
+        val d = Vec3(q.x.abs(), q.y.abs(), q.z.abs()) - op.extent + gray(r)
+        val outside = Vec3(geoMax(d.x, 0.0f32), geoMax(d.y, 0.0f32), geoMax(d.z, 0.0f32))
+        stack.push(outside.len() + geoMin(0.0f32, geoMax(d.x, geoMax(d.y, d.z))) - r)
+      } else if (op.kind == 2u32) {
+        val a = q.scale(op.extent.x)
+        val g = a.x.sin() * a.y.cos() + a.y.sin() * a.z.cos() + a.z.sin() * a.x.cos()
+        stack.push(g.abs() / op.extent.x - r)
+      } else if (op.kind == 3u32 && stack.len > 0u64) {
+        val top = stack.len - 1u64
+        stack[top] = stack[top].abs() - r
+      } else if (stack.len >= 2u64) {
+        val j = stack.len - 2u64
+        val a = stack[j]
+        val b = stack[j + 1u64]
+        stack.pop()
+        stack[j] = if (op.kind == 4u32) { sdfMin(a, b, r) }
+          else if (op.kind == 5u32) { -sdfMin(-a, b, r) } else { -sdfMin(-a, -b, r) }
+      } else { return 1.0e30f32 }
+    }
+    if (stack.len == 1u64) { stack[0u64] } else { 1.0e30f32 }
+  }
+  fun gradient(&this, p: Vec3, h: F32): Vec3 {
+    val x = Vec3(h)
+    val y = Vec3(0.0f32, h)
+    val z = Vec3(0.0f32, 0.0f32, h)
+    Vec3(this.distance(p + x) - this.distance(p - x), this.distance(p + y) - this.distance(p - y),
+      this.distance(p + z) - this.distance(p - z)).norm()
+  }
+}
+
+private fun lattice(lo: Vec3, step: Vec3, n: U64, i: U64): Vec3 =
+  lo + step.mul(Vec3((i % n).toF32(), (i / n % n).toF32(), (i / n / n).toF32()))
+
+// Marching cubes using directed contours instead of a case table. For a
+// checkerboard face connect around each negative corner on BOTH adjacent
+// cubes. Each lattice edge owns one vertex, even across chart boundaries.
+fun sdfMesh(field: &Sdf, lo: Vec3, hi: Vec3, cells: U32): TriMesh {
+  var mesh = TriMesh()
+  if (cells < 2u32 || cells > 512u32 || lo.x >= hi.x || lo.y >= hi.y || lo.z >= hi.z) { return mesh }
+  val n = cells.toU64() + 1u64
+  val step = (hi - lo).scale(1.0f32 / cells.toF32())
+  var samples = Buf<F32>()
+  for (i in 0u64 until n * n * n) { samples.push(field.distance(lattice(lo, step, n, i))) }
+  contourField(field, lo, hi, cells, samples)
+}
+
+// Also accepts a sampleField readback. The same analytic expression
+// supplies gradients at the interpolated surface vertices.
+fun contourField(field: &Sdf, lo: Vec3, hi: Vec3, cells: U32, samples: &Buf<F32>): TriMesh {
+  var mesh = TriMesh()
+  if (cells < 2u32 || cells > 512u32 || lo.x >= hi.x || lo.y >= hi.y || lo.z >= hi.z) { return mesh }
+  val n = cells.toU64() + 1u64
+  if (samples.len != n * n * n) { return mesh }
+  val step = (hi - lo).scale(1.0f32 / cells.toF32())
+  val sides = [0u64,2u64,3u64,1u64, 4u64,5u64,7u64,6u64, 0u64,4u64,6u64,2u64,
+    1u64,3u64,7u64,5u64, 0u64,1u64,5u64,4u64, 2u64,6u64,7u64,3u64]
+  val delta = [0u64,1u64,n,n+1u64,n*n,n*n+1u64,n*n+n,n*n+n+1u64]
+  var edges = hashMapOf<U64, U32>()
+  val none = 0xffffffffu32
+  for (cell in 0u64 until (n - 1u64) * (n - 1u64) * (n - 1u64)) {
+    val row = n - 1u64
+    val base = cell % row + n * (cell / row % row + n * (cell / row / row))
+    var inside = 0u64
+    for (j in 0u64 until 8u64) { if (samples[base + delta[j]] < 0.0f32) { inside += 1u64 } }
+    if (inside > 0u64 && inside < 8u64) {
+      var from = Buf<U32>()
+      var to = Buf<U32>()
+      for (face in 0u64 until 6u64) {
+        val offset = face * 4u64
+        var crossings = [none,none,none,none]
+        for (k in 0u64 until 4u64) {
+          val a = base + delta[sides[offset + k]]
+          val b = base + delta[sides[offset + (k + 1u64) % 4u64]]
+          if ((samples[a] < 0.0f32) != (samples[b] < 0.0f32)) {
+            val key = geoEdgeKey(a.truncU32(), b.truncU32())
+            var id = edges.get(key) ?: none
+            if (id == none) {
+              val alpha = clampf(samples[a] / (samples[a] - samples[b]), 0.0001f32, 0.9999f32)
+              val p = lattice(lo, step, n, a).lerp(lattice(lo, step, n, b), alpha)
+              id = mesh.addVertex(p, p.x, p.y)
+              mesh.setNormal(id.toU64(), field.gradient(p, step.len() * 0.01f32))
+              edges.set(key, id)
+            }
+            crossings[k] = id
+          }
+        }
+        for (k in 0u64 until 4u64) {
+          if (crossings[k] != none && samples[base + delta[sides[offset + k]]] >= 0.0f32) {
+            for (l in 1u64 until 4u64) {
+              val id = crossings[(k + l) % 4u64]
+              if (id != none) { from.push(crossings[k]); to.push(id); break }
+            }
+          }
+        }
+      }
+      for (j in 0u64 until from.len) {
+        if (from[j] != none) {
+          var ring = Buf<U32>()
+          var next = from[j]
+          for (guard in 0u64 until from.len) {
+            ring.push(next)
+            for (k in 0u64 until from.len) {
+              if (from[k] == next) { from[k] = none; next = to[k]; break }
+            }
+            if (next == ring[0u64]) { break }
+          }
+          if (ring.len == 3u64) { mesh.addTriangle(ring[0u64], ring[1u64], ring[2u64]) }
+          else {
+            var mid = Vec3()
+            for (k in 0u64 until ring.len) { mid = mid + mesh.position(ring[k].toU64()) }
+            mid = mid.scale(1.0f32 / ring.len.toF32())
+            val id = mesh.addVertex(mid, mid.x, mid.y)
+            mesh.setNormal(id.toU64(), field.gradient(mid, step.len() * 0.01f32))
+            for (k in 0u64 until ring.len) { mesh.addTriangle(id, ring[k], ring[(k + 1u64) % ring.len]) }
+          }
+        }
+      }
+    }
+  }
+  mesh
+}
+// One dispatch per instruction. For binary ops bind the two input fields
+// and write to a separate grid. Coordinates are lattice points, X fastest.
+@gpu data FieldPass(val n: U32, val kind: U32, val radius: F32, val origin: Float3,
+    val step: Float3, val center: Float3, val extent: Float3)
+
+@gpu fun fieldMin(x: F32, y: F32, blend: F32): F32 {
+  var d = min(x, y)
+  if (blend > 0.0) {
+    val h = clamp(0.5 + 0.5 * (y - x) / blend, 0.0, 1.0)
+    d = y + (x - y) * h - blend * h * (1.0 - h)
+  }
+  d
+}
+
+@gpu fun fieldSin(x: F32): F32 {
+  val a = (fract(x * 0.15915494 + 0.25) - 0.5) * 6.2831853
+  val b = 1.5707963 - abs(a)
+  val z = b * b
+  b * (1.0 + z * (-0.16666667 + z * (0.008333333 + z * (-0.0001984127 + z * 0.00000275573))))
+}
+
+@compute @workgroup_size(64)
+fun sampleField(@builtin(global_invocation_id) gid: UInt3,
+    @binding(0) cfg: &FieldPass, @binding(1) left: &Array<F32, 16777216>,
+    @binding(2) right: &Array<F32, 16777216>, @binding(3) result: &mut Array<F32, 16777216>) {
+  val i = gid.x +% cfg.n *% (gid.y +% cfg.n *% gid.z)
+  val n = cfg.n
+  if (gid.x < n && gid.y < n && gid.z < n) {
+    val xyz = Float3(F32(gid.x), F32(gid.y), F32(gid.z))
+    val p = cfg.origin + cfg.step * xyz - cfg.center
+    val r = cfg.radius
+    var value = sqrt(dot(p, p)) - r
+    if (cfg.kind == 1u32) {
+      val q = Float3(abs(p.x), abs(p.y), abs(p.z)) - cfg.extent + Float3(r)
+      val positive = max(q, Float3(0.0))
+      value = sqrt(dot(positive, positive)) + min(0.0, max(q.x, max(q.y, q.z))) - r
+    }
+    if (cfg.kind == 2u32) {
+      val a = p * cfg.extent.x
+      val g = fieldSin(a.x) * fieldSin(a.y + 1.5707963) + fieldSin(a.y) * fieldSin(a.z + 1.5707963)
+        + fieldSin(a.z) * fieldSin(a.x + 1.5707963)
+      value = abs(g) / cfg.extent.x - r
+    }
+    if (cfg.kind == 3u32) { value = abs(left[i]) - r }
+    if (cfg.kind == 4u32) { value = fieldMin(left[i], right[i], r) }
+    if (cfg.kind == 5u32) { value = -fieldMin(-left[i], right[i], r) }
+    if (cfg.kind == 6u32) { value = -fieldMin(-left[i], -right[i], r) }
+    result[i] = value
+  }
+}

@@ -1,0 +1,213 @@
+package cleverfx
+
+// Compact atlas. Index 0 is permanent vacuum in every buffer, i = 1..count.
+// neighbors[27*i + x + 3*y + 9*z] for offsets (x,y,z) + (1,1,1).
+// All spatial passes use separate input and output buffers.
+@gpu data FlowPass(val count: U32, val dt: F32, val invH: F32, val direction: F32,
+    val lift: F32, val weight: F32, val confinement: F32, val ignition: F32,
+    val burn: F32, val heat: F32, val soot: F32, val cooling: F32, val ambient: F32)
+@gpu data Limits3(val lo: Float3, val hi: Float3)
+@gpu fun expF(x: F32): F32 { exp2(x * 1.442695) }
+@gpu fun flowLength(x: Float3): F32 { sqrt(dot(x, x)) }
+@gpu fun unitFlow(x: Float3): Float3 { x * (1.0 / max(1.0e-10, flowLength(x))) }
+@gpu fun flowCross(a: Float3, b: Float3): Float3 { a.yzx * b.zxy - a.zxy * b.yzx }
+@gpu fun donorAxis(bit: U32, v: F32): U32 {
+  var index = 1u32 +% bit
+  if (v < 0.0) { index = 1u32 -% bit }
+  index
+}
+@gpu fun donorWeight(bit: U32, v: F32): F32 {
+  val t = min(1.0, abs(v))
+  var weight = 1.0 - t
+  if (bit != 0u32) { weight = t }
+  weight
+}
+
+// Use twice per transported Float3 (velocity or density, excess K, fuel).
+// direction = -1 forward, +1 backward. Freeze velocity across both passes.
+// Keep the forward donor bounds for the correction. CFL <= 1 per axis.
+@compute @workgroup_size(64)
+fun advect(@builtin(global_invocation_id) gid: UInt3, @binding(0) cfg: &FlowPass,
+    @binding(1) neighbors: &Array<U32, 28311552>, @binding(2) velocity: &Array<Float3, 1048576>,
+    @binding(3) source: &Array<Float3, 1048576>, @binding(4) dest: &mut Array<Float3, 1048576>,
+    @binding(5) limits: &mut Array<Limits3, 1048576>) {
+  val i = gid.x +% 1u32
+  if (i <= cfg.count) {
+    val d = velocity[i] * (cfg.dt * cfg.invH * cfg.direction)
+    var sum = Float3(0.0)
+    var lo = source[i]
+    var hi = lo
+    for (k in 0u32 until 8u32) {
+      val x = k & 1u32
+      val y = (k >> 1u32) & 1u32
+      val z = k >> 2u32
+      val j = donorAxis(x, d.x) +% 3u32 *% donorAxis(y, d.y) +% 9u32 *% donorAxis(z, d.z)
+      val w = donorWeight(x, d.x) * donorWeight(y, d.y) * donorWeight(z, d.z)
+      val sample = source[neighbors[i *% 27u32 +% j]]
+      sum = sum + sample * w
+      lo = min(lo, sample)
+      hi = max(hi, sample)
+    }
+    dest[i] = sum
+    if (cfg.direction < 0.0) { limits[i] = Limits3(lo, hi) }
+  }
+}
+
+@compute @workgroup_size(64)
+fun macCormack(@builtin(global_invocation_id) gid: UInt3, @binding(0) cfg: &FlowPass,
+    @binding(1) source: &Array<Float3, 1048576>, @binding(2) forward: &Array<Float3, 1048576>,
+    @binding(3) reverse: &Array<Float3, 1048576>, @binding(4) limits: &Array<Limits3, 1048576>,
+    @binding(5) dest: &mut Array<Float3, 1048576>) {
+  val i = gid.x +% 1u32
+  if (i <= cfg.count) {
+    val corrected = forward[i] + (source[i] - reverse[i]) * 0.5
+    dest[i] = min(limits[i].hi, max(limits[i].lo, corrected))
+  }
+}
+
+// Planck spectral samples at 650, 550, 450 nm, normalized by a common
+// radiance scale. Subtract ambient radiance to keep cold vacuum black.
+@gpu fun blackbody(temp: F32): Float3 {
+  val inv = 1.0 / max(temp, 1.0)
+  val r = 10000.0 / (expF(min(80.0, 22135.0 * inv)) - 1.0)
+  val g = 23055.0 / (expF(min(80.0, 26160.0 * inv)) - 1.0)
+  val b = 62875.0 / (expF(min(80.0, 31973.0 * inv)) - 1.0)
+  Float3(r, g, b)
+}
+
+@compute @workgroup_size(64)
+fun combust(@builtin(global_invocation_id) gid: UInt3, @binding(0) cfg: &FlowPass,
+    @binding(1) state: &mut Array<Float3, 1048576>, @binding(2) emission: &mut Array<Float3, 1048576>) {
+  val i = gid.x +% 1u32
+  if (i <= cfg.count) {
+    val q = state[i]
+    var consumed = 0.0
+    if (q.y + cfg.ambient >= cfg.ignition) { consumed = min(q.z, cfg.burn * cfg.dt) }
+    val hot = (q.y + consumed * cfg.heat) * expF(-cfg.cooling * cfg.dt)
+    state[i] = Float3(q.x + consumed * cfg.soot, hot, q.z - consumed)
+    emission[i] = blackbody(cfg.ambient + hot) - blackbody(cfg.ambient)
+  }
+}
+
+@compute @workgroup_size(64)
+fun vorticity(@builtin(global_invocation_id) gid: UInt3, @binding(0) cfg: &FlowPass,
+    @binding(1) nb: &Array<U32, 28311552>, @binding(2) v: &Array<Float3, 1048576>,
+    @binding(3) curl: &mut Array<Float3, 1048576>) {
+  val i = gid.x +% 1u32
+  if (i <= cfg.count) {
+    val k = i *% 27u32 +% 13u32
+    val x = v[nb[k +% 1u32]] - v[nb[k -% 1u32]]
+    val y = v[nb[k +% 3u32]] - v[nb[k -% 3u32]]
+    val z = v[nb[k +% 9u32]] - v[nb[k -% 9u32]]
+    curl[i] = Float3(y.z - z.y, z.x - x.z, x.y - y.x) * (0.5 * cfg.invH)
+  }
+}
+
+@compute @workgroup_size(64)
+fun forces(@builtin(global_invocation_id) gid: UInt3, @binding(0) cfg: &FlowPass,
+    @binding(1) nb: &Array<U32, 28311552>, @binding(2) v: &mut Array<Float3, 1048576>,
+    @binding(3) curl: &Array<Float3, 1048576>, @binding(4) state: &Array<Float3, 1048576>) {
+  val i = gid.x +% 1u32
+  if (i <= cfg.count) {
+    val k = i *% 27u32 +% 13u32
+    val a = nb[k -% 1u32]
+    val b = nb[k -% 3u32]
+    val c = nb[k -% 9u32]
+    val x = flowLength(curl[nb[k +% 1u32]]) - flowLength(curl[a])
+    val y = flowLength(curl[nb[k +% 3u32]]) - flowLength(curl[b])
+    val z = flowLength(curl[nb[k +% 9u32]]) - flowLength(curl[c])
+    val spin = flowCross(unitFlow(Float3(x, y, z)), curl[i]) * (cfg.confinement / cfg.invH)
+    val buoyancy = state[i].y * cfg.lift - state[i].x * cfg.weight
+    val next = v[i] + (spin + Float3(0.0, 0.0, buoyancy)) * cfg.dt
+    var vx = next.x
+    var vy = next.y
+    var vz = next.z
+    if (a == 0u32) { vx = 0.0 }
+    if (b == 0u32) { vy = 0.0 }
+    if (c == 0u32) { vz = 0.0 }
+    v[i] = Float3(vx, vy, vz)
+  }
+}
+
+// Face fluxes are stored at the lower faces. Solve for the pressure
+// impulse scaled by 1/h, so forward divergence and backward gradient
+// compose to exactly the six-neighbor Laplacian, including closed walls.
+@compute @workgroup_size(64)
+fun divergence(@builtin(global_invocation_id) gid: UInt3, @binding(0) cfg: &FlowPass,
+    @binding(1) nb: &Array<U32, 28311552>, @binding(2) v: &Array<Float3, 1048576>,
+    @binding(3) rhs: &mut Array<F32, 1048576>) {
+  val i = gid.x +% 1u32
+  if (i <= cfg.count) {
+    val k = i *% 27u32 +% 13u32
+    val q = v[i]
+    rhs[i] = v[nb[k +% 1u32]].x - q.x + v[nb[k +% 3u32]].y - q.y + v[nb[k +% 9u32]].z - q.z
+  }
+}
+
+@gpu fun pressureAt(id: U32, value: F32, center: F32): F32 {
+  var p = value
+  if (id == 0u32) { p = center }
+  p
+}
+@compute @workgroup_size(64)
+fun jacobi(@builtin(global_invocation_id) gid: UInt3, @binding(0) cfg: &FlowPass,
+    @binding(1) nb: &Array<U32, 28311552>, @binding(2) p: &Array<F32, 1048576>,
+    @binding(3) rhs: &Array<F32, 1048576>, @binding(4) next: &mut Array<F32, 1048576>) {
+  val i = gid.x +% 1u32
+  if (i <= cfg.count) {
+    val k = i *% 27u32 +% 13u32
+    val a = nb[k -% 1u32]
+    val b = nb[k +% 1u32]
+    val c = nb[k -% 3u32]
+    val d = nb[k +% 3u32]
+    val e = nb[k -% 9u32]
+    val f = nb[k +% 9u32]
+    val q = p[i]
+    val x = pressureAt(a, p[a], q) + pressureAt(b, p[b], q)
+    val y = pressureAt(c, p[c], q) + pressureAt(d, p[d], q)
+    val z = pressureAt(e, p[e], q) + pressureAt(f, p[f], q)
+    next[i] = q + (x + y + z - rhs[i] - 6.0 * q) * 0.125
+  }
+}
+
+@compute @workgroup_size(64)
+fun project(@builtin(global_invocation_id) gid: UInt3, @binding(0) cfg: &FlowPass,
+    @binding(1) nb: &Array<U32, 28311552>, @binding(2) p: &Array<F32, 1048576>,
+    @binding(3) v: &mut Array<Float3, 1048576>) {
+  val i = gid.x +% 1u32
+  if (i <= cfg.count) {
+    val k = i *% 27u32 +% 13u32
+    val a = nb[k -% 1u32]
+    val b = nb[k -% 3u32]
+    val c = nb[k -% 9u32]
+    val q = p[i]
+    val back = Float3(pressureAt(a, p[a], q), pressureAt(b, p[b], q), pressureAt(c, p[c], q))
+    v[i] = v[i] - (Float3(q) - back)
+  }
+}
+// Nonnegative binary16 with gradual underflow and ties-to-even rounding.
+// Count is dense voxel count. Map[linear index] is a compact atlas index.
+// Bind output at byte 64. For an odd count copy just 2 * count bytes.
+@gpu fun densityHalf(value: F32): U32 {
+  val d = clamp(value, 0.0, 65504.0)
+  val e = floor(log2(max(d, 0.00006103515625)))
+  val scaled = d * exp2(10.0 - e)
+  val base = floor(scaled)
+  var bits = U32(base) +% (U32(e + 14.0) << 10u32)
+  val tail = scaled - base
+  if (tail > 0.5 || (tail == 0.5 && (bits & 1u32) != 0u32)) { bits = bits +% 1u32 }
+  bits
+}
+
+@compute @workgroup_size(64)
+fun pack_r16f(@builtin(global_invocation_id) gid: UInt3, @binding(0) cfg: &FlowPass,
+    @binding(1) map: &Array<U32, 16777216>, @binding(2) state: &Array<Float3, 1048576>,
+    @binding(3) payload: &mut Array<U32, 8388608>) {
+  val i = gid.x *% 2u32
+  if (i < cfg.count) {
+    val lo = densityHalf(state[map[i]].x)
+    var hi = 0u32
+    if (i +% 1u32 < cfg.count) { hi = densityHalf(state[map[i +% 1u32]].x) }
+    payload[gid.x] = lo | (hi << 16u32)
+  }
+}

@@ -1,0 +1,166 @@
+package cleverfx
+import std.*
+import self.math.*
+import self.geo.detail.*
+import self.modeling.*
+import self.host.loaders.*
+
+// Binary layouts follow the shader reflection, including the fourth word
+// of every Float3. Each batch is a separate dispatch. Source indices map
+// persistent state (e.g. joint fracture flags) back to Xpbd.
+const XP_LINK: U8 = 0u8
+const XP_HINGE: U8 = 1u8
+const XP_ROD: U8 = 2u8
+const XP_TET: U8 = 3u8
+const XP_CONTACT: U8 = 4u8
+
+data XpbdBatch(val kind: U8, val source: Buf<U64>, val records: Bytes, val broken: Bytes)
+data XpbdUpload(val positions: Bytes, val velocity: Bytes, val frames: Bytes, val omega: Bytes,
+    val radius: Bytes, val areaNormal: Bytes, val bodies: Bytes, val constraints: Buf<XpbdBatch>)
+
+private fun put4(out: &mut Buf<U8>, v: Vec3, w: F32) {
+  putF32(out, v.x); putF32(out, v.y); putF32(out, v.z); putF32(out, w)
+}
+fun packFloat3(values: &Buf<Vec3>): Bytes {
+  var out = Bytes()
+  for (i in 0u64 until values.len) { put4(out, values[i], 0.0f32) }
+  out
+}
+
+// Greedy independent sets, stable within each colour. A stamp avoids
+// clearing a particle-sized bitset after every dispatch.
+private fun colours(ids: &Buf<Array<U64,4>>, particles: U64): Buf<Buf<U64>> {
+  var stamp = Buf<U64>()
+  for (i in 0u64 until particles) { stamp.push(0u64) }
+  var todo = Buf<U64>()
+  for (i in 0u64 until ids.len) { todo.push(i) }
+  var groups = Buf<Buf<U64>>()
+  for (pass in 0u64 until ids.len) {
+    if (todo.len == 0u64) { break }
+    var group = Buf<U64>()
+    var later = Buf<U64>()
+    for (k in 0u64 until todo.len) {
+      val i = todo[k]
+      val row = ids[i]
+      var free = true
+      for (j in 0u64 until 4u64) {
+        if (row[j] != GEO_NONE && stamp[row[j]] == pass + 1u64) { free = false }
+      }
+      if (free) {
+        group.push(i)
+        for (j in 0u64 until 4u64) {
+          if (row[j] != GEO_NONE) { stamp[row[j]] = pass + 1u64 }
+        }
+      } else { later.push(i) }
+    }
+    groups.push(group)
+    todo = later
+  }
+  groups
+}
+
+private fun emitLink(out: &mut Buf<U8>, l: Link) {
+  putU32(out,l.a.truncU32()); putU32(out,l.b.truncU32()); putZeros(out,8u64)
+  put4(out,l.ra,0.0f32); put4(out,l.rb,0.0f32)
+  putF32(out,l.rest); putF32(out,l.compliance); putF32(out,l.breakForce); putZeros(out,4u64)
+}
+private fun packConstraints(s: &Xpbd, kind: U8, groups: &mut Buf<XpbdBatch>) {
+  var ids = Buf<Array<U64,4>>()
+  if (kind == XP_LINK) {
+    for (i in 0u64 until s.links.len) { ids.push([s.links[i].a,s.links[i].b,GEO_NONE,GEO_NONE]) }
+  } else if (kind == XP_HINGE) {
+    for (i in 0u64 until s.hinges.len) { ids.push(s.hinges[i].ids) }
+  } else if (kind == XP_ROD) {
+    for (i in 0u64 until s.rods.len) { ids.push([s.rods[i].a,s.rods[i].b,GEO_NONE,GEO_NONE]) }
+  } else {
+    for (i in 0u64 until s.tets.len) { ids.push(s.tets[i].ids) }
+  }
+  val order = colours(ids, s.p.len)
+  for (g in 0u64 until order.len) {
+    var records = Bytes()
+    var broken = Bytes()
+    for (j in 0u64 until order[g].len) {
+      val i = order[g][j]
+      if (kind == XP_LINK) {
+        emitLink(records, s.links[i])
+        putU32(broken, if (s.broken[i]) { 1u32 } else { 0u32 })
+      } else if (kind == XP_ROD) {
+        val rod = s.rods[i]
+        emitLink(records, Link(rod.a,rod.b,Vec3(),Vec3(),0.0f32,rod.compliance,0.0f32))
+      } else {
+        for (k in 0u64 until 4u64) { putU32(records,ids[i][k].truncU32()) }
+        if (kind == XP_HINGE) {
+          val h = s.hinges[i]
+          for (k in 0u64 until 4u64) { putF32(records,h.k[k]) }
+          putF32(records,h.rest); putF32(records,h.compliance); putZeros(records,8u64)
+        } else {
+          val t = s.tets[i]
+          for (k in 0u64 until 4u64) { put4(records,t.gradients[k],0.0f32) }
+          putF32(records,t.volume); putF32(records,t.shear); putF32(records,t.bulk); putZeros(records,4u64)
+        }
+      }
+    }
+    groups.push(XpbdBatch(kind, order[g].share(), records, broken))
+  }
+}
+
+fun Xpbd.upload(&this): Result<XpbdUpload, String> {
+  if (this.p.len > 1048576u64) { return Err("Particle capacity exceeded") }
+  var areas = Buf<Vec3>()
+  var pos = Bytes()
+  var frames = Bytes()
+  var radius = Bytes()
+  var bodies = Bytes()
+  for (i in 0u64 until this.p.len) {
+    put4(pos,this.p[i],this.w[i])
+    put4(frames,this.q[i].v,this.q[i].w); put4(frames,this.invI[i],0.0f32)
+    putF32(radius,this.radius[i])
+    areas.push(Vec3())
+  }
+  for (i in 0u64 until this.bodies.len) { putU32(bodies,this.bodies[i].truncU32()) }
+  for (i in 0u64 until this.faces.len) {
+    val f = this.faces[i]
+    val a = this.p[f.a]
+    val area = (this.p[f.b] - a).cross(this.p[f.c] - a).scale(1.0f32 / 6.0f32)
+    areas[f.a] = areas[f.a] + area
+    areas[f.b] = areas[f.b] + area
+    areas[f.c] = areas[f.c] + area
+  }
+  var groups = Buf<XpbdBatch>()
+  for (kind in 0u32 until 4u32) { packConstraints(this,kind.truncU8(),groups) }
+  Ok(XpbdUpload(pos,packFloat3(this.v),frames,packFloat3(this.omega),radius,packFloat3(areas),bodies,groups))
+}
+
+// Supply broad-phase pairs (a,b), or (a,GEO_NONE) for SDF contacts.
+// Rebuild the tangent plane at the current prediction on curved surfaces.
+fun Xpbd.contactBatches(&this, pairs: &Buf<Array<U64,2>>, field: &Sdf,
+    friction: F32, restitution: F32): Result<Buf<XpbdBatch>, String> {
+  var ids = Buf<Array<U64,4>>()
+  for (i in 0u64 until pairs.len) {
+    val a = pairs[i][0u64]
+    val b = pairs[i][1u64]
+    if (a >= this.p.len || a == b || (b != GEO_NONE && b >= this.p.len)) { return Err("Invalid contact pair") }
+    ids.push([a,b,GEO_NONE,GEO_NONE])
+  }
+  val order = colours(ids,this.p.len)
+  var groups = Buf<XpbdBatch>()
+  for (g in 0u64 until order.len) {
+    var records = Bytes()
+    for (j in 0u64 until order[g].len) {
+      val row = ids[order[g][j]]
+      val a = row[0u64]
+      val b = row[1u64]
+      var n = Vec3()
+      var d = 0.0f32
+      var radius = this.radius[a]
+      if (b == GEO_NONE) {
+        n = field.gradient(this.p[a],0.0001f32)
+        d = field.distance(this.p[a]) - n.dot(this.p[a])
+      } else { radius += this.radius[b] }
+      putU32(records,a.truncU32()); putU32(records,b.truncU32()); putF32(records,radius); putZeros(records,4u64)
+      put4(records,n,d); putF32(records,friction); putF32(records,restitution); putZeros(records,8u64)
+    }
+    groups.push(XpbdBatch(XP_CONTACT,order[g].share(),records,Bytes()))
+  }
+  Ok(groups)
+}

@@ -1,0 +1,162 @@
+package cleverfx
+import std.*
+import self.math.*
+import self.geo.mesh.*
+import self.geo.spatial.*
+
+private fun reportMesh(out: &mut Out, mesh: &TriMesh) {
+  val obj = mesh.toObj()
+  var hash = 2166136261u32
+  for (i in 0u64 until obj.len) { hash = (hash ^ obj[i].toU32()) *% 16777619u32 }
+  val line = "${mesh.triangleCount()} triangles, OBJ FNV-1a $hash"
+  out.println(line.utf8)
+}
+
+private fun oceanChecks(out: &mut Out): Bool {
+  var waves = Buf<OceanWave>()
+  waves.push(OceanWave(1i32, 0i32, 0.5f32, 0.0f32))
+  val tile = oceanTile(waves, 8u32, 8.0f32, 0.0f32)
+  if (tile.mesh.vertexCount() != 81u64 || tile.mesh.triangleCount() != 128u64 ||
+      tile.mesh.vz[0u64] != 0.5f32 || tile.foam[0u64] <= 0.0f32 ||
+      (tile.mesh.vx[2u64] - 1.5f32).abs() > 0.00001f32) { return false }
+  val sea = oceanSpectrum(8u32, 8.0f32, Vec3(5.0f32, 1.0f32), 0.05f32, 17u32)
+  val a = oceanTile(sea, 8u32, 8.0f32, 0.0f32)
+  val b = oceanTile(sea, 8u32, 8.0f32, 0.2f32)
+  val c = oceanTile(sea, 8u32, 8.0f32, 0.2f32)
+  for (i in 0u64 until 81u64) {
+    if (b.mesh.vz[i] != c.mesh.vz[i] || (b.mesh.normal(i).len() - 1.0f32).abs() > 1.0e-5f32) { return false }
+  }
+  for (j in 0u64 until 9u64) {
+    val i = j * 9u64
+    if (b.mesh.vz[i] != b.mesh.vz[i + 8u64] || b.foam[j] != b.foam[j + 72u64]) { return false }
+  }
+  reportMesh(out,b.mesh)
+  a.mesh.vz[0u64] != b.mesh.vz[0u64]
+}
+
+private fun fractureChecks(): Bool {
+  val box = boxMesh(Vec3(), gray(1.0f32))
+  var seeds = Buf<Vec3>()
+  seeds.push(Vec3(-0.5f32)); seeds.push(Vec3(0.5f32)); seeds.push(Vec3(0.5f32))
+  val r = fracture(box, seeds, 3.0f32)
+  when (r) {
+    is Err -> false
+    is Ok -> {
+      if (r.value.len != 2u64) { return false }
+      var mass = 0.0f64
+      var volume = 0.0f64
+      for (i in 0u64 until r.value.len) {
+        val s = r.value[i].share()
+        if (!s.mesh.validate(true).watertight || (s.inertia.x - 8.0f32).abs() > 0.00001f32) { return false }
+        var cuts = 0u64
+        for (k in 0u64 until s.interior.len) {
+          if (s.interior[k]) {
+            val a = s.mesh.ia[k].toU64()
+            val b = s.mesh.ib[k].toU64()
+            val c = s.mesh.ic[k].toU64()
+            val uvArea = (s.mesh.u[b] - s.mesh.u[a]) * (s.mesh.v[c] - s.mesh.v[a]) -
+              (s.mesh.v[b] - s.mesh.v[a]) * (s.mesh.u[c] - s.mesh.u[a])
+            if (uvArea.abs() <= 0.00001f32) { return false }
+            cuts += 1u64
+          }
+        }
+        if (cuts < 2u64) { return false }
+        mass += s.mass
+        volume += s.volume
+      }
+      mass == 24.0f64 && volume == 8.0f64
+    }
+  }
+}
+
+private fun main(io: Io): U8 {
+  if (!oceanChecks(io.out)) { io.out.println(b"FAIL ocean"); return 1u8 }
+  if (!fractureChecks()) { io.out.println(b"FAIL fracture"); return 2u8 }
+  if (!fieldChecks()) { io.out.println(b"FAIL field"); return 3u8 }
+  if (!graphChecks(io.out)) { io.out.println(b"FAIL nodes"); return 4u8 }
+  if (!solidNodes(io.out)) { io.out.println(b"FAIL solid nodes"); return 5u8 }
+  io.out.println(b"PASS nonconvex fracture, Boolean, bevel and capped sweep")
+  io.out.println(b"PASS closed CSG, shell, gyroid and geometry graph replay")
+  io.out.println(b"PASS ocean replay, seams, foam and shard topology, volume, mass, inertia")
+  0u8
+}
+private fun fieldChecks(): Bool {
+  val ball = sdfSphere(Vec3(), 0.8f32)
+  val box = sdfBox(Vec3(), gray(0.7f32), 0.12f32)
+  val bore = sdfSphere(Vec3(0.6f32), 0.42f32)
+  val solid = ball.combine(box, CSG_UNION, 0.12f32).combine(bore, CSG_DIFF, 0.06f32)
+  if (solid.distance(Vec3(0.6f32)) <= 0.0f32 || ball.distance(Vec3()) != -0.8f32) { return false }
+  val mesh = sdfMesh(solid, gray(-1.0f32), gray(1.0f32), 20u32)
+  if (!mesh.validate().watertight || meshVolume(mesh) < 1.0f64) { return false }
+  val shell = sdfMesh(ball.shell(0.12f32), gray(-1.0f32), gray(1.0f32), 20u32)
+  if (!shell.validate().watertight || meshVolume(shell) <= 0.0f64) { return false }
+  val lattice = sdfGyroid(Vec3(), 5.0f32, 0.08f32).combine(box, CSG_INTERSECT, 0.03f32)
+  sdfMesh(lattice, gray(-1.0f32), gray(1.0f32), 24u32).validate().watertight
+}
+
+private fun graphChecks(out: &mut Out): Bool {
+  var nodes = Buf<GeoNode>()
+  nodes.push(geoNode(GEO_BOX, origin = Vec3(1.5f32)))
+  nodes.push(geoNode(GEO_BOX, vector = gray(0.03f32)))
+  nodes.push(geoNode(SCATTER, a = 0u64, b = 1u64, count = 8u32, amount = 0.2f32))
+  nodes.push(geoNode(ALIGN_TO_NORMAL, a = 2u64))
+  nodes.push(geoNode(MIRROR, a = 3u64))
+  nodes.push(geoNode(GEO_ARRAY, a = 4u64, count = 2u32, vector = Vec3(8.0f32)))
+  nodes.push(geoNode(SUBDIVIDE, a = 5u64))
+  nodes.push(geoNode(NOISE_DISPLACE, a = 6u64, amount = 0.002f32))
+  nodes.push(geoNode(AUTO_UV, a = 7u64))
+  val r = evaluateGeo(nodes, 8u64)
+  when (r) {
+    is Err -> false
+    is Ok -> {
+      reportMesh(out,r.value)
+      val repeat = evaluateGeo(nodes, 8u64)
+      when (repeat) {
+        is Err -> false
+        is Ok -> r.value.triangleCount() == 2304u64 && r.value.validate(true).watertight &&
+          repeat.value.vx[5u64] == r.value.vx[5u64] && nodes[0u64].origin.x == 1.5f32
+      }
+    }
+  }
+}
+private fun solidNodes(out: &mut Out): Bool {
+  var nodes = Buf<GeoNode>()
+  nodes.push(geoNode(GEO_BOX))
+  nodes.push(geoNode(GEO_CYLINDER, origin = Vec3(0.13f32, 0.12f32, -1.3f32),
+    vector = Vec3(0.0f32, 0.0f32, 2.6f32), amount = 0.32f32, count = 12u32))
+  nodes.push(geoNode(BOOLEAN_CSG, a = 0u64, b = 1u64, mode = CSG_DIFF))
+  val hole = evaluateGeo(nodes, 2u64)
+  when (hole) {
+    is Err -> { return false }
+    is Ok -> {
+      if (!hole.value.validate(true).watertight || isConvex(hole.value)) { return false }
+      var sites = Buf<Vec3>()
+      sites.push(Vec3(-0.6f32, 0.11f32, 0.2f32)); sites.push(Vec3(0.45f32, 0.05f32, -0.1f32))
+      val shards = fracture(hole.value, sites, 2.0f32)
+      when (shards) {
+        is Err -> { out.println(shards.error.utf8); return false }
+        is Ok -> {
+          if (shards.value.len != 2u64 || (shards.value[0u64].mass + shards.value[1u64].mass -
+              2.0f64 * meshVolume(hole.value)).abs() >= 0.000001f64) { return false }
+        }
+      }
+    }
+  }
+  nodes.push(geoNode(BEVEL, a = 0u64, amount = 0.1f32, count = 2u32))
+  val rounded = evaluateGeo(nodes, 3u64)
+  when (rounded) {
+    is Err -> { return false }
+    is Ok -> { if (rounded.value.triangleCount() <= 12u64 || !rounded.value.validate().watertight) { return false } }
+  }
+  var path = Buf<Vec3>()
+  path.push(Vec3()); path.push(Vec3(0.0f32, 0.0f32, 2.0f32))
+  var profile = Buf<Vec2>()
+  profile.push(Vec2(-1.0f32,-1.0f32)); profile.push(Vec2(1.0f32,-1.0f32))
+  profile.push(Vec2(1.0f32,1.0f32)); profile.push(Vec2(-1.0f32,1.0f32))
+  nodes.push(geoNode(CURVE_SWEEP, path = path, profile = profile))
+  val tube = evaluateGeo(nodes, 4u64)
+  when (tube) {
+    is Err -> false
+    is Ok -> tube.value.validate(true).watertight && meshVolume(tube.value).abs() == 8.0f64
+  }
+}

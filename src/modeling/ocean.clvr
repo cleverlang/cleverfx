@@ -1,0 +1,121 @@
+package cleverfx
+import std.*
+import self.math.*
+import self.geo.mesh.*
+
+// Z-up. Integer wave numbers ensure a periodic tile, even with horizontal chop.
+data OceanWave(val kx: I32, val ky: I32, val amplitude: F32, val phase: F32)
+data OceanTile(val mesh: TriMesh, val foam: Buf<F32>, val jacobian: Buf<F32>)
+
+// Independent travelling modes with a wind-directed Phillips spectrum.
+// Each contributes its complex conjugate at -k via the real part of the sum.
+fun oceanSpectrum(n: U32, size: F32, wind: Vec3, strength: F32, seed: U32): Buf<OceanWave> {
+  var modes = Buf<OceanWave>()
+  val speed2 = wind.x * wind.x + wind.y * wind.y
+  if (speed2 <= 0.0f32 || size <= 0.0f32 || n < 2u32 || n > 4096u32) { return modes }
+  val scale = speed2 / 9.81f32
+  val dk = TAU / size
+  for (j in 0u32 until n) {
+    for (i in 0u32 until n) {
+      val x = i.truncI32() - (n / 2u32).truncI32()
+      val y = j.truncI32() - (n / 2u32).truncI32()
+      val kx = x.toF32() * dk
+      val ky = y.toF32() * dk
+      val k2 = kx * kx + ky * ky
+      if (k2 > 0.0f32 && i > 0u32 && j > 0u32) {
+        val id = i.toU64() + n.toU64() * j.toU64()
+        val along = (kx * wind.x + ky * wind.y) / (k2 * speed2).sqrt()
+        val power = (-1.0f32 / (k2 * scale * scale) - k2 * scale * scale * 0.0001f32).exp()
+        val rayleigh = (-2.0f32 * (1.0f32 - strandRandom(id, seed)).ln()).sqrt()
+        val amp = strength * dk * along.abs() * power.sqrt() * rayleigh / k2
+        modes.push(OceanWave(x, y, amp, TAU * strandRandom(id, seed +% 1u32)))
+      }
+    }
+  }
+  modes
+}
+
+// Unnormalized inverse radix-2 transform. Real and imaginary vectors carry
+// all three displacement channels, first along rows and then columns.
+private fun seaTransform(re: &mut Buf<Vec3>, im: &mut Buf<Vec3>, n: U64, base: U64, stride: U64) {
+  var rev = 0u64
+  for (i in 0u64 until n) {
+    if (i < rev) {
+      val a = base + i * stride
+      val b = base + rev * stride
+      val r = re[a]
+      val s = im[a]
+      re[a] = re[b]; im[a] = im[b]; re[b] = r; im[b] = s
+    }
+    var bit = n / 2u64
+    while (bit > 0u64 && (rev & bit) != 0u64) decreases (bit) {
+      rev -= bit
+      bit /= 2u64
+    }
+    rev += bit
+  }
+  var width = 1u64
+  while (width < n) decreases (n - width) {
+    for (k in 0u64 until width) {
+      val phase = PI * k.toF32() / width.toF32()
+      val c = phase.cos()
+      val s = phase.sin()
+      for (block in 0u64 until n / (width * 2u64)) {
+        val i = base + (block * width * 2u64 + k) * stride
+        val j = i + width * stride
+        val r = re[j].scale(c) - im[j].scale(s)
+        val t = re[j].scale(s) + im[j].scale(c)
+        re[j] = re[i] - r; im[j] = im[i] - t
+        re[i] = re[i] + r; im[i] = im[i] + t
+      }
+    }
+    width *= 2u64
+  }
+}
+
+fun oceanTile(modes: &Buf<OceanWave>, resolution: U32, size: F32, t: F32,
+    chop: F32 = 1.0f32, foamThreshold: F32 = 0.85f32): OceanTile {
+  var out = OceanTile(TriMesh(), Buf<F32>(), Buf<F32>())
+  val n = resolution.toU64()
+  if (n < 4u64 || n > 4096u64 || n & (n - 1u64) != 0u64 || size <= 0.0f32) { return out }
+  var re = Buf<Vec3>()
+  var im = Buf<Vec3>()
+  for (i in 0u64 until n * n) { re.push(Vec3()); im.push(Vec3()) }
+  for (i in 0u64 until modes.len) {
+    val w = modes[i]
+    val d = Vec3(w.kx.toF32(), w.ky.toF32(), 0.0f32)
+    if (d.len() > 0.0f32) {
+      val at = (w.kx.truncU32().toU64() & (n - 1u64)) + n * (w.ky.truncU32().toU64() & (n - 1u64))
+      val phase = w.phase - (9.81f32 * TAU * d.len() / size).sqrt() * t
+      val a = w.amplitude * phase.cos()
+      val b = w.amplitude * phase.sin()
+      val axis = d.norm().scale(chop)
+      re[at] = re[at] + Vec3(0.0f32, 0.0f32, a) - axis.scale(b)
+      im[at] = im[at] + Vec3(0.0f32, 0.0f32, b) + axis.scale(a)
+    }
+  }
+  for (r in 0u64 until n) { seaTransform(re, im, n, r * n, 1u64) }
+  for (r in 0u64 until n) { seaTransform(re, im, n, r, n) }
+  val inv = n.toF32() / (2.0f32 * size)
+  for (j in 0u64 until n + 1u64) {
+    for (i in 0u64 until n + 1u64) {
+      val x = i % n
+      val y = j % n
+      val dx = re[y * n + (x + 1u64) % n] - re[y * n + (x + n - 1u64) % n]
+      val dy = re[x + n * ((y + 1u64) % n)] - re[x + n * ((y + n - 1u64) % n)]
+      val area = (Vec3(1.0f32) + dx.scale(inv)).cross(Vec3(0.0f32, 1.0f32) + dy.scale(inv))
+      val u = i.toF32() / n.toF32()
+      val v = j.toF32() / n.toF32()
+      val id = out.mesh.addVertex(Vec3(u * size, v * size) + re[y * n + x], u, v)
+      out.mesh.setNormal(id.toU64(), area.norm())
+      out.jacobian.push(area.z)
+      out.foam.push(clampf((foamThreshold - area.z) * 4.0f32, 0.0f32, 1.0f32))
+      if (i > 0u64 && j > 0u64) {
+        val a = id - resolution - 2u32
+        out.mesh.addTriangle(a, a + 1u32, id)
+        out.mesh.addTriangle(a, id, id - 1u32)
+      }
+    }
+  }
+  out
+}
