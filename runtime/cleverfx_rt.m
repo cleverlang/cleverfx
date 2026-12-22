@@ -135,6 +135,12 @@ static void die(const char *msg) {
 }
 
 #include "cfx_paths.h"
+#include "../hal/common/film_file.h"
+
+// The film under way: dropped when the program ends without it, by an error or a signal.
+static FilmFile film;
+static void drop_film(void) { film_close(&film, false); }
+static void stop_film(int sig) { unlink(film.file), rmdir(film.dir); _exit(128 + sig); }
 
 static BOOL oidn_try_load(void) {
   static BOOL loaded = NO;
@@ -1143,8 +1149,11 @@ int main(int argc, char **argv) {
     }
 
     // 4. Hardware VideoToolbox AVAssetWriter + IOSurface Metal texture cache
-    NSURL *outURL = [NSURL fileURLWithPath:[NSString stringWithUTF8String:outPath]];
-    [[NSFileManager defaultManager] removeItemAtURL:outURL error:nil];
+    const char *refusal = film_open(&film, outPath);
+    if (refusal) die([NSString stringWithFormat:@"cannot write %s: %s", outPath, refusal].UTF8String);
+    atexit(drop_film);
+    signal(SIGINT, stop_film), signal(SIGTERM, stop_film), signal(SIGHUP, stop_film);
+    NSURL *outURL = [NSURL fileURLWithPath:[NSString stringWithUTF8String:film.file]];
     NSError *err = nil;
     AVAssetWriter *writer = [[AVAssetWriter alloc] initWithURL:outURL fileType:AVFileTypeMPEG4 error:&err];
     if (!writer) die(err ? err.localizedDescription.UTF8String : "AVAssetWriter init failed");
@@ -1753,6 +1762,8 @@ int main(int argc, char **argv) {
     dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
     if (writer.status != AVAssetWriterStatusCompleted)
       die(writer.error.localizedDescription.UTF8String ?: "video finalize failed");
+    const char *misplaced = film_close(&film, true);
+    if (misplaced) die([NSString stringWithFormat:@"cannot write %s: %s", outPath, misplaced].UTF8String);
     CFRelease(texCache);
     double tAllEnd = now_s();
 
