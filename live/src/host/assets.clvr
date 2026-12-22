@@ -53,7 +53,7 @@ fun assetPath(dir: &String, path: &String, jail: &AssetRoots): Result<String, St
   ))) { return Err("asset outside scene directory: ${path}") }
   Ok(abs)
 }
-fun addPart(c: &mut Cache, g: &Geo, surface: Surface) {
+fun addPart(c: &mut Cache, g: Geo, surface: Surface) {
   c.parts.push(Part(
     c.geo.v.len / 48,
     g.v.len / 48,
@@ -65,7 +65,7 @@ fun addPart(c: &mut Cache, g: &Geo, surface: Surface) {
     0,
     0
   ))
-  c.geo.v.append(g.v); c.geo.t.append(g.t)
+  if (c.geo.v.len == 0) { c.geo = g } else { c.geo.v.append(g.v); c.geo.t.append(g.t) }
 }
 fun cached(c: &Cache, key: &String): Shape? {
   for (i in 0u64 until c.keys.len) { if (c.keys[i] == key) { return c.shapes[i] } }
@@ -126,66 +126,113 @@ fun cloth(c: &mut Cache, b: &Bytes): Result<Buf<U64>, String> {
   addPart(c, g, plain())
   Ok(weld)
 }
-fun strands(b: &Bytes): Result<Geo, String> {
+// The points of an OBJ text of strands, in strand order: x, y, z, radius each; and its runs (see readStrands).
+fun strandText(b: &Bytes, runs: &mut Buf<U32>): Result<Buf<F64>, String> {
   val lines = splitLines(b)
-  var g = geometry()
-  var pts = Buf<V3>()
-  var radii = Buf<F64>()
-  var key = 0u32
+  var out = Buf<F64>()
+  var pts = Buf<F64>()
   for (line in 0u64 until lines.len) {
     val t = shlexSplit(lines[line], true)?
     if (t.len >= 3) {
       if (t[0] == "v" && t.len >= 4) {
-        pts.push(V3(pyFloat(t[1]) ?: 0.0f64, pyFloat(t[2]) ?: 0.0f64, pyFloat(t[3]) ?: 0.0f64))
-        radii.push(if (t.len > 4) pyFloat(t[4]) ?: 0.001f64 else 0.001f64)
+        for (i in 1u64 until 4u64) { pts.push(pyFloat(t[i]) ?: 0.0f64) }
+        pts.push(if (t.len > 4) pyFloat(t[4]) ?: 0.001f64 else 0.001f64)
       }
       if (t[0] == "l") {
-        var ids = Buf<U64>()
         for (i in 1u64 until t.len) {
           val k = toUint(t[i]) ?: 0u64
-          if (k == 0 || k > pts.len) { return Err("invalid strand point") }
-          ids.push(k - 1)
+          if (k == 0 || k > pts.len / 4) { return Err("invalid strand point") }
+          for (j in 0u64 until 4u64) { out.push(pts[(k - 1) * 4 + j]) }
         }
-        key = key + 1u32
-        var hash = key *% 2654435769u32
-        hash = (hash ^ (hash >> 15u32)) *% 2246822519u32
-        hash = hash ^ (hash >> 13u32)
-        var side = vzero()
-        for (i in 0u64 until ids.len) {
-          val a = pts[ids[larger(i, 1) - 1]]
-          val z = pts[ids[smaller(i + 1, ids.len - 1)]]
-          val tangent = vnorm(vsub(z, a))
-          if (i == 0) {
-            val cross = vnorm(vcross(tangent, if (tangent.x.abs() < 0.6f64) axis(0) else axis(2)))
-            val angle = (hash & 65535u32).toF64() * 2.0f64 * PI / 65536.0f64
-            side = vadd(vmul(cross, angle.cos()), vmul(vcross(tangent, cross), angle.sin()))
-          }
-          side = vnorm(vsub(side, vmul(tangent, vdot(side, tangent))))
-          val start = g.v.len / 48
-          val r = radii[ids[i]]
-          for (k in 0u64 until 3u64) {
-            val angle = k.toF64() * 2.0f64 * PI / 3.0f64
-            val normal = vadd(vmul(side, angle.cos()), vmul(vcross(tangent, side), angle.sin()))
-            vertex(
-              g,
-              vadd(pts[ids[i]], vmul(normal, r * 1.2092f64)),
-              normal,
-              r,
-              i.toF64() / (ids.len - 1).toF64()
-            )
-            vec(g.v, (start + k) * 12 + 8, tangent)
-            if (i > 0) {
-              val next = start + (k + 1) % 3
-              triangle(g, start + k - 3, next - 3, next, false, hash & 0xffff0000u32)
-              triangle(g, start + k - 3, next, start + k, false, hash & 0xffff0000u32)
-            }
-          }
-        }
+        val per = (t.len - 1).truncU32()
+        if (runs.len > 0 && runs[runs.len - 2] == per) { runs[runs.len - 1] = runs[runs.len - 1] + 1u32 }
+        else { runs.push(per); runs.push(1u32) }
       }
     }
   }
-  if (g.t.len == 0) { return Err("OBJ has no triangles or strands") }
-  Ok(g)
+  if (runs.len == 0) { return Err("OBJ has no triangles or strands") }
+  Ok(out)
+}
+// Three-sided tubes along strands, built on all cores. The points are in `wide`, or packed in `b` from `at`.
+const STRAND_CHUNK: U64 = 2048u64
+fun strandMesh(b: &Bytes, at: U64, wide: &Buf<F64>, runs: &Buf<U32>): Geo {
+  var g = geometry()
+  // Cosine and sine of every angle a strand can start at, then of the three corners.
+  var turns = Buf<F64>.withCapacity(131078)
+  for (i in 0u64 until 65536u64) {
+    val angle = i.toF64() * 2.0f64 * PI / 65536.0f64
+    turns.push(angle.cos()); turns.push(angle.sin())
+  }
+  for (k in 0u64 until 3u64) {
+    val angle = k.toF64() * 2.0f64 * PI / 3.0f64
+    turns.push(angle.cos()); turns.push(angle.sin())
+  }
+  var point = 0u64
+  var strand = 0u64
+  for (run in 0u64 until runs.len / 2) {
+    val per = runs[run * 2].toU64()
+    val n = runs[run * 2 + 1].toU64()
+    var verts = Bytes.zeros(n * per * 144)
+    var tris = Bytes.zeros(n * (per - 1) * 96)
+    par for (i, v in verts.chunks(STRAND_CHUNK * per * 144), t in tris.chunks(STRAND_CHUNK * (per - 1) * 96)) {
+      strandTubes(v, t, b, at, wide, turns, point + i * STRAND_CHUNK * per, strand + i * STRAND_CHUNK, per)
+    }
+    point = point + n * per
+    strand = strand + n
+    if (runs.len == 2) { g = Geo(verts, tris) } else { g.v.append(verts); g.t.append(tris) }
+  }
+  g
+}
+fun strandPoint(b: &Bytes, at: U64, wide: &Buf<F64>, i: U64): V3 {
+  if (wide.len > 0) { return V3(wide[i * 4], wide[i * 4 + 1], wide[i * 4 + 2]) }
+  V3(strandUnits(b, at + i * 16, 1.0e7f64), strandUnits(b, at + i * 16 + 4, 1.0e7f64), strandUnits(b, at + i * 16 + 8, 1.0e7f64))
+}
+fun strandUnits(b: &Bytes, at: U64, scale: F64): F64 {
+  val n = b.loadLe32(at)
+  if (n == 0x80000000u32) { return -0.0f64 }
+  if (n < 0x80000000u32) n.toF64() / scale else -((0u32 -% n).toF64() / scale)
+}
+// The strands of one chunk: `first` is the first one's first point, `key` its number.
+private fun strandTubes(v: &mut Bytes, t: &mut Bytes, b: &Bytes, at: U64, wide: &Buf<F64>, turns: &Buf<F64>,
+  first: U64, key: U64, per: U64) {
+  for (s in 0u64 until v.len / (per * 144)) {
+    var hash = (key + s + 1).truncU32() *% 2654435769u32
+    hash = (hash ^ (hash >> 15u32)) *% 2246822519u32
+    hash = hash ^ (hash >> 13u32)
+    val root = first + s * per
+    var side = vzero()
+    var before = strandPoint(b, at, wide, root)
+    var here = before
+    for (i in 0u64 until per) {
+      val next = if (i + 1 < per) strandPoint(b, at, wide, root + i + 1) else here
+      val tangent = vnorm(vsub(next, before))
+      if (i == 0) {
+        val cross = vnorm(vcross(tangent, if (tangent.x.abs() < 0.6f64) axis(0) else axis(2)))
+        val turn = (hash & 65535u32).toU64() * 2
+        side = vadd(vmul(cross, turns[turn]), vmul(vcross(tangent, cross), turns[turn + 1]))
+      }
+      side = vnorm(vsub(side, vmul(tangent, vdot(side, tangent))))
+      val r = if (wide.len > 0) wide[(root + i) * 4 + 3] else strandUnits(b, at + (root + i) * 16 + 12, 1.0e8f64)
+      for (k in 0u64 until 3u64) {
+        val normal = vadd(vmul(side, turns[131072 + k * 2]), vmul(vcross(tangent, side), turns[131073 + k * 2]))
+        val w = ((s * per + i) * 3 + k) * 12
+        vec(v, w, vadd(here, vmul(normal, r * 1.2092f64)))
+        vec(v, w + 3, normal)
+        f(v, w + 6, r)
+        f(v, w + 7, i.toF64() / (per - 1).toF64())
+        vec(v, w + 8, tangent)
+        if (i > 0) {
+          val start = (root + i) * 3
+          val side2 = start + (k + 1) % 3
+          val q = ((s * (per - 1) + i - 1) * 3 + k) * 8
+          u(t, q, start + k - 3); u(t, q + 1, side2 - 3); u(t, q + 2, side2); u(t, q + 3, (hash & 0xffff0000u32).toU64())
+          u(t, q + 4, start + k - 3); u(t, q + 5, side2); u(t, q + 6, start + k); u(t, q + 7, (hash & 0xffff0000u32).toU64())
+        }
+      }
+      before = here
+      here = next
+    }
+  }
 }
 fun asset(
   c: &mut Cache,
@@ -202,8 +249,7 @@ fun asset(
   val selector = if (file.len > 1) file[1].share() else ""
   val path = assetPath(dir, file[0], jail)?
   val b = readFile(fs, paths, path)?
-  var hash = 0u64
-  for (i in 0u64 until b.len) { hash = (hash ^ b[i].toU64()) *% 1099511628211u64 }
+  var hash = contentHash(b, 0)
   val audio = setting(query, "audio")
   var lip = setting(query, "lipsync")
   var curveBytes = Bytes()
@@ -224,7 +270,7 @@ fun asset(
   }
   if (lip != "" && lip != "0" && lip != "1") {
     curveBytes = readFile(fs, paths, assetPath(dir, lip, jail)?)?
-    for (i in 0u64 until curveBytes.len) { hash = (hash ^ curveBytes[i].toU64()) *% 1099511628211u64 }
+    hash = (hash ^ contentHash(curveBytes, 0)) *% 1099511628211u64
   }
   // Not the path: an export writes every mesh to a new folder, and only a changed one is to be built again.
   val key = "${selector}?${query} ${hash} ${b.len} ${curveBytes.len}"
@@ -308,11 +354,18 @@ fun asset(
       }
       addPart(c, g, plain())
     }
+  } else if (hasMagic(b, 0, strandMagic())) {
+    val table = readStrands(b)?
+    addPart(c, strandMesh(b, table.at, Buf<F64>(), table.runs), plain())
   } else {
-    val obj = objLoad(b)
+    val obj = if (hasMagic(b, 0, b"# CleverFX strands")) Err("strands") else objLoad(b)
     val g = when (obj) {
       is Ok -> meshGeo(obj.value, 0, obj.value.vertexCount(), 0, obj.value.triCount())
-      is Err -> strands(b)?
+      is Err -> {
+        var runs = Buf<U32>()
+        val points = strandText(b, runs)?
+        strandMesh(b, 0, points, runs)
+      }
     }
     addPart(c, g, plain())
   }

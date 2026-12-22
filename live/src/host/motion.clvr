@@ -4,6 +4,14 @@ import cleverfx_cli.util.*
 import cleverfx.hal.*
 import cleverfx.host.loaders.*
 
+// The three corners of every triangle, without its surface.
+private fun corners(out: &mut Bytes, tris: &Bytes) {
+  par for (n, part in out.chunks(786432)) {
+    for (k in 0u64 until part.len / 12) {
+      for (j in 0u64 until 3u64) { u(part, k * 3 + j, word(tris, (n * 65536 + k) * 4 + j)) }
+    }
+  }
+}
 fun resident(
   c: &mut Cache,
   d: &mut Device,
@@ -19,9 +27,7 @@ fun resident(
   for (i in c.ready until c.parts.len) {
     val p = c.parts[i]
     var ix = Bytes.zeros(p.tris * 12)
-    for (k in 0u64 until p.tris) {
-      for (j in 0u64 until 3u64) { u(ix, k * 3 + j, word(c.geo.t, (p.tri + k) * 4 + j)) }
-    }
+    corners(ix, c.geo.t.sub(p.tri * 16, p.tris * 16))
     var moves = false
     for (k in 0u64 until c.shapes.len) {
       val s = c.shapes[k]
