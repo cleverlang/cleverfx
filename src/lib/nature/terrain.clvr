@@ -1,0 +1,210 @@
+package cleverfx
+import std.*
+import self.*
+
+// The same samples can drive planting and the stream surface. Local metres.
+fun riverCourse(y:F32,seed:U32=7u32):F32 =
+  2.35f32*(0.245f32*y+0.6f32*jitter(seed)).sin()+0.78f32*(0.52f32*y+1.3f32*jitter(seed +% 1u32)).sin()
+
+fun valleyHeight(x:F32,y:F32,seed:U32=7u32):F32 {
+  val d = (x-riverCourse(y,seed)).abs()
+  val h = noiseAt(v3(x*0.43f32,y*0.43f32,1.8f32),seed)
+  val bank = smoothstep(1.15f32,2.65f32,d+0.24f32*h)
+  val slope = clampf(d-2.0f32,0.0f32,42.0f32)
+  0.022f32*y-0.48f32+bank*(0.78f32+0.23f32*h)+slope*slope*0.017f32+
+    slope*0.105f32*noiseAt(v3(x*0.17f32,y*0.14f32,0.0f32),seed +% 12u32)
+}
+
+// Weight each finer ridge by the one below it. A warped radial envelope
+// breaks the summit into spurs, while leaving a stable footprint.
+private fun alpine(x:F32,y:F32,k:U32):F32 {
+  var q = v3(0.095f32*x,0.095f32*y,1.0f32)
+  val r = (x*x+1.38f32*y*y).sqrt()
+  val apron = clampf(1.0f32-r/23.0f32,0.0f32,1.0f32)
+  var amp = 1.0f32
+  var weight = 1.0f32
+  var ridges = 0.0f32
+  for(j in 0u32 until 6u32){
+    val signal = 1.0f32-noiseAt(q,k +% j).abs()
+    val ridge = signal*signal*weight
+    ridges += amp*ridge
+    weight = clampf(2.15f32*ridge,0.1f32,1.0f32)
+    q = v3(1.69f32*q.x-1.17f32*q.y,1.17f32*q.x+1.69f32*q.y,q.z+1.17f32)
+    amp *= 0.51f32
+  }
+  19.0f32*apron-2.0f32+apron*(6.8f32*(ridges-0.88f32)+2.7f32*noiseAt(q.scale(0.055f32),k +% 77u32))
+}
+
+private fun mesa(x:F32,y:F32,k:U32):F32 {
+  val n = noiseAt(v3(0.21f32*x,0.27f32*y,0.45f32),k)
+  val r = (x*x+2.6f32*y*y).sqrt()+1.73f32*n+0.8f32*(0.87f32*x).sin()
+  val cliff = smoothstep(10.8f32,9.7f32,r)
+  val bed = 2.7f32*smoothstep(15.7f32,10.1f32,r)+8.3f32*cliff+0.44f32*n
+  bed+0.14f32*(bed*5.3f32).sin()-0.45f32
+}
+
+private fun dune(x:F32,y:F32,k:U32):F32 {
+  var h = 0.0f32
+  // A longer windward slope and a steep slip face. The crest sweeps
+  // downwind at either horn. Merge overlapping ridges by upper envelope.
+  for(i in 0u32 until 9u32){
+    val key = k +% i*37u32
+    val u = (x-15.0f32*((i%3u32).toF32()-1.0f32)-3.4f32*jitter(key))/10.2f32
+    val v = y-11.0f32*((i/3u32).toF32()-1.0f32)-2.2f32*jitter(key +% 1u32)-5.8f32*u*u
+    val z = (3.4f32+0.8f32*jitter(key +% 2u32))*(1.0f32-u*u)-v.abs()*(if(v>0.0f32){0.94f32}else{0.31f32})
+    if(z>h){h=z}
+  }
+  val ripple = (4.7f32*y+1.6f32*(0.93f32*x).sin()+0.7f32*h).sin()
+  h+0.064f32*ripple+0.23f32*noiseAt(v3(x*0.4f32,y*0.23f32,0.0f32),k)
+}
+
+private fun terraces(x:F32,y:F32,k:U32):F32 {
+  val n = noiseAt(v3(0.16f32*x,0.16f32*y,0.0f32),k)
+  val z = clampf(9.0f32-0.039f32*(x*x+y*y)+1.3f32*n,0.0f32,12.0f32)
+  0.65f32*(z.floor()+smoothstep(0.66f32,0.99f32,z-z.floor()))-0.12f32
+}
+
+// Route complete faces to material slots. Copy the source normals across
+// snow, soil and stratum boundaries to keep continuous slopes crack free.
+internal fun surfaceSlot(s:&mut Scene,m:&TriMesh,slots:&Buf<U32>,slot:U32,mat:Mat,pos:Vec3,scale:F32) {
+  var part = TriMesh()
+  var indices = Buf<U32>()
+  for(i in 0u64 until m.vertexCount()){indices.push(0u32)}
+  for(f in 0u64 until m.triangleCount()){
+    if(slots[f]==slot){
+      val ids = [m.ia[f].toU64(),m.ib[f].toU64(),m.ic[f].toU64()]
+      for(j in 0u64 until 3u64){
+        val i = ids[j]
+        if(indices[i]==0u32){
+          val id = part.addVertex(m.position(i),m.u[i],m.v[i])
+          part.setNormal(id.toU64(),m.normal(i))
+          indices[i] = id+1u32
+        }
+      }
+      part.addTriangle(indices[ids[0u64]]-1u32,indices[ids[1u64]]-1u32,indices[ids[2u64]]-1u32)
+    }
+  }
+  if(part.triangleCount()>0u64){s.triMesh(part,mat,pos=pos,scale=gray(scale))}
+}
+
+private const PEAK:U32 = 0u32
+private const MESA:U32 = 1u32
+private const DUNE:U32 = 2u32
+private const STEPS:U32 = 3u32
+private const VALLEY:U32 = 4u32
+
+private fun landscape(s:&mut Scene,pos:Vec3,k:U32,scale:F32,lod:U32,kind:U32,snow:F32) {
+  var m = TriMesh()
+  val n = detail(lod,196u32,112u32,56u32)
+  val span = if(kind==MESA || kind==STEPS){32.0f32}else{48.0f32}
+  for(j in 0u32 until n+1u32){
+    for(i in 0u32 until n+1u32){
+      val u = i.toF32()/n.toF32()
+      val v = j.toF32()/n.toF32()
+      val x = (u-0.5f32)*span
+      val y = (v-0.5f32)*span
+      val z = if(kind==PEAK){alpine(x,y,k)}else if(kind==MESA){mesa(x,y,k)}
+        else if(kind==DUNE){dune(x,y,k)}else if(kind==STEPS){terraces(x,y,k)}else{valleyHeight(x,y,k)}
+      val b = m.addVertex(v3(x,y,z),u,v)
+      if(i>0u32 && j>0u32){
+        m.addTriangle(b-n-2u32,b-n-1u32,b)
+        m.addTriangle(b-n-2u32,b,b-1u32)
+      }
+    }
+  }
+  if(kind==DUNE){
+    val sand = s.clay(Clay(col=rgb(0.78f32,0.49f32,0.234f32),rough=0.91f32,sss=0.04f32,bump=0.105f32,bumpScale=52.0f32))
+    plant(s,m,sand,pos,scale)
+    return
+  }
+  m.recomputeSmoothNormals()
+  var slots = Buf<U32>()
+  for(f in 0u64 until m.triangleCount()){
+    val a = m.position(m.ia[f].toU64())
+    val b = m.position(m.ib[f].toU64())
+    val c = m.position(m.ic[f].toU64())
+    val p = (a+b+c).scale(0.333333f32)
+    val slope = (b-a).cross(c-a).norm().z
+    val accent = if(kind==PEAK){p.z+5.1f32*slope+1.8f32*noiseAt(p.scale(0.32f32),k)>snow+2.5f32}
+      else if(kind==MESA){(p.z*3.5f32+0.55f32*(0.63f32*p.x).sin()).sin()>0.28f32}
+      else if(kind==STEPS){slope>0.83f32}else{(p.x-riverCourse(p.y,k)).abs()<2.52f32 || slope<0.7f32}
+    slots.push(if(accent){1u32}else{0u32})
+  }
+  val base = if(kind==PEAK){rgb(0.135f32,0.17f32,0.21f32)}else if(kind==MESA){rgb(0.48f32,0.147f32,0.061f32)}
+    else if(kind==STEPS){rgb(0.19f32,0.114f32,0.052f32)}else{rgb(0.134f32,0.2f32,0.068f32)}
+  val tint = if(kind==PEAK){rgb(0.88f32,0.935f32,1.0f32)}else if(kind==MESA){rgb(0.77f32,0.386f32,0.176f32)}
+    else if(kind==STEPS){rgb(0.31f32,0.43f32,0.1f32)}else{rgb(0.22f32,0.19f32,0.14f32)}
+  val stone = earth(s,base,0.29f32)
+  val cap = earth(s,tint,0.12f32)
+  surfaceSlot(s,m,slots,0u32,stone,pos,scale)
+  surfaceSlot(s,m,slots,1u32,cap,pos,scale)
+}
+
+fun alpineMountain(s:&mut Scene,pos:Vec3,seed:U32=83u32,scale:F32=1.0f32,lod:U32=0u32,snowline:F32=10.0f32) {
+  landscape(s,pos,seed,scale,lod,PEAK,snowline)
+}
+fun canyonCliff(s:&mut Scene,pos:Vec3,seed:U32=29u32,scale:F32=1.0f32,lod:U32=0u32) {
+  landscape(s,pos,seed,scale,lod,MESA,0.0f32)
+}
+fun sandDunes(s:&mut Scene,pos:Vec3,seed:U32=57u32,scale:F32=1.0f32,lod:U32=0u32) {
+  landscape(s,pos,seed,scale,lod,DUNE,0.0f32)
+}
+fun terracedHills(s:&mut Scene,pos:Vec3,seed:U32=38u32,scale:F32=1.0f32,lod:U32=0u32) {
+  landscape(s,pos,seed,scale,lod,STEPS,0.0f32)
+}
+fun riverValley(s:&mut Scene,pos:Vec3,seed:U32=7u32,scale:F32=1.0f32,lod:U32=0u32) {
+  landscape(s,pos,seed,scale,lod,VALLEY,0.0f32)
+}
+
+// Broken joint planes shear successive rings. The buried lower pole
+// allows a single outcrop to sit on a slope without a visible open base.
+private fun crag(m:&mut TriMesh,p:Vec3,k:U32,r:F32,n:U32) {
+  val h = r*(0.84f32+0.31f32*jitter(k))
+  val a = PI*jitter(k +% 1u32)
+  val slant = ray(a).scale(0.27f32*r)
+  val b = m.addVertex(p-up(h*0.7f32))
+  m.addVertex(p+slant+up(h))
+  for(i in 0u32 until n){
+    val key = k +% 37u32*i
+    val t = a+TAU*(i.toF32()+0.19f32*jitter(key))/n.toF32()
+    val d = (ray(t)+ray(a).scale(0.31f32*(t-a).cos())).scale(r*(0.91f32+0.19f32*jitter(key +% 1u32)))
+    m.addVertex(p+d.scale(0.83f32)-up(h*0.36f32))
+    m.addVertex(p+d+up(h*(0.29f32+0.25f32*jitter(key +% 2u32))))
+    m.addVertex(p+slant+d.scale(0.6f32+0.18f32*jitter(key +% 4u32))+up(h*(0.8f32+0.15f32*jitter(key +% 3u32))))
+    val f = b+2u32+3u32*i
+    val g = b+2u32+3u32*((i+1u32)%n)
+    m.addTriangle(b,g,f)
+    m.addTriangle(b+1u32,f+2u32,g+2u32)
+    for(j in 0u32 until 2u32){
+      m.addTriangle(f+j,g+j,g+j+1u32)
+      m.addTriangle(f+j,g+j+1u32,f+j+1u32)
+    }
+  }
+}
+
+private fun talus(s:&mut Scene,pos:Vec3,k:U32,scale:F32,lod:U32,count:U32,radius:F32) {
+  var big = TriMesh()
+  var chips = TriMesh()
+  for(i in 0u32 until count){
+    val key = k +% i*% 1429u32
+    val p = ray(PI*jitter(key)).scale(radius*unitRand(key +% 1u32).sqrt())
+    val r = if(i==0u32){1.0f32}else{0.52f32+0.35f32*jitter(key +% 2u32)}
+    crag(big,p,key,r,detail(lod,11u32,8u32,5u32))
+    for(j in 0u32 until detail(lod,19u32,9u32,4u32)){
+      val f = key +% 23u32*j
+      val off = ray(PI*jitter(f +% 7u32)).scale(r*(1.44f32+0.66f32*jitter(f +% 8u32)))
+      crag(chips,p+off,f,r*(0.15f32+0.103f32*jitter(f +% 9u32)),5u32)
+    }
+  }
+  val basalt = earth(s,rgb(0.133f32,0.147f32,0.154f32),0.33f32)
+  val shale = earth(s,rgb(0.253f32,0.226f32,0.187f32),0.26f32)
+  plant(s,big,basalt,pos,scale,true)
+  plant(s,chips,shale,pos,scale,true)
+}
+
+fun rockOutcrop(s:&mut Scene,pos:Vec3,seed:U32=16u32,scale:F32=1.0f32,lod:U32=0u32) {
+  talus(s,pos,seed,scale,lod,1u32,0.0f32)
+}
+fun boulderField(s:&mut Scene,pos:Vec3,seed:U32=46u32,scale:F32=1.0f32,lod:U32=0u32,count:U32=16u32,radius:F32=4.0f32) {
+  talus(s,pos,seed,scale,lod,count,radius)
+}
