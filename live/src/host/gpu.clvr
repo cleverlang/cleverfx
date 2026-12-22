@@ -78,7 +78,7 @@ data Device(val dev: U64, val name: String, val binary: Bytes, val reflection: B
   val pipes: Array<U64, 18>, val variants: Buf<Variant>, val bits: U32,
   val ids: Array<U64, 47>, val capacity: Array<U64, 47>,
   val dirty: Bool, val builds: U64, val topBuilds: U64, val renders: U64,
-  val history: U64, val gpuNs: U64, val limit: U64, val atlas: Bytes, val previous: Bytes, val camera: Bytes, val rgba: Bytes, val png: Bytes, val rows: Bytes, val compressed: Bytes, val deflate: DeflateWork, val tree: LightTree, val caustic: Bool,
+  val history: U64, val gpuNs: U64, val limit: U64, val atlas: Bytes, val previous: Bytes, val camera: Bytes, val rgba: Bytes, val png: Bytes, val rows: Bytes, val compressed: Bytes, val tree: LightTree, val caustic: Bool,
   val staged: Bool)
 
 fun smaller(a: U64, b: U64): U64 = if (a < b) a else b
@@ -172,7 +172,7 @@ fun startup(
   var desc = Bytes.zeros(256)
   val n = h.describe(dev, desc)
   var d = Device(dev, strRange(desc, 0, smaller(n, desc.len)), x.wave.share(), x.waveJson.share(), [0u64; 18], Buf<Variant>(),
-    0xffffffffu32, [0u64; 47], [0u64; 47], true, 0, 0, 0, 0, 0, 4194304, Bytes(), Bytes(), Bytes.zeros(76), Bytes(), Bytes(), Bytes(), Bytes(), deflateWork(), emptyTree(), true, !metal)
+    0xffffffffu32, [0u64; 47], [0u64; 47], true, 0, 0, 0, 0, 0, 4194304, Bytes(), Bytes(), Bytes.zeros(76), Bytes(), Bytes(), Bytes(), Bytes(), emptyTree(), true, !metal)
   for (i in 0u64 until FIXED) {
     val (slot, name) = fixed(i)
     d.pipes[slot] = loadFixed(h, dev, x, name)
