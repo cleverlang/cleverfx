@@ -1,0 +1,59 @@
+package cleverfx
+import std.*
+import self.math.*
+import self.geo.mesh.*
+
+private fun oceanChecks(): Bool {
+  var waves = Buf<OceanWave>()
+  waves.push(OceanWave(1i32, 0i32, 0.5f32, 0.0f32))
+  val tile = oceanTile(waves, 8u32, 8.0f32, 0.0f32)
+  if (tile.mesh.vertexCount() != 81u64 || tile.mesh.triangleCount() != 128u64 ||
+      tile.mesh.vz[0u64] != 0.5f32 || tile.foam[0u64] <= 0.0f32 ||
+      (tile.mesh.vx[2u64] - 1.5f32).abs() > 0.00001f32) { return false }
+  val sea = oceanSpectrum(8u32, 8.0f32, Vec3(5.0f32, 1.0f32), 0.05f32, 17u32)
+  val a = oceanTile(sea, 8u32, 8.0f32, 0.0f32)
+  val b = oceanTile(sea, 8u32, 8.0f32, 0.2f32)
+  val c = oceanTile(sea, 8u32, 8.0f32, 0.2f32)
+  for (i in 0u64 until 81u64) {
+    if (b.mesh.vz[i] != c.mesh.vz[i] || (b.mesh.normal(i).len() - 1.0f32).abs() > 1.0e-5f32) { return false }
+  }
+  for (j in 0u64 until 9u64) {
+    val i = j * 9u64
+    if (b.mesh.vz[i] != b.mesh.vz[i + 8u64] || b.foam[j] != b.foam[j + 72u64]) { return false }
+  }
+  a.mesh.vz[0u64] != b.mesh.vz[0u64]
+}
+
+private fun fractureChecks(): Bool {
+  val box = boxMesh(Vec3(), gray(1.0f32))
+  var seeds = Buf<Vec3>()
+  seeds.push(Vec3(-0.5f32)); seeds.push(Vec3(0.5f32)); seeds.push(Vec3(0.5f32))
+  val r = fracture(box, seeds, 3.0f32)
+  when (r) {
+    is Err -> false
+    is Ok -> {
+      if (r.value.len != 2u64) { return false }
+      var mass = 0.0f64
+      var volume = 0.0f64
+      for (i in 0u64 until r.value.len) {
+        val s = r.value[i].share()
+        if (!s.mesh.validate(true).watertight || (s.inertia.x - 8.0f32).abs() > 0.00001f32) { return false }
+        var cuts = 0u64
+        for (k in 0u64 until s.interior.len) {
+          if (s.interior[k]) { cuts += 1u64 }
+        }
+        if (cuts < 2u64) { return false }
+        mass += s.mass
+        volume += s.volume
+      }
+      mass == 24.0f64 && volume == 8.0f64
+    }
+  }
+}
+
+private fun main(io: Io): U8 {
+  if (!oceanChecks()) { io.out.println(b"FAIL ocean"); return 1u8 }
+  if (!fractureChecks()) { io.out.println(b"FAIL fracture"); return 2u8 }
+  io.out.println(b"PASS ocean replay, seams, foam and shard topology, volume, mass, inertia")
+  0u8
+}

@@ -1,0 +1,82 @@
+package cleverfx
+import std.*
+import self.math.*
+import self.geo.mesh.*
+import self.geo.spatial.*
+
+// Mesh in world space, interior material mask per triangle. Inertia is the
+// diagonal about the COM in the rest axes, already scaled by density.
+data Shard(val mesh: TriMesh, val interior: Buf<Bool>, val center: Vec3, val volume: F64,
+    val mass: F64, val inertia: Vec3)
+
+private fun cutSurface(a: Vec3, b: Vec3, c: Vec3, sites: &Buf<Vec3>, eps: F32): Bool {
+  val mid = (a + b + c).scale(1.0f32 / 3.0f32)
+  var best = 1.0e30f32
+  var nearest = 0u64
+  for (j in 0u64 until sites.len) {
+    val d = mid - sites[j]
+    if (d.dot(d) < best) { best = d.dot(d); nearest = j }
+  }
+  for (j in 0u64 until sites.len) {
+    if (j != nearest) {
+      val origin = (sites[j] + sites[nearest]).scale(0.5f32)
+      val n = (sites[j] - sites[nearest]).norm()
+      if ((a - origin).dot(n).abs() <= eps && (b - origin).dot(n).abs() <= eps &&
+          (c - origin).dot(n).abs() <= eps) { return true }
+    }
+  }
+  false
+}
+
+// Reuse CAD's double precision bisector clipping and closed-solid intersection.
+// Split UV seams on the render mesh only. Validate topology by position.
+fun fracture(mesh: &TriMesh, seeds: &Buf<Vec3>, density: F32, uvSize: F32 = 1.0f32): Result<Buf<Shard>, String> {
+  if (!(density > 0.0f32 && uvSize > 0.0f32) || seeds.len == 0u64 ||
+      !mesh.validate(true).watertight) { return Err("Expected closed mesh, sites and positive scales") }
+  val volume = meshVolume(mesh)
+  if (!(volume > 0.0f64)) { return Err("Expected outward winding") }
+  val scale = mesh.bounds().size().len()
+  var sites = Buf<Vec3>()
+  for (i in 0u64 until seeds.len) {
+    var unique = true
+    for (j in 0u64 until sites.len) {
+      if ((sites[j] - seeds[i]).len() <= scale * 1.0e-6f32) { unique = false }
+    }
+    if (unique) { sites.push(seeds[i]) }
+  }
+  val parts = voronoiFracture(mesh, sites)
+  var result = Buf<Shard>()
+  var total = 0.0f64
+  for (i in 0u64 until parts.partCount()) {
+    val m = parts.mass(i)
+    val part = parts.part(i)
+    if (!(m.volume > 0.0f64) || !part.validate(true).watertight) { return Err("Invalid Voronoi cell") }
+    var surface = TriMesh()
+    var mask = Buf<Bool>()
+    for (t in 0u64 until part.triangleCount()) {
+      val ids = [part.ia[t].toU64(), part.ib[t].toU64(), part.ic[t].toU64()]
+      val a = part.position(ids[0u64])
+      val b = part.position(ids[1u64])
+      val c = part.position(ids[2u64])
+      val cut = cutSurface(a, b, c, sites, scale * 0.00002f32)
+      mask.push(cut)
+      val n = (b - a).cross(c - a).norm()
+      val axis = if (n.z.abs() < 0.9f32) { Vec3(0.0f32, 0.0f32, 1.0f32) } else { Vec3(1.0f32) }
+      val u = axis.cross(n).norm()
+      val v = n.cross(u)
+      val start = surface.vertexCount().truncU32()
+      for (k in 0u64 until 3u64) {
+        val j = ids[k]
+        val p = part.position(j)
+        val id = surface.addVertex(p, if (cut) { p.dot(u) / uvSize } else { part.u[j] },
+          if (cut) { p.dot(v) / uvSize } else { part.v[j] })
+        surface.setNormal(id.toU64(), if (cut) { n } else { part.normal(j) })
+      }
+      surface.addTriangle(start, start + 1u32, start + 2u32)
+    }
+    total += m.volume
+    result.push(Shard(surface, mask, m.com, m.volume, m.volume * density.toF64(), m.inertia.scale(density)))
+  }
+  if ((total - volume).abs() > volume * 0.00002f64) { return Err("Cell volumes do not partition input") }
+  Ok(result)
+}
