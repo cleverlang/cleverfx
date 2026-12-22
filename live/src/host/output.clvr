@@ -1,0 +1,78 @@
+package cleverfx_live
+import std.*
+import cleverfx_cli.util.*
+import cleverfx.hal.*
+import cleverfx.host.loaders.*
+
+fun readPixels(d: &Device,h: &mut GpuDevice,q: Shot): Result<Bytes,String> {
+  var rgba = Bytes.zeros(q.w*q.h*4)
+  if (!h.bufferRead(d.ids[R_OUT],0,rgba)) { return Err(failure(h)) }
+  Ok(rgba)
+}
+fun picture(fs: &mut Fs,paths: &Paths,name: &String,rgba: &Bytes,w: U64,height: U64): Result<Bool,String> {
+  var rgb = Bytes.withCapacity(w*height*3)
+  for (i in 0u64 until w*height) { rgb.push(rgba[i*4]); rgb.push(rgba[i*4+1]); rgb.push(rgba[i*4+2]) }
+  var encoded = Bytes()
+  if (name.endsWith(".ppm")) {
+    val header = "P6\n${w} ${height}\n255\n"
+    encoded.append(header.utf8); encoded.append(rgb)
+  } else {
+    val img = Image8(w.truncU32(),height.truncU32(),3,rgb)
+    pngEncode(encoded,img)?
+  }
+  writeFile(fs,paths,paths.abs(name),encoded)?
+  Ok(true)
+}
+fun deliver(fs: &mut Fs,paths: &Paths,d: &Device,h: &mut GpuDevice,q: Shot,out: &String,linear: &String): Result<Bool,String> {
+  if (out != "") {
+    val rgba = readPixels(d,h,q)?
+    picture(fs,paths,out,rgba,q.w,q.h)?
+  }
+  if (linear != "") {
+    var raw = Bytes.zeros(q.w*q.h*16)
+    if (!h.bufferRead(d.ids[if (q.denoise) R_DEN else R_COLOR],0,raw)) { return Err(failure(h)) }
+    val header = "PF\n${q.w} ${q.h}\n-1.${0u64}\n"
+    var pfm = Bytes.withCapacity(header.utf8.len+q.w*q.h*12)
+    pfm.append(header.utf8)
+    for (y in 0u64 until q.h) {
+      for (x in 0u64 until q.w) { pfm.append(raw.sub(((q.h-1-y)*q.w+x)*16,12)) }
+    }
+    writeFile(fs,paths,paths.abs(linear),pfm)?
+  }
+  Ok(true)
+}
+fun timing(j: &mut Json,t: Times) {
+  j.kNum("trace_ms",t.trace.toF64()/1000000.0f64); j.kNum("denoise_ms",t.denoise.toF64()/1000000.0f64)
+  j.kNum("gpu_ms",t.gpu.toF64()/1000000.0f64)
+}
+fun describeObjects(j: &mut Json,s: &Scene,c: &Cache) {
+  j.key("objects"); j.beginArr()
+  for (i in 0u64 until s.objects.len) {
+    val o = s.objects[i]
+    val (lo,hi) = bounds(s,c,o)
+    j.beginObj(); j.kUint("obj",i); j.kStr("type",objectName(o.kind)); j.kUint("line",o.line)
+    if (o.mat < s.mats.len) { j.kStr("material",s.mats[o.mat].name) }
+    if (o.light < s.lights.len/96) { j.kBool("light",true) }
+    j.kVec("lo",lo,7); j.kVec("hi",hi,7); j.endObj()
+  }
+  j.endArr()
+}
+fun describeLoad(j: &mut Json,s: &Scene,c: &Cache,built: U64) {
+  var tris = 0u64; var bodies = 0u64
+  for (i in 0u64 until s.objects.len) {
+    val o = s.objects[i]
+    if (o.take == 0) {
+      for (k in o.shape.first until o.shape.first+o.shape.count) { tris = tris+c.parts[k].tris }
+    } else if (o.slot == 0) {
+      val t = s.takes[o.take-1].share()
+      bodies = bodies+t.doc.bodyCount.toU64()
+      for (k in 0u64 until t.doc.bodyCount.toU64()) {
+        val part = if (t.boxes) 0u64 else cfxtBody(t.bytes,k.truncU32()).meshId.toU64()
+        if (part < o.shape.count) { tris = tris+c.parts[o.shape.first+part].tris }
+      }
+    }
+  }
+  if (bodies > 0) { j.kUint("bodies",bodies) }
+  j.kUint("objects",s.objects.len); j.kUint("materials",s.mats.len); j.kUint("lights",s.lights.len/96)
+  j.kUint("triangles",tris); j.kUint("blas_built",built)
+}

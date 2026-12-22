@@ -4,16 +4,123 @@ import cleverfx_cli.util.*
 import cleverfx.hal.*
 import self.host.*
 
-@limits(heap = 16384 MiB)
-partial fun main(io: Io, hal: &mut GpuDevice, enc: &mut GpuEncoder): U8 {
-  val dev = hal.init(0u32)
-  val paths = pathsOf(io.args)
-  val dir = io.args.envString("CFXR_SHADERS") ?: "out/build/live"
-  val result = startup(hal, dev, io.fs, paths, paths.abs(dir))
-  when (result) {
-    is Err -> { puts(io.err, result.error); return 1u8 }
-    is Ok -> { puts(io.err, result.value.name) }
+data Session(val paths: Paths,val jail: Bool,val shaders: String)
+fun request(a: &Session,s: &mut Scene,c: &mut Cache,d: &mut Device,h: &mut GpuDevice,e: &mut GpuEncoder,fs: &mut Fs,clock: &mut Clock,
+    r: &JsonValue,j: &mut Json): Result<Bool,String> {
+  if (!jIsObj(r)) { return Err("invalid JSON request") }
+  val op = jStr(r,"op") ?: return Err("op is missing")
+  if (op == "stats") {
+    j.kStr("device",d.name); j.kUint("renders",d.renders); j.kUint("blas_built",d.builds); j.kUint("tlas_built",d.topBuilds)
+    return Ok(true)
   }
-  hal.shutdown(dev)
-  0u8
+  if (op == "load" || (op == "reset" && s.path != "")) {
+    val file = if (op == "reset") s.path.share() else a.paths.abs(jStr(r,"scene") ?: return Err("load needs scene"))
+    val assets = if (op == "reset") s.dir.share() else jStr(r,"asset_dir") ?: ""
+    val dir = if (assets == "") pathParent(file) ?: a.paths.cwd.share() else a.paths.abs(assets)
+    val before = d.builds
+    val loaded = load(d,h,c,fs,a.paths,file,dir,a.jail)?
+    resident(c,d,h,e)?
+    s = loaded
+    d.history = 0
+    if (op == "load") { describeLoad(j,s,c,d.builds-before) }
+    return Ok(true)
+  }
+  if (s.objects.len == 0) { return Err("load a scene first") }
+  if (op == "objects") { describeObjects(j,s,c); return Ok(true) }
+  if (op == "set") { return edits(s,r,"edits") }
+  if (op == "render") {
+    val out = jStr(r,"out") ?: ""
+    val linear = jStr(r,"linear") ?: ""
+    if (out == "" && linear == "") { return Err("render needs out") }
+    val time = jNum(r,"time") ?: 0.0f64
+    if (time != s.time) { s.time = time; s.stale = true }
+    edits(s,r,"edits")?
+    val q = shot(s,c,r,1280,720)?
+    val t = render(s,c,d,h,e,clock,q)?
+    val start = clock.now()
+    deliver(fs,a.paths,d,h,q,out,linear)?
+    timing(j,t); j.kNum("write_ms",(clock.now()-start).toF64()/1000000.0f64)
+    if (q.exposure <= 0.0f64) { j.kNum("exposure",t.exposure) }
+    val v = r.get("view")
+    if (v != null && jHas(v,"frame")) {
+      j.key("view"); j.beginObj(); j.kVec("pos",q.view.pos,7); j.kVec("target",q.view.target,7); j.kNum("lens",q.view.lens); j.endObj()
+    }
+    return Ok(true)
+  }
+  Err("unknown op ${op}")
 }
+fun answer(a: &Session,s: &mut Scene,c: &mut Cache,d: &mut Device,h: &mut GpuDevice,e: &mut GpuEncoder,fs: &mut Fs,clock: &mut Clock,
+    out: &mut Out,line: &String): U8 {
+  val start = clock.now()
+  val parsed = parseJson(line)
+  var j = jsonWriter()
+  j.beginObj()
+  var ok = false
+  when (parsed) {
+    is Err -> { j.kBool("ok",false); j.kStr("error","invalid JSON request") }
+    is Ok -> {
+      val r = parsed.value.share()
+      if ((jStr(r,"op") ?: "") == "quit") { return 2u8 }
+      val id = r.get("id")
+      if (id != null) { j.key("id"); j.value(id) }
+      val result = request(a,s,c,d,h,e,fs,clock,r,j)
+      when (result) {
+        is Ok -> { ok = true; j.kBool("ok",true) }
+        is Err -> { j.kBool("ok",false); j.kStr("error",result.error) }
+      }
+    }
+  }
+  j.kRnd("ms",(clock.now()-start).toF64()/1000000.0f64,2)
+  j.endObj()
+  out.println(j.out)
+  if (ok) 0u8 else 1u8
+}
+@limits(heap = 16384 MiB)
+partial fun main(io: Io,h: &mut GpuDevice,e: &mut GpuEncoder): U8 {
+  val (sout,serr,sin,fs0,clock0,_,_,args) = io
+  var out = sout; var err = serr; var inp = sin; var fs = fs0; var clock = clock0
+  val serve = args.len() == 1 && args.bytes(0) == b"--serve"
+  if (!serve && args.len() < 2) { err.println(b"usage: cfxr SCENE.cfx OUT.png [options] or cfxr --serve"); return 2u8 }
+  val dev = h.init(0)
+  val paths = pathsOf(args)
+  val dir = paths.abs(args.envString("CFXR_SHADERS") ?: "out/build/live")
+  val result = startup(h,dev,fs,paths,dir)
+  var d = when (result) {
+    is Err -> { puts(err,result.error); return 1u8 }
+    is Ok -> result.value.share()
+  }
+  val limit = toUint(args.envString("CFXR_PATHS") ?: "") ?: 0u64
+  if (limit >= 65536 && limit <= 4194304) { d.limit = limit/32*32 }
+  var s = blank(); var c = cache()
+  val a = Session(paths,(args.envString("CFX_SANDBOX") ?: "0") == "1",dir)
+  var status = 0u8
+  if (serve) {
+    var line = Bytes()
+    while (readLine(inp,line)) {
+      if (answer(a,s,c,d,h,e,fs,clock,out,str(line)) == 2u8) { break }
+    }
+  } else {
+    var l = jsonWriter(); var r = jsonWriter()
+    l.beginObj(); l.kStr("op","load"); l.kStr("scene",str(args.bytes(0)))
+    r.beginObj(); r.kStr("op","render"); r.kStr("out",str(args.bytes(1)))
+    var i = 2u64
+    while (i < args.len()) decreases (args.len()-i) {
+      val k = str(args.bytes(i)); i = i+1
+      if (k == "--no-denoise") { r.kBool("denoise",false) }
+      else {
+        if (!k.startsWith("--") || i >= args.len()) { puts(err,"bad option ${k}"); return 2u8 }
+        val v = str(args.bytes(i)); i = i+1
+        val key = strRange(k.utf8,2,k.utf8.len)
+        if (k == "--asset-dir") { l.kStr("asset_dir",v) }
+        else if (k == "--grade" || k == "--linear" || v == "auto") { r.kStr(key,v) }
+        else { r.kNum(key,pyFloat(v) ?: 0.0f64) }
+      }
+    }
+    l.endObj(); r.endObj()
+    status = answer(a,s,c,d,h,e,fs,clock,err,l.text())
+    if (status == 0u8) { status = answer(a,s,c,d,h,e,fs,clock,err,r.text()) }
+  }
+  h.shutdown(dev)
+  status
+}
+

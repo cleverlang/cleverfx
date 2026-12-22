@@ -1,0 +1,124 @@
+package cleverfx_live
+import std.*
+import cleverfx_cli.util.*
+import cleverfx.hal.*
+import cleverfx.host.loaders.*
+
+fun emitTriangles(t: &mut Tables,c: &Cache,p: Part,x: Placement,id: U64) {
+  val index = t.shade.len/4-8
+  val rad = vector(t.mat,id*40+8)
+  if (word(t.mat,id*40) != 4 || word(t.shade,index+6) < t.lights.len/96 || vmaxc(rad) <= 0.0f64 ||
+      p.tris > 4096 || t.emit.len/64+p.tris > 524288) { return }
+  u(t.shade,index+6,t.emit.len/64); u(t.shade,index+3,word(t.shade,index+3)|16)
+  val mirror = vdot(x.m.c0,vcross(x.m.c1,x.m.c2)) < 0.0f64
+  for (i in p.tri until p.tri+p.tris) {
+    val a = point(x,vector(c.geo.v,(p.first+word(c.geo.t,i*4))*12))
+    val b = vsub(point(x,vector(c.geo.v,(p.first+word(c.geo.t,i*4+1))*12)),a)
+    val z = vsub(point(x,vector(c.geo.v,(p.first+word(c.geo.t,i*4+2))*12)),a)
+    pushVec(t.emit,a); putU32(t.emit,if (real(t.mat,id*40+12) > 0.0f64) 2 else 1)
+    pushVec(t.emit,if (mirror) z else b); putU32(t.emit,0xffffffffu32)
+    pushVec(t.emit,if (mirror) b else z); putF32(t.emit,(0.5f64*vlen(vcross(b,z))).toF32())
+    pushVec(t.emit,rad); putU32(t.emit,0)
+  }
+}
+// Consecutive children and explicit parent links support both descent and reverse MIS.
+fun lightTree(t: &mut Tables): Bytes {
+  val n = t.emit.len/64
+  if (n <= 16 && n == t.lights.len/96) { return Bytes() }
+  t.bits = t.bits|8; t.mask = t.mask|8
+  var nodes = Bytes.zeros((2*n-1)*64)
+  u(nodes,13,4294967295)
+  for (i in 0u64 until 2*n-1) {
+    val k = i*16
+    if (i+1 < n) {
+      u(nodes,k+12,2*i+1); u(nodes,(2*i+1)*16+13,i); u(nodes,(2*i+2)*16+13,i)
+    } else {
+      val j = i+1-n
+      val a = j*16
+      val l = j*24
+      var lo = vector(t.emit,a)
+      var hi = lo
+      var normal = axis(2)
+      var cone = 1.0f64
+      var two = word(t.emit,a+3) == 1
+      if (j < t.lights.len/96) {
+        val center = vector(t.lights,l+8)
+        val sphere = word(t.lights,l) == 0
+        val r = real(t.lights,l+11)
+        val half = if (sphere) vmul(vone(),r) else vadd(vabs(vector(t.lights,l+12)),vabs(vector(t.lights,l+16)))
+        lo = vsub(center,half); hi = vadd(center,half)
+        two = word(t.lights,l) == 1
+        if (sphere) { cone = -1.0f64 } else { normal = vector(t.lights,l+20) }
+        vec(t.emit,a,center); u(t.emit,a+7,j); vec(t.emit,a+12,vector(t.lights,l+4))
+        f(t.emit,a+11,if (sphere) 4.0f64*PI*r*r else 1.0f64/fmax(0.000000001f64,real(t.lights,l+15)))
+      } else {
+        val b = vector(t.emit,a+4); val z = vector(t.emit,a+8)
+        normal = vnorm(vcross(b,z))
+        hi = vadd(hi,vmax(vzero(),vmax(b,z))); lo = vadd(lo,vmin(vzero(),vmin(b,z)))
+      }
+      val lum = if (j < t.lights.len/96 && real(t.lights,l+7) <= 0.0f64) 0.0f64 else luminance(vector(t.emit,a+12))
+      u(t.emit,a+15,i); vec(nodes,k,lo); vec(nodes,k+4,hi); vec(nodes,k+8,normal); f(nodes,k+7,cone)
+      f(nodes,k+3,PI*real(t.emit,a+11)*lum*(if (two) 2.0f64 else 1.0f64))
+      u(nodes,k+12,2147483648+j); u(nodes,k+14,if (two) 1 else 0)
+    }
+  }
+  for (i in 1u64 until n) {
+    val k = (n-1-i)*16
+    val l = k*2+16
+    vec(nodes,k,vmin(vector(nodes,l),vector(nodes,l+16)))
+    vec(nodes,k+4,vmax(vector(nodes,l+4),vector(nodes,l+20)))
+    f(nodes,k+3,real(nodes,l+3)+real(nodes,l+19))
+    f(nodes,k+7,-1.0f64); vec(nodes,k+8,axis(2)); u(nodes,k+14,1)
+  }
+  nodes
+}
+fun photons(t: &mut Tables,s: &Scene,c: &Cache): Bytes {
+  var out = Bytes.zeros(800)
+  f(out,3,0.1f64)
+  if ((t.bits&16) == 0 || s.media.len != 0 || (t.bits&262144) != 0) { return out }
+  var sum = 0.0f64
+  var n = 0u64
+  for (i in 0u64 until t.lights.len/96) {
+    val k = i*24
+    if (word(t.lights,k+1)%2 != 0 && real(t.lights,k+7) > 0.0f64 && n < 8) {
+      n = n+1
+      val kind = word(t.lights,k)
+      sum = sum+real(t.lights,k+7)*(if (kind == 0) 4.0f64 else if (kind == 1) 2.0f64 else 1.0f64)
+      f(out,n*8+4,sum); u(out,n*8+5,i)
+    }
+  }
+  if (sum == 0.0f64) { return out }
+  u(out,5,n)
+  for (i in 1u64 until n+1) { f(out,i*8+4,real(out,i*8+4)/sum) }
+  var count = 0u64
+  var weights = [0.0f64; 16]
+  for (i in 0u64 until t.ins.len/112) {
+    if (word(t.mat,word(t.shade,i*8+2)*40) == 2) {
+      val o = s.objects[word(t.shade,i*8+5)]
+      val (lo,hi) = bounds(s,c,o)
+      val mid = vmul(vadd(lo,hi),0.5f64)
+      val r = vlen(vsub(hi,mid))*1.001f64+0.0001f64
+      var w = 0.0f64
+      var prev = 0.0f64
+      for (j in 1u64 until n+1) {
+        val dist = vlen(vsub(mid,vector(t.lights,word(out,j*8+5)*24+8)))
+        val prob = real(out,j*8+4)
+        w = w+(prob-prev)*(if (dist <= r) 2.0f64 else 1.0f64-(1.0f64-r*r/(dist*dist)).sqrt())
+        prev = prob
+      }
+      var slot = count
+      if (count == 16) { for (j in 0u64 until 16u64) { if (weights[j] < w && (slot == 16 || weights[j] < weights[slot])) { slot = j } } }
+      else { count = count+1 }
+      if (slot < 16) { weights[slot] = w; vec(out,72+slot*8,mid); f(out,75+slot*8,r) }
+    }
+  }
+  sum = 0.0f64
+  for (i in 0u64 until count) { sum = sum+weights[i]; f(out,76+i*8,sum) }
+  if (sum > 0.0f64) {
+    u(out,6,count)
+    for (i in 0u64 until count) { f(out,76+i*8,real(out,76+i*8)/sum) }
+    f(out,76+(count-1)*8,1.0f64)
+    t.bits = t.bits|CAUSTICS.toU64()
+  }
+  out
+}

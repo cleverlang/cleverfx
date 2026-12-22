@@ -1,0 +1,55 @@
+package cleverfx_live
+import std.*
+import cleverfx_cli.util.*
+import cleverfx.hal.*
+import cleverfx.host.loaders.*
+
+fun refresh(s: &mut Scene,c: &mut Cache,d: &mut Device,h: &mut GpuDevice,e: &mut GpuEncoder,cmd: U64): Result<Bool,String> {
+  if (!s.stale) { return Ok(true) }
+  var t = tables(s)
+  var moving = false
+  for (i in 0u64 until s.objects.len) {
+    val o = s.objects[i]
+    if (o.shape.motion != 0) {
+      moving = true
+      if (!refit(c,d,h,e,cmd,o.shape,s.time)) { return Err(failure(h)) }
+    }
+    var previous = GLB_NONE
+    var id = 0u64
+    for (j in 0u64 until copies(s,o)) {
+      val x = placement(s,o,j)
+      if (x != null) {
+        if (o.light < s.lights.len/96) { light(t.lights,i,o,x) }
+        val p = c.parts[x.part]
+        if (previous != x.part) {
+          id = shade(t,s.mats[if (o.mat < s.mats.len) o.mat else 0],o,p)
+          previous = x.part
+        }
+        instance(t,o,i,p,x,id)
+        if (o.pose.visible) { emitTriangles(t,c,p,x,id) }
+      }
+    }
+  }
+  if (t.ins.len == 0 || t.ins.len/112 > 65536) { return Err("scene needs 1 to 65536 visible instances") }
+  val q = photons(t,s,c)
+  val nodes = lightTree(t)
+  volumes(t,s,d,h)?
+  if (t.mat.len/160 > 4096) { return Err("too many distinct materials") }
+  if (!upload(d,h,R_PHOTONS,q) || !upload(d,h,R_LTNODES,nodes) || !upload(d,h,R_LTEMITTERS,t.emit) ||
+      !upload(d,h,R_LIGHTS,t.lights) || !upload(d,h,R_SKY,s.sky) || !upload(d,h,R_INSTANCES,t.shade) ||
+      !upload(d,h,R_XFORMS,t.xf) || !upload(d,h,R_MATERIALS,t.mat) || !upload(d,h,R_OPTICS,t.opt) ||
+      !reserve(d,h,R_MOVED,t.ins.len/112*48,false)) { return Err(failure(h)) }
+  if (moving || s.instances != t.ins || d.ids[R_ACCEL] == 0) {
+    val top = e.tlasBuild(cmd,t.ins,0)
+    if (top == 0) { return Err(failure(h)) }
+    if (d.ids[R_ACCEL] != 0) { h.release(d.ids[R_ACCEL]) }
+    d.ids[R_ACCEL] = top
+    d.dirty = true
+    d.topBuilds = d.topBuilds+1
+    s.instances = t.ins.share()
+  }
+  s.flags = t.mask
+  s.features = t.bits.truncU32()
+  s.stale = false
+  Ok(true)
+}

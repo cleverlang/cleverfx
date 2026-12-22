@@ -1,0 +1,230 @@
+package cleverfx_live
+import std.*
+import cleverfx_cli.util.*
+import cleverfx.hal.*
+import cleverfx.host.loaders.*
+import cleverfx_rt.scene.ir.*
+
+data View(val pos: V3, val target: V3, val lens: F64, val radius: F64, val focus: F64,
+  val sx: F64, val sy: F64, val aspect: F64, val roll: F64)
+data Pose(val pos: V3, val rot: V3, val scale: V3, val visible: Bool)
+data Object3(val kind: U64, val line: U64, val shape: Shape, val mat: U64, val flags: U64,
+  val origin: V3, val local: M3, val pose: Pose, val light: U64, val smooth: Bool,
+  val maps: Surface, val take: U64, val slot: U64, val reach: U64, val smoothing: F64, val rib: F64)
+data Material(val name: String, val g: Bytes, val opt: Bytes, val maps: Surface, val tri: Bool)
+data Take(val bytes: Bytes, val doc: CfxtFile, val start: F64, val speed: F64, val yup: Bool, val boxes: Bool, val slots: U64)
+data Layer(val tokens: Buf<String>)
+data Scene(val path: String, val dir: String, val objects: Buf<Object3>, val mats: Buf<Material>,
+  val lights: Bytes, val sky: Bytes, val frame: Bytes, val view: View, val takes: Buf<Take>,
+  val layers: Buf<Layer>, val media: Buf<Layer>, val archives: Buf<Bytes>, val time: F64,
+  val stale: Bool, val flags: U64, val features: U32, val instances: Bytes, val original: U64)
+fun blank(): Scene = Scene("","",Buf<Object3>(),Buf<Material>(),Bytes(),Bytes.zeros(144),Bytes.zeros(256),
+  View(vzero(),vzero(),50.0f64,0.0f64,1.0f64,0.0f64,0.0f64,1.0f64,0.0f64),Buf<Take>(),Buf<Layer>(),Buf<Layer>(),Buf<Bytes>(),0.0f64,true,0,0,Bytes(),0)
+fun mapFile(c: &mut Cache, fs: &mut Fs, paths: &Paths, dir: &String, file: &String, jail: Bool, kind: U64): Result<U64,String> {
+  if (file == "") { return Ok(0) }
+  val b = readFile(fs,paths,assetPath(dir,file,jail)?)?
+  addMap(c.heap,b,kind)
+}
+fun maps(c: &mut Cache, fs: &mut Fs, paths: &Paths, dir: &String, t: &Buf<String>, jail: Bool, mesh: Bool): Result<Surface,String> {
+  var m = plain()
+  m.color = mapFile(c,fs,paths,dir,arg(t,if (mesh) "tex" else "albedomap"),jail,0)?
+  m.normal = mapFile(c,fs,paths,dir,arg(t,if (mesh) "norm" else "normalmap"),jail,1)?
+  m.orm = mapFile(c,fs,paths,dir,arg(t,if (mesh) "rough" else "roughmap"),jail,2)?
+  Ok(m)
+}
+fun material(sc: &Buf<F32>, i: U64, name: &String, t: &Buf<String>, top: Surface): Material {
+  val k = sc[i].truncU64()
+  var g = Bytes.zeros(160)
+  var x = Bytes.zeros(144)
+  u(g,0,k)
+  for (j in 1u64 until 10u64) { f(g,j+3,sc[i+j].toF64()) }
+  if (k == 2) { f(g,12,number(t,"clear",0.0f64)); vec(g,21,fromFloats(sc,i+9)) }
+  else if (k == 6 || k == 8 || k == 11) { f(g,14,sc[i+10].toF64()); f(g,15,sc[i+11].toF64()) }
+  else { f(g,13,sc[i+10].toF64()) }
+  if (k == 3) { f(g,8,number(t,"coatfacing",real(g,8))) }
+  if (k == 4 && field(t,"oneside") <= t.len) { f(g,12,1.0f64) }
+  if (k == 1 || k == 3) { f(g,15,1.0f64-fclamp(number(t,"edge",1.0f64),0.0f64,1.0f64)) }
+  f(g,17,number(t,"abbe",0.0f64)); f(g,18,number(t,"filmnm",0.0f64)); f(g,19,number(t,"filmior",0.0f64))
+  f(g,20,number(t,"filmvar",0.0f64)); f(g,32,number(t,"texscale",1.0f64)); f(g,34,1.0f64); f(g,38,1.0f64)
+  u(x,0,number(t,"pattern",0.0f64).truncU64())
+  if (arg(t,"anisomode") == "circular") { u(x,1,1) }
+  if (field(t,"patcol2") < t.len) { u(x,2,1); vec(x,4,triple(t,"patcol2",vzero())) }
+  f(x,7,number(t,"patscale",1.0f64)); f(x,8,number(t,"wetness",0.0f64))
+  f(x,10,if (field(t,"beckmann") <= t.len) -1.0f64 else number(t,"aniso",0.0f64))
+  f(x,11,number(t,"anisorot",0.0f64)); vec(x,12,vnorm(triple(t,"anisoaxis",axis(2))))
+  f(x,15,number(t,"sheen",0.0f64)); vec(x,16,triple(t,"sheencol",vone())); f(x,19,number(t,"sheenrough",0.5f64))
+  vec(x,20,vmul(triple(t,"sssradius",vone()),number(t,"sssscale",1.0f64)))
+  f(x,23,number(t,"subsurface",0.0f64)); f(x,24,number(t,"sssaniso",0.0f64))
+  if (word(x,0) != 0 || real(x,8) > 0.0f64) { u(g,1,64) }
+  if (real(x,10) != 0.0f64 || real(x,15) > 0.0f64 || real(x,23) > 0.0f64) { u(g,1,word(g,1)|128) }
+  Material(name.share(),g,x,top,number(t,"triplanar",0.0f64) != 0.0f64)
+}
+fun objectAt(sc: &Buf<F32>, i: U64, line: U64, t: &Buf<String>, c: &mut Cache, fs: &mut Fs,
+  paths: &Paths, dir: &String, jail: Bool): Result<Object3,String> {
+  val kind = sc[i].truncU64()
+  val flags = sc[i+2].truncU64()
+  val light = if (sc[i+3] < 0.0f32) 16777215u64 else sc[i+3].truncU64()
+  val a = fromFloats(sc,i+4)
+  val b = fromFloats(sc,i+7)
+  val z = fromFloats(sc,i+10)
+  var origin = a
+  var local = diag(vone())
+  var size = vone()
+  var radius = 0.0f64
+  var pose = Pose(vzero(),vzero(),vone(),true)
+  var top = plain()
+  if (kind == 0) { local = diag(vmul(vone(),b.x)) }
+  if (kind == 1) { origin = vmul(vadd(a,b),0.5f64); local = diag(vmax(vmul(vone(),0.000001f64),vmul(vsub(b,a),0.5f64))) }
+  if (kind == 2) { size = b; radius = z.x }
+  if (kind == 3) {
+    val w = vsub(b,a)
+    val r = ortho(vnorm(w))
+    local = M3(vmul(r,z.x),vmul(vcross(vnorm(w),r),z.x),w)
+    origin = vmul(vadd(a,b),0.5f64)
+  }
+  if (kind == 4) {
+    val k = b.x.truncU64()
+    local = M3(axis(k+1),axis(k+2),axis(k))
+    size = V3(b.y,b.z,0.0f64)
+  }
+  if (kind == 5) {
+    val n = vnorm(a)
+    origin = vmul(n,-b.x)
+    val r = vmul(ortho(n),500.0f64)
+    local = M3(r,vcross(n,r),n)
+  }
+  if (kind == 6) { local = M3(b,z,vnorm(vcross(b,z))) }
+  val shape = if (kind == 8) {
+    pose = Pose(vzero(),b,z,true)
+    top = maps(c,fs,paths,dir,t,jail,true)?
+    asset(c,fs,paths,dir,arg(t,"path"),jail)?
+  } else solid(c,kind,size,radius,flags%2 != 0)
+  val reach = number(t,"reach",-1.0f64)
+  Ok(Object3(kind,line,shape,sc[i+1].truncU64(),flags,origin,local,pose,light,
+    kind != 8 || sc[i+14] != 0.0f32,top,0,0,if (reach < 0.0f64) 0 else reach.truncU64()+1,
+    number(t,"smooth",0.0f64),number(t,"rib",0.0f64)))
+}
+fun environment(s: &mut Scene,d: &mut Device,h: &mut GpuDevice,b: &Bytes,strength: F64): Result<Bool,String> {
+  val img = hdrDecode(b)?
+  val w = img.w.toU64()
+  val height = img.h.toU64()
+  var rgba = Bytes.zeros(w*height*16)
+  var cdf = Bytes.zeros((height+1+height*(w+1))*4)
+  var total = 0.0f64
+  var avg = vzero()
+  var weight = 0.0f64
+  for (y in 0u64 until height) {
+    val row = height+1+y*(w+1)
+    val solidAngle = (PI*(y.toF64()+0.5f64)/height.toF64()).sin()
+    var sum = 0.0f64
+    for (x in 0u64 until w) {
+      val i = y*w+x
+      val col = fromFloats(img.px,i*img.channels.toU64())
+      vec(rgba,i*4,col); f(rgba,i*4+3,1.0f64)
+      avg = vadd(avg,vmul(col,solidAngle)); weight = weight+solidAngle
+      sum = sum+vdot(col,V3(0.2126f64,0.7152f64,0.0722f64))
+      f(cdf,row+x+1,sum)
+    }
+    for (x in 1u64 until w+1) { f(cdf,row+x,if (sum > 0.0f64) real(cdf,row+x)/sum else x.toF64()/w.toF64()) }
+    total = total+solidAngle*sum
+    f(cdf,y+1,total)
+  }
+  for (y in 1u64 until height+1) { f(cdf,y,if (total > 0.0f64) real(cdf,y)/total else y.toF64()/height.toF64()) }
+  if (!texture(d,h,R_HDRI,img.w,img.h,GPU_FMT_RGBA32F,rgba) || !upload(d,h,R_HDRICDF,cdf)) { return Err(failure(h)) }
+  u(s.sky,0,word(s.sky,0)|2); u(s.sky,1,w); u(s.sky,2,height); f(s.sky,15,strength)
+  vec(s.sky,32,vmul(avg,strength/weight))
+  Ok(true)
+}
+fun objectName(k: U64): String {
+  if (k == 0) "sphere" else if (k == 1) "box" else if (k == 2) "rbox" else if (k == 3) "cyl"
+  else if (k == 4) "torus" else if (k == 5) "plane" else if (k == 6) "rect" else if (k == 7) "group" else "mesh"
+}
+fun load(d: &mut Device,h: &mut GpuDevice,c: &mut Cache,fs: &mut Fs,paths: &Paths,path: &String,dir: &String,jail: Bool): Result<Scene,String> {
+  val b = readFile(fs,paths,path)?
+  val pen = parsePen(b,1920,1080,true)
+  if (pen.err.len > 0) { return Err(str(pen.err)) }
+  val sc = pen.scene.share()
+  var s = blank()
+  s.path = path.share(); s.dir = dir.share()
+  val cam = pen.cam
+  s.view = View(V3(cam.pos.x.toF64(),cam.pos.y.toF64(),cam.pos.z.toF64()),
+    V3(cam.target.x.toF64(),cam.target.y.toF64(),cam.target.z.toF64()),cam.lensMm.toF64(),
+    sc[20].toF64(),sc[21].toF64(),sc[57].toF64(),sc[58].toF64(),sc[59].toF64(),cam.roll.toF64())
+  val fields = [33u64,35u64,1u64,0u64,30u64,31u64,32u64,56u64]
+  for (i in 0u64 until 8u64) { u(s.frame,8+i,sc[fields[i]].truncU64()) }
+  f(s.frame,55,sc[34].toF64()); f(s.frame,57,0.0001f64); f(s.frame,58,1.0f64)
+  vec(s.sky,24,fromFloats(sc,24)); vec(s.sky,28,fromFloats(sc,27)); f(s.sky,23,450.0f64); f(s.sky,7,1.0f64)
+  for (i in 0u64 until sc[1].truncU64()) {
+    val at = sc[4].truncU64()+i*20
+    putZeros(s.lights,96)
+    u(s.lights,i*24,sc[at].truncU64()); vec(s.lights,i*24+4,fromFloats(sc,at+2))
+    if (sc[at] == 0.0f32 && sc[at+13] > 0.0f32) {
+      vec(s.lights,i*24+20,fromFloats(sc,at+9)); f(s.lights,i*24+12,sc[at+12].toF64()); f(s.lights,i*24+13,sc[at+13].toF64())
+    }
+  }
+  val lines = splitLines(b)
+  for (i in 0u64 until lines.len) {
+    val raw = lines[i].share()
+    val t = shlexSplit(raw,!raw.startsWith("#@"))?
+    if (t.len > 0) {
+      val k = t[0].share()
+      if (k == "material" || k == "arealight" || (k == "mesh" && field(t,"mat") > t.len)) {
+        val at = sc[5].truncU64()+s.mats.len*12
+        if (at+12 > sc.len || s.mats.len >= 2048) { return Err("invalid material table") }
+        val top = if (k == "material") maps(c,fs,paths,dir,t,jail,false)? else plain()
+        val name = if (k == "material") t[1].share() else ""
+        s.mats.push(material(sc,at,name,t,top))
+      }
+      if (k == "arealight" || k == "mesh" || k == "sphere" || k == "box" || k == "rbox" || k == "cyl" || k == "torus" || k == "rect" || k == "plane") {
+        val at = 64+s.objects.len*20
+        if (at+20 > sc.len) { return Err("invalid object table") }
+        val o = objectAt(sc,at,i+1,t,c,fs,paths,dir,jail)?
+        s.objects.push(o)
+      }
+      if (k == "bounces") { f(s.frame,60,number(t,"direct",0.0f64)) }
+      if (k == "sunsky") {
+        vec(s.sky,4,vnorm(triple(t,"sundir",V3(-0.45f64,0.62f64,0.64f64)))); f(s.sky,7,number(t,"sunradius",0.015f64).cos())
+        vec(s.sky,8,triple(t,"suncolor",V3(1.0f64,0.98f64,0.94f64))); f(s.sky,11,number(t,"exposure",1.0f64))
+        f(s.sky,12,number(t,"turbidity",2.5f64)); f(s.sky,13,number(t,"clouds",0.35f64))
+        if (real(s.sky,11) > 0.0f64) { u(s.sky,0,word(s.sky,0)|1) }
+      }
+      if (k == "haze") {
+        vec(s.sky,16,triple(t,"color",vone())); f(s.sky,19,number(t,"density",0.004f64))
+        f(s.sky,20,number(t,"heightfalloff",0.08f64)); f(s.sky,21,number(t,"sunscatter",0.6f64))
+        if (field(t,"color") < t.len) { f(s.sky,22,1.0f64) }
+        if (real(s.sky,19) > 0.0f64) { u(s.sky,0,word(s.sky,0)|4) }
+      }
+      if (k == "hdri" && number(t,"strength",1.0f64) > 0.0f64) {
+        val hdr = readFile(fs,paths,assetPath(dir,arg(t,"path"),jail)?)?
+        environment(s,d,h,hdr,number(t,"strength",1.0f64))?
+        f(s.sky,14,number(t,"rot",0.0f64))
+      }
+      if (k == "take" || k == "volume") {
+        var file = assetPath(dir,arg(t,"path"),jail)?
+        var geom = arg(t,"geometry")
+        if (!isFile(fs,paths,file) && arg(t,"fallback") != "") {
+          file = assetPath(dir,arg(t,"fallback"),jail)?
+          if (arg(t,"fallbackgeometry") != "") { geom = arg(t,"fallbackgeometry") }
+        }
+        val bytes = readFile(fs,paths,file)?
+        if (k == "take") {
+          val doc = cfxtOpen(bytes)?
+          val shape = asset(c,fs,paths,dir,geom,jail)?
+          val ids = splitAtChar(if (arg(t,"prims") == "") arg(t,"prim") else arg(t,"prims"),44)
+          s.takes.push(Take(bytes,doc,number(t,"start",0.0f64),number(t,"speed",1.0f64),arg(t,"up") == "y",geom == "box" || geom == "domino_box",ids.len))
+          for (slot in 0u64 until ids.len) {
+            val id = toUint(ids[slot]) ?: s.objects.len
+            if (id >= s.objects.len) { return Err("a take names a missing object") }
+            s.objects[id].take = s.takes.len; s.objects[id].slot = slot; s.objects[id].shape = shape
+          }
+        } else { cfxvOpen(bytes)?; s.archives.push(bytes) }
+      }
+      if (k == "volume" || k == "dustpuff" || k == "dustpuffs") { s.media.push(Layer(t.share())) }
+      if (k == "overlay" || k == "#@canvas2d" || k == "#@picture") { s.layers.push(Layer(t.share())) }
+    }
+  }
+  if (s.objects.len != sc[0].truncU64() || s.mats.len != sc[2].truncU64() || s.mats.len == 0) { return Err("inconsistent scene tables") }
+  s.original = s.mats.len
+  Ok(s)
+}
+

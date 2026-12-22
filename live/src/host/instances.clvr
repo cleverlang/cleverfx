@@ -1,0 +1,147 @@
+package cleverfx_live
+import std.*
+import cleverfx_cli.util.*
+import cleverfx.hal.*
+import cleverfx.host.loaders.*
+
+data Placement(val m: M3, val t: V3, val part: U64, val tint: U64, val scale: V3)
+fun convert(v: V3, yup: Bool): V3 = if (yup) V3(v.x,-v.z,v.y) else v
+fun copies(s: &Scene,o: Object3): U64 = if (o.take == 0) o.shape.count else s.takes[o.take-1].doc.bodyCount.toU64()
+fun placement(s: &Scene,o: Object3,i: U64): Placement? {
+  if (o.take == 0) {
+    val r = rotation(o.pose.rot)
+    val m = M3(matvec(r,product(o.local.c0,o.pose.scale)),matvec(r,product(o.local.c1,o.pose.scale)),matvec(r,product(o.local.c2,o.pose.scale)))
+    return Placement(m,vadd(o.origin,o.pose.pos),o.shape.first+i,0,o.pose.scale)
+  }
+  val t = s.takes[o.take-1].share()
+  val body = cfxtBody(t.bytes,i.truncU32())
+  val id = body.materialId.toU64()
+  if ((if (id < t.slots) id else 0u64) != o.slot) { return null }
+  val p = cfxtSample(t.bytes,t.doc,(s.time-t.start)*t.speed,i.truncU32())
+  if ((p.flags & 1u32) == 0u32 || p.scale == 0.0f32) { return null }
+  val a = p.qx.toF64(); val b = p.qy.toF64(); val z = p.qz.toF64(); val w = p.qw.toF64()
+  val scale = vmul(if (t.boxes && vminc(toVec(body.halfExtents)) > 0.0f64) toVec(body.halfExtents) else vone(),p.scale.toF64())
+  val m = M3(vmul(convert(V3(1.0f64-2.0f64*(b*b+z*z),2.0f64*(a*b+z*w),2.0f64*(a*z-b*w)),t.yup),scale.x),
+    vmul(convert(V3(2.0f64*(a*b-z*w),1.0f64-2.0f64*(a*a+z*z),2.0f64*(b*z+a*w)),t.yup),scale.y),
+    vmul(convert(V3(2.0f64*(a*z+b*w),2.0f64*(b*z-a*w),1.0f64-2.0f64*(a*a+b*b)),t.yup),scale.z))
+  val part = if (t.boxes) 0u64 else body.meshId.toU64()
+  if (part >= o.shape.count) { return null }
+  Placement(m,convert(toVec(p.p),t.yup),o.shape.first+part,if (body.color%256u32 == 0u32) 0 else body.color.toU64(),scale)
+}
+fun point(p: Placement,v: V3): V3 = vadd(matvec(p.m,v),p.t)
+fun bounds(s: &Scene,c: &Cache,o: Object3): (V3,V3) {
+  var lo = vmul(vone(),INF)
+  var hi = vmul(vone(),-INF)
+  for (i in 0u64 until copies(s,o)) {
+    val x = placement(s,o,i)
+    if (x != null) {
+      val p = c.parts[x.part]
+      for (j in p.first until p.first+p.count) {
+        val v = point(x,vector(c.geo.v,j*12))
+        lo = vmin(lo,v); hi = vmax(hi,v)
+      }
+    }
+  }
+  if (lo.x > hi.x) (vzero(),vzero()) else (lo,hi)
+}
+fun luminance(v: V3): F64 = vdot(v,V3(0.2126f64,0.7152f64,0.0722f64))
+fun light(l: &mut Buf<U8>,i: U64,o: Object3,x: Placement) {
+  val k = o.light*24
+  val m = x.m
+  u(l,k+1,(o.flags/32%2)+(o.flags&2)+(o.flags/16&12)); u(l,k+2,i); u(l,k+3,o.reach)
+  vec(l,k+8,x.t); f(l,k+23,o.smoothing)
+  var power = luminance(vector(l,k+4))
+  if (word(l,k) == 0) {
+    val r = vlen(m.c0)
+    f(l,k+11,r); f(l,k+19,r); power = power*r*r*PI
+    if (real(l,k+13) > 0.0f64) { vec(l,k+20,vnorm(matvec(m,vector(l,k+20)))); power = power*0.5f64*(1.0f64-real(l,k+12)) }
+    if ((vlen(m.c1)-r).abs() > 0.001f64*r || (vlen(m.c2)-r).abs() > 0.001f64*r) { power = 0.0f64 }
+  } else {
+    val n = vcross(m.c0,m.c1)
+    val area = 4.0f64*vlen(n)
+    vec(l,k+12,m.c0); vec(l,k+16,m.c1); vec(l,k+20,vnorm(n))
+    f(l,k+15,if (area > 0.0f64) 1.0f64/area else 0.0f64); f(l,k+19,vlen(m.c0)+vlen(m.c1))
+    power = power*area
+  }
+  f(l,k+7,if (o.pose.visible) power else 0.0f64)
+}
+data Tables(val shade: Bytes, val xf: Bytes, val mat: Bytes, val opt: Bytes, val ins: Bytes,
+  val lights: Bytes, val emit: Bytes, val bits: U64, val mask: U64)
+fun tables(s: &Scene): Tables {
+  val sky = word(s.sky,0)
+  Tables(Bytes(),Bytes(),Bytes(),Bytes(),Bytes(),s.lights.share(),Bytes.zeros(s.lights.len/96*64),
+    (sky&3)+(if ((sky&4) != 0) 1024u64 else 0u64),0)
+}
+fun shade(t: &mut Tables,mat: &Material,o: Object3,p: Part): U64 {
+  var g = mat.g.share()
+  var x = mat.opt.share()
+  val q = p.surface
+  val top = if (o.maps.color+o.maps.normal+o.maps.orm > 0) o.maps else mat.maps
+  val kind = word(g,0)
+  u(g,1,word(g,1)|(o.flags&40))
+  if (o.rib > 0.0f64) { f(x,9,o.rib); u(g,1,word(g,1)|64) }
+  vec(g,4,product(vector(g,4),q.col)); f(g,7,fclamp(real(g,7)*q.rough,0.0f64,1.0f64))
+  if (q.metal >= 0.0f64 && (kind == 0 || kind == 1 || kind == 3)) {
+    if (kind != 3) { f(g,12,0.0f64); f(g,11,1.5f64) }
+    if (kind != 3 || q.metal > 0.0f64 || q.alpha != 0 || q.opacity < 1.0f64 || vmaxc(q.glow) > 0.0f64) {
+      u(g,0,7); f(g,16,q.metal)
+    }
+  }
+  u(x,3,if (top.color != 0) top.color else q.color)
+  u(x,25,if (top.normal != 0) top.normal else q.normal)
+  u(x,26,if (top.orm != 0) top.orm else q.orm)
+  if (word(x,3)+word(x,25)+word(x,26) != 0) {
+    u(g,3,1+(if (top.orm != 0) 8u64 else 0u64)+(if (mat.tri || o.kind != 8 || o.take != 0) 16u64 else 0u64))
+    if (top.normal == 0) { f(g,34,q.strength) }
+  }
+  if (word(g,0) == 7 && q.metal >= 0.0f64) {
+    f(x,27,q.opacity); u(x,28,q.alpha); u(x,29,q.emit); vec(x,30,q.glow)
+    if (q.alpha != 0 || q.opacity < 1.0f64) { u(g,3,word(g,3)|64) }
+    if (vmaxc(q.glow) > 0.0f64) { u(g,3,word(g,3)|32) }
+  }
+  val kinds = [65536u64,32768u64,16u64,16384u64,0u64,0u64,4096u64,8192u64,512u64,139264u64,0u64,1048576u64]
+  val k = word(g,0)
+  if (k < 12) { t.bits = t.bits | kinds[k] }
+  t.bits = t.bits | (word(g,1)&192)
+  if ((word(g,1)&128) != 0) { t.bits = t.bits|65536 }
+  if (real(g,17) > 0.0f64 || real(g,18) > 0.0f64) { t.bits = t.bits|32 }
+  if (real(g,21) > 0.0f64) { t.bits = t.bits|2048 }
+  if (word(g,3) != 0) { t.bits = t.bits|256 }
+  if ((word(g,3)&64) != 0) { t.bits = t.bits|262144 }
+  val id = t.mat.len/160
+  t.mat.append(g); t.opt.append(x)
+  id
+}
+fun instance(t: &mut Tables,o: Object3,index: U64,p: Part,x: Placement,id: U64) {
+  val n = t.ins.len/112
+  val k = n*28
+  val a = n*52
+  val m = x.m
+  val det = vdot(m.c0,vcross(m.c1,m.c2))
+  val shown = o.pose.visible && det.abs() > 1.0e-30f64
+  val inv = if (shown) 1.0f64/det else 1.0f64
+  val glass = word(t.mat,id*40) == 2 && real(t.mat,id*40+17) <= 0.0f64
+  val mask = if (!shown || (o.flags&2) != 0) 4u64 else if ((o.flags&16) != 0) 8u64 else if (glass) 2u64
+    else if ((word(t.mat,id*40+3)&64) != 0) 16u64 else 1u64
+  if (mask == 2) { t.mask = t.mask | 4 }
+  putZeros(t.ins,112); putZeros(t.xf,208); putZeros(t.shade,32)
+  t.ins.storeLe64(k*4,p.blas); u(t.ins,k+2,n); u(t.ins,k+3,mask)
+  u(t.shade,n*8,p.tri); u(t.shade,n*8+1,p.first); u(t.shade,n*8+2,id); u(t.shade,n*8+3,if (o.smooth) 3 else 1)
+  u(t.shade,n*8+4,x.tint); u(t.shade,n*8+5,index); u(t.shade,n*8+6,o.light)
+  val cols = [m.c0,m.c1,m.c2]
+  val local = if (o.take == 0) o.local else diag(x.scale)
+  val prev = [local.c0,local.c1,local.c2]
+  for (i in 0u64 until 3u64) {
+    val row = vmul(vcross(cols[(i+1)%3],cols[(i+2)%3]),inv)
+    vec(t.xf,a+16+i*4,row); vec(t.xf,a+28+i*4,prev[i]); f(t.xf,a+12+i,-vdot(row,x.t))
+    for (j in 0u64 until 3u64) {
+      f(t.xf,a+j*4+i,vget(row,j.truncU32()))
+      val entry = if (shown) vget(cols[j],i.truncU32()) else if (i == j) 0.000000001f64 else 0.0f64
+      f(t.ins,k+4+i*4+j,entry); f(t.ins,k+16+i*4+j,entry)
+    }
+    val tr = if (shown) vget(x.t,i.truncU32()) else if (i == 2) -1000000.0f64 else 0.0f64
+    f(t.ins,k+7+i*4,tr); f(t.ins,k+19+i*4,tr)
+  }
+  vec(t.xf,a+40,if (o.take == 0) o.origin else vzero()); vec(t.xf,a+44,x.t)
+}
+

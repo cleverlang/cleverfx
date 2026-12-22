@@ -87,7 +87,7 @@ fun failure(h: &GpuDevice): String {
   if (n == 0) "GPU operation failed" else strRange(buf, 0, smaller(n, buf.len))
 }
 fun reserve(d: &mut Device, h: &mut GpuDevice, slot: U64, size: U64, host: Bool): Bool {
-  val bytes = larger(16, size)
+  val bytes = larger(256, size)
   if (d.capacity[slot] >= bytes) { return true }
   val id = if (host) h.bufferCreate(d.dev, bytes) else h.bufferCreateGpu(d.dev, bytes)
   if (id == 0) { return false }
@@ -252,4 +252,5 @@ fun submit(d: &mut Device, h: &GpuDevice, e: &mut GpuEncoder, cmd: U64): Bool {
   d.gpuNs = d.gpuNs + h.info(d.dev, GPU_INFO_LAST_GPU_NS)
   true
 }
+
 
