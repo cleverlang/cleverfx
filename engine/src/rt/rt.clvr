@@ -39,12 +39,15 @@ const M_BRAND: U32 = 5u32
 const M_CLAY: U32 = 6u32
 // 7 is M_MESH_PBR in the mesh variant.
 const M_LEAF: U32 = 8u32       // two-sided thin sheet: chlorophyll diffuse + waxy cuticle + diffuse transmission
+const M_HAIR: U32 = 11u32      // fibres; only the live renderer draws them (9 and 10 are its terrain and smoke)
 
 const F_FLIP: U32 = 1u32
 const F_NOCAM: U32 = 2u32
 const F_RIB: U32 = 4u32        // box/rbox: the two faces normal to local z are rows of half-round ribs along x
 const F_NOREFL: U32 = 8u32     // smooth glass that only transmits (no Fresnel reflection)
 const F_NOSHADOW: U32 = 16u32  // casts no shadow (an emitter seen and reflected, not a blocker)
+const F_UNSHADOWED: U32 = 64u32 // a light that shines through walls
+const F_SOFT: U32 = 128u32       // a sphere light with the falloff of a disk that faces the receiver
 const F_CAUSTIC: U32 = 32u32   // a light whose BSDF-sampled hits through glass after a rough bounce still count (MIS)
 const R_HIDE_NOCAM_GLASS: U32 = 1u32
 const R_NO_GLASS_SPLIT: U32 = 2u32   // render flag: one Fresnel coin flip per smooth glass hit (no deterministic split)

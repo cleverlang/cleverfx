@@ -1,0 +1,250 @@
+package cleverfx_gpu
+// Radiance to picture for the portable renderer (hal/render/cfxr.c): the same two passes on Metal
+// and Vulkan. Pixels are Float4 because that is what the HAL's OIDN filter reads.
+
+// Mean radiance and denoiser guides: tiled accumulation and G-buffer to raster order.
+@compute @workgroup_size(8, 8)
+fun presentPack(@builtin(global_invocation_id) gid: UInt3, @binding(0) accum: &Array<AccumRgb, 8388608>,
+    @binding(1) gbuf: &Array<GBufferTexel, 8388608>, @binding(2) p: &PackParams,
+    @binding(3) color: &mut Array<Float4, 8388608>, @binding(4) albedo: &mut Array<Float4, 8388608>,
+    @binding(5) normal: &mut Array<Float4, 8388608>) {
+  if (gid.x < p.w && gid.y < p.h) {
+    val i = gid.y *% p.w +% gid.x
+    // Whole tiles were traced; the picture is their upper left.
+    val across = (p.w +% 7u32) & 0xfffffff8u32
+    val g = gbuf[gid.y *% across +% gid.x]
+    var c = accumRgb(accum[tileIndex(gid.x, gid.y, across, (p.h +% 3u32) & 0xfffffffcu32)]) * p.invSpp // noisy spectral pixels may be negative
+    var a = clamp(Float3(g.dr + g.sr, g.dg + g.sg, g.db + g.sb), Float3(0.0), Float3(1.0))
+    if (p.xyz != 0u32) { // no light is negative in XYZ, so the denoiser's clamp costs nothing there
+      c = max(rec709ToXyzN(c), Float3(0.0))
+      a = clamp(rec709ToXyzN(a), Float3(0.0), Float3(1.0))
+    }
+    color[i] = Float4(c, 1.0)
+    albedo[i] = Float4(a, 1.0)
+    normal[i] = Float4(g.nx, g.ny, g.nz, g.hit) // w: which object, for the host
+  }
+}
+
+@compute @workgroup_size(8, 8)
+fun presentRgb(@builtin(global_invocation_id) gid: UInt3, @binding(0) den: &mut Array<Float4, 8388608>, @binding(1) p: &GradeParams) {
+  if (gid.x < p.w && gid.y < p.h) {
+    val i = gid.y *% p.w +% gid.x
+    val c = den[i]
+    den[i] = Float4(xyzNToRec709(c.xyz), 1.0)
+  }
+}
+
+// Films: blend with the last frame where the surface was, held within the spread of this frame's
+// neighbourhood (post.clvr temporalTonemap). p.bloom is the weight of the past.
+@gpu fun cubicTap(k: U32, t: F32): F32 {
+  var w = t * (t * (2.0 - t) - 1.0)
+  if (k == 1u32) { w = t * t * (3.0 * t - 5.0) + 2.0 }
+  if (k == 2u32) { w = t * (t * (4.0 - 3.0 * t) + 1.0) }
+  if (k == 3u32) { w = t * t * (t - 1.0) }
+  w * 0.5
+}
+@gpu fun stableYcocg(c: Float4): Float3 { rgbToYcocg(karisFwd(max(c.xyz, Float3(0.0)))) }
+@compute @workgroup_size(8, 8)
+fun presentStable(@builtin(global_invocation_id) gid: UInt3, @binding(0) color: &Array<Float4, 8388608>,
+    @binding(1) past: &Array<Float4, 8388608>, @binding(2) gbuf: &Array<GBufferTexel, 8388608>,
+    @binding(3) stable: &mut Array<Float4, 8388608>, @binding(4) p: &GradeParams) {
+  if (gid.x < p.w && gid.y < p.h) {
+    val i = gid.y *% p.w +% gid.x
+    var result = max(color[i].xyz, Float3(0.0))
+    val g = gbuf[gid.y *% ((p.w +% 7u32) & 0xfffffff8u32) +% gid.x]
+    val px = F32(gid.x) + g.mvx
+    val py = F32(gid.y) + g.mvy
+    if (p.bloom > 0.001 && px >= 0.0 && px <= F32(p.w -% 1u32) && py >= 0.0 && py <= F32(p.h -% 1u32)) {
+      // Catmull-Rom keeps the picture sharp however often it is resampled.
+      val fx = px - floor(px)
+      val fy = py - floor(py)
+      var then = Float3(0.0)
+      for (k in 0u32 until 16u32) {
+        val t = past[clampCoord(U32(floor(py)), k >> 2u32, 1u32, p.h) *% p.w +% clampCoord(U32(floor(px)), k & 3u32, 1u32, p.w)]
+        then = then + stableYcocg(t) * (cubicTap(k & 3u32, fx) * cubicTap(k >> 2u32, fy))
+      }
+      var m1 = Float3(0.0)
+      var m2 = Float3(0.0)
+      for (k in 0u32 until 9u32) {
+        val c = stableYcocg(color[clampCoord(gid.y, udiv(k, 3u32), 1u32, p.h) *% p.w +% clampCoord(gid.x, k -% udiv(k, 3u32) *% 3u32, 1u32, p.w)])
+        m1 = m1 + c
+        m2 = m2 + c * c
+      }
+      val mu = m1 * 0.11111111
+      val sig = sqrt(max(m2 * 0.11111111 - mu * mu, Float3(0.0))) * 0.5
+      result = karisInv(max(ycocgToRgb(mix(stableYcocg(color[i]), clamp(then, mu - sig, mu + sig), p.bloom)), Float3(0.0)))
+    }
+    stable[i] = Float4(result, 1.0)
+  }
+}
+
+// Film glare at quarter size: exposed highlights above 1.1, then box blurs along x or y.
+@compute @workgroup_size(8, 8)
+fun presentGlare(@builtin(global_invocation_id) gid: UInt3, @binding(0) color: &Array<Float4, 8388608>,
+    @binding(1) dst: &mut Array<Float4, 524288>, @binding(2) p: &GradeParams) {
+  if (gid.x < p.w4 && gid.y < p.h4) {
+    var s = Float3(0.0)
+    for (k in 0u32 until 16u32) { s = s + color[((gid.y << 2u32) +% (k >> 2u32)) *% p.w +% (gid.x << 2u32) +% (k & 3u32)].xyz }
+    val a = max(s, Float3(0.0)) * (p.exposure * 0.0625)
+    val m = max3(a)
+    var k = 0.0
+    if (m > 1.1) { k = min((m - 1.1) / m, 1.0) }
+    dst[gid.y *% p.w4 +% gid.x] = Float4(a * k, 1.0)
+  }
+}
+@compute @workgroup_size(8, 8)
+fun presentBlur(@builtin(global_invocation_id) gid: UInt3, @binding(0) src: &Array<Float4, 524288>,
+    @binding(1) dst: &mut Array<Float4, 524288>, @binding(2) p: &GradeParams) {
+  if (gid.x < p.w4 && gid.y < p.h4) {
+    var s = Float3(0.0)
+    val taps = p.radius *% 2u32 +% 1u32
+    for (t in 0u32 until taps) {
+      var x = gid.x
+      var y = gid.y
+      if (p.horizontal != 0u32) { x = clampCoord(gid.x, t, p.radius, p.w4) } else { y = clampCoord(gid.y, t, p.radius, p.h4) }
+      s = s + src[y *% p.w4 +% x].xyz
+    }
+    dst[gid.y *% p.w4 +% gid.x] = Float4(s * (1.0 / F32(taps)), 1.0)
+  }
+}
+
+// Exposure, glare, vignette, saturation, view transform (0 ACES, 1 AgX) and grain to 8-bit RGBA words.
+@compute @workgroup_size(8, 8)
+fun presentGrade(@builtin(global_invocation_id) gid: UInt3, @binding(0) color: &Array<Float4, 8388608>,
+    @binding(1) p: &GradeParams, @binding(2) out: &mut Array<U32, 8388608>,
+    @binding(3) bloom: &Array<Float4, 524288>, @binding(4) streak: &Array<Float4, 524288>) {
+  if (gid.x < p.w && gid.y < p.h) {
+    val i = gid.y *% p.w +% gid.x
+    val qx = F32(gid.x) / F32(p.w) - 0.5
+    val qy = F32(gid.y) / F32(p.h) - 0.5
+    var c = max(color[i].xyz, Float3(0.0)) * p.exposure
+    if (p.bloom > 0.0) {
+      val g = minU(gid.y >> 2u32, p.h4 -% 1u32) *% p.w4 +% minU(gid.x >> 2u32, p.w4 -% 1u32)
+      c = c + bloom[g].xyz * p.bloom + streak[g].xyz * p.streak
+    }
+    c = c * (1.0 - p.vignette * (qx * qx + qy * qy) * 1.6)
+    val l = luminance(c)
+    val h = (i *% 2u32) +% p.seed *% 0x9e3779b9u32
+    val n = (gradeRand(h) + gradeRand(h +% 1u32) - 1.0) * p.grain
+    val e = clamp(displayEncode(Float3(l) + (c - Float3(l)) * p.saturation, p.tonemap) + Float3(n), Float3(0.0), Float3(1.0))
+    out[i] = toByte(e.x) | (toByte(e.y) << 8u32) | (toByte(e.z) << 16u32) | (255u32 << 24u32)
+  }
+}
+
+// ------------------------------------------------------------------ canvas2d
+// The 2D layer of src/canvas2d (whose canvasPass is the reference) over the finished picture. Items
+// are its 16-word records; the font is its multi-channel distance field atlas.
+@gpu data CanvasHead(val count: U32, val w: U32, val h: U32, val aw: U32, val ah: U32, val range: F32, val pad0: U32, val pad1: U32)
+@gpu data CanvasItem(val kind: U32, val x0: F32, val y0: F32, val x1: F32, val y1: F32, val p0: F32, val p1: F32, val p2: F32, val p3: F32,
+    val q0: F32, val q1: F32, val q2: F32, val q3: F32, val colour: U32, val soft: F32, val r: F32) // 64 B
+@gpu fun canvasBox(p: Float2, hw: F32, hh: F32, r: F32): F32 {
+  val q = abs(p) - Float2(hw - r, hh - r)
+  val o = max(q, Float2(0.0))
+  sqrt(dot(o, o)) + min(max(q.x, q.y), 0.0) - r
+}
+@gpu fun canvasSegment(p: Float2, a: Float2, b: Float2): F32 {
+  val e = b - a
+  val l = dot(e, e)
+  var t = 0.0
+  if (l > 0.0) { t = clamp(dot(p - a, e) / l, 0.0, 1.0) }
+  val d = p - a - e * t
+  sqrt(dot(d, d))
+}
+@gpu fun canvasTexel(t: U32): Float4 { // red, green, blue: edge distances; alpha: the true distance
+  Float4(F32((t >> 16u32) & 255u32), F32((t >> 8u32) & 255u32), F32(t & 255u32), F32(t >> 24u32)) * 0.003921569
+}
+
+@compute @workgroup_size(8, 8)
+fun presentCanvas(@builtin(global_invocation_id) gid: UInt3, @binding(0) head: &CanvasHead, @binding(1) items: &Array<CanvasItem, 65536>,
+    @binding(2) atlas: &Array<U32, 16777216>, @binding(3) out: &mut Array<U32, 8388608>) {
+  if (gid.x < head.w && gid.y < head.h) {
+    // A 1080-unit-high artboard, y up, centred horizontally.
+    val scale = F32(head.h) / 1080.0
+    val at = Float2(((F32(gid.x) + 0.5) - (F32(head.w) - 1920.0 * scale) * 0.5) / scale, (F32(head.h) - (F32(gid.y) + 0.5)) / scale)
+    var sum = Float4(0.0)
+    for (k in 0u32 until head.count) {
+      val i = items[k]
+      if (at.x >= i.x0 && at.y >= i.y0 && at.x <= i.x1 && at.y <= i.y1) {
+        val p = Float2(i.p0, i.p1)
+        val d = at - p
+        var dist = 1000000000.0
+        if (i.kind == 1u32) { dist = canvasBox(d, i.p2, i.p3, min(i.q0, min(i.p2, i.p3))) }
+        if (i.kind == 2u32) { dist = sqrt(dot(d, d)) - i.p2 }
+        if (i.kind < 3u32 && i.q1 > 0.0) { dist = abs(dist + i.q1 * 0.5) - i.q1 * 0.5 }
+        if (i.kind == 3u32) { dist = canvasSegment(at, p, Float2(i.p2, i.p3)) - i.q0 }
+        if (i.kind == 4u32) {
+          val after = i.q0 * d.y - i.q1 * d.x >= 0.0
+          val before = d.x * i.q3 - d.y * i.q2 >= 0.0
+          if ((after && before) || (i.r > 0.5 && (after || before))) { dist = abs(sqrt(dot(d, d)) - i.p2) - i.p3 } else {
+            val a = d - Float2(i.q0, i.q1) * i.p2
+            val b = d - Float2(i.q2, i.q3) * i.p2
+            dist = sqrt(min(dot(a, a), dot(b, b))) - i.p3
+          }
+        }
+        if (i.kind == 5u32) {
+          // p2 units a texel; the field stores 0.5 + distance / (2 range).
+          val u = i.q0 + d.x / i.p2
+          val v = i.q1 + i.q3 - d.y / i.p2
+          if (u >= i.q0 && u <= i.q0 + i.q2 && v >= i.q1 && v <= i.q1 + i.q3) {
+            val fu = max(u - 0.5, 0.0)
+            val fv = max(v - 0.5, 0.0)
+            val x0 = minU(U32(fu), head.aw -% 1u32)
+            val y0 = minU(U32(fv), head.ah -% 1u32) *% head.aw
+            val x1 = minU(U32(fu) +% 1u32, head.aw -% 1u32)
+            val y1 = minU(U32(fv) +% 1u32, head.ah -% 1u32) *% head.aw
+            val tx = fu - floor(fu)
+            val ty = fv - floor(fv)
+            val f = (canvasTexel(atlas[y0 +% x0]) * (1.0 - tx) + canvasTexel(atlas[y0 +% x1]) * tx) * (1.0 - ty) +
+                    (canvasTexel(atlas[y1 +% x0]) * (1.0 - tx) + canvasTexel(atlas[y1 +% x1]) * tx) * ty
+            // The median is exact near edges and corners; far from them fall back to the true field.
+            var field = max(min(f.x, f.y), min(max(f.x, f.y), f.z))
+            if (i.soft > 0.0 || abs(field - f.w) > 0.25) { field = f.w }
+            dist = (0.5 - field) * 2.0 * head.range * i.p2
+          }
+        }
+        var ink = canvasTexel(i.colour)
+        if (i.kind == 6u32 && i.q2 >= 1.0 && i.q3 >= 1.0) { // premultiplied texels, four taps a pixel
+          dist = canvasBox(d - Float2(i.p2, i.p3) * 0.5, i.p2 * 0.5, i.p3 * 0.5, min(i.q0, min(i.p2, i.p3) * 0.5))
+          val pw = U32(i.q2)
+          val ph = U32(i.q3)
+          var t = Float4(0.0)
+          for (tap in 0u32 until 4u32) {
+            val x = clamp((d.x + (F32(tap & 1u32) - 0.5) * 0.5 / scale) / i.p2 * i.q2 - 0.5, 0.0, i.q2 - 1.0)
+            val y = clamp((1.0 - (d.y + (F32(tap >> 1u32) - 0.5) * 0.5 / scale) / i.p3) * i.q3 - 0.5, 0.0, i.q3 - 1.0)
+            val x0 = U32(x)
+            val x1 = minU(x0 +% 1u32, pw -% 1u32)
+            val y0 = U32(i.q1) +% U32(y) *% pw
+            val y1 = U32(i.q1) +% minU(U32(y) +% 1u32, ph -% 1u32) *% pw
+            val tx = x - floor(x)
+            val ty = y - floor(y)
+            t = t + ((canvasTexel(atlas[y0 +% x0]) * (1.0 - tx) + canvasTexel(atlas[y0 +% x1]) * tx) * (1.0 - ty) +
+                     (canvasTexel(atlas[y1 +% x0]) * (1.0 - tx) + canvasTexel(atlas[y1 +% x1]) * tx) * ty) * 0.25
+          }
+          val whole = max(t.w, 0.0001)
+          ink = Float4(t.x / whole, t.y / whole, t.z / whole, t.w * ink.w)
+        }
+        if (i.kind == 7u32) {
+          val b = Float2(i.p2, i.p3)
+          val c = Float2(i.q0, i.q1)
+          val e0 = (b.x - p.x) * d.y - (b.y - p.y) * d.x
+          val e1 = (c.x - b.x) * (at.y - b.y) - (c.y - b.y) * (at.x - b.x)
+          val e2 = (p.x - c.x) * (at.y - c.y) - (p.y - c.y) * (at.x - c.x)
+          dist = min(canvasSegment(at, p, b), min(canvasSegment(at, b, c), canvasSegment(at, c, p)))
+          if ((e0 >= 0.0 && e1 >= 0.0 && e2 >= 0.0) || (e0 <= 0.0 && e1 <= 0.0 && e2 <= 0.0)) { dist = -dist }
+        }
+        // One pixel of antialiasing, widened by `soft` units for shadows and glows.
+        val t = clamp(0.5 - dist * scale / (1.0 + 2.0 * i.soft * scale), 0.0, 1.0)
+        val c = ink
+        val a = c.w * selF(i.soft > 0.0, t * t * (3.0 - 2.0 * t), t)
+        sum = Float4(c.x * a, c.y * a, c.z * a, a) + sum * (1.0 - a)
+      }
+    }
+    if (sum.w > 0.0) {
+      val i = gid.y *% head.w +% gid.x
+      val under = out[i]
+      val keep = (1.0 - sum.w) * 0.003921569
+      out[i] = toByte(sum.x + F32(under & 255u32) * keep) | (toByte(sum.y + F32((under >> 8u32) & 255u32) * keep) << 8u32) |
+               (toByte(sum.z + F32((under >> 16u32) & 255u32) * keep) << 16u32) | (255u32 << 24u32)
+    }
+  }
+}

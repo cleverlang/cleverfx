@@ -115,13 +115,46 @@ package cleverfx_gpu
     val rectBx: F32, val rectBy: F32, val rectBw: F32, val rectBh: F32,
     val texScale: F32, val triSharpness: F32, val normalScale: F32, val slopeLo: F32,
     val slopeHi: F32, val heightBlend: F32, val emitScale: F32, val reserved: F32)   // 160 B
+// Many-light tree (hal/render/light_tree.h). child: first of two siblings, or 0x80000000 | emitter.
+@gpu data LtNode(val loX: F32, val loY: F32, val loZ: F32, val power: F32,
+    val hiX: F32, val hiY: F32, val hiZ: F32, val cosO: F32,
+    val axisX: F32, val axisY: F32, val axisZ: F32, val cosE: F32,
+    val child: U32, val parent: U32, val twoSided: U32, val pad: U32)                // 64 B
+// kind 0: LightGpu entry `light`; 1: a world-space triangle p0, p0 + e1, p0 + e2; 2: one that shines from its front.
+@gpu data LtEmitter(val pX: F32, val pY: F32, val pZ: F32, val kind: U32,
+    val e1X: F32, val e1Y: F32, val e1Z: F32, val light: U32,
+    val e2X: F32, val e2Y: F32, val e2Z: F32, val area: F32,
+    val radR: F32, val radG: F32, val radB: F32, val leaf: U32)                      // 64 B
+// Procedural surface and OpenPBR parameters, one per material, read only when MaterialGpu.flags has
+// 64 (pattern, wetness, ribs) or 128 (anisotropy, sheen, subsurface). pattern: 1 tile, 2 stone,
+// 3 wood, 4 checker, 5 stripes. rib is the width of half-round ribs on a box's y and z faces.
+@gpu data OpticsGpu(val pattern: U32, val anisoCircular: U32, val hasCol2: U32, val texColor: U32,
+    val col2R: F32, val col2G: F32, val col2B: F32, val scale: F32,
+    val wetness: F32, val rib: F32, val aniso: F32, val anisoRot: F32,
+    val axisX: F32, val axisY: F32, val axisZ: F32, val sheen: F32,
+    val sheenR: F32, val sheenG: F32, val sheenB: F32, val sheenRough: F32,
+    val mfpR: F32, val mfpG: F32, val mfpB: F32, val sss: F32,
+    val sssAniso: F32, val texNormal: U32, val texRough: U32, val alpha: F32,
+    // glTF: coverage and emission of a mesh's own material (texMode 64 and 32)
+    val texAlpha: U32, val texEmit: U32, val emitR: F32, val emitG: F32,
+    val emitB: F32, val pad4: F32, val pad5: F32, val pad6: F32)                      // 144 B
+// One density grid (hal/render/volume.h): world to voxels, its voxels and cell majorants in the heap,
+// extinction of one unorm16 step, the shading record of its phase function, and the number of grids.
+@gpu data VolumeGrid(val r0x: F32, val r0y: F32, val r0z: F32, val r0w: F32,
+    val r1x: F32, val r1y: F32, val r1z: F32, val r1w: F32,
+    val r2x: F32, val r2y: F32, val r2z: F32, val r2w: F32,
+    val nx: U32, val ny: U32, val nz: U32, val cx: U32,
+    val cy: U32, val cz: U32, val voxels: U32, val majorants: U32,
+    val scale: F32, val instance: U32, val count: U32, val pad: U32)                 // 96 B
 // kind 0 sphere, 1 rect (two-sided), 2 one-sided rect. power drives light selection.
-@gpu data LightGpu(val kind: U32, val flags: U32, val primitive: U32, val pad: U32,
+// reach: 0, or one more than the bounces after which the lamp no longer lights. smooth: s in the near
+// falloff t^2 / (s + t^2), 0 for a real lamp.
+@gpu data LightGpu(val kind: U32, val flags: U32, val primitive: U32, val reach: U32,
     val radR: F32, val radG: F32, val radB: F32, val power: F32,
     val cx: F32, val cy: F32, val cz: F32, val radius: F32,
     val ux: F32, val uy: F32, val uz: F32, val invArea: F32,
     val vx: F32, val vy: F32, val vz: F32, val boundR: F32,
-    val nx: F32, val ny: F32, val nz: F32, val pad1: F32)                            // 96 B
+    val nx: F32, val ny: F32, val nz: F32, val smooth: F32)                          // 96 B
 
 // ------------------------------------------------------------------ frame uniforms
 // Render parameters plus the current and shutter-open camera. Lens: tanX/tanY half-angle
@@ -140,7 +173,8 @@ package cleverfx_gpu
     val pUpX: F32, val pUpY: F32, val pUpZ: F32, val pTanX: F32,
     val pFwdX: F32, val pFwdY: F32, val pFwdZ: F32, val pTanY: F32,
     val pShiftX: F32, val pShiftY: F32, val pAspect: F32, val clampLimit: F32,
-    val animTime: F32, val rayOffset: F32, val exposure: F32, val stride: U32)        // 240 B
+    val animTime: F32, val rayOffset: F32, val exposure: F32, val stride: U32,
+    val clampDirect: F32, val pad0: F32, val pad1: F32, val pad2: F32)               // 256 B
 // Environment: physical sun-sky, optional equirect HDRI (texture binding), height haze.
 @gpu data SkyUniforms(val flags: U32, val hdriWidth: U32, val hdriHeight: U32, val pad0: U32,
     val sunX: F32, val sunY: F32, val sunZ: F32, val sunCos: F32,
@@ -166,6 +200,9 @@ package cleverfx_gpu
 @gpu data ShadowGpu(val ox: F32, val oy: F32, val oz: F32, val tmax: F32,
     val dx: F32, val dy: F32, val dz: F32, val path: U32,
     val cr: F32, val cg: F32, val cb: F32, val limit: F32)                            // 48 B
+// Light tracing: entry 0 holds the counts (n lights, m targets) and the cosine-emission share a;
+// then 8 lights (n their index) and 16 bounding spheres of glass (x y z, radius a), each with a cdf.
+@gpu data PhotonPick(val x: F32, val y: F32, val z: F32, val a: F32, val cdf: F32, val n: U32, val m: U32, val pad: U32) // 32 B
 // Linear radiance accumulator (packed_float3).
 @gpu data AccumRgb(val r: F32, val g: F32, val b: F32)                                // 12 B
 // Metal indirect dispatch arguments followed by the item count.
@@ -182,6 +219,7 @@ package cleverfx_gpu
     val saturation: F32, val grain: F32, val pad0: F32, val pad1: F32)                // 64 B
 // G-buffer: 16 floats a pixel (rt.clvr renderPrimaryGbuf): diffuse albedo, specular albedo,
 // normal, roughness, view depth, motion xy, spare, reactive mask, hit flag.
+// hit: 0 for the sky, otherwise 1 + the object index.
 @gpu data GBufferTexel(val dr: F32, val dg: F32, val db: F32, val sr: F32, val sg: F32, val sb: F32,
     val nx: F32, val ny: F32, val nz: F32, val rough: F32, val depth: F32, val mvx: F32, val mvy: F32,
     val spare: F32, val reactive: F32, val hit: F32)                                  // 64 B
@@ -204,6 +242,8 @@ package cleverfx_gpu
 @gpu fun fLast(): U32 { 4194304u32 }
 @gpu fun fRough(): U32 { 8388608u32 }
 @gpu fun fGlassAfterRough(): U32 { 16777216u32 }
+// The one rough vertex so far is the one the camera sees (the paths that light tracing covers).
+@gpu fun fSeen(): U32 { 33554432u32 }
 @gpu fun fSpectral(): U32 { 2147483648u32 }
 @gpu fun pathDepth(flags: U32): U32 { flags & 31u32 }
 // Material kinds.

@@ -40,7 +40,7 @@ import std.*
 //
 // A sphere or rect with `light` is sampled by next-event estimation; `light power W` is a
 // Blender point light of power W and the sphere's radius. `flip` turns a rounded box's normal
-// inward (the hollow of a cut); `nocam` hides a rect from camera rays.
+// inward (the hollow of a cut); `nocam` hides a rect or sphere from camera rays.
 
 data PenOut(val scene: Buf<F32>, val err: Buf<U8>, val cam: Cam, val cam1: Cam, val meshPaths: Buf<U8>)
 // what a statement changes besides the buffers
@@ -210,9 +210,11 @@ fun meshStatement(t: &Bytes, toks: &Buf<U64>, p: &mut Buf<F32>, m: &mut Buf<F32>
       else if (tokIs(t, toks, k, b"scale")) 6u32
       else if (tokIs(t, toks, k, b"mat")) 7u32
       else if (tokIs(t, toks, k, b"nosmooth")) 8u32
-      else 9u32
+      else if (tokIs(t, toks, k, b"nocam")) 9u32
+      else if (tokIs(t, toks, k, b"noshadow")) 10u32
+      else 11u32
     val bit = 1u32 << field
-    if (field == 9u32 || (seen & bit) != 0u32) {
+    if (field == 11u32 || (seen & bit) != 0u32) {
       fail(err, line, b"unknown or repeated mesh option")
       return
     }
@@ -251,6 +253,8 @@ fun meshStatement(t: &Bytes, toks: &Buf<U64>, p: &mut Buf<F32>, m: &mut Buf<F32>
     names.push(0u64)
   }
   meshPrim(p, pos, rot, scale, mi, asset / 8u64, (seen & 256u32) == 0u32)
+  val s0 = p.len - PSTRIDE
+  p[s0 + 2u64] = ((if ((seen & 512u32) != 0u32) F_NOCAM else 0u32) | (if ((seen & 1024u32) != 0u32) F_NOSHADOW else 0u32)).toF32()
 }
 
 // The hardware scene export appends four NUL-terminated paths per mesh.
@@ -341,6 +345,7 @@ fun statement(t: &Bytes, toks: &Buf<U64>, p: &mut Buf<F32>, l: &mut Buf<F32>, m:
       else if (tokIs(t, toks, 2u64, b"brand")) M_BRAND
       else if (tokIs(t, toks, 2u64, b"clay")) M_CLAY
       else if (tokIs(t, toks, 2u64, b"leaf")) M_LEAF
+      else if (tokIs(t, toks, 2u64, b"hair")) M_HAIR
       else 99u32
     if (ty == 99u32) {
       fail(err, ln, b"unknown material type")
@@ -348,9 +353,9 @@ fun statement(t: &Bytes, toks: &Buf<U64>, p: &mut Buf<F32>, l: &mut Buf<F32>, m:
     }
     val col = pvec(t, toks, b"col", if (water) e3(1.0f32, 1.0f32, 1.0f32) else z3, false, err, ln)
     val rough = pnum(t, toks, b"rough", if (water) 0.015f32 else if (ty == M_CLAY) 0.72f32
-      else if (ty == M_LEAF) 0.3f32 else 0.0f32, false, err, ln)
+      else if (ty == M_LEAF || ty == M_HAIR) 0.3f32 else 0.0f32, false, err, ln)
     val ior = pnum(t, toks, b"ior", if (water) 1.333f32 else if (ty == M_CLAY) 1.45f32
-      else if (ty == M_LEAF) 1.48f32 else 1.5f32, false, err, ln)
+      else if (ty == M_LEAF) 1.48f32 else if (ty == M_HAIR) 1.55f32 else 1.5f32, false, err, ln)
     if (water) {
       val absorb = pvec(t, toks, b"absorb", e3(0.28f32, 0.055f32, 0.025f32), false, err, ln)
       val amp = pnum(t, toks, b"waveamp", 0.08f32, false, err, ln)
@@ -370,6 +375,12 @@ fun statement(t: &Bytes, toks: &Buf<U64>, p: &mut Buf<F32>, l: &mut Buf<F32>, m:
       val tint = pvec(t, toks, b"transtint", e3(1.0f32, 1.0f32, 0.45f32), false, err, ln)
       val vary = emin(emax(pnum(t, toks, b"leafvar", 0.0f32, false, err, ln), 0.0f32), 1.0f32)
       mat(m, ty, col, rough, tint, ior, trans, vary)
+    } else if (ty == M_HAIR) {
+      // hair col C rough R ior I radial N tilt RADIANS vary V: fibres (live renderer).
+      val around = emin(emax(pnum(t, toks, b"radial", 0.3f32, false, err, ln), 0.05f32), 1.0f32)
+      val tilt = pnum(t, toks, b"tilt", 0.0349f32, false, err, ln)
+      val mi = mat(m, ty, col, rough, z3, ior, around, tilt)
+      m[mi.toU64() * MSTRIDE + 11u64] = emin(emax(pnum(t, toks, b"vary", 0.0f32, false, err, ln), 0.0f32), 1.0f32)
     } else if (ty == M_GLASS) {
       mat(m, ty, col, rough, pvec(t, toks, b"absorb", z3, false, err, ln), ior, 0.0f32, 0.0f32)
     } else {
@@ -411,6 +422,10 @@ fun statement(t: &Bytes, toks: &Buf<U64>, p: &mut Buf<F32>, l: &mut Buf<F32>, m:
         pointRad(pnum(t, toks, b"power", 0.0f32, true, err, ln), r, pvec(t, toks, b"col", e3(1.0f32, 1.0f32, 1.0f32), false, err, ln))
         else pvec(t, toks, b"rad", z3, true, err, ln)
       sphereLight(p, l, c, r, mi, rad)
+      if (hasKey(t, toks, b"aim")) {
+        spotCone(l, pvec(t, toks, b"aim", e3(0.0f32, 0.0f32, -1.0f32), true, err, ln), emax(pnum(t, toks, b"cone", 0.4f32, false, err, ln), 0.001f32),
+                 pnum(t, toks, b"blend", 0.15f32, false, err, ln))
+      }
     } else { sphere(p, c, r, mi) }
   } else if (tokIs(t, toks, 0u64, b"box")) {
     if (hasKey(t, toks, b"lo")) {
@@ -450,7 +465,8 @@ fun statement(t: &Bytes, toks: &Buf<U64>, p: &mut Buf<F32>, l: &mut Buf<F32>, m:
   }
   // flags any primitive may carry: reeded faces (box/rbox), transmit-only glass, no shadow
   val extra = (if (hasKey(t, toks, b"rib")) F_RIB else 0u32) | (if (hasKey(t, toks, b"norefl")) F_NOREFL else 0u32) |
-    (if (hasKey(t, toks, b"noshadow")) F_NOSHADOW else 0u32) | (if (hasKey(t, toks, b"caustics")) F_CAUSTIC else 0u32)
+    (if (hasKey(t, toks, b"noshadow")) F_NOSHADOW else 0u32) | (if (hasKey(t, toks, b"nocam")) F_NOCAM else 0u32) | (if (hasKey(t, toks, b"caustics")) F_CAUSTIC else 0u32) |
+    (if (hasKey(t, toks, b"unshadowed")) F_UNSHADOWED else 0u32) | (if (hasKey(t, toks, b"soft")) F_SOFT else 0u32)
   if (extra != 0u32 && p.len >= PSTRIDE) {
     val s0 = p.len - PSTRIDE
     p[s0 + 2u64] = (p[s0 + 2u64].truncU32() | extra).toF32()
@@ -460,7 +476,7 @@ fun statement(t: &Bytes, toks: &Buf<U64>, p: &mut Buf<F32>, l: &mut Buf<F32>, m:
 }
 
 // the scene of a .cfx text at w x h, or the first error
-fun parsePen(t: &Bytes, w: U32, h: U32): PenOut {
+fun parsePen(t: &Bytes, w: U32, h: U32, sourceOrder: Bool = false): PenOut {
   val z3 = e3(0.0f32, 0.0f32, 0.0f32)
   var p = Buf<F32>()
   var l = Buf<F32>()
@@ -490,7 +506,7 @@ fun parsePen(t: &Bytes, w: U32, h: U32): PenOut {
   }
   if (groups.len > 0u64) { fail(err, st.line, b"a `group` is not closed") }
   val meshPaths = if (err.len == 0u64) packMeshPaths(t, paths, err) else Buf<U8>()
-  var s = assemble(p, l, m, st.cam, w, h, st.zenith, st.nadir, 8u32, 1u32, paths.len != 0u64)
+  var s = assemble(p, l, m, st.cam, w, h, st.zenith, st.nadir, 8u32, 1u32, sourceOrder || paths.len != 0u64)
   for (k in 0u64 until 6u64) { s[30u64 + k] = bnc[k] }
   PenOut(s, err, st.cam, if (st.anim) st.cam1 else st.cam, meshPaths)
 }

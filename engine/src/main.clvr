@@ -26,6 +26,7 @@ fun usage(o: &mut Out) {
   o.write(b"  --frames N         N animated frames on stdout\n")
   o.write(b"  --scene FILE       CleverFX scene IR file (default door 7)\n")
   o.write(b"  --dump-scene       write raw F32 scene buffer and stop\n")
+  o.write(b"  --source-order     keep objects in the order of the text (for renderers with their own BVH)\n")
   o.write(b"  --dump-gpu-scene   write encoded 65568-word U32 GPU scene + cam0/cam1 (for cleverfx-rt)\n")
 }
 
@@ -129,6 +130,7 @@ fun main(io: Io): U8 {
   var raw = false
   var dump = false
   var dumpGpu = false
+  var sourceOrder = false
   var aov = false
   var frames = 1u64
   var i = 0u64
@@ -139,6 +141,7 @@ fun main(io: Io): U8 {
     else if (a == b"--raw") { raw = true }
     else if (a == b"--dump-scene") { dump = true }
     else if (a == b"--dump-gpu-scene") { dumpGpu = true }
+    else if (a == b"--source-order") { sourceOrder = true }
     else if (a == b"--aov") { aov = true }
     else if (a == b"--scene") {
       if (i >= args.len()) { usage(eout); return 2u8 }
@@ -181,7 +184,7 @@ fun main(io: Io): U8 {
       eout.println(b"cleverfx-core: cannot read the scene file")
       return 2u8
     }
-    val r = parsePen(text, w.truncU32(), h.truncU32())
+    val r = parsePen(text, w.truncU32(), h.truncU32(), sourceOrder)
     if (r.err.len > 0u64) {
       eout.write(b"cleverfx-core: ")
       eout.write(scenePath)

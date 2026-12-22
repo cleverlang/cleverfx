@@ -180,6 +180,19 @@ fun sphereLight(p: &mut Buf<F32>, l: &mut Buf<F32>, c: V3e, r: F32, mat: U32, ra
   pad(l, ls + LSTRIDE)
 }
 
+// Narrows the sphere light added last to a cone (record slots 9 to 13): axis, cosine of the half
+// angle, one over the width of the soft edge in cosines.
+fun spotCone(l: &mut Buf<F32>, axis: V3e, half: F32, blend: F32) {
+  val s = l.len - LSTRIDE
+  val n = escale(axis, 1.0f32 / edot(axis, axis).sqrt())
+  val c = half.cos()
+  l[s + 9u64] = n.x
+  l[s + 10u64] = n.y
+  l[s + 11u64] = n.z
+  l[s + 12u64] = c
+  l[s + 13u64] = 1.0f32 / ((1.0f32 - c) * emax(blend, 0.001f32))
+}
+
 fun rectLight(p: &mut Buf<F32>, l: &mut Buf<F32>, c: V3e, u: V3e, v: V3e, mat: U32, rad: V3e, flags: U32) {
   val li = (l.len / LSTRIDE).toF32()
   val idx = primCount(p)

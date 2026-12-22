@@ -103,6 +103,11 @@ package cleverfx_gpu
   if (c) { r = a }
   r
 }
+@gpu fun selF2(c: Bool, a: Float2, b: Float2): Float2 {
+  var r = b
+  if (c) { r = a }
+  r
+}
 @gpu fun selU(c: Bool, a: U32, b: U32): U32 {
   var r = b
   if (c) { r = a }
@@ -174,14 +179,14 @@ package cleverfx_gpu
   toByte(c.z) | (toByte(c.y) << 8u32) | (toByte(c.x) << 16u32) | (255u32 << 24u32)
 }
 
-// ------------------------------------------------------------------ ray queries (NO-OP time, mask)
+// ------------------------------------------------------------------ ray queries (NO-OP time)
 // Closest opaque triangle. `time` (shutter position in [0, 1]) and `mask` (instance visibility,
-// legacy 0xB camera / 0xF secondary) are accepted but ignored: rayQueryTrace uses mask 0xff and
-// a static TLAS. PENDING: rayQueryTraceMotion(scene, o, tmin, d, tmax, time, mask).
+// 0xB camera / 0xF secondary) selects instances; `time` is accepted but ignored because the scene
+// is a static TLAS. PENDING: rayQueryTraceMotion on a MotionAccelStruct.
 // Until it lands, object motion blur is integrated by TakeShutter sub-frame TLAS builds.
 @gpu data TraceHit(val hit: U32, val t: F32, val instance: U32, val prim: U32, val u: F32, val v: F32)
 @gpu fun traceScene(scene: AccelStruct, o: Float3, tmin: F32, d: Float3, tmax: F32, time: F32, mask: U32): TraceHit {
-  val q: RayQuery = rayQueryTrace(scene, o, tmin, d, tmax)
+  val q: RayQuery = rayQueryTraceMasked(scene, o, d, tmin, tmax, mask)
   var h = TraceHit(0u32, tmax, 0xffffffffu32, 0xffffffffu32, 0.0, 0.0)
   if (rayQueryCommittedHit(q)) {
     val b = rayQueryCommittedBary(q)
@@ -189,10 +194,10 @@ package cleverfx_gpu
   }
   h
 }
-// Any-hit visibility for shadow rays. PENDING: accept_any_intersection / gl_RayFlagsTerminateOnFirstHit.
-// The closest-hit query returns the same visibility, only slower.
+// Visibility of a shadow ray: traversal stops at the first triangle found. `time` is ignored as above.
 @gpu fun occluded(scene: AccelStruct, o: Float3, d: Float3, tmax: F32, time: F32, mask: U32): Bool {
-  traceScene(scene, o, 0.0, d, tmax, time, mask).hit == 1u32
+  val q: RayQuery = rayQueryTraceAny(scene, o, d, 0.0, tmax, mask)
+  rayQueryCommittedHit(q)
 }
 
 // ------------------------------------------------------------------ self test
