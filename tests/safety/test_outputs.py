@@ -39,6 +39,133 @@ class Yard:
         assert now == self.before, f"{what}: changed or left over: {sorted(k for k in now.keys() | self.before.keys() if now.get(k) != self.before.get(k))}"
 
 
+def named(path, suffix):
+    """The same obstacle under a name with this suffix: pictures and films are told apart by it."""
+    to = path.with_name(path.name + suffix)
+    if not os.path.lexists(to): path.rename(to)
+    return to
+
+
+def test_live_requests():
+    ways = {"film": lambda o: dict(op="animate", out=o, to=0), "still": lambda o: dict(op="animate", to=0, stills=[dict(frame=0, out=o)]),
+            "still linear": lambda o: dict(op="animate", to=0, stills=[dict(frame=0, linear=o)]), "render": lambda o: dict(op="render", out=o),
+            "linear": lambda o: dict(op="render", linear=o), "vary": lambda o: dict(op="vary", out=o, variants=[{}], cell=[64, 64])}
+    with scratch() as t:
+        y = Yard(t); e = Live(); assert e.load(y.t, BALL)["ok"]
+        for way, request in ways.items():
+            for out in y.taken + [f"{y.dir}/", f"{y.t}/sibling/../taken", f"{y.t}/dirlink/sub"]:
+                r = e.ask(**SMALL, **request(str(out)))
+                y.check(f"{way} onto {out}"); assert not r["ok"], f"{way} onto {out}: {r}"
+            for _ in range(2):  # made, then replaced
+                r = e.ask(**SMALL, **request(str(y.t / "new.out")))
+                assert r["ok"] and (y.t / "new.out").stat().st_size > 100, f"{way}: {r}"; y.check(way)
+        (y.t / "new.d.json").mkdir(); (y.t / "new.d.json/x").write_text("mine")
+        assert not e.ask(op="dump", out=str(y.t / "new.d"))["ok"] and (y.t / "new.d.json/x").read_text() == "mine"
+        (y.t / "new-0001.png").mkdir()
+        assert not e.ask(**SMALL, op="animate", out=str(y.t / "new-%04d.png"), to=2)["ok"] and (y.t / "new-0001.png").is_dir()
+        e.close()
+
+
+def test_failure_keeps_the_old_film():
+    with scratch() as t:
+        y = Yard(t); e = Live(); assert e.load(y.t, BALL)["ok"]
+        film = y.t / "new.mp4"; film.write_text("old"); (y.t / "stream.jsonl").write_text("{}\n{}\nnonsense\n")
+        assert not e.ask(**SMALL, op="animate", out=str(film), stream=str(y.t / "stream.jsonl"))["ok"]
+        assert film.read_bytes() == b"old"; y.check("failed film")
+        film.chmod(0o444)  # a file its owner protected
+        assert not e.ask(**SMALL, op="animate", out=str(film), to=0)["ok"] and film.read_bytes() == b"old"
+        e.close()
+
+
+def test_directory_that_appears_late():
+    """The target becomes a directory while the film is rendered: after every check, before the end."""
+    with scratch() as t:
+        y = Yard(t); e = Live(limit=60); assert e.load(y.t, BALL)["ok"]
+        film = y.t / "new.mp4"; made = []
+
+        def appear():
+            time.sleep(.3)
+            if not film.exists(): film.mkdir(); (film / "a.txt").write_text("mine"); made.append(1)
+        w = threading.Thread(target=appear); w.start()
+        r = e.ask(op="animate", out=str(film), to=200, w=320, h=180, spp=4, denoise=False); w.join()
+        assert made, "the film took its place before it was finished"
+        assert not r["ok"] and (film / "a.txt").read_text() == "mine", r
+        y.check("late directory"); e.close()
+
+
+def launch(*args, cwd=None, **env):
+    return subprocess.run([LAUNCHER, *map(str, args)], capture_output=True, text=True, timeout=180, cwd=cwd, env={**os.environ, **env})
+
+
+def shell(*functions, then, args):
+    """Runs these functions of the launcher (those it has) and then a script."""
+    found = [re.search(rf"^{f}\(\) \{{([^\n]*\}}$|.*?^\}}$)", Path(LAUNCHER).read_text(), re.M | re.S) for f in functions]
+    return subprocess.run(["bash", "-c", "\n".join(m[0] if m else f"{f}() {{ :; }}" for m, f in zip(found, functions)) + "\n" + then, "_", *map(str, args)], capture_output=True, text=True)
+
+
+def test_launcher():
+    for engine in ("live", "classic"):
+        with scratch() as t:
+            y = Yard(t); s = y.t / "s.cfx"; s.write_text(BALL)
+            for suffix in (".mp4", ".png", ".ppm"):
+                for o in [named(p, suffix) for p in (y.dir, y.t / "dirlink", y.t / "filelink")]:
+                    y.before = y.look()
+                    r = launch("render", s, "--engine", engine, *ARGS, "--out", o)
+                    y.check(f"{engine} --out {o.name}"); assert r.returncode, f"{engine} --out {o.name}: {r.stderr[-300:]}"
+                    o.rename(o.with_name(o.name[:-4]))
+                y.before = y.look()
+            for flag, suffix in (("--dump-frame", ".ppm"), ("--dump-frame", ".png"), ("--dump-linear", ".pfm")):
+                o = named(y.dir, suffix); y.before = y.look()
+                r = launch("render", s, "--engine", engine, *ARGS, "--out", y.t / "new.mp4", flag, 0, o)
+                y.check(f"{engine} {flag} {o.name}"); assert r.returncode, f"{engine} {flag}: {r.stderr[-300:]}"
+                o.rename(y.dir); y.before = y.look()
+            (y.t / "new.link").symlink_to(y.sibling); y.before = y.look()
+            for o in ("new.mp4", "new.png", "new.jpg", "new.ppm"):  # what must go on working, twice, and beside a link
+                for _ in range(2):
+                    r = launch("render", "s.cfx", "--engine", engine, *ARGS, "--out", o, "--dump-frame", 0, "new2.png", "--dump-linear", 0, "new2.pfm", cwd=y.t)
+                    assert r.returncode == 0 and (y.t / o).stat().st_size > 100 and (y.t / "new2.png").stat().st_size > 100 and (y.t / "new2.pfm").stat().st_size > 100, r.stderr[-500:]
+                y.check(f"{engine} {o}")
+            r = launch("render", s, "--engine", engine, *ARGS, "--out", y.t / "new.link/new.png")
+            assert r.returncode == 0 and (y.sibling / "new.png").stat().st_size > 100, r.stderr[-300:]
+
+
+def test_audio_beside_a_film():
+    """The film that gets the sound is private: `NAME.audio.tmp.mp4` beside it may be the user's."""
+    with scratch() as t:
+        y = Yard(t); d = y.t / "new-scene"; d.mkdir(); (y.t / "real.audio.tmp.mp4").write_text("mine"); y.before = y.look()
+        body = shell("mux_audio", "cleanup", then="""made=(); trap cleanup EXIT; ffmpeg() { for o; do :; done; echo sound > "$o"; }; command() { echo ffmpeg; }
+echo film > "$1/real.mp4"; echo /a.wav > "$1/new.list"; mux_audio "$1/real.mp4" "$1/new.list"; cat "$1/real.mp4"; rm "$1/real.mp4" """, args=[y.t])
+        assert body.stdout == "sound\n", body; y.check("mux")
+
+
+def test_session_and_mcp():
+    with scratch() as t:
+        y = Yard(t); s = y.t / "s.cfx"; s.write_text(BALL); taken = named(y.dir, ".png"); film = y.t / "film.mp4"; film.mkdir(); (film / "a").write_text("mine"); y.before = y.look()
+        lines = [dict(id=i, op="render", scene=str(s), out=str(o), w=64, h=64, spp=1) for i, o in enumerate((taken, y.t / "new.png"))]
+        r = subprocess.run([LAUNCHER, "session"], input="".join(json.dumps(x) + "\n" for x in lines + [dict(id=9, op="quit")]), capture_output=True, text=True, timeout=180)
+        got = [json.loads(x) for x in r.stdout.splitlines() if x.startswith("{\"id\"")]
+        y.check("session"); assert not got[0]["ok"] and got[1]["ok"] and got[1]["out"] == str(y.t / "new.png") and (y.t / "new.png").stat().st_size > 100, got
+
+        def call(i, name, **a): return dict(jsonrpc="2.0", id=i, method="tools/call", params=dict(name=name, arguments=a))
+        lines = [dict(jsonrpc="2.0", id=0, method="initialize", params=dict(protocolVersion="2025-06-18", capabilities={}, clientInfo=dict(name="t", version="1"))),
+                 call(1, "live", requests=[dict(op="load", scene=str(s)), dict(op="animate", out=str(film), to=0, **SMALL)]),
+                 call(2, "live", requests=[dict(op="load", scene=str(s)), dict(op="render", out=str(taken), **SMALL)]),
+                 call(3, "live", requests=[dict(op="load", scene=str(s)), dict(op="animate", out=str(y.t / "new.mp4"), to=0, **SMALL)])]
+        r = subprocess.run([LAUNCHER, "mcp"], input="".join(json.dumps(x) + "\n" for x in lines), capture_output=True, text=True, timeout=180)
+        got = {x["id"]: x for x in map(json.loads, r.stdout.splitlines())}
+        y.check("mcp"); assert [got[i]["result"]["isError"] for i in (1, 2, 3)] == [True, True, False], got
+        assert (y.t / "new.mp4").stat().st_size > 100
+
+
+def test_scaffolds_keep_a_source():
+    with scratch() as t:
+        y = Yard(t); d = y.t / "new"; (d / "src").mkdir(parents=True); (d / "src/main.clvr").write_text("mine")
+        assert launch("init", d).returncode and (d / "src/main.clvr").read_text() == "mine"
+        skill = y.t / "newskill"; skill.mkdir(); (skill / "SKILL.md").symlink_to(y.file)
+        assert launch("install-skill", "--dir", skill).returncode; y.check("skill through a link")
+        assert launch("install-skill", "--dir", y.t / "new2").returncode == 0 and (y.t / "new2/SKILL.md").is_file()
+
+
 def test_installer():
     """The install.sh that the packager writes, run on a bundle of empty programs."""
     text = PACKAGER.read_text(); script = text.split("<< 'EOF'\n", 1)[1].split("\nEOF\n", 1)[0] + "\n"

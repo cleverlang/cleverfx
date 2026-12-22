@@ -73,6 +73,8 @@ fun request(a: &Session, s: &mut Scene, c: &mut Cache, d: &mut Device, h: &mut G
     val out = jStr(r, "out") ?: ""
     val linear = jStr(r, "linear") ?: ""
     if (out == "" && linear == "") { return Err("render needs out") }
+    if (out != "") { checkTarget(fs, a.paths, a.paths.abs(out))? }
+    if (linear != "") { checkTarget(fs, a.paths, a.paths.abs(linear))? }
     val time = jNum(r, "time") ?: 0.0f64
     if (time != s.time) { s.time = time; s.stale = true }
     edits(s, r, "edits")?
