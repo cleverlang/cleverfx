@@ -80,7 +80,7 @@ Every `render`, `preview`, `lint`, `inspect`, `ask`, `session`, `mcp`, and `view
 
 ## Live Viewport & MCP Server
 
-- **Interactive viewport (`127.0.0.1` only):**
+- **Interactive viewport (`127.0.0.1` only, experimental, no timeline yet):**
   ```bash
   cleverfx viewport my-shot --port 8765
   ```

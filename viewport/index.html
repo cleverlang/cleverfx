@@ -21,6 +21,7 @@
          text-shadow: 0 1px 2px #000; pointer-events: none; white-space: pre; }
   #timeline { display: flex; align-items: center; gap: 10px; background: var(--panel); border: 1px solid var(--line);
               border-radius: 6px; padding: 8px 12px; }
+  #timeline[hidden] { display: none; }
   #timeline input[type=range] { flex: 1; min-width: 0; }
   #timeline label { color: var(--dim); white-space: nowrap; }
   #frameLabel { font: 12px ui-monospace, Menlo, monospace; min-width: 118px; }
@@ -52,7 +53,7 @@
 <body>
 <main>
   <div id="stage"><canvas id="view" width="960" height="540"></canvas><div id="hud"></div></div>
-  <div id="timeline">
+  <div id="timeline" hidden>
     <label>Timeline</label>
     <input id="frame" type="range" min="-1" max="0" value="-1" step="1" disabled>
     <span id="frameLabel">base scene</span>
@@ -226,7 +227,7 @@ function paint() {
     ctx.fillStyle = "#fff"; ctx.beginPath(); ctx.arc(g.c[0], g.c[1], 3, 0, Math.PI * 2); ctx.fill();
   }
   const i = S.info;
-  $("hud").textContent = i ? `${i.profile} ${i.spp_total} spp  ${i.tier}  ${Math.round(i.ms)} ms` +
+  $("hud").textContent = i ? `${i.profile} ${i.spp_total} spp` + (i.tier ? `  ${i.tier}` : "") + (i.ms ? `  ${Math.round(i.ms)} ms` : "") +
     (i.frame_info ? `\nframe ${i.frame_info.frame}  t=${i.frame_info.time.toFixed(3)} s` +
       (i.frame_info.not_applied.length ? `  not shown: ${i.frame_info.not_applied.join(", ")}` : "") : "") : "";
 }
@@ -289,9 +290,10 @@ async function loadState() {
   if (!S.cam) S.cam = JSON.parse(JSON.stringify(st.camera));
   canvas.width = st.size[0]; canvas.height = st.size[1];
   $("scene").textContent = (st.source || st.scene) + `  ·  ${st.objects.length} objects` +
-    (S.frames ? `  ·  ${S.frames} frames @ ${S.fps} fps` : "  ·  no animate() stream");
+    (S.frames ? `  ·  ${S.frames} frames @ ${S.fps} fps` : "  ·  base scene only: this viewport has no timeline yet");
   $("error").textContent = st.compile_error || "";
   const slider = $("frame");
+  $("timeline").hidden = !S.frames;
   slider.disabled = !S.frames; slider.max = Math.max(0, S.frames - 1);
   if (S.frame >= S.frames) { S.frame = -1; slider.value = -1; }
   $("sceneCam").disabled = !st.timeline.animates_camera;

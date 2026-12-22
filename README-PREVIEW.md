@@ -37,7 +37,7 @@ cleverfx render my-shot --frames 1 --spp 48 --grade agx --strict --out my-shot/f
 ```bash
 cleverfx init prism --template optics        # dispersive glass + caustics
 cleverfx init spin  --template anim          # 24-frame turntable animation
-cleverfx viewport my-shot --port 8765        # live browser viewport on 127.0.0.1
+cleverfx viewport my-shot --port 8765        # browser viewport on 127.0.0.1 (experimental: no timeline yet)
 cleverfx mcp                                 # stdio MCP server for agents
 cleverfx plugin init my-geo --kind geometry  # sandboxed plugin scaffold (caps = [])
 ```
