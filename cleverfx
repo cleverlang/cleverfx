@@ -975,7 +975,9 @@ helper_gpu_died() {
 
 # The live renderer (`cleverfx live`) as a child: one JSON request, one reply line.
 helper_live() {
-  local line
+  local line work="$WORK_BASE"  # as `work` in cli/src/util/files.clvr; the renderer narrows it to the loaded scene's own folder
+  [[ "$LAYOUT" == bundle ]] || work="$(cd -P "$ROOT" && pwd -P)/out"
+  work=${CFX_WORK:-$work}
   if [[ -z "$live_dir" ]]; then
     if [[ ! -x "$LIVE" || ! -f "$CFXR_SHADERS/wavefront.metallib" ]]; then
       printf '{"ok":false,"error":"live renderer not built (run cleverfx build)"}\n'
@@ -983,7 +985,7 @@ helper_live() {
     fi
     live_dir=$(mktemp -d "$helper_dir/live.XXXXXX")
     mkfifo "$live_dir/in" "$live_dir/out"
-    (exec env CLEVER_ROOT=/ CFX_CWD="$PWD" "$LIVE" --serve < "$live_dir/in" > "$live_dir/out" 2> "$live_dir/stderr.txt") &
+    (exec env CLEVER_ROOT=/ CFX_CWD="$PWD" CFX_SANDBOX_WORK="$work" "$LIVE" --serve < "$live_dir/in" > "$live_dir/out" 2> "$live_dir/stderr.txt") &
     live_pid=$!
     exec 5> "$live_dir/in" 6< "$live_dir/out"
   fi

@@ -26,7 +26,7 @@ fun request(a: &Session, s: &mut Scene, c: &mut Cache, d: &mut Device, h: &mut G
     val assets = if (op == "reset") s.dir.share() else jStr(r, "asset_dir") ?: ""
     val dir = if (assets == "") pathParent(file) ?: a.paths.cwd.share() else a.paths.abs(assets)
     val before = d.builds
-    openScene(d, h, e, c, fs, a.paths, s, file, dir, a.jail)?
+    openScene(d, h, e, c, fs, a.paths, s, file, dir, a.jail.of(file))?
     val held = d.hold
     d.hold = fs.open(a.paths.fs(file) ?: Bytes(), 0u64)
     if (held != 0) { fs.close(held) }
@@ -91,7 +91,7 @@ fun request(a: &Session, s: &mut Scene, c: &mut Cache, d: &mut Device, h: &mut G
       fs,
       a.paths,
       a.shaders,
-      a.jail,
+      a.jail.of(s.path),
       q,
       s.length,
       Buf<Layer>()

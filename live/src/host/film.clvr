@@ -176,7 +176,7 @@ fun filmFrames(a: &Session, s: &mut Scene, c: &mut Cache, d: &mut Device, h: &mu
           fs,
           a.paths,
           a.shaders,
-          a.jail,
+          a.jail.of(s.path),
           q,
           length,
           streamLayers(frame)

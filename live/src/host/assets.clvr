@@ -44,7 +44,11 @@ fun setting(query: &String, key: &String): String {
   }
   ""
 }
+// `work` is the folder under which the engine prepares scenes, each in one of its own.
 data AssetRoots(val confined: Bool, val shared: String, val work: String)
+// What `scene` may read beside its assets: the meshes made for it, in its own folder, and nobody else's.
+fun AssetRoots.of(&this, scene: &String): AssetRoots =
+  this.copy(work = if (this.work != "" && isWithinDir(this.work, scene)) pathParent(scene) ?: "" else "")
 fun assetPath(dir: &String, path: &String, jail: &AssetRoots): Result<String, String> {
   val abs = absFrom(dir, path)
   if (jail.confined && !isWithinDir(dir, abs) && !(jail.shared != "" && isWithinDir(
