@@ -461,6 +461,30 @@ fun bindResources(d: &mut Device, h: &mut GpuDevice): Bool {
   d.dirty = false
   true
 }
+fun disposeCache(c: &Cache, h: &mut GpuDevice) {
+  for (k in 0u64 until c.ready) {
+    val p = c.parts[k]
+    h.release(p.blas); h.release(p.vertex); h.release(p.index)
+  }
+}
+fun shrinkSlot(d: &mut Device, h: &mut GpuDevice, slot: U64, host: Bool) {
+  if (d.capacity[slot] <= 1048576u64) { return }
+  val id = if (host) h.bufferCreate(d.dev, 256) else h.bufferCreateGpu(d.dev, 256)
+  if (id == 0) { return }
+  if (d.ids[slot] != 0) { h.release(d.ids[slot]) }
+  d.ids[slot] = id
+  d.capacity[slot] = 256
+  d.dirty = true
+}
+fun resetSceneBuffers(d: &mut Device, h: &mut GpuDevice) {
+  if (d.ids[R_ACCEL] != 0) { h.release(d.ids[R_ACCEL]); d.ids[R_ACCEL] = 0; d.dirty = true }
+  shrinkSlot(d, h, R_VERTS, !d.staged)
+  shrinkSlot(d, h, R_TRIS, !d.staged)
+  shrinkSlot(d, h, R_TEXELS, !d.staged)
+  shrinkSlot(d, h, R_VOXELS, !d.staged)
+  shrinkSlot(d, h, R_INSTANCES, !d.staged)
+  shrinkSlot(d, h, R_XFORMS, !d.staged)
+}
 // Variant pipelines are aliased by the active slots. Release their owners once.
 fun dispose(d: &Device, c: &Cache, h: &mut GpuDevice) {
   for (k in 0u64 until 18u64) {
@@ -470,10 +494,7 @@ fun dispose(d: &Device, c: &Cache, h: &mut GpuDevice) {
     for (k in 0u64 until 5u64) { h.release(d.variants[i].pipes[k]) }
   }
   for (k in 0u64 until 47u64) { h.release(d.ids[k]) }
-  for (k in 0u64 until c.ready) {
-    val p = c.parts[k]
-    h.release(p.blas); h.release(p.vertex); h.release(p.index)
-  }
+  disposeCache(c, h)
 }
 fun submit(d: &mut Device, h: &GpuDevice, e: &mut GpuEncoder, cmd: U64): Bool {
   if (!e.submitWait(cmd)) { return false }

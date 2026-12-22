@@ -79,20 +79,24 @@ uint64_t cfx_be_info(DevBase *dev, uint32_t key) {
        : key == CFX_INFO_MAX_BUFFER ? d.maxBufferLength : 0;
 }
 int cfx_be_describe(DevBase *dev, char *out, size_t cap) {
-  id<MTLDevice> d = ((MDev *)dev)->dev;
-  return snprintf(out, cap, "metal|%s|%s", d.name.UTF8String,
-                  [d supportsFamily:MTLGPUFamilyMetal4] ? "Metal 4 family" : "Metal 3 family");
+  @autoreleasepool {
+    id<MTLDevice> d = ((MDev *)dev)->dev;
+    return snprintf(out, cap, "metal|%s|%s", d.name.UTF8String,
+                    [d supportsFamily:MTLGPUFamilyMetal4] ? "Metal 4 family" : "Metal 3 family");
+  }
 }
 
 /* ---- buffers and textures ---- */
 static cfx_buf make_buffer(cfx_dev dev, uint64_t bytes, bool host) {
-  MDev *m = cfx_obj(dev, K_DEV);
-  if (!m || !bytes) return cfx_fail("buffer needs a device and a size"), 0;
-  id<MTLBuffer> buf = [m->dev newBufferWithLength:bytes options:host ? MTLResourceStorageModeShared : MTLResourceStorageModePrivate];
-  if (!buf) return cfx_fail("cannot allocate %llu bytes", (unsigned long long)bytes), 0;
-  MBuf *b = cfx_new(sizeof *b, K_BUF);
-  *b = (MBuf){{{K_BUF}, &m->b, bytes, host ? buf.contents : NULL}, buf};
-  return H(b);
+  @autoreleasepool {
+    MDev *m = cfx_obj(dev, K_DEV);
+    if (!m || !bytes) return cfx_fail("buffer needs a device and a size"), 0;
+    id<MTLBuffer> buf = [m->dev newBufferWithLength:bytes options:host ? MTLResourceStorageModeShared : MTLResourceStorageModePrivate];
+    if (!buf) return cfx_fail("cannot allocate %llu bytes", (unsigned long long)bytes), 0;
+    MBuf *b = cfx_new(sizeof *b, K_BUF);
+    *b = (MBuf){{{K_BUF}, &m->b, bytes, host ? buf.contents : NULL}, buf};
+    return H(b);
+  }
 }
 cfx_buf cfx_hal_buffer_create(cfx_dev dev, uint64_t bytes) { return make_buffer(dev, bytes, true); }
 cfx_buf cfx_hal_buffer_create_gpu(cfx_dev dev, uint64_t bytes) { return make_buffer(dev, bytes, false); }
@@ -103,20 +107,22 @@ static MTLPixelFormat pixel_format(uint32_t f) {
 }
 cfx_tex cfx_hal_tex_create(cfx_dev dev, uint32_t w, uint32_t h, uint32_t d, uint32_t fmt,
                            uint32_t usage) {
-  MDev *m = cfx_obj(dev, K_DEV);
-  if (!m || !w || !h || !d || !pixel_format(fmt)) return cfx_fail("invalid texture"), 0;
-  MTLTextureDescriptor *td = [MTLTextureDescriptor new];
-  td.textureType = d > 1 ? MTLTextureType3D : MTLTextureType2D;
-  td.pixelFormat = pixel_format(fmt);
-  td.width = w, td.height = h, td.depth = d;
-  td.storageMode = MTLStorageModePrivate;
-  td.usage = MTLTextureUsageShaderRead | (usage & CFX_TEX_RENDER ? MTLTextureUsageRenderTarget : 0) |
-             (usage & CFX_TEX_STORAGE ? MTLTextureUsageShaderWrite : 0);
-  id<MTLTexture> tex = [m->dev newTextureWithDescriptor:td];
-  if (!tex) return cfx_fail("cannot allocate %ux%ux%u texture", w, h, d), 0;
-  MTex *t = cfx_new(sizeof *t, K_TEX);
-  *t = (MTex){{{K_TEX}, &m->b, w, h, d, fmt, usage}, tex};
-  return H(t);
+  @autoreleasepool {
+    MDev *m = cfx_obj(dev, K_DEV);
+    if (!m || !w || !h || !d || !pixel_format(fmt)) return cfx_fail("invalid texture"), 0;
+    MTLTextureDescriptor *td = [MTLTextureDescriptor new];
+    td.textureType = d > 1 ? MTLTextureType3D : MTLTextureType2D;
+    td.pixelFormat = pixel_format(fmt);
+    td.width = w, td.height = h, td.depth = d;
+    td.storageMode = MTLStorageModePrivate;
+    td.usage = MTLTextureUsageShaderRead | (usage & CFX_TEX_RENDER ? MTLTextureUsageRenderTarget : 0) |
+               (usage & CFX_TEX_STORAGE ? MTLTextureUsageShaderWrite : 0);
+    id<MTLTexture> tex = [m->dev newTextureWithDescriptor:td];
+    if (!tex) return cfx_fail("cannot allocate %ux%ux%u texture", w, h, d), 0;
+    MTex *t = cfx_new(sizeof *t, K_TEX);
+    *t = (MTex){{{K_TEX}, &m->b, w, h, d, fmt, usage}, tex};
+    return H(t);
+  }
 }
 static bool finish(MDev *m, id<MTLCommandBuffer> cb) {
   [cb commit];
@@ -151,12 +157,14 @@ bool cfx_be_tex_copy(TexBase *base, uint8_t *data, uint64_t len, bool upload) {
 
 /* ---- command buffers ---- */
 cfx_cmd cfx_hal_cmd_begin(cfx_dev dev) {
-  MDev *m = cfx_obj(dev, K_DEV);
-  if (!m) return 0;
-  MCmd *c = cfx_new(sizeof *c, K_CMD);
-  c->dev = m;
-  c->cb = [m->queue commandBuffer];
-  return H(c);
+  @autoreleasepool {
+    MDev *m = cfx_obj(dev, K_DEV);
+    if (!m) return 0;
+    MCmd *c = cfx_new(sizeof *c, K_CMD);
+    c->dev = m;
+    c->cb = [m->queue commandBuffer];
+    return H(c);
+  }
 }
 static void end_compute(MCmd *c) { /* messaging nil is a no-op */
   [c->ce endEncoding];
@@ -167,11 +175,13 @@ void cfx_hal_barrier(cfx_cmd cmd) {
   if (c && c->ce) [c->ce memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
 }
 bool cfx_hal_submit_wait(cfx_cmd cmd) {
-  MCmd *c = cfx_obj(cmd, K_CMD);
-  if (c) end_compute(c);
-  bool ok = c && finish(c->dev, c->cb);
-  cfx_hal_release(cmd);
-  return ok;
+  @autoreleasepool {
+    MCmd *c = cfx_obj(cmd, K_CMD);
+    if (c) end_compute(c);
+    bool ok = c && finish(c->dev, c->cb);
+    cfx_hal_release(cmd);
+    return ok;
+  }
 }
 
 /* ---- acceleration structures ---- */
@@ -358,40 +368,46 @@ static void apply(MPipe *p, id<MTLComputeCommandEncoder> ce, id<MTLRenderCommand
   }
 }
 bool cfx_hal_dispatch(cfx_cmd cmd, cfx_pipe pipe, uint32_t x, uint32_t y, uint32_t z) {
-  MCmd *c = cfx_obj(cmd, K_CMD);
-  MPipe *p = c ? cfx_obj(pipe, K_PIPE) : NULL;
-  if (!p || !cfx_bound(&p->b)) return false;
-  if (!p->compute) return cfx_fail("dispatch needs a compute pipeline");
-  if (!c->ce) c->ce = [c->cb computeCommandEncoder];
-  [c->ce setComputePipelineState:p->compute];
-  apply(p, c->ce, nil);
-  uint32_t n[3], *g = p->b.r.wg;
-  cfx_groups(&p->b, x, y, z, n);
-  [c->ce dispatchThreadgroups:MTLSizeMake(n[0], n[1], n[2]) threadsPerThreadgroup:MTLSizeMake(g[0], g[1], g[2])];
-  return true;
+  @autoreleasepool {
+    MCmd *c = cfx_obj(cmd, K_CMD);
+    MPipe *p = c ? cfx_obj(pipe, K_PIPE) : NULL;
+    if (!p || !cfx_bound(&p->b)) return false;
+    if (!p->compute) return cfx_fail("dispatch needs a compute pipeline");
+    if (!c->ce) c->ce = [c->cb computeCommandEncoder];
+    [c->ce setComputePipelineState:p->compute];
+    apply(p, c->ce, nil);
+    uint32_t n[3], *g = p->b.r.wg;
+    cfx_groups(&p->b, x, y, z, n);
+    [c->ce dispatchThreadgroups:MTLSizeMake(n[0], n[1], n[2]) threadsPerThreadgroup:MTLSizeMake(g[0], g[1], g[2])];
+    return true;
+  }
 }
 bool cfx_hal_dispatch_indirect(cfx_cmd cmd, cfx_pipe pipe, cfx_buf args, uint64_t off) {
-  MCmd *c = cfx_obj(cmd, K_CMD);
-  MPipe *p = c ? cfx_obj(pipe, K_PIPE) : NULL;
-  MBuf *a = p ? cfx_obj(args, K_BUF) : NULL;
-  if (!a || !cfx_bound(&p->b)) return false;
-  if (!p->compute || off % 4 || a->b.bytes < 12 || off > a->b.bytes - 12) return cfx_fail("invalid indirect dispatch");
-  if (!c->ce) c->ce = [c->cb computeCommandEncoder];
-  [c->ce setComputePipelineState:p->compute];
-  apply(p, c->ce, nil);
-  uint32_t *g = p->b.r.wg;
-  [c->ce dispatchThreadgroupsWithIndirectBuffer:a->buf indirectBufferOffset:off threadsPerThreadgroup:MTLSizeMake(g[0], g[1], g[2])];
-  return true;
+  @autoreleasepool {
+    MCmd *c = cfx_obj(cmd, K_CMD);
+    MPipe *p = c ? cfx_obj(pipe, K_PIPE) : NULL;
+    MBuf *a = p ? cfx_obj(args, K_BUF) : NULL;
+    if (!a || !cfx_bound(&p->b)) return false;
+    if (!p->compute || off % 4 || a->b.bytes < 12 || off > a->b.bytes - 12) return cfx_fail("invalid indirect dispatch");
+    if (!c->ce) c->ce = [c->cb computeCommandEncoder];
+    [c->ce setComputePipelineState:p->compute];
+    apply(p, c->ce, nil);
+    uint32_t *g = p->b.r.wg;
+    [c->ce dispatchThreadgroupsWithIndirectBuffer:a->buf indirectBufferOffset:off threadsPerThreadgroup:MTLSizeMake(g[0], g[1], g[2])];
+    return true;
+  }
 }
 bool cfx_hal_copy(cfx_cmd cmd, cfx_buf src, uint64_t so, cfx_buf dst, uint64_t dof, uint64_t n) {
-  MCmd *c = cfx_obj(cmd, K_CMD);
-  MBuf *s = c ? cfx_obj(src, K_BUF) : NULL, *d = s ? cfx_obj(dst, K_BUF) : NULL;
-  if (!d || !cfx_copy_ok(&s->b, so, &d->b, dof, n)) return false;
-  end_compute(c);
-  id<MTLBlitCommandEncoder> e = [c->cb blitCommandEncoder];
-  [e copyFromBuffer:s->buf sourceOffset:so toBuffer:d->buf destinationOffset:dof size:n];
-  [e endEncoding];
-  return true;
+  @autoreleasepool {
+    MCmd *c = cfx_obj(cmd, K_CMD);
+    MBuf *s = c ? cfx_obj(src, K_BUF) : NULL, *d = s ? cfx_obj(dst, K_BUF) : NULL;
+    if (!d || !cfx_copy_ok(&s->b, so, &d->b, dof, n)) return false;
+    end_compute(c);
+    id<MTLBlitCommandEncoder> e = [c->cb blitCommandEncoder];
+    [e copyFromBuffer:s->buf sourceOffset:so toBuffer:d->buf destinationOffset:dof size:n];
+    [e endEncoding];
+    return true;
+  }
 }
 bool cfx_hal_render_pass(cfx_cmd cmd, cfx_pipe pipe, cfx_tex color, uint32_t vertices, uint32_t clear) {
   MCmd *c = cfx_obj(cmd, K_CMD);
@@ -425,47 +441,51 @@ bool cfx_hal_render_pass(cfx_cmd cmd, cfx_pipe pipe, cfx_tex color, uint32_t ver
 }
 
 void cfx_hal_release(uint64_t handle) {
-  Obj *o = (Obj *)(uintptr_t)handle;
-  if (!o) return;
-  switch (o->kind) {
-  case K_BUF: cfx_oidn_forget((BufBase *)o), ((MBuf *)o)->buf = nil; break;
-  case K_TEX: ((MTex *)o)->tex = nil; break;
-  case K_BLAS:
-  case K_TLAS: {
-    MAccel *a = (MAccel *)o;
-    a->as = nil, a->desc = nil, a->children = nil;
-    break;
+  @autoreleasepool {
+    Obj *o = (Obj *)(uintptr_t)handle;
+    if (!o) return;
+    switch (o->kind) {
+    case K_BUF: cfx_oidn_forget((BufBase *)o), ((MBuf *)o)->buf = nil; break;
+    case K_TEX: ((MTex *)o)->tex = nil; break;
+    case K_BLAS:
+    case K_TLAS: {
+      MAccel *a = (MAccel *)o;
+      a->as = nil, a->desc = nil, a->children = nil;
+      break;
+    }
+    case K_PIPE: ((MPipe *)o)->lib = nil, ((MPipe *)o)->compute = nil, ((MPipe *)o)->render = nil; break;
+    case K_CMD: end_compute((MCmd *)o), ((MCmd *)o)->cb = nil; break;
+    default: cfx_fail("cfx_hal_release: not a releasable handle"); return;
+    }
+    cfx_delete(o);
   }
-  case K_PIPE: ((MPipe *)o)->lib = nil, ((MPipe *)o)->compute = nil, ((MPipe *)o)->render = nil; break;
-  case K_CMD: end_compute((MCmd *)o), ((MCmd *)o)->cb = nil; break;
-  default: cfx_fail("cfx_hal_release: not a releasable handle"); return;
-  }
-  cfx_delete(o);
 }
 
 /* ---- MetalFX, OIDN hooks, VideoToolbox ---- */
 bool cfx_hal_upscale(cfx_cmd cmd, cfx_tex src, cfx_tex dst) {
-  MCmd *c = cfx_obj(cmd, K_CMD);
-  MTex *s = c ? cfx_obj(src, K_TEX) : NULL, *d = s ? cfx_obj(dst, K_TEX) : NULL;
-  if (!d) return false;
-  MDev *m = c->dev;
-  uint64_t key = (uint64_t)s->b.w | (uint64_t)s->b.h << 16 | (uint64_t)d->b.w << 32 | (uint64_t)d->b.h << 48;
-  key ^= (uint64_t)s->b.fmt << 60 ^ (uint64_t)d->b.fmt << 56;
-  if (!m->scaler || m->scaler_key != key) {
-    MTLFXSpatialScalerDescriptor *sd = [MTLFXSpatialScalerDescriptor new];
-    sd.inputWidth = s->b.w, sd.inputHeight = s->b.h, sd.outputWidth = d->b.w, sd.outputHeight = d->b.h;
-    sd.colorTextureFormat = s->tex.pixelFormat;
-    sd.outputTextureFormat = d->tex.pixelFormat;
-    if (!(m->scaler = [sd newSpatialScalerWithDevice:m->dev])) return cfx_fail("MetalFX spatial scaler unavailable");
-    m->scaler_key = key;
+  @autoreleasepool {
+    MCmd *c = cfx_obj(cmd, K_CMD);
+    MTex *s = c ? cfx_obj(src, K_TEX) : NULL, *d = s ? cfx_obj(dst, K_TEX) : NULL;
+    if (!d) return false;
+    MDev *m = c->dev;
+    uint64_t key = (uint64_t)s->b.w | (uint64_t)s->b.h << 16 | (uint64_t)d->b.w << 32 | (uint64_t)d->b.h << 48;
+    key ^= (uint64_t)s->b.fmt << 60 ^ (uint64_t)d->b.fmt << 56;
+    if (!m->scaler || m->scaler_key != key) {
+      MTLFXSpatialScalerDescriptor *sd = [MTLFXSpatialScalerDescriptor new];
+      sd.inputWidth = s->b.w, sd.inputHeight = s->b.h, sd.outputWidth = d->b.w, sd.outputHeight = d->b.h;
+      sd.colorTextureFormat = s->tex.pixelFormat;
+      sd.outputTextureFormat = d->tex.pixelFormat;
+      if (!(m->scaler = [sd newSpatialScalerWithDevice:m->dev])) return cfx_fail("MetalFX spatial scaler unavailable");
+      m->scaler_key = key;
+    }
+    if ((d->tex.usage & m->scaler.outputTextureUsage) != m->scaler.outputTextureUsage)
+      return cfx_fail("upscale target needs CFX_TEX_RENDER | CFX_TEX_STORAGE");
+    end_compute(c);
+    m->scaler.colorTexture = s->tex;
+    m->scaler.outputTexture = d->tex;
+    [m->scaler encodeToCommandBuffer:c->cb];
+    return true;
   }
-  if ((d->tex.usage & m->scaler.outputTextureUsage) != m->scaler.outputTextureUsage)
-    return cfx_fail("upscale target needs CFX_TEX_RENDER | CFX_TEX_STORAGE");
-  end_compute(c);
-  m->scaler.colorTexture = s->tex;
-  m->scaler.outputTexture = d->tex;
-  [m->scaler encodeToCommandBuffer:c->cb];
-  return true;
 }
 void *cfx_be_oidn_device(DevBase *dev, const Oidn *api) {
   if (!api->newMetalDevice || !api->newSharedBufferFromMetal) return api->newDevice(1 /* CPU */);
@@ -502,30 +522,34 @@ VideoBase *cfx_be_video_open(DevBase *dev, const char *file, uint32_t w, uint32_
   }
 }
 bool cfx_be_video_write(VideoBase *base, const void *rgba) {
-  MVideo *v = (MVideo *)base;
-  while (!v->input.readyForMoreMediaData && v->writer.status == AVAssetWriterStatusWriting) usleep(200);
-  CVPixelBufferRef pb = NULL;
-  if (CVPixelBufferPoolCreatePixelBuffer(NULL, v->adaptor.pixelBufferPool, &pb)) return cfx_fail("no pixel buffer");
-  CVPixelBufferLockBaseAddress(pb, 0); /* RGBA -> BGRA */
-  vImage_Buffer src = {(void *)rgba, v->b.h, v->b.w, (size_t)v->b.w * 4},
-                dst = {CVPixelBufferGetBaseAddress(pb), v->b.h, v->b.w, CVPixelBufferGetBytesPerRow(pb)};
-  vImagePermuteChannels_ARGB8888(&src, &dst, (const uint8_t[4]){2, 1, 0, 3}, kvImageNoFlags);
-  CVPixelBufferUnlockBaseAddress(pb, 0);
-  BOOL ok = [v->adaptor appendPixelBuffer:pb withPresentationTime:CMTimeMake(v->frame++, (int32_t)v->fps)];
-  CVPixelBufferRelease(pb);
-  return ok ? true : ns_fail("appendPixelBuffer", v->writer.error);
+  @autoreleasepool {
+    MVideo *v = (MVideo *)base;
+    while (!v->input.readyForMoreMediaData && v->writer.status == AVAssetWriterStatusWriting) usleep(200);
+    CVPixelBufferRef pb = NULL;
+    if (CVPixelBufferPoolCreatePixelBuffer(NULL, v->adaptor.pixelBufferPool, &pb)) return cfx_fail("no pixel buffer");
+    CVPixelBufferLockBaseAddress(pb, 0); /* RGBA -> BGRA */
+    vImage_Buffer src = {(void *)rgba, v->b.h, v->b.w, (size_t)v->b.w * 4},
+                  dst = {CVPixelBufferGetBaseAddress(pb), v->b.h, v->b.w, CVPixelBufferGetBytesPerRow(pb)};
+    vImagePermuteChannels_ARGB8888(&src, &dst, (const uint8_t[4]){2, 1, 0, 3}, kvImageNoFlags);
+    CVPixelBufferUnlockBaseAddress(pb, 0);
+    BOOL ok = [v->adaptor appendPixelBuffer:pb withPresentationTime:CMTimeMake(v->frame++, (int32_t)v->fps)];
+    CVPixelBufferRelease(pb);
+    return ok ? true : ns_fail("appendPixelBuffer", v->writer.error);
+  }
 }
 bool cfx_be_video_close(VideoBase *base) {
-  MVideo *v = (MVideo *)base;
-  bool ok = true;
-  if (v->writer.status == AVAssetWriterStatusWriting) {
-    [v->input markAsFinished];
-    dispatch_semaphore_t done = dispatch_semaphore_create(0);
-    [v->writer finishWritingWithCompletionHandler:^{ dispatch_semaphore_signal(done); }];
-    dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
-    ok = v->writer.status == AVAssetWriterStatusCompleted ? true : ns_fail("finishWriting", v->writer.error);
+  @autoreleasepool {
+    MVideo *v = (MVideo *)base;
+    bool ok = true;
+    if (v->writer.status == AVAssetWriterStatusWriting) {
+      [v->input markAsFinished];
+      dispatch_semaphore_t done = dispatch_semaphore_create(0);
+      [v->writer finishWritingWithCompletionHandler:^{ dispatch_semaphore_signal(done); }];
+      dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
+      ok = v->writer.status == AVAssetWriterStatusCompleted ? true : ns_fail("finishWriting", v->writer.error);
+    }
+    v->writer = nil, v->input = nil, v->adaptor = nil;
+    cfx_delete(v);
+    return ok;
   }
-  v->writer = nil, v->input = nil, v->adaptor = nil;
-  cfx_delete(v);
-  return ok;
 }
