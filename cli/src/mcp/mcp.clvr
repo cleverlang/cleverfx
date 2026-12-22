@@ -94,6 +94,10 @@ private fun argKind(tool: &String, key: &String): U32 {
     if (key == "continue") { return 3u32 }
   }
   if (tool == "pick" && (key == "x" || key == "y")) { return 2u32 }
+  if (tool == "live") {
+    if (key == "requests") { return 5u32 }
+    if (key == "show") { return 3u32 }
+  }
   if (tool == "ask") {
     if (key == "queries") { return 5u32 }
     if (key == "view") { return 4u32 }
@@ -103,7 +107,7 @@ private fun argKind(tool: &String, key: &String): U32 {
 
 fun mcpToolKnown(name: &String): Bool =
   name == "spec" || name == "inspect" || name == "preview" || name == "render" || name == "render_view" ||
-  name == "pick" || name == "ask"
+  name == "pick" || name == "ask" || name == "live"
 
 private fun validate(tool: &String, args: &JsonValue): Result<Bool, String> {
   if (!jIsObj(args)) { return Err("arguments must be an object") }
@@ -399,6 +403,95 @@ partial fun Mcp.sessionTool(&mut this, name: &String, args: &JsonValue, clock: &
   Ok(sessionResult(reply))
 }
 
+// `live`: the requests go to the warm renderer in order and stop at the first failure. Paths are
+// relative to the checkout, pictures without an `out` get one, and `show` returns the last of them.
+partial fun Mcp.live(&mut this, args: &JsonValue, clock: &mut Clock, net: &mut Net, fs: &mut Fs, paths: &Paths): Result<String, String> {
+  val requests = args.get("requests") ?: return Err("missing argument 'requests'")
+  if (!this.session.bridge.available()) { return Err(noHelper("live (it runs ./cleverfx live)")) }
+  val dir = "${paths.repo}/out/mcp/live"
+  makeDirs(fs, paths, dir)
+  val stamp = hex64(clock.wallNow())
+  var picture = ""
+  var failed = false
+  var j = jsonWriter()
+  j.beginObj()
+  j.key("replies")
+  j.beginArr()
+  for (i in 0u64 until requests.size()) {
+    val q = requests.at(i)
+    if (q != null && !failed) {
+      if (!jIsObj(q)) { return Err("requests must hold JSON objects") }
+      val op = jStr(q, "op") ?: ""
+      var out = ""
+      var r = jsonWriter()
+      r.beginObj()
+      for (k in 0u64 until q.size()) {
+        val key = q.keyAt(k) ?: ""
+        val v = q.at(k)
+        if (v != null) {
+          val path = jStr(q, key)
+          if (path != null && (key == "out" || key == "scene" || key == "stream" || key == "asset_dir")) {
+            val full = absFrom(paths.repo, path)
+            if (key == "out") { out = full.share() }
+            r.kStr(key, full)
+          } else {
+            r.key(key)
+            r.value(v)
+          }
+        }
+      }
+      if (op == "render" || op == "vary") {
+        if (out == "") {
+          out = "${dir}/${stamp}-${i}.png"
+          r.kStr("out", out)
+        }
+        picture = out.share()
+      }
+      r.endObj()
+      val reply = this.session.bridge.call(net, "live\t${r.text()}")?
+      val parsed = parseJson(reply)
+      val v = when (parsed) {
+        is Ok -> parsed.value.share()
+        is Err -> return Err("invalid reply from the live renderer")
+      }
+      failed = !(jBool(v, "ok") ?: false)
+      j.beginObj()
+      j.kStr("op", op)
+      for (k in 0u64 until v.size()) {
+        val e = v.at(k)
+        if (e != null) {
+          j.key(v.keyAt(k) ?: "")
+          j.value(e)
+        }
+      }
+      if (out != "") { j.kStr("out", out) }
+      j.endObj()
+    }
+  }
+  j.endArr()
+  j.endObj()
+  val text = j.text()
+  if (failed || picture == "" || !(jBool(args, "show") ?: false)) { return Ok(textResult(text, failed)) }
+  val png = readFile(fs, paths, picture)?
+  var o = jsonWriter()
+  o.beginObj()
+  o.key("content")
+  o.beginArr()
+  o.beginObj()
+  o.kStr("type", "text")
+  o.kStr("text", text)
+  o.endObj()
+  o.beginObj()
+  o.kStr("type", "image")
+  o.kStr("data", base64Encode(png))
+  o.kStr("mimeType", "image/png")
+  o.endObj()
+  o.endArr()
+  o.kBool("isError", false)
+  o.endObj()
+  Ok(o.text())
+}
+
 partial fun Mcp.callTool(&mut this, name: &String, args: &JsonValue, clock: &mut Clock, net: &mut Net, fs: &mut Fs, paths: &Paths): String {
   val checked = validate(name, args)
   when (checked) {
@@ -441,6 +534,7 @@ partial fun Mcp.callTool(&mut this, name: &String, args: &JsonValue, clock: &mut
         is Err -> Err(report.error.share())
       }
     }
+    else if (name == "live") this.live(args, clock, net, fs, paths)
     else if (name == "preview" || name == "render") this.film(name, args, clock, net, fs, paths)
     else this.sessionTool(name, args, clock, net, fs, paths)
   when (r) {

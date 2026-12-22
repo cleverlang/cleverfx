@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# CleverFX 0.1.0-preview — programmable GPU path-tracing CLI (100% CleverLang host tools).
+# CleverFX 0.1.0-preview — programmable GPU path-tracing CLI.
 #
 #   cleverfx init <dir> [--template studio|optics|anim]   scaffold a new scene package
+#   cleverfx import <file.blend> <dir> [--frame N|--animate] [--bake PIXELS] [--force]   Blender file to a scene (needs Blender)
 #   cleverfx doctor                                       verify compiler, Metal, OIDN, AgX LUT and sandbox
 #   cleverfx install-skill [--dir DIR]                    install SKILL.md for coding agents
 #   cleverfx spec [scene]                                 print the DSL/CLI spec (plus a scene's plugins)
@@ -10,8 +11,10 @@
 #   cleverfx preview <scene> [opts]                       fast 720p preview (16 spp, OIDN, film grade)
 #   cleverfx render <scene> [opts]                        render .mp4 or still (.png/.jpg/.ppm)
 #   cleverfx ask <scene> "<query>"...                     bounds | screen | ray | contact | auto_frame | objects
+#   cleverfx live                                         warm renderer: load, edit, render, vary, animate (JSON lines)
+#   cleverfx export <scene>                               compile and prepare a scene once; prints its directory
 #   cleverfx session                                      warm GPU daemon: JSON lines on stdin
-#   cleverfx mcp                                          serve seven agent tools over stdio (JSON-RPC 2.0)
+#   cleverfx mcp                                          serve eight agent tools over stdio (JSON-RPC 2.0)
 #   cleverfx viewport <scene> [--port N]                  live viewport at http://127.0.0.1:8765
 #   cleverfx plugin init|list|validate|fetch ...          create, inspect and verify CleverFX plugins
 #   cleverfx version                                      print version
@@ -76,12 +79,16 @@ SHARED_ASSETS=""
 export CFX_SANDBOX_SHARED="$SHARED_ASSETS"
 RT="$BIN_DIR/cleverfx-rt"
 CORE="$BIN_DIR/cleverfx_core"
+LIVE="$BIN_DIR/cleverfx-live"
 
 export CFX_ROOT="$ROOT"
 export CFX_PKG_ROOT="$PKG_ROOT"
 export CFX_SHARE_DIR="$SHARE_DIR"
 export CFX_METALLIB_DIR="$METALLIB_DIR"
 export CFX_CORE_BIN="$CORE"
+[[ -d /private/var && -L /var ]] && export CFX_PRIVATE_LINKS=1
+export CFXR_SHADERS="${CFXR_SHADERS:-$METALLIB_DIR/live}"
+export CFX_LAUNCHER="$SELF_DIR/$(basename "${BASH_SOURCE[0]}")"
 if [[ -f "$LIB_DIR/libOpenImageDenoise.dylib" && -z "${OIDN_LIB:-}" ]]; then
   export OIDN_LIB="$LIB_DIR/libOpenImageDenoise.dylib"
 fi
@@ -94,6 +101,71 @@ die() { echo "cleverfx: $*" >&2; exit 1; }
 
 usage() {
   sed -n '2,/^set -/ { /^#/ { s/^# *//; p; }; }' "${BASH_SOURCE[0]}"
+}
+
+# Simulations of a prepared scene (`#@cleverfx-sim PLUGIN ID {spec}` lines). Each runs once through its
+# plugin's baker into out/sim-cache/PLUGIN/ID-KEY, keyed by the spec, the baker, its kernels and its
+# pinned weights; `@cleverfx-sim/ID/BODY.cfxdeform` meshes then read the caches linked beside the scene.
+bake_sims() {
+  local dir=$1 plugin id spec toml home baker build weights sha key out args a
+  grep -q '^#@cleverfx-sim[[:blank:]]' "$dir/scene.cfx" || return 0
+  field() { sed -nE "s/^$1[[:space:]]*=[[:space:]]*\"([^\"]*)\".*/\1/p" "$toml" | head -1; }
+  while read -r _ plugin id spec; do
+    [[ "$id" =~ ^[A-Za-z0-9_-]+$ ]] || { echo "cleverfx: bad simulation name: $id" >&2; return 1; }
+    toml=$(grep -lE "^id[[:space:]]*=[[:space:]]*\"$plugin\"" "$ROOT"/plugins/*/cleverfx-plugin.toml 2>/dev/null | head -1)
+    [[ -n "$toml" ]] || { echo "cleverfx: simulation $id needs the $plugin plugin (plugins/*/cleverfx-plugin.toml)" >&2; return 1; }
+    home=$(dirname "$toml"); baker="$home/$(field baker)"; build=$(field build)
+    if [[ -n "$build" ]] && { [[ ! -x "$baker" ]] || [[ -n $(find "$home/$build" "$home/host" "$home/src/gpu" -type f -newer "$baker" 2>/dev/null | head -1) ]]; }; then
+      echo "cleverfx: building plugin $plugin" >&2
+      CLEVER_STAGES_BIN="${CLEVER_STAGES_BIN:-$CLEVER}" "$home/$build" >&2 || { echo "cleverfx: plugin $plugin did not build" >&2; return 1; }
+    fi
+    [[ -x "$baker" ]] || { echo "cleverfx: plugin $plugin has no baker at $baker" >&2; return 1; }
+    weights=$(field path); sha=$(field sha256)
+    if [[ -n "$weights" ]]; then
+      weights="$home/$weights"
+      [[ -f "$weights" && $(shasum -a 256 "$weights" | cut -d' ' -f1) == "$sha" ]] || { echo "cleverfx: $weights does not match its pinned SHA-256" >&2; return 1; }
+      spec="${spec%\}},\"weights\":\"$weights\"}"
+    fi
+    key=$({ printf '%s\n' "$spec"; shasum -a 256 "$baker" "$(dirname "$baker")"/*.metallib; } 2>/dev/null | shasum -a 256 | cut -c1-16)
+    out="$ROOT/out/sim-cache/$plugin/$id-$key"
+    if [[ ! -f "$out/stats.json" ]]; then
+      mkdir -p "$out"; printf '%s\n' "$spec" > "$out/spec.json"
+      echo "cleverfx: baking simulation $id with $plugin" >&2
+      args=(); while IFS= read -r a; do a=${a//\{spec\}/$out/spec.json}; args+=("${a//\{outdir\}/$out}"); done < <(sed -nE 's/^bake_args[[:space:]]*=[[:space:]]*\[(.*)\].*/\1/p' "$toml" | tr ',' '\n' | sed -E 's/^[[:space:]]*"(.*)"[[:space:]]*$/\1/')
+      "$baker" "${args[@]}" >&2 || { echo "cleverfx: simulation $id did not finish" >&2; return 1; }
+    fi
+    mkdir -p "$dir/sim/$id"; ln -f "$out"/*.cfxdeform "$dir/sim/$id/" 2>/dev/null || cp "$out"/*.cfxdeform "$dir/sim/$id/" || return 1
+    a=${dir//|/\\|}; a=${a//&/\\&}
+    sed -i.bak -e "s|\"@cleverfx-sim/$id/|\"$a/sim/$id/|g" "$dir/scene.cfx" && rm -f "$dir/scene.cfx.bak"
+  done < <(grep '^#@cleverfx-sim[[:blank:]]' "$dir/scene.cfx")
+}
+
+# A .blend file becomes a scene package, read by the user's own Blender with the file's scripts off.
+cmd_import() {
+  local file="" dir="" force=0 blender log line; local -a opts=()
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --force) force=1; shift ;;
+      --animate) opts+=(--animate 1); shift ;;
+      --frame|--bake) [[ $# -ge 2 && "$2" =~ ^-?[0-9]+$ ]] || die "$1 needs a whole number"; opts+=("$1" "$2"); shift 2 ;;
+      -*) die "import: unknown option $1" ;;
+      *) if [[ -z "$file" ]]; then file=$1; elif [[ -z "$dir" ]]; then dir=$1; else die "import takes one file and one directory"; fi; shift ;;
+    esac
+  done
+  [[ -n "$file" && -n "$dir" ]] || die "usage: cleverfx import FILE.blend DIR [--frame N | --animate] [--bake PIXELS] [--force]"
+  [[ -f "$file" ]] || die "no such file: $file"
+  file=$(abspath "$file"); [[ "$dir" = /* ]] || dir="$PWD/$dir"
+  [[ ! -e "$dir/src/main.clvr" || $force == 1 ]] || die "$dir already holds a scene; --force replaces its source and assets"
+  blender=${BLENDER:-$(command -v blender || true)}
+  [[ -n "$blender" ]] || blender=/Applications/Blender.app/Contents/MacOS/Blender
+  [[ -x "$blender" ]] || die "import needs Blender: install it, or set BLENDER to its program"
+  log=$(mktemp "${TMPDIR:-/tmp}/cleverfx-import.XXXXXX")
+  if ! "$blender" -b --factory-startup "$file" --disable-autoexec --python-exit-code 1 -P "$SHARE_DIR/tools/blend_import.py" -- "$dir" "$PKG_ROOT" ${opts[@]+"${opts[@]}"} > "$log" 2>&1 ||
+     ! line=$(grep '^IMPORT ' "$log"); then
+    tail -15 "$log" >&2; die "import failed; the whole log is $log"
+  fi
+  rm -f "$log"
+  echo "${line#IMPORT }"
 }
 
 abspath() {
@@ -251,6 +323,7 @@ cmd_doctor() {
     echo "  clever:      MISSING (set CLEVER_BIN or install clever)"; ok=0
   fi
   if [[ -x "$CLI" ]]; then echo "  cleverfx-cli: ok ($CLI)"; else echo "  cleverfx-cli: MISSING"; ok=0; fi
+  if [[ -x "$LIVE" && -f "$CFXR_SHADERS/wavefront.metallib" ]]; then echo "  cleverfx-live: ok ($LIVE)"; else echo "  cleverfx-live: MISSING"; ok=0; fi
   if [[ -x "$RT" ]]; then echo "  cleverfx-rt:  ok ($RT)"; else echo "  cleverfx-rt:  MISSING"; ok=0; fi
   if [[ -x "$CORE" ]]; then echo "  cleverfx_core: ok ($CORE)"; else echo "  cleverfx_core: MISSING"; ok=0; fi
   local mcount
@@ -268,7 +341,7 @@ cmd_doctor() {
   if [[ -n "$agx_found" ]]; then echo "  AgX LUT:     ok ($agx_found)"; else echo "  AgX LUT:     missing (use --grade film or set CFX_AGX_LUT)"; fi
   if [[ -f "$PKG_ROOT/clever.toml" && -d "$PKG_ROOT/src" ]]; then echo "  DSL package: ok ($PKG_ROOT)"; else echo "  DSL package: MISSING"; ok=0; fi
   if command -v ffmpeg >/dev/null 2>&1; then echo "  ffmpeg:      ok ($(command -v ffmpeg))"; else echo "  ffmpeg:      optional (not found; still/MP4 render & oracle still work)"; fi
-  echo "  python:      not required (100% CleverLang)"
+  echo "  python:      not required"
   echo "  sandbox:     default ON (Seatbelt kernel sandbox + Fs/Net ban + realpath asset jail)"
   [[ "$ok" == 1 ]] || return 1
 }
@@ -316,6 +389,76 @@ cmd_check() {
   return $fail
 }
 
+# The live renderer's request for these render options, or (status 1) why it cannot take them.
+live_request() {
+  local out=$1 still=$2; shift 2
+  local w=1920 h=1080 spp=24 fps=24 frames="" extra="" stills="" codec=hevc grade=none a movie=""
+  while [[ $# -gt 0 ]]; do
+    a=$1; shift
+    case "$a" in
+      --hwrt) continue ;;
+      --out) shift; continue ;; # already in $out
+      --no-overlay) extra+=',"overlay":false'; continue ;;
+      --motion-blur) extra+=',"shutter":0.5'; continue ;;
+      --no-fx) extra+=',"denoise":false'; continue ;;
+      --w|--h|--spp|--fps|--frames|--exposure|--temporal|--bitrate|--adaptive|--oidn-q|--denoiser|--grade|--codec|--dump-frame|--dump-linear) ;;
+      *) echo "$a"; return 1 ;;
+    esac
+    [[ $# -ge 1 ]] || { echo "$a without a value"; return 1; }
+    case "$a" in
+      --denoiser|--grade|--codec|--oidn-q) ;;
+      --w|--h|--spp|--fps|--frames|--bitrate|--dump-frame|--dump-linear) [[ "$1" =~ ^[0-9]+$ ]] || { echo "$a $1"; return 1; } ;;
+      *) [[ "$1" =~ ^[0-9]*\.?[0-9]+$ ]] || { echo "$a $1"; return 1; } ;;
+    esac
+    case "$a" in
+      --w) w=$1 ;; --h) h=$1 ;; --spp) spp=$1 ;; --fps) fps=$1 ;; --frames) frames=$1 ;;
+      --exposure|--temporal|--bitrate) extra+=",\"${a#--}\":$(awk -v x="$1" 'BEGIN { printf "%g", x }')" ;;
+      --adaptive|--oidn-q) ;; # every pixel gets all of its samples, at the best denoiser quality
+      --denoiser) case "$1" in oidn) ;; none) extra+=',"denoise":false' ;; *) echo "--denoiser $1"; return 1 ;; esac ;;
+      --grade) case "$1" in none|agx|film|film-agx) grade=$1 ;; *) echo "--grade $1"; return 1 ;; esac ;;
+      --codec) case "$1" in hevc|h264) codec=$1 ;; *) echo "--codec $1"; return 1 ;; esac ;;
+      --dump-frame|--dump-linear)
+        [[ $# -ge 2 ]] || { echo "$a without a path"; return 1; }
+        [[ "$a" == --dump-frame ]] && a=out || a=linear
+        [[ "$2" == /* ]] || set -- "$1" "$PWD/$2" "${@:3}"
+        stills+="${stills:+,}{\"frame\":$((10#$1)),\"$a\":$(json_string "$2")}"; shift ;;
+    esac
+    shift
+  done
+  (( (w + 7) / 8 * 8 * ((h + 3) / 4 * 4) <= 8388608 && w > 0 && h > 0 && spp > 0 && fps > 0 )) || { echo "a ${w}x$h picture"; return 1; }
+  if [[ "$still" == 0 ]]; then
+    [[ "$(uname -s)" == Darwin ]] || command -v ffmpeg >/dev/null 2>&1 || { echo "a film without ffmpeg"; return 1; }
+    movie=",\"out\":$(json_string "$out")"
+  fi
+  printf '{"op":"animate"%s,"w":%d,"h":%d,"spp":%d,"fps":%d,"to":%d,"grade":"%s","codec":"%s","stills":[%s]%s}\n' \
+    "$movie" "$((10#$w))" "$((10#$h))" "$((10#$spp))" "$((10#$fps))" "$((10#${frames:-0} - 1))" "$grade" "$codec" "$stills" "$extra"
+}
+json_string() { local s=${1//\\/\\\\}; printf '"%s"' "${s//\"/\\\"}"; }
+
+# Renders with cleverfx-live. Status 1: it cannot (live_why says what), and nothing was written.
+render_live() {
+  local cfx=$1 asset=$2 stream=$3 frames=$4 request=$5 line work ok=0 pid
+  work=$(mktemp -d "$scene_work/live.XXXXXX"); mkfifo "$work/in" "$work/out"
+  CFX_SANDBOX=$sandbox CFX_SANDBOX_WORK=$(physical "$scene_work") "$LIVE" --serve < "$work/in" > "$work/out" 2> "$work/err" & pid=$!
+  exec 7> "$work/in" 8< "$work/out"
+  printf '{"op":"load","scene":%s,"asset_dir":%s}\n' "$(json_string "$cfx")" "$(json_string "$asset")" >&7
+  line=""; IFS= read -r line <&8 || true
+  if [[ "$line" != *'"ok":true'* ]]; then live_why=$(sed -n 's/.*"error":"\(.*\)","ms".*/\1/p' <<< "$line"); live_why=${live_why:-it stopped}
+  elif [[ "$line" == *'"not_rendered"'* ]]; then live_why=$(sed -n 's/.*"not_rendered":"\([^"]*\)".*/\1/p' <<< "$line")
+  else
+    if [[ -n "$stream" ]]; then
+      request="${request%\}},\"stream\":$(json_string "$stream")}"
+      [[ -n "$frames" ]] || request=$(sed 's/"to":-1/"to":4000000000/' <<< "$request")
+    elif [[ -z "$frames" ]]; then request=$(sed 's/"to":-1/"to":71/' <<< "$request"); fi
+    printf '%s\n' "$request" >&7
+    line=""; IFS= read -r line <&8 || true
+    if [[ "$line" == *'"ok":true'* && "$line" != *'"not_rendered"'* ]]; then ok=1; echo "cleverfx-live: $line" >&2
+    else live_why=$(sed -n 's/.*"\(error\|not_rendered\)":"\(.*\)".*/\2/p' <<< "$line"); [[ -n "$live_why" ]] || live_why="it stopped: $(tail -c 300 "$work/err")"; fi
+  fi
+  exec 7>&- 8<&-; wait "$pid" 2>/dev/null || true
+  [[ "$ok" == 1 ]]
+}
+
 cmd_render() {
   [[ $# -ge 1 ]] || die "usage: cleverfx render <scene-dir | scene.clvr | scene.cfx> [renderer options]"
   local scene; scene=$(abspath "$1"); shift
@@ -325,7 +468,7 @@ cmd_render() {
 
   # Pre-scan flags so we know sandbox / strict / output / frames before preparing IR.
   local args=() convert_to=() convert_from=() a frames_limit="" strict=0 show_help=0 conversions=0
-  local sandbox=1 output="" explicit_asset=""
+  local sandbox=1 output="" explicit_asset="" engine=${CLEVERFX_ENGINE:-auto} live_why=""
   local raw_args=("$@")
   while [[ $# -gt 0 ]]; do
     a=$1; shift
@@ -336,6 +479,7 @@ cmd_render() {
         [[ ${1:-} =~ ^[1-9][0-9]*$ ]] || die "--frames needs a positive integer"
         frames_limit=$1; args+=("$a" "$1"); shift ;;
       --strict) strict=1 ;;
+      --engine) engine=${1:-}; [[ $# -ge 1 ]] && shift ;;
       --help|-h) show_help=1; args+=("$a") ;;
       --out|--stream|--scene|--asset-dir|--asset-root)
         [[ $# -ge 1 ]] || die "$a needs a path"
@@ -364,8 +508,11 @@ cmd_render() {
     esac
   done
 
+  case "$engine" in auto|live|classic) ;; *) die "--engine must be auto, live or classic" ;; esac
   if [[ "$show_help" == 1 ]]; then
     "$RT" --help
+    echo "  --engine auto|live|classic  live: the warm path tracer behind \`cleverfx live\`; classic: the renderer whose options
+                      are above; auto (default): live for every scene and option it supports, else classic"
     return 0
   fi
 
@@ -424,6 +571,7 @@ cmd_render() {
     local prep_flags=()
     [[ "$sandbox" == 1 ]] && prep_flags=(--sandbox ${SHARED_ASSETS:+--shared-assets "$SHARED_ASSETS"})
     run_cli prepare "$(physical "$scene_work/raw.cfx")" "$(physical "$scene_work")" --asset-dir "$asset_dir" ${prep_flags[@]+"${prep_flags[@]}"} || exit 1
+    bake_sims "$(physical "$scene_work")" || exit 1
     cfx="$scene_work/scene.cfx"
     [[ ! -s "$scene_work/stream.jsonl" ]] || ndj="$scene_work/stream.jsonl"
   else
@@ -431,6 +579,7 @@ cmd_render() {
     local prep_flags=()
     [[ "$sandbox" == 1 ]] && prep_flags=(--sandbox ${SHARED_ASSETS:+--shared-assets "$SHARED_ASSETS"})
     run_cli prepare "$(physical "$scene")" "$(physical "$scene_work")" --asset-dir "$asset_dir" ${prep_flags[@]+"${prep_flags[@]}"} || exit 1
+    bake_sims "$(physical "$scene_work")" || exit 1
     cfx="$scene_work/scene.cfx"
     [[ ! -s "$scene_work/stream.jsonl" ]] || ndj="$scene_work/stream.jsonl"
   fi
@@ -462,7 +611,18 @@ cmd_render() {
     cmd+=(--stream "$ndj")
   fi
 
-  "${cmd[@]}" ${final_args[@]+"${final_args[@]}"}
+  local rendered=0 request=""
+  if [[ "$engine" != classic ]]; then
+    if [[ ! -x "$LIVE" || ! -f "$CFXR_SHADERS/wavefront.metallib" ]]; then live_why="it is not built"
+    elif [[ "$ndj" == "-" ]]; then live_why="frames from standard input"
+    elif ! request=$(live_request "$rt_out" "$still_out" ${final_args[@]+"${final_args[@]}"}); then live_why=$request
+    elif render_live "$(physical "$cfx")" "$asset_dir" "$ndj" "$frames_limit" "$request"; then rendered=1; fi
+    if [[ "$rendered" == 0 ]]; then
+      [[ "$engine" == auto ]] || die "the live renderer cannot do this: $live_why"
+      echo "cleverfx: using the classic renderer (the live one does not take: $live_why)" >&2
+    fi
+  fi
+  [[ "$rendered" == 1 ]] || "${cmd[@]}" ${final_args[@]+"${final_args[@]}"}
 
   if [[ "$still_out" == 0 && -n "$scene_work" && -s "$scene_work/audio.list" && "$output" == *.mp4 && -s "$output" ]]; then
     mux_audio "$output" "$scene_work/audio.list"
@@ -578,7 +738,7 @@ cmd_plugin() {
         rm -f "$part"
         curl -fLsS --max-time 60 -A "cleverfx-plugin-fetch" "$url" -o "$part" || { rm -f "$part"; die "${relpath}: download failed from $url"; }
         if ! run_cli plugin verify-pin "$(physical "$part")" "$sha" "$size"; then
-          rm -f "$part"; exit 1
+          rm -f "$part"; exit 2
         fi
         mv -f "$part" "$dest"
         echo "${pname}: ${relpath} fetched"
@@ -586,21 +746,69 @@ cmd_plugin() {
     done <<< "$plan"
     return 0
   fi
+  if [[ "$sub" == "list" && " ${args[*]-} " != *" --no-budget "* && -n "$CLEVER" ]]; then
+    # Only a build shows which capabilities a plugin takes.
+    for a in ${args[@]+"${args[@]}"}; do
+      [[ "$a" != --* && -f "$a/clever.toml" ]] || continue
+      local work line; work=$(mktemp -d "${TMPDIR:-/tmp}/cleverfx-budget.XXXXXX")
+      while IFS= read -r line; do args+=(--error "$line"); done < <("$CLEVER" build "$a" --target exe --dev --no-lock -o "$work" 2>&1 | sed -n 's/^\(clever: \)*\(capability budget:.*\)$/\2/p' | sort -u)
+      rm -rf -- "$work"; break
+    done
+  fi
   run_cli plugin "$sub" ${args[@]+"${args[@]}"}
 }
 
 # ---- loopback helper for session / mcp / viewport (100% pure CleverLang + bash, zero Python/Perl) ----
 
+# Changes whenever a source file, mesh or compiler that can alter the scene's IR does.
+scene_fingerprint() {
+  local pkg=$1
+  [[ $(basename "$(dirname "$1")") == src ]] && pkg=$(dirname "$(dirname "$1")")
+  find "$pkg" "$PKG_ROOT/src" ${CLEVER:+"$CLEVER"} "$CLI" -type f \( -name '*.clvr' -o -name '*.toml' -o -name '*.obj' -o -name '*.glb' -o -name '*.cfx' -o -perm +111 \) \
+    -exec stat -f '%N|%z|%Fm' {} + 2>/dev/null | sort | shasum | cut -c1-40
+}
+
+# `export SCENE`: the prepared scene (scene.cfx, stream.jsonl, meshes) in a directory that stays the
+# same until a source changes, so a warm renderer finds everything it already knows.
+cmd_export() {
+  [[ $# == 1 ]] || die "usage: cleverfx export <scene-dir | scene.clvr>"
+  local scene key base dir tmp assets sandbox="${CFX_SANDBOX:-1}" flags=() old
+  scene=$(physical "$1")
+  [[ -d "$scene" ]] && scene="$scene/src/main.clvr"
+  [[ -f "$scene" ]] || die "scene file does not exist: $scene"
+  need_cli
+  key=$(printf '%s|%s' "$scene" "$sandbox" | shasum | cut -c1-12)
+  base="$WORK_BASE/live/$key"
+  dir="$base/$(scene_fingerprint "$scene")"
+  if [[ ! -e "$dir/ready" ]]; then
+    mkdir -p "$base"
+    tmp=$(mktemp -d "$base/new.XXXXXX")
+    trap "rm -rf -- $(printf '%q' "$tmp")" EXIT
+    scene_ir "$scene" "$tmp/raw.cfx" "$sandbox" || die "could not evaluate $scene"
+    assets=$(dirname "$scene")
+    [[ $(basename "$assets") == src ]] && assets=$(dirname "$assets")
+    [[ "$sandbox" == 1 ]] && flags=(--sandbox ${SHARED_ASSETS:+--shared-assets "$SHARED_ASSETS"})
+    # Paths inside scene.cfx are absolute, so it is prepared where it will stay.
+    mkdir -p "$dir"
+    run_cli prepare "$tmp/raw.cfx" "$dir" --asset-dir "$assets" ${flags[@]+"${flags[@]}"} >&2 && bake_sims "$dir" || { rm -rf -- "$dir"; exit 1; }
+    : > "$dir/ready"
+    # Keep the three newest exports of this scene.
+    /bin/ls -1td "$base"/*/ 2>/dev/null | grep -v '/new\.' | tail -n +4 | while IFS= read -r old; do rm -rf -- "$old"; done
+  fi
+  printf '%s\n' "$dir"
+}
+
+need_live() {
+  [[ -x "$LIVE" && -f "$CFXR_SHADERS/wavefront.metallib" ]] || die "live renderer not built (run cleverfx build)"
+}
+
 helper_ir() {
-  local scene=$1 key dir fp pkg t0 t1 err request
+  local scene=$1 key dir fp t0 t1 err request
   [[ -d "$scene" ]] && scene="$scene/src/main.clvr"
   key=$(printf '%s' "$scene" | shasum | cut -c1-12)
   dir="$SESSION_BASE/ir-$key"
   mkdir -p "$dir"
-  pkg=$scene
-  [[ $(basename "$(dirname "$scene")") == src ]] && pkg=$(dirname "$(dirname "$scene")")
-  fp=$(find "$pkg" "$PKG_ROOT/src" -type f \( -name '*.clvr' -o -name '*.toml' -o -name '*.obj' -o -name '*.glb' \) \
-         -exec stat -f '%N|%z|%Fm' {} + 2>/dev/null | sort | shasum | cut -c1-40)
+  fp=$(scene_fingerprint "$scene")
   local raw="$dir/$fp.cfx"
   if [[ -s "$raw" ]]; then
     printf 'ok\t%s\thit\t0\n' "$raw"
@@ -646,9 +854,32 @@ helper_gpu_died() {
   gpu_dir=""
 }
 
+# The live renderer (`cleverfx live`) as a child: one JSON request, one reply line.
+helper_live() {
+  local line
+  if [[ -z "$live_dir" ]]; then
+    if [[ ! -x "$LIVE" || ! -f "$CFXR_SHADERS/wavefront.metallib" ]]; then
+      printf '{"ok":false,"error":"live renderer not built (run cleverfx build)"}\n'
+      return
+    fi
+    live_dir=$(mktemp -d "$helper_dir/live.XXXXXX")
+    mkfifo "$live_dir/in" "$live_dir/out"
+    (exec "$LIVE" --serve < "$live_dir/in" > "$live_dir/out" 2> "$live_dir/stderr.txt") &
+    live_pid=$!
+    exec 5> "$live_dir/in" 6< "$live_dir/out"
+  fi
+  ( printf '%s\n' "$1" >&5 ) 2>/dev/null
+  if IFS= read -r line <&6; then printf '%s\n' "$line"; return; fi
+  line=$(tail -c 1200 "$live_dir/stderr.txt" 2>/dev/null | tr '\t\n"\\' '   /')
+  printf '{"ok":false,"error":"live renderer exited: %s","daemon_restarted":true}\n' "$line"
+  exec 5>&- 6<&- 2>/dev/null || true
+  rm -rf -- "$live_dir"
+  live_dir=""
+}
+
 helper_loop() {
   local token verb rest parts spec_scene
-  gpu_dir=""; gpu_pid=""
+  gpu_dir=""; gpu_pid=""; live_dir=""; live_pid=""
   trap '' PIPE
   while IFS=$'\t' read -r token verb rest; do
     if [[ "$token" != "$CFX_HELPER_TOKEN" ]]; then printf 'err\tbad token\n'; continue; fi
@@ -660,6 +891,7 @@ helper_loop() {
         run_cli spec "$spec_scene" --json 2>/dev/null || printf '{"error":"could not read plugin spec"}\n' ;;
       ir)  helper_ir "$rest" ;;
       gpu) helper_gpu "$rest" ;;
+      live) helper_live "$rest" ;;
       run)
         IFS=$'\t' read -ra parts <<< "$rest"
         if "${BASH_SOURCE[0]}" "${parts[@]:2}" > "${parts[0]}" 2> "${parts[1]}" < /dev/null; then
@@ -670,11 +902,28 @@ helper_loop() {
       *) printf 'err\tunknown verb\n' ;;
     esac
   done
+  if [[ -n "$live_dir" ]]; then
+    exec 5>&- 6<&- 2>/dev/null || true
+    wait "$live_pid" 2>/dev/null || true
+    rm -rf -- "$live_dir"
+  fi
   if [[ -n "$gpu_dir" ]]; then
     exec 7>&- 8<&- 2>/dev/null || true
     wait "$gpu_pid" 2>/dev/null || true
     rm -rf -- "$gpu_dir"
   fi
+}
+
+# Forwards request lines as they arrive. One that supersedes an earlier request leaves a marker the
+# renderer polls, because the session itself is still waiting for that render.
+session_pump() {
+  local line
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    [[ "$line" =~ \"id\"[[:space:]]*:[[:space:]]*([0-9]+) ]] && rm -f -- "$helper_dir/cancel.${BASH_REMATCH[1]}"
+    [[ "$line" =~ \"supersedes\"[[:space:]]*:[[:space:]]*([0-9]+) ]] && : > "$helper_dir/cancel.${BASH_REMATCH[1]}"
+    printf '%s\n' "$line" 2>/dev/null || return 0
+    line=""
+  done
 }
 
 serve_cleanup() {
@@ -702,7 +951,7 @@ cmd_serve() {
   helper_dir=$dir
   mkfifo "$dir/reply"
   export CFX_HELPER_TOKEN="$RANDOM$RANDOM$RANDOM$RANDOM"
-  export CFX_SANDBOX="${CFX_SANDBOX:-1}"
+  export CFX_SANDBOX="${CFX_SANDBOX:-1}" CFX_CANCEL_DIR="$dir"
   port=$((20000 + RANDOM % 40000))
   while nc -z 127.0.0.1 "$port" 2>/dev/null; do port=$((20000 + RANDOM % 40000)); done
   ( nc -l 127.0.0.1 "$port" < "$dir/reply" | helper_loop > "$dir/reply" ) 2>/dev/null &
@@ -711,6 +960,8 @@ cmd_serve() {
   local status=0
   if [[ "$sub" == "viewport" ]]; then
     CFX_HELPER_PORT=$port run_cli viewport "$@" || status=$?
+  elif [[ "$sub" == "session" ]]; then
+    CFX_HELPER_PORT=$port run_cli session "$@" 3>&1 1>&2 2>&3 3>&- < <(session_pump) || status=$?
   else
     CFX_HELPER_PORT=$port run_cli "$sub" "$@" 3>&1 1>&2 2>&3 3>&- || status=$?
   fi
@@ -723,6 +974,7 @@ case "$sub" in
   version|-v|--version) echo "cleverfx $VERSION" ;;
   doctor)  cmd_doctor ;;
   init)    cmd_init "$@" ;;
+  import)  cmd_import "$@" ;;
   install-skill) cmd_install_skill "$@" ;;
   build)   [[ "$LAYOUT" == "repo" ]] || die "build is only available in a source checkout"; exec "$ROOT/tools/build.sh" "$@" ;;
   check)   [[ "$LAYOUT" == "repo" ]] || die "check is only available in a source checkout"; cmd_check ;;
@@ -734,6 +986,8 @@ case "$sub" in
     s=$(abspath "$1"); shift
     cmd_serve viewport "$s" "$@" ;;
   inspect|lint|ask) cmd_host "$sub" "$@" ;;
+  export)  cmd_export "$@" ;;
+  live)    need_live; need_cli; exec "$LIVE" --serve ;;
   mcp|session) cmd_serve "$sub" "$@" ;;
   render)  cmd_render "$@" ;;
   preview)

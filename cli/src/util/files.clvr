@@ -16,7 +16,9 @@ data Paths(
   // the CleverFX installation / checkout root (SPEC.md, out/, bin/)
   val repo: String,
   // the CleverFX DSL package directory containing clever.toml + src/
-  val pkgRoot: String
+  val pkgRoot: String,
+  // macOS: /tmp, /var and /etc are links into /private, which `Fs` would refuse
+  val privateLinks: Bool
 )
 
 fun pathsOf(args: &Args): Paths {
@@ -27,7 +29,7 @@ fun pathsOf(args: &Args): Paths {
   }
   val repo = args.envString("CFX_ROOT") ?: cwd.share()
   val pkg = args.envString("CFX_PKG_ROOT") ?: repo.share()
-  Paths(fsRoot, pathNormalize(cwd), pathNormalize(repo), pathNormalize(pkg))
+  Paths(fsRoot, pathNormalize(cwd), pathNormalize(repo), pathNormalize(pkg), args.envString("CFX_PRIVATE_LINKS") != null)
 }
 
 // absolute, normalized form of a path given on the command line or in a request
@@ -42,7 +44,10 @@ fun absFrom(base: &String, p: &String): String =
 fun Paths.fs(&this, abs: &String): Bytes? {
   val r = this.fsRoot.utf8
   val a = abs.utf8
-  if (r.len == 1u64) { return pathToFs(abs) }
+  if (r.len == 1u64) {
+    val linked = this.privateLinks && (abs.startsWith("/tmp/") || abs.startsWith("/var/") || abs.startsWith("/etc/"))
+    return pathToFs(if (linked) "/private${abs}" else abs.share())
+  }
   if (a.len <= r.len || !abs.startsWith(this.fsRoot) || a[r.len] != 47u8) { return null }
   var o = Bytes()
   for (i in r.len + 1u64 until a.len) { o.push(a[i]) }

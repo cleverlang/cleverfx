@@ -23,7 +23,7 @@ WORLD_LIMIT = 10000.0
 CONTACT = 0.001
 ZERO = (0.0, 0.0, 0.0)
 ONE = (1.0, 1.0, 1.0)
-MATERIALS = {"lambert", "metal", "glass", "plastic", "emit", "brand", "clay", "water", "leaf"}
+MATERIALS = {"lambert", "metal", "glass", "plastic", "emit", "brand", "clay", "water", "leaf", "hair"}
 PRIMITIVES = {"box", "rbox", "sphere", "cyl", "torus", "rect", "arealight", "mesh"}
 OVERLAY_KINDS = {"text", "badge", "bar", "panel"}
 TAKE_KEYS = {"path", "geometry", "fallback", "fallbackgeometry", "prim", "prims", "start", "speed", "up"}
@@ -37,15 +37,15 @@ VOLUME_KEYS = {
 PROCEDURAL_GEOMETRY = {"domino_box", "box"}  # take bodies built by the renderer, not files
 ASSET_ARGS = {"path", "tex", "norm", "albedomap", "normalmap", "roughmap"}
 OPTIONS = {
-    **dict.fromkeys("pos target focus zenith nadir col emit absorb sss_col transtint c lo hi half a b u v loc rad "
+    **dict.fromkeys("pos target focus zenith nadir col emit absorb sss_col transtint c lo hi half a b u v loc aim rad "
                     "scale sundir suncolor color patcol2 anisoaxis sheencol sssradius".split(), 3),
-    **dict.fromkeys("lens fstop bokeh roll diffuse glossy transmission total clamp rr rough ior coat coatrough "
+    **dict.fromkeys("lens fstop bokeh roll diffuse glossy transmission total clamp direct reach smooth rr rough ior coat coatrough coatfacing "
                     "waveamp wavescale flowspeed sss bump bumpscale r rib major minor power mat axis "
                     "shutter path tex norm strength sunradius turbidity clouds exposure density heightfalloff "
-                    "sunscatter pattern patscale wetness filmnm abbe filmior filmvar trans leafvar "
+                    "sunscatter pattern patscale wetness filmnm abbe filmior filmvar trans leafvar clear edge radial tilt vary cone blend "
                     "albedomap normalmap roughmap texscale triplanar aniso anisorot anisomode sheen sheenrough subsurface sssscale sssaniso".split(), 1),
     "shift": 2,
-    **dict.fromkeys("light flip norefl noshadow caustics nocam oneside nosmooth".split(), 0),
+    **dict.fromkeys("light flip norefl noshadow caustics nocam oneside nosmooth soft unshadowed beckmann".split(), 0),
 }
 ALLOWED = {
     "camera": "pos target lens fstop focus shift bokeh roll shutter",
@@ -54,20 +54,20 @@ ALLOWED = {
     "sunsky": "sundir suncolor sunradius turbidity clouds exposure",
     "hdri": "path rot strength",
     "haze": "density color heightfalloff sunscatter",
-    "bounces": "diffuse glossy transmission total clamp rr",
-    "material": "col rough emit ior coat coatrough absorb waveamp wavescale flowspeed sss sss_col bump bumpscale "
-                "pattern patscale patcol2 wetness filmnm abbe filmior filmvar trans transtint leafvar "
+    "bounces": "diffuse glossy transmission total clamp direct rr",
+    "material": "col rough emit oneside beckmann ior coat coatrough coatfacing absorb waveamp wavescale flowspeed sss sss_col bump bumpscale "
+                "pattern patscale patcol2 wetness filmnm abbe filmior filmvar trans transtint leafvar clear edge radial tilt vary cone blend "
                 "albedomap normalmap roughmap texscale triplanar aniso anisorot anisomode sheen sheenrough subsurface sssscale sssaniso anisoaxis sheencol sssradius",
     "group": "lo hi",
     "end": "",
     "arealight": "loc target size power col",
     "box": "c size lo hi",
     "rbox": "c size half r flip",
-    "sphere": "c r light rad power col",
+    "sphere": "c r light rad power col nocam soft unshadowed reach smooth aim cone blend",
     "cyl": "a b r",
     "torus": "c axis major minor",
-    "rect": "c u v light rad oneside nocam",
-    "mesh": "path pos rot scale mat tex norm rough nosmooth",
+    "rect": "c u v light rad oneside nocam unshadowed reach smooth",
+    "mesh": "path pos rot scale mat tex norm rough nosmooth nocam noshadow",
 }
 
 

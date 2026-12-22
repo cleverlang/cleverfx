@@ -90,7 +90,7 @@ fun Fields.needText(&this, key: &String): Result<String, Fail> {
 
 fun isMaterialType(s: &String): Bool =
   s == "lambert" || s == "metal" || s == "glass" || s == "plastic" || s == "emit" || s == "brand" ||
-    s == "clay" || s == "water" || s == "leaf"
+    s == "clay" || s == "water" || s == "leaf" || s == "hair"
 
 fun isPrimitive(s: &String): Bool =
   s == "box" || s == "rbox" || s == "sphere" || s == "cyl" || s == "torus" || s == "rect" ||
@@ -115,20 +115,20 @@ fun allowedKeys(kind: &String): String? {
   if (kind == "dustpuffs") { return "path density albedo g ms res freq" }
   if (kind == "dustpuff") { return "pos time radius density rise drift growth life" }
   if (kind == "haze") { return "density color heightfalloff sunscatter" }
-  if (kind == "bounces") { return "diffuse glossy transmission total clamp rr" }
+  if (kind == "bounces") { return "diffuse glossy transmission total clamp direct rr" }
   if (kind == "material") {
-    return "col rough emit ior coat coatrough absorb waveamp wavescale flowspeed sss sss_col bump bumpscale pattern patscale patcol2 wetness filmnm abbe filmior filmvar trans transtint leafvar albedomap normalmap roughmap texscale triplanar aniso anisorot anisomode sheen sheenrough subsurface sssscale sssaniso anisoaxis sheencol sssradius"
+    return "col rough emit oneside beckmann ior coat coatrough coatfacing absorb waveamp wavescale flowspeed sss sss_col bump bumpscale pattern patscale patcol2 wetness filmnm abbe filmior filmvar trans transtint leafvar clear edge radial tilt vary albedomap normalmap roughmap texscale triplanar aniso anisorot anisomode sheen sheenrough subsurface sssscale sssaniso anisoaxis sheencol sssradius"
   }
   if (kind == "group") { return "lo hi" }
   if (kind == "end") { return "" }
   if (kind == "arealight") { return "loc target size power col" }
   if (kind == "box") { return "c size lo hi" }
   if (kind == "rbox") { return "c size half r flip" }
-  if (kind == "sphere") { return "c r light rad power col" }
+  if (kind == "sphere") { return "c r light rad power col nocam soft unshadowed reach smooth aim cone blend" }
   if (kind == "cyl") { return "a b r" }
   if (kind == "torus") { return "c axis major minor" }
-  if (kind == "rect") { return "c u v light rad oneside nocam" }
-  if (kind == "mesh") { return "path pos rot scale mat tex norm rough nosmooth" }
+  if (kind == "rect") { return "c u v light rad oneside nocam unshadowed reach smooth" }
+  if (kind == "mesh") { return "path pos rot scale mat tex norm rough nosmooth nocam noshadow" }
   null
 }
 
@@ -152,9 +152,9 @@ private fun inWords(words: &String, key: &String): Bool {
   false
 }
 
-fun keys3(): String = "pos target focus zenith nadir col emit absorb sss_col transtint c lo hi half a b u v loc rad scale sundir suncolor color patcol2 anisoaxis sheencol sssradius albedo"
-fun keys1(): String = "lens fstop bokeh roll diffuse glossy transmission total clamp rr rough ior coat coatrough waveamp wavescale flowspeed sss bump bumpscale r rib major minor power mat axis shutter path tex norm strength sunradius turbidity clouds exposure density heightfalloff sunscatter pattern patscale wetness filmnm abbe filmior filmvar trans leafvar albedomap normalmap roughmap texscale triplanar aniso anisorot anisomode sheen sheenrough subsurface sssscale sssaniso up fallback start speed g ms res freq time radius rise growth life"
-fun keys0(): String = "light flip norefl noshadow caustics nocam oneside nosmooth"
+fun keys3(): String = "pos target focus zenith nadir col emit absorb sss_col transtint c lo hi half a b u v loc aim rad scale sundir suncolor color patcol2 anisoaxis sheencol sssradius albedo"
+fun keys1(): String = "lens fstop bokeh roll diffuse glossy transmission total clamp direct reach smooth rr rough ior coat coatrough coatfacing waveamp wavescale flowspeed sss bump bumpscale r rib major minor power mat axis shutter path tex norm strength sunradius turbidity clouds exposure density heightfalloff sunscatter pattern patscale wetness filmnm abbe filmior filmvar trans leafvar clear edge radial tilt vary cone blend albedomap normalmap roughmap texscale triplanar aniso anisorot anisomode sheen sheenrough subsurface sssscale sssaniso up fallback start speed g ms res freq time radius rise growth life"
+fun keys0(): String = "light flip norefl noshadow caustics nocam oneside nosmooth soft unshadowed beckmann"
 
 // how many values follow a key (OPTIONS in tools/lint.py): null for a key with no entry
 private fun optionCount(key: &String): U64? {

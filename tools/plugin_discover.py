@@ -571,7 +571,7 @@ def spec_section(report):
                 out.append(item["sig"])
             out.append("```")
         if plugin["ask"]:
-            out += ["", "Ask (`./cleverfx ask SCENE \"plugin QUERY\"`, MCP `ask` with "
+            out += ["", "Ask (`cleverfx ask SCENE \"plugin QUERY\"`, MCP `ask` with "
                         "`{\"op\":\"plugin\",\"name\":QUERY}`):", ""]
             out += [f"- `{decl['query']}`: {decl['doc']}" if decl["doc"] else f"- `{decl['query']}`"
                     for decl in plugin["ask"]]

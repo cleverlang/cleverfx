@@ -289,7 +289,22 @@ private fun extractSignature(lines: &Buf<String>, start: U64): String {
     }
     if (broke || depth <= 0i64) { break }
   }
-  collapseSpaces(str(parts))
+  tidySignature(collapseSpaces(str(parts)))
+}
+
+// `T( val a: X, val b: Y )` as `T(a: X, b: Y)`.
+private fun tidySignature(s: &String): String {
+  val b = s.utf8
+  var o = Bytes()
+  var i = 0u64
+  while (i < b.len) decreases (b.len - i) {
+    val afterOpen = o.len > 0u64 && o[o.len - 1u64] == 40u8
+    val word = o.len == 0u64 || afterOpen || o[o.len - 1u64] == 32u8
+    if (word && i + 4u64 <= b.len && b[i] == 118u8 && b[i + 1u64] == 97u8 && b[i + 2u64] == 108u8 && b[i + 3u64] == 32u8) { i = i + 4u64 }
+    else if (b[i] == 32u8 && (afterOpen || (i + 1u64 < b.len && b[i + 1u64] == 41u8))) { i = i + 1u64 }
+    else { o.push(b[i]); i = i + 1u64 }
+  }
+  str(o)
 }
 
 private fun addImpl(impls: &mut Buf<TraitImpl>, typeName: &String, traitName: &String) {
@@ -1233,11 +1248,15 @@ partial fun pluginMain(out: &mut Out, eout: &mut Out, fs: &mut Fs, paths: &Paths
     var hasScene = false
     var asJson = false
     var strict = false
+    var extra = Buf<String>()  // what the compiler said about capability budgets
+    var skip = 0u64
     for (i in 1u64 until rest.len) {
       val a = rest[i].share()
-      if (a == "--json") { asJson = true }
+      if (skip == i) { }
+      else if (a == "--json") { asJson = true }
       else if (a == "--strict") { strict = true }
       else if (a == "--no-budget") { }
+      else if (a == "--error" && i + 1u64 < rest.len) { extra.push(rest[i + 1u64].share()); skip = i + 1u64 }
       else if (!hasScene) { scene = a; hasScene = true }
     }
     if (hasScene) {
@@ -1248,10 +1267,13 @@ partial fun pluginMain(out: &mut Out, eout: &mut Out, fs: &mut Fs, paths: &Paths
       }
     }
     val repRes = discoverPlugins(fs, paths, args, scene, hasScene, true)
-    val rep = when (repRes) {
+    val found = when (repRes) {
       is Ok -> repRes.value.share()
       is Err -> { puts(eout, "cleverfx: ${repRes.error}"); return 2u8 }
     }
+    var errors = found.errors.share()
+    for (i in 0u64 until extra.len) { errors.push(extra[i].share()) }
+    val rep = PluginReport(found.scene.share(), found.hasScene, found.plugins.share(), errors, found.warnings.share())
     printReport(out, rep, asJson)
     val bad = !reportOk(rep) || (strict && reportWarned(rep))
     return if (bad) 1u8 else 0u8

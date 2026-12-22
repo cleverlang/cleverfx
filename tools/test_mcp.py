@@ -63,13 +63,13 @@ def check_tools(client):
 
     listing = client.request("tools/list")
     assert [tool["name"] for tool in listing["tools"]] == [
-        "spec", "inspect", "preview", "render", "render_view", "pick", "ask"]
+        "spec", "inspect", "preview", "render", "render_view", "pick", "ask", "live"]
     # Each byte-level BPE token consumes at least one byte. This upper bound
-    # requires no tokenizer package and guarantees fewer than 1800 tokens
-    # (v1 had four tools under 900; v2 adds render_view, pick and ask).
+    # requires no tokenizer package and guarantees fewer than 2250 tokens
+    # (v1 had four tools under 900; v2 adds render_view, pick and ask; v3 adds live).
     size = len(json.dumps(listing, separators=(",", ":")).encode("utf-8"))
-    assert size < 1800, f"tool schema exceeds the byte-level token bound: {size}"
-    print(f"tools/list PASS ({size} bytes, <1800 tokens)")
+    assert size < 2250, f"tool schema exceeds the byte-level token bound: {size}"
+    print(f"tools/list PASS ({size} bytes, <2250 tokens)")
 
     spec = client.call("spec")
     assert not spec["isError"] and spec["content"][0]["text"] == (ROOT / "SPEC.md").read_text(), spec
@@ -124,6 +124,27 @@ def check_tools(client):
     bad = client.call("pick", {"x": 99999, "y": 0})
     assert bad["isError"], bad
     print("ask PASS")
+
+    # v3: the live renderer. Edits are absolute, `reset` undoes them, a bad request stops the batch.
+    small = {"op": "render", "w": 320, "h": 180, "spp": 4, "see": 3}
+    batch = client.call("live", {"show": True, "requests": [
+        {"op": "load", "scene": "examples/kinetic_vault"}, small, {"op": "set", "edits": [{"obj": 0, "visible": False}]},
+        small, {"op": "reset"}, small]})
+    assert not batch["isError"], batch
+    replies = json.loads(batch["content"][0]["text"])["replies"]
+    before, hidden, after = replies[1], replies[3], replies[5]
+    assert [r["ok"] for r in replies] == [True] * 6 and len(before["visible"]) == 3, replies
+    assert all(o["obj"] != 0 for o in hidden["visible"]) and after["visible"] == before["visible"], replies
+    assert batch["content"][1]["mimeType"] == "image/png" and batch["content"][1]["data"].startswith("iVBOR"), "no picture"
+    sheet = client.call("live", {"requests": [{"op": "vary", "w": 160, "h": 88, "spp": 1, "variants": [{}, {}, {}]}]})
+    sheet = json.loads(sheet["content"][0]["text"])["replies"][0]
+    assert sheet["ok"] and (sheet["w"], sheet["h"]) == (320, 176), sheet
+    Path(sheet["out"]).unlink()
+    bad = client.call("live", {"requests": [{"op": "set", "edits": [{"obj": 9999}]}, small]})
+    assert bad["isError"] and len(json.loads(bad["content"][0]["text"])["replies"]) == 1, bad
+    for r in (before, hidden, after):
+        Path(r["out"]).unlink()
+    print(f"live PASS (edited frame {hidden['ms']:.0f} ms)")
 
 
 def main():

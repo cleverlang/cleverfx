@@ -240,7 +240,7 @@ def test_cli_session(work, scene):
     for line in lines:
         proc.stdin.write(json.dumps(line) + "\n")
     proc.stdin.close()
-    replies = {r["id"]: r for r in (json.loads(x) for x in proc.stdout if x.strip())}
+    replies = {r["id"]: r for r in (json.loads(x) for x in proc.stdout if x.strip()) if "id" in r}  # not the ready line
     proc.wait(timeout=600)
     check("cli session renders", replies.get(1, {}).get("ok"), replies.get(1))
     check("cli session supersedes cancels the long render", replies.get(2, {}).get("cancelled") is True, replies.get(2))
