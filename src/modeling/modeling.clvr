@@ -13,12 +13,18 @@ import self.types.*
 // materializes each embedded OBJ beside the evaluated scene before tracing.
 fun Scene.triMesh(&mut this, geometry: &TriMesh, mat: Mat? = null, pos: Vec3? = null,
     rot: Vec3? = null, scale: Vec3? = null, smooth: Bool = true): Obj {
+  val payload = geometry.toObj()
+  this.objFile(payload, mat = mat, pos = pos, rot = rot, scale = scale, smooth = smooth)
+}
+
+// The same for the text of an OBJ file.
+fun Scene.objFile(&mut this, payload: &Buf<U8>, mat: Mat? = null, pos: Vec3? = null,
+    rot: Vec3? = null, scale: Vec3? = null, smooth: Bool = true): Obj {
   val id = this.meta[1u64].toU64().toStringRadix(10u32)
   var path = Bytes()
   path.append(b"@cleverfx-obj/"); path.append(id.utf8); path.append(b".obj")
   val instance = this.mesh(Mesh(path = String(path), pos = pos, rot = rot, scale = scale, mat = mat, smooth = smooth))
   this.ir.append(b"#@cleverfx-obj "); this.ir.append(id.utf8); this.ir.push(10u8)
-  val payload = geometry.toObj()
   var atStart = true
   for (i in 0u64 until payload.len) {
     if (atStart) { this.ir.append(b"#|") }

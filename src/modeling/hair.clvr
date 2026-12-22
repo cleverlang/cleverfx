@@ -1,0 +1,290 @@
+package cleverfx
+import std.*
+import self.geo.detail.*
+import self.geo.mesh.*
+import self.geo.spatial.*
+import self.math.*
+import self.scene.*
+import self.types.*
+
+// ============================================================================
+// cleverfx :: modeling :: hair
+// Strands: rows of points, root first, each with a radius. Grow them on a surface, groom them,
+// and place them with `Scene.hair` and a hair material.
+// ============================================================================
+
+// `normal` holds the surface direction at each root; grooming keeps strands on that side.
+data Strands(val x: Buf<F32>, val y: Buf<F32>, val z: Buf<F32>, val radius: Buf<F32>, val first: Buf<U64>, val normal: Buf<Vec3>)
+
+fun newStrands(): Strands = Strands(Buf<F32>(), Buf<F32>(), Buf<F32>(), Buf<F32>(), Buf<U64>(), Buf<Vec3>())
+
+// Fixed random number in [0, 1) for strand `i`; `k` picks another.
+fun strandRandom(i: U64, k: U32 = 0u32): F32 {
+  var h = (i & 0xffffffffu64).truncU32() *% 0x9e3779b1u32 +% k *% 0x85ebca6bu32 +% 0x7f4a7c15u32
+  h = (h ^ (h >> 15)) *% 0x2c1b3c6du32
+  h = (h ^ (h >> 12)) *% 0x297a2d39u32
+  h = h ^ (h >> 15)
+  (h >> 8).toF32() / 16777216.0f32
+}
+
+private fun hairUnit(v: Vec3, spare: Vec3): Vec3 {
+  val l = v.dot(v).sqrt()
+  if (l > 1.0e-12f32) { v.scale(1.0f32 / l) } else { spare }
+}
+
+impl Strands {
+  fun count(&this): U64 = if (this.first.len > 0u64) { this.first.len - 1u64 } else { 0u64 }
+  fun pointCount(&this): U64 = this.x.len
+  fun point(&this, i: U64): Vec3 = Vec3(this.x[i], this.y[i], this.z[i])
+  fun move(&mut this, i: U64, p: Vec3) { this.x[i] = p.x; this.y[i] = p.y; this.z[i] = p.z }
+
+  // Build a strand by hand: its points in order, then `closeStrand`.
+  fun addPoint(&mut this, p: Vec3, radius: F32 = 0.0005f32) {
+    this.x.push(p.x); this.y.push(p.y); this.z.push(p.z); this.radius.push(radius)
+  }
+  fun closeStrand(&mut this, normal: Vec3? = null) {
+    if (this.first.len == 0u64) { this.first.push(0u64) }
+    this.first.push(this.x.len)
+    this.normal.push(normal ?: Vec3(0.0f32, 0.0f32, 1.0f32))
+  }
+
+  // Move every point: `fn` gets the point, its place from root 0 to tip 1, and its strand's number.
+  fun style(&mut this, fn: (Vec3, F32, U64) -> Vec3) {
+    for (s in 0u64 until this.count()) {
+      val lo = this.first[s]
+      val hi = this.first[s + 1u64]
+      val last = geoMaxOne(hi - lo)
+      for (i in lo until hi) { this.move(i, fn(this.point(i), (i - lo).toF32() / last, s)) }
+    }
+  }
+
+  // Bend strands towards the direction `fn` gives at each root (from its position and normal);
+  // that vector's length, 0 to 1, is how far. Lengths stay, and no strand turns into the skin.
+  fun comb(&mut this, fn: (Vec3, Vec3) -> Vec3) {
+    for (s in 0u64 until this.count()) {
+      val lo = this.first[s]
+      val hi = this.first[s + 1u64]
+      if (hi - lo > 1u64) {
+        val n = this.normal[s]
+        val pull = fn(this.point(lo), n)
+        val much = geoMin(pull.dot(pull).sqrt(), 1.0f32)
+        val to = hairUnit(pull, n)
+        var old = this.point(lo)
+        var at = old
+        for (i in lo + 1u64 until hi) {
+          val p = this.point(i)
+          val seg = p - old
+          val len = seg.dot(seg).sqrt()
+          val t = (i - lo).toF32() / (hi - lo - 1u64).toF32()
+          val bend = much * (0.35f32 + 0.65f32 * t)
+          var dir = hairUnit(hairUnit(seg, n).scale(1.0f32 - bend) + to.scale(bend), n)
+          val into = dir.dot(n)
+          if (into < 0.08f32) { dir = hairUnit(dir + n.scale(0.08f32 - into), n) }
+          old = p
+          at = at + dir.scale(len)
+          this.move(i, at)
+        }
+      }
+    }
+  }
+
+  // Gather strands into tufts about `size` metres wide; `amount` 1 brings the tips together.
+  fun clump(&mut this, size: F32, amount: F32 = 0.7f32, shape: F32 = 1.5f32) {
+    var guide = hashMapOf<U64, U64>()
+    val inv = 1.0f32 / size
+    var lead = Buf<U64>()
+    for (s in 0u64 until this.count()) {
+      val r = this.point(this.first[s])
+      // The nearest of the jittered lattice points around the root owns it.
+      val cx = (r.x * inv).floor()
+      val cy = (r.y * inv).floor()
+      val cz = (r.z * inv).floor()
+      var best = 1.0e30f32
+      var key = 0u64
+      for (k in 0u32 until 27u32) {
+        val gx = cx + (k % 3u32).toF32() - 1.0f32
+        val gy = cy + (k / 3u32 % 3u32).toF32() - 1.0f32
+        val gz = cz + (k / 9u32).toF32() - 1.0f32
+        val id = ((gx + 1048576.0f32).truncU32().toU64() << 42) | ((gy + 1048576.0f32).truncU32().toU64() << 21) | (gz + 1048576.0f32).truncU32().toU64()
+        val h = id ^ (id >> 23) ^ (id >> 41)
+        val c = Vec3(gx + strandRandom(h, 11u32), gy + strandRandom(h, 12u32), gz + strandRandom(h, 13u32))
+        val d = r.scale(inv) - c
+        if (d.dot(d) < best) { best = d.dot(d); key = id }
+      }
+      val at = guide.get(key) ?: GEO_NONE
+      if (at == GEO_NONE) { guide.set(key, s); lead.push(s) } else { lead.push(at) }
+    }
+    for (s in 0u64 until this.count()) {
+      val g = lead[s]
+      if (g != s) {
+        val lo = this.first[s]
+        val n = this.first[s + 1u64] - lo
+        val glo = this.first[g]
+        val gn = this.first[g + 1u64] - glo
+        for (i in 1u64 until n) {
+          val t = i.toF32() / geoMaxOne(n)
+          val k = geoMinU(i, gn - 1u64)
+          val w = amount * (t.ln() * shape).exp()
+          // The guide's own movement, so a leader that was moved already does not matter.
+          this.move(lo + i, this.point(lo + i).scale(1.0f32 - w) + this.point(glo + k).scale(w))
+        }
+      }
+    }
+  }
+
+  // Wind strands into coils: `radius` metres wide, `turns` from root to tip.
+  fun curl(&mut this, radius: F32, turns: F32 = 3.0f32, vary: F32 = 0.3f32) {
+    for (s in 0u64 until this.count()) {
+      val lo = this.first[s]
+      val hi = this.first[s + 1u64]
+      if (hi - lo > 1u64) {
+        val axis = hairUnit(this.point(hi - 1u64) - this.point(lo), this.normal[s])
+        val e = if (axis.x * axis.x < 0.5f32) { Vec3(1.0f32, 0.0f32, 0.0f32) } else { Vec3(0.0f32, 1.0f32, 0.0f32) }
+        val a = hairUnit(axis.cross(e), e)
+        val b = axis.cross(a)
+        val phase = strandRandom(s, 21u32) * 6.2831853f32
+        val rate = turns * (1.0f32 + vary * (2.0f32 * strandRandom(s, 22u32) - 1.0f32)) * 6.2831853f32
+        for (i in lo until hi) {
+          val t = (i - lo).toF32() / (hi - lo - 1u64).toF32()
+          val w = phase + rate * t
+          val r = radius * geoMin(t * 4.0f32, 1.0f32)
+          this.move(i, this.point(i) + a.scale(r * w.cos()) + b.scale(r * w.sin()))
+        }
+      }
+    }
+  }
+
+  // Unruly strands: noise that grows to `amount` metres at the tip, in waves about `size` long.
+  fun frizz(&mut this, amount: F32, size: F32 = 0.02f32) {
+    for (s in 0u64 until this.count()) {
+      val lo = this.first[s]
+      val hi = this.first[s + 1u64]
+      val shift = Vec3(strandRandom(s, 31u32) * 97.0f32, strandRandom(s, 32u32) * 89.0f32, strandRandom(s, 33u32) * 83.0f32)
+      for (i in lo until hi) {
+        val t = (i - lo).toF32() / geoMaxOne(hi - lo)
+        val p = this.point(i)
+        val q = p.scale(1.0f32 / size) + shift
+        val push = Vec3(noiseAt(q, 1u32), noiseAt(q, 2u32), noiseAt(q, 3u32))
+        this.move(i, p + push.scale(amount * t))
+      }
+    }
+  }
+
+  // Push strands out of a ball, such as the head or belly they grow on.
+  fun avoidBall(&mut this, center: Vec3, radius: F32) {
+    for (i in 0u64 until this.pointCount()) {
+      val d = this.point(i) - center
+      val l = d.dot(d).sqrt()
+      if (l < radius && l > 0.0f32) { this.move(i, center + d.scale(radius / l)) }
+    }
+  }
+
+  fun add(&mut this, other: &Strands) {
+    for (s in 0u64 until other.count()) {
+      for (i in other.first[s] until other.first[s + 1u64]) { this.addPoint(other.point(i), other.radius[i]) }
+      this.closeStrand(other.normal[s])
+    }
+  }
+
+  // Curves as an OBJ file; a point's fourth number is its radius.
+  fun toObj(&this): Buf<U8> {
+    var out = Bytes()
+    out.append(b"# CleverFX strands\n")
+    for (i in 0u64 until this.pointCount()) {
+      out.append(b"v ")
+      putMicro(out, this.x[i]); out.push(32u8)
+      putMicro(out, this.y[i]); out.push(32u8)
+      putMicro(out, this.z[i]); out.push(32u8)
+      putMicro(out, this.radius[i]); out.push(10u8)
+    }
+    for (s in 0u64 until this.count()) {
+      out.push(108u8)
+      for (i in this.first[s] until this.first[s + 1u64]) {
+        out.push(32u8)
+        putDigits(out, i + 1u64, 1u32)
+      }
+      out.push(10u8)
+    }
+    out
+  }
+}
+
+// Decimal digits of n, at least `least` of them.
+private fun putDigits(out: &mut Buf<U8>, n: U64, least: U32) {
+  var unit = 1u64
+  var width = 1u32
+  while (width < 20u32 && (width < least || n / unit >= 10u64)) decreases (20u32 - width) { unit = unit *% 10u64; width = width + 1u32 }
+  var left = n
+  for (k in 0u32 until width) {
+    val d = if (unit > 0u64) { left / unit } else { 0u64 }
+    out.push(48u8 +% (d % 10u64).truncU8())
+    left = if (unit > 0u64) { left % unit } else { 0u64 }
+    unit = unit / 10u64
+  }
+}
+// Metres to the nearest ten-millionth: short, exact enough for hair.
+private fun putMicro(out: &mut Buf<U8>, v: F32) {
+  val a = v.toF64().abs() * 10000000.0f64 + 0.5f64
+  val n = if (a < 1.0e17f64) { a.truncU64() } else { 0u64 }
+  if (v < 0.0f32 && n > 0u64) { out.push(45u8) }
+  putDigits(out, n / 10000000u64, 1u32)
+  val part = n % 10000000u64
+  if (part > 0u64) { out.push(46u8); putDigits(out, part, 7u32) }
+}
+
+private fun geoMaxOne(points: U64): F32 = if (points > 1u64) { (points - 1u64).toF32() } else { 1.0f32 }
+private fun geoMinU(a: U64, b: U64): U64 = if (a < b) { a } else { b }
+
+// Grow `count` strands, evenly over the surface's area. `length` gets a root's position and normal
+// and returns metres; 0 leaves the skin bare. Each strand is up to `vary` shorter at random, has
+// `points` points, stands off the skin leaning up to `lean`, and thins from `radius` to a fifth of it.
+fun growHair(surface: &TriMesh, count: U32, points: U32 = 6u32, radius: F32 = 0.0005f32, vary: F32 = 0.25f32,
+    lean: F32 = 0.2f32, seed: U32 = 1u32, length: (Vec3, Vec3) -> F32): Strands {
+  var out = newStrands()
+  var cdf = Buf<F64>()
+  var total = 0.0f64
+  for (t in 0u64 until surface.triangleCount()) {
+    val a = geoArea(surface.position(surface.ia[t].toU64()), surface.position(surface.ib[t].toU64()), surface.position(surface.ic[t].toU64()))
+    total += (a.x * a.x + a.y * a.y + a.z * a.z).sqrt()
+    cdf.push(total)
+  }
+  if (!(total > 0.0f64) || points < 2u32) { return out }
+  for (k in 0u64 until count.toU64()) {
+    val id = k + seed.toU64() * 16777619u64
+    // Evenly spread along the area, with one random place in each share.
+    val want = (k.toF64() + strandRandom(id, 1u32).toF64()) / count.toF64() * total
+    var lo = 0u64
+    var hi = cdf.len - 1u64
+    for (guard in 0u64 until 64u64) {
+      if (lo >= hi) { break }
+      val mid = (lo + hi) / 2u64
+      if (cdf[mid] < want) { lo = mid + 1u64 } else { hi = mid }
+    }
+    var u = strandRandom(id, 2u32)
+    var v = strandRandom(id, 3u32)
+    if (u + v > 1.0f32) { u = 1.0f32 - u; v = 1.0f32 - v }
+    val ia = surface.ia[lo].toU64()
+    val ib = surface.ib[lo].toU64()
+    val ic = surface.ic[lo].toU64()
+    val root = surface.position(ia).scale(1.0f32 - u - v) + surface.position(ib).scale(u) + surface.position(ic).scale(v)
+    val up = Vec3(0.0f32, 0.0f32, 1.0f32)
+    val n = hairUnit(surface.normal(ia).scale(1.0f32 - u - v) + surface.normal(ib).scale(u) + surface.normal(ic).scale(v), up)
+    val len = length(root, n) * (1.0f32 - vary * strandRandom(id, 4u32))
+    if (len > 0.0f32) {
+      val jitter = Vec3(strandRandom(id, 5u32) - 0.5f32, strandRandom(id, 6u32) - 0.5f32, strandRandom(id, 7u32) - 0.5f32)
+      val dir = hairUnit(n + jitter.scale(2.0f32 * lean), n)
+      for (i in 0u32 until points) {
+        val t = i.toF32() / (points - 1u32).toF32()
+        out.addPoint(root + dir.scale(len * t), radius * (1.0f32 - 0.8f32 * t * t))
+      }
+      out.closeStrand(n)
+    }
+  }
+  out
+}
+
+// Place strands in the scene.
+fun Scene.hair(&mut this, strands: &Strands, mat: Mat? = null, pos: Vec3? = null, rot: Vec3? = null, scale: Vec3? = null): Obj {
+  val file = strands.toObj()
+  this.objFile(file, mat = mat, pos = pos, rot = rot, scale = scale)
+}

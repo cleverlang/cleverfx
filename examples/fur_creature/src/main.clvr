@@ -1,0 +1,83 @@
+package fur_creature
+import std.*
+import cleverfx.*
+
+// A furry creature: its body is a cage of a few faces, its coat 120,000 strands grown on that
+// surface, combed by a rule, gathered into tufts and ruffled.
+
+private fun bodyShape(): Poly {
+  var b = polyBox(v3(1.62f32, 1.4f32, 1.75f32)).subdivided(5u32)
+  b.deform { p -> // wide hips, narrower crown
+    val k = 1.10f32 - 0.18f32 * p.z
+    v3(p.x * k, p.y * k, p.z)
+  }
+  b
+}
+
+// A turned cone with rings, curled outwards.
+private fun horn(side: F32): Poly {
+  var outline = Buf<Vec2>()
+  for (i in 0u32 until 25u32) {
+    val t = i.toF32() / 24.0f32
+    val ring = if (i % 2u32 == 0u32) { 0.0f32 } else { 0.010f32 * (1.0f32 - t) }
+    outline.push(Vec2(0.150f32 * (1.0f32 - 0.93f32 * t * t.sqrt()) + ring, 0.85f32 * t))
+  }
+  var h = polyLathe(outline, 12u32).subdivided(2u32)
+  h.deform { p ->
+    val a = p.z * 1.7f32
+    val r = 0.62f32
+    v3(side * (r - (r - side * p.x) * a.cos()), p.y, (r - side * p.x) * a.sin())
+  }
+  h
+}
+
+@limits(heap = 2048 MiB)
+fun main(io: Io): U8 {
+  val (sout, _, _, _, _, _, _, _) = io
+  var out = sout
+  runScene(out) {
+    sky(Sky(zenith = rgb(0.05f32, 0.07f32, 0.10f32), nadir = rgb(0.03f32, 0.03f32, 0.035f32)))
+    bounces(Bounces(diffuse = 4u32, glossy = 16u32, trans = 16u32, total = 16u32, clamp = 6.0f32))
+    camera(Cam(pos = v3(-0.9f32, -5.6f32, 1.35f32), target = v3(0.0f32, 0.0f32, 0.98f32), lens = 56.0f32, fstop = 4.0f32, focus = v3(0.0f32, -0.75f32, 1.1f32)))
+    rectLight(v3(-3.0f32, -3.2f32, 3.6f32), v3(0.9f32, -0.8f32, 0.0f32), v3(-0.45f32, -0.5f32, -0.8f32), rgb(13.0f32, 12.0f32, 10.5f32), true, true)
+    rectLight(v3(3.0f32, 2.6f32, 2.6f32), v3(-0.65f32, 0.75f32, 0.0f32), v3(-0.35f32, -0.3f32, 0.9f32), rgb(20.0f32, 24.0f32, 32.0f32), true, true)
+    val paper = clay(Clay(col = rgb(0.16f32, 0.20f32, 0.24f32), rough = 0.9f32, sss = 0.0f32, bump = 0.0f32))
+    box(Box(c = v3(0.0f32, 0.0f32, -0.05f32), half = v3(40.0f32, 40.0f32, 0.05f32), mat = paper))
+
+    val skin = clay(Clay(col = rgb(0.05f32, 0.10f32, 0.11f32), rough = 0.8f32, sss = 0.0f32, bump = 0.0f32))
+    val at = v3(0.0f32, 0.0f32, 0.86f32)
+    val shape = bodyShape().toTriMesh()
+    triMesh(shape, mat = skin, pos = at)
+    val left = v3(-0.23f32, -0.62f32, 0.24f32)
+    val right = v3(0.23f32, -0.62f32, 0.24f32)
+    var coat = growHair(shape, 120000u32, 8u32, 0.0011f32, lean = 0.45f32) { p, n ->
+      val a = p - left
+      val b = p - right
+      val gap = if (p.x < 0.0f32) { a.dot(a) } else { b.dot(b) }
+      val near = clampf((gap.sqrt() - 0.19f32) * 5.0f32, 0.0f32, 1.0f32)
+      val crown = clampf(p.z * 1.6f32, 0.0f32, 1.0f32)
+      near * (0.20f32 + 0.16f32 * crown)
+    }
+    coat.comb { p, n -> // down and away from the face
+      v3(p.x * 0.5f32, 0.25f32 * p.y, -0.62f32 + 0.35f32 * clampf(p.z * 2.0f32, 0.0f32, 1.0f32))
+    }
+    coat.clump(0.085f32, 0.62f32)
+    coat.curl(0.007f32, 2.2f32)
+    coat.frizz(0.035f32, 0.05f32)
+    hair(coat, mat = hairMat(HairMat(col = rgb(0.06f32, 0.52f32, 0.58f32), rough = 0.32f32, radial = 0.4f32, vary = 0.35f32)), pos = at)
+
+    val white = plastic(Plastic(col = rgb(0.85f32, 0.84f32, 0.80f32), rough = 0.08f32, coat = 1.0f32, coatRough = 0.01f32))
+    val iris = plastic(Plastic(col = rgb(0.75f32, 0.30f32, 0.02f32), rough = 0.2f32, coat = 1.0f32, coatRough = 0.01f32))
+    val pupil = plastic(Plastic(col = rgb(0.004f32, 0.004f32, 0.004f32), rough = 0.03f32))
+    val bone = plastic(Plastic(col = rgb(0.62f32, 0.50f32, 0.34f32), rough = 0.35f32))
+    for (k in 0u32 until 2u32) {
+      val side = if (k == 0u32) { -1.0f32 } else { 1.0f32 }
+      val e = v3(side * 0.23f32, -0.60f32, 1.10f32)
+      sphere(Sphere(c = e, r = 0.185f32, mat = white))
+      val look = v3(-0.12f32 - side * 0.05f32, -0.98f32, 0.06f32)
+      sphere(Sphere(c = e + look.scale(0.098f32), r = 0.105f32, mat = iris))
+      sphere(Sphere(c = e + look.scale(0.148f32), r = 0.064f32, mat = pupil))
+      poly(horn(side), bone, v3(side * 0.26f32, 0.0f32, 1.40f32), v3(0.0f32, side * 0.30f32, 0.0f32))
+    }
+  }
+}

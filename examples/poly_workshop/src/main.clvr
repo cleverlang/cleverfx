@@ -1,0 +1,97 @@
+package poly_workshop
+import std.*
+import cleverfx.*
+
+// Polygon modelling from code: a toy car, an asteroid and a machine block, each a small cage
+// that is extruded, creased, displaced and subdivided.
+
+// Half the body, mirrored; subdivision rounds it.
+private fun carBody(): Poly {
+  var b = polyBox(v3(1.0f32, 3.0f32, 0.5f32), v3(0.5f32, 0.0f32, 0.55f32), 3u32)
+  b.removeFaces { c, n -> n.x < -0.9f32 }
+  // the cabin: the middle of the top, drawn up and in
+  b.extrude(0.62f32, 0.0f32) { c, n -> n.z > 0.9f32 && c.y > -0.9f32 && c.y < 1.6f32 && c.x < 0.7f32 }
+  b.deform { p ->
+    val cabin = clampf((p.z - 0.85f32) / 0.55f32, 0.0f32, 1.0f32)
+    val nose = clampf(-p.y - 0.4f32, 0.0f32, 1.0f32)
+    v3(p.x * (1.0f32 - 0.12f32 * cabin), p.y * (1.0f32 - 0.22f32 * cabin) + 0.12f32 * cabin, p.z - 0.10f32 * nose * (1.0f32 - cabin))
+  }
+  b.mirror()
+  b.crease(0.55f32) { p, q -> p.z < 0.31f32 && q.z < 0.31f32 }
+  // windows: each side of the cabin inset and painted, then pressed in
+  for (k in 0u32 until 3u32) {
+    val side = k.toF32() - 1.0f32
+    b.extrude(0.0f32, 0.08f32) { c, n -> c.z > 1.0f32 && n.z < 0.8f32 && (if (k == 1u32) { n.x.abs() < 0.5f32 } else { n.x * side > 0.5f32 }) }
+    b.paint(1u8) { c, n -> c.z > 1.0f32 && n.z < 0.8f32 && (if (k == 1u32) { n.x.abs() < 0.5f32 } else { n.x * side > 0.5f32 }) }
+  }
+  b
+}
+
+private fun tyre(): Poly {
+  var ring = Buf<Vec2>()
+  ring.push(Vec2(0.20f32, -0.10f32)); ring.push(Vec2(0.36f32, -0.13f32)); ring.push(Vec2(0.42f32, -0.05f32))
+  ring.push(Vec2(0.42f32, 0.05f32)); ring.push(Vec2(0.36f32, 0.13f32)); ring.push(Vec2(0.20f32, 0.10f32))
+  polyLathe(ring, 16u32)
+}
+
+private fun hub(): Poly {
+  var d = Buf<Vec2>()
+  d.push(Vec2(0.24f32, -0.14f32)); d.push(Vec2(0.24f32, 0.13f32)); d.push(Vec2(0.19f32, 0.15f32))
+  var h = polyLathe(d, 10u32)
+  h.extrude(-0.05f32, 0.05f32) { c, n -> n.z > 0.9f32 }
+  h.extrude(0.06f32, 0.07f32) { c, n -> n.z > 0.9f32 && c.x.abs() < 0.05f32 && c.y.abs() < 0.05f32 }
+  h.crease(0.7f32) { p, q -> (p.z - q.z).abs() < 0.001f32 }
+  h
+}
+
+private fun asteroid(): Poly {
+  var a = polyBox(v3(1.5f32, 1.3f32, 1.2f32)).subdivided(6u32)
+  a.displace { p, n ->
+    val dent = noiseAt(p.scale(1.6f32), 7u32)
+    0.22f32 * dent - 0.10f32 * clampf(dent.abs() * 3.0f32 - 0.6f32, 0.0f32, 1.0f32) + 0.07f32 * fractalNoise(p.scale(4.0f32), 5u32, 0.52f32, 3u32)
+  }
+  a
+}
+
+private fun machine(): Poly {
+  var m = polyBox(v3(1.3f32, 1.3f32, 1.3f32), null, 5u32)
+  m.extrudeEach(0.16f32) { c, n -> 0.04f32 + 0.16f32 * noiseAt(c.scale(9.0f32), 11u32).abs() }
+  m.extrudeEach(0.45f32) { c, n -> if (noiseAt(c.scale(23.0f32), 4u32) > 0.15f32 && c.dot(n) > 0.68f32) { -0.05f32 } else { 0.0f32 } }
+  m
+}
+
+@limits(heap = 768 MiB)
+fun main(io: Io): U8 {
+  val (sout, _, _, _, _, _, _, _) = io
+  var out = sout
+  runScene(out) {
+    val target = v3(0.0f32, 0.0f32, 0.62f32)
+    sky(Sky(zenith = rgb(0.10f32, 0.12f32, 0.16f32), nadir = rgb(0.05f32, 0.05f32, 0.06f32)))
+    camera(Cam(pos = v3(-3.6f32, -8.6f32, 3.0f32), target = target, lens = 46.0f32, fstop = 5.6f32))
+    rectLight(v3(-3.5f32, -3.0f32, 5.5f32), v3(1.8f32, -1.0f32, 0.0f32), v3(0.8f32, 1.3f32, 1.2f32).neg(), rgb(9.0f32, 8.6f32, 8.0f32), true, true)
+    rectLight(v3(5.0f32, 2.0f32, 3.5f32), v3(0.0f32, 1.6f32, 0.0f32), v3(1.0f32, 0.0f32, -1.4f32), rgb(4.0f32, 5.0f32, 7.0f32), true, true)
+    val paper = clay(Clay(col = rgb(0.50f32, 0.49f32, 0.47f32), rough = 0.9f32, sss = 0.0f32))
+    box(Box(c = v3(0.0f32, 0.0f32, -0.05f32), half = v3(30.0f32, 30.0f32, 0.05f32), mat = paper))
+
+    val red = plastic(Plastic(col = rgb(0.72f32, 0.05f32, 0.03f32), rough = 0.25f32, coat = 1.0f32, coatRough = 0.03f32))
+    val rubber = plastic(Plastic(col = rgb(0.025f32, 0.025f32, 0.027f32), rough = 0.6f32))
+    val chrome = metal(Metal(col = rgb(0.90f32, 0.90f32, 0.92f32), rough = 0.12f32))
+    val rock = clay(Clay(col = rgb(0.23f32, 0.20f32, 0.18f32), rough = 0.95f32, sss = 0.0f32))
+    val brass = metal(Metal(col = rgb(0.90f32, 0.66f32, 0.30f32), rough = 0.28f32))
+
+    val glassy = plastic(Plastic(col = rgb(0.01f32, 0.012f32, 0.016f32), rough = 0.04f32))
+    var paints = Buf<Mat>()
+    paints.push(red); paints.push(glassy)
+    polyMats(carBody().subdivided(4u32), paints)
+    val wheel = tyre().subdivided(2u32)
+    val cap = hub().subdivided(3u32)
+    for (k in 0u32 until 4u32) {
+      val side = if (k % 2u32 == 0u32) { -1.0f32 } else { 1.0f32 }
+      val at = v3(side * 0.98f32, if (k < 2u32) { -0.95f32 } else { 0.95f32 }, 0.42f32)
+      poly(wheel, rubber, at, v3(0.0f32, side * HALF_PI, 0.0f32))
+      poly(cap, chrome, at, v3(0.0f32, side * HALF_PI, 0.0f32))
+    }
+    poly(asteroid(), rock, v3(-2.7f32, 1.9f32, 0.52f32))
+    poly(machine(), brass, v3(2.7f32, 1.6f32, 0.86f32), v3(0.0f32, 0.0f32, 0.5f32), angle = 0.3f32)
+  }
+}

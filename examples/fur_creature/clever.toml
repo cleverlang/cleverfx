@@ -1,0 +1,5 @@
+[package]
+name = "fur_creature"
+
+[deps]
+cleverfx = { path = "../.." }

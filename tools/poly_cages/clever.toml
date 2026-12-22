@@ -1,0 +1,5 @@
+[package]
+name = "poly_cages"
+
+[deps]
+cleverfx = { path = "../.." }

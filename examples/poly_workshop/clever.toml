@@ -1,0 +1,5 @@
+[package]
+name = "poly_workshop"
+
+[deps]
+cleverfx = { path = "../.." }

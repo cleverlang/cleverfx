@@ -1,0 +1,49 @@
+package poly_cages
+// The cages tools/test_poly.py checks, and what src/modeling/poly.clvr makes of them.
+import std.*
+import cleverfx.*
+private fun show(out: &mut Out, name: String, p: &Poly) {
+  out.println("mesh ${name}")
+  for (i in 0u64 until p.pointCount()) { val q = p.point(i); out.println("v ${q.x.toStr()} ${q.y.toStr()} ${q.z.toStr()}") }
+  for (f in 0u64 until p.faceCount()) { var s = "f"; for (i in p.first[f] until p.first[f + 1u64]) { s = "${s} ${p.corner[i].toU64()}" }; out.println(s) }
+  for (i in 0u64 until p.creases.len) { val c = p.creases[i]; out.println("c ${c.key >> 32} ${c.key & 0xffffffffu64} ${c.sharp.toStr()}") }
+}
+@limits(heap = 1024 MiB)
+fun main(io: Io): U8 {
+  val (sout, _, _, _, _, _, _, _) = io
+  var out = sout
+  var a = polyBox(v3(2.0f32, 1.0f32, 1.0f32))
+  a.extrude(0.6f32, 0.2f32) { c, n -> n.z > 0.9f32 }
+  a.extrude(0.5f32, 0.1f32) { c, n -> n.x > 0.9f32 }
+  show(out, "extruded", a); show(out, "extruded.3", a.subdivided(3u32))
+  a.crease(1.0f32) { p, q -> p.z < -0.4f32 && q.z < -0.4f32 }
+  show(out, "creased", a); show(out, "creased.3", a.subdivided(3u32))
+  a.crease(0.5f32) { p, q -> p.z > 1.0f32 && q.z > 1.0f32 }
+  show(out, "half", a); show(out, "half.2", a.subdivided(2u32))
+  var g = polyGrid(3u32, 2u32, 3.0f32, 2.0f32)
+  g.deform { p -> v3(p.x, p.y, p.x * p.x * 0.3f32 + p.y * 0.2f32) }
+  show(out, "sheet", g); show(out, "sheet.3", g.subdivided(3u32))
+  g.solidify(0.2f32)
+  show(out, "sheet.solidify", g)
+  show(out, "solid", g); show(out, "solid.2", g.subdivided(2u32))
+  var prof = Buf<Vec2>()
+  prof.push(Vec2(0.5f32, 0.0f32)); prof.push(Vec2(1.0f32, 0.6f32)); prof.push(Vec2(0.4f32, 1.4f32))
+  val l = polyLathe(prof, 5u32)
+  show(out, "lathe", l); show(out, "lathe.3", l.subdivided(3u32))
+  var h = polyBox(v3(1.0f32, 1.0f32, 1.0f32), v3(0.5f32, 0.0f32, 0.0f32), 2u32)
+  h.removeFaces { c, n -> n.x < -0.9f32 }
+  h.extrude(0.4f32) { c, n -> n.z > 0.9f32 && c.x < 0.5f32 }
+  h.removeFacesInPlane(POLY_X, 0.0001f32)
+  show(out, "half_model", h)
+  var row = h.share()
+  h.mirror()
+  show(out, "half_model.mirror", h)
+  row.array(3u32, v3(0.0f32, 1.5f32, 0.25f32))
+  show(out, "half_model.array", row)
+  var m = polyBox(v3(1.0f32, 1.0f32, 1.0f32), null, 3u32)
+  m.extrudeEach(0.2f32) { c, n -> if (c.x > 0.0f32) { 0.1f32 } else { 0.0f32 } }
+  m.extrude(-0.1f32, 0.05f32) { c, n -> n.x < -0.9f32 && c.x < -0.4f32 }
+  show(out, "each", m)
+  out.println("closed ${a.isClosed() && m.isClosed() && h.isClosed() && h.subdivided(2u32).isClosed() && !row.isClosed()}")
+  0u8
+}

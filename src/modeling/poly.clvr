@@ -1,0 +1,816 @@
+package cleverfx
+import std.*
+import self.math.*
+import self.types.*
+import self.scene.*
+import self.geo.mesh.*
+import self.geo.spatial.*
+import self.geo.detail.*
+
+// ============================================================================
+// cleverfx :: modeling :: poly
+// Polygon cages and the operations of a mesh editor on them: extrude, inset, crease, mirror,
+// array, solidify, displace, deform, and Catmull-Clark subdivision with semi-sharp creases,
+// boundaries and limit positions (the rules of OpenSubdiv, which Blender's modifier uses).
+//
+//   var body = polyBox(v3(2.0f32, 1.0f32, 1.0f32))
+//   body.extrude(0.6f32, 0.2f32) { c, n -> n.z > 0.9f32 }
+//   body.crease(1.0f32) { a, b -> a.z < -0.4f32 && b.z < -0.4f32 }
+//   poly(body.subdivided(3u32), paint)
+//
+// Faces are picked by a test on their centre and normal, edges by a test on their ends.
+// ============================================================================
+
+data PolyCrease(val key: U64, val sharp: F32)
+
+// Face k has the material slot slot[k] and the corners first[k] until first[k + 1], counter-clockwise from outside.
+data Poly(
+  val x: Buf<F32>, val y: Buf<F32>, val z: Buf<F32>,
+  val corner: Buf<U32>, val first: Buf<U64>, val creases: Buf<PolyCrease>, val slot: Buf<U8>,
+  val uv: Buf<Vec2> // texture coordinates, one for each corner, or none
+)
+
+// An empty cage, for `addPoint` and `addFace`.
+fun newPoly(): Poly = Poly(Buf<F32>(), Buf<F32>(), Buf<F32>(), Buf<U32>(), Buf<U64>(), Buf<PolyCrease>(), Buf<U8>(), Buf<Vec2>())
+
+const POLY_X: U8 = 0u8
+const POLY_Y: U8 = 1u8
+const POLY_Z: U8 = 2u8
+private const POLY_HARD: F32 = 10.0f32 // this sharp stays sharp
+
+private data PolyEdge(val a: U32, val b: U32, val f: U64, val g: U64, val sharp: F32, val uses: U32)
+
+private fun safeUnit(p: Vec3): Vec3 {
+  val l = p.dot(p).sqrt()
+  if (l > 0.0f32) { p.scale(1.0f32 / l) } else { Vec3() }
+}
+
+impl Poly {
+  fun pointCount(&this): U64 = this.x.len
+  fun faceCount(&this): U64 = if (this.first.len > 0u64) { this.first.len - 1u64 } else { 0u64 }
+  fun point(&this, i: U64): Vec3 = Vec3(this.x[i], this.y[i], this.z[i])
+  fun move(&mut this, i: U64, p: Vec3) { this.x[i] = p.x; this.y[i] = p.y; this.z[i] = p.z }
+  fun addPoint(&mut this, p: Vec3): U32 {
+    this.x.push(p.x); this.y.push(p.y); this.z.push(p.z)
+    (this.x.len - 1u64).truncU32()
+  }
+  // The corners pushed since the last face become a face.
+  fun closeFace(&mut this, slot: U8) {
+    if (this.first.len == 0u64) { this.first.push(0u64) }
+    this.first.push(this.corner.len)
+    this.slot.push(slot)
+    this.uv.clear()
+  }
+  fun addFace(&mut this, corners: &Buf<U32>, slot: U8 = 0u8) {
+    for (i in 0u64 until corners.len) { this.corner.push(corners[i]) }
+    this.closeFace(slot)
+  }
+  fun quad(&mut this, a: U32, b: U32, c: U32, d: U32, slot: U8 = 0u8) {
+    this.corner.push(a); this.corner.push(b); this.corner.push(c); this.corner.push(d)
+    this.closeFace(slot)
+  }
+
+  fun faceCenter(&this, f: U64): Vec3 {
+    var s = Vec3()
+    for (i in this.first[f] until this.first[f + 1u64]) { s = s + this.point(this.corner[i].toU64()) }
+    s.scale(1.0f32 / (this.first[f + 1u64] - this.first[f]).toF32())
+  }
+  // Twice the area along the normal (Newell's sum, so bent faces work).
+  fun faceArea(&this, f: U64): Vec3 {
+    val lo = this.first[f]
+    val hi = this.first[f + 1u64]
+    val o = this.point(this.corner[lo].toU64())
+    var s = Vec3()
+    for (i in lo + 1u64 until hi) {
+      val j = if (i + 1u64 < hi) { i + 1u64 } else { lo }
+      s = s + (this.point(this.corner[i].toU64()) - o).cross(this.point(this.corner[j].toU64()) - o)
+    }
+    s
+  }
+  fun faceNormal(&this, f: U64): Vec3 = safeUnit(this.faceArea(f))
+
+  // Whether every edge has a face on both sides, all facing out (or all in): a solid.
+  fun isClosed(&this): Bool {
+    var way = hashMapOf<U64, U32>()
+    for (f in 0u64 until this.faceCount()) {
+      val lo = this.first[f]
+      val hi = this.first[f + 1u64]
+      for (i in lo until hi) {
+        val a = this.corner[i]
+        val b = this.corner[if (i + 1u64 < hi) { i + 1u64 } else { lo }]
+        val key = geoEdgeKey(a, b)
+        val bit = if (a < b) { 1u32 } else { 2u32 }
+        val had = way.get(key) ?: 0u32
+        if (had & bit != 0u32) { return false }
+        way.set(key, had | bit)
+      }
+    }
+    for (f in 0u64 until this.faceCount()) {
+      val lo = this.first[f]
+      val hi = this.first[f + 1u64]
+      for (i in lo until hi) {
+        val both = way.get(geoEdgeKey(this.corner[i], this.corner[if (i + 1u64 < hi) { i + 1u64 } else { lo }])) ?: 0u32
+        if (both != 3u32) { return false }
+      }
+    }
+    this.faceCount() > 0u64
+  }
+
+  // The angle of face f at its corner i.
+  fun cornerAngle(&this, f: U64, i: U64): F32 {
+    val lo = this.first[f]
+    val hi = this.first[f + 1u64]
+    val p = this.point(this.corner[i].toU64())
+    val a = this.point(this.corner[if (i + 1u64 < hi) { i + 1u64 } else { lo }].toU64()) - p
+    val b = this.point(this.corner[if (i > lo) { i - 1u64 } else { hi - 1u64 }].toU64()) - p
+    val c = a.cross(b)
+    c.dot(c).sqrt().atan2(a.dot(b))
+  }
+
+  // Each face counts by its angle at the point, so how it is cut up does not matter.
+  fun pointNormals(&this): Buf<Vec3> {
+    var n = Buf<Vec3>()
+    for (i in 0u64 until this.pointCount()) { n.push(Vec3()) }
+    for (f in 0u64 until this.faceCount()) {
+      val a = this.faceNormal(f)
+      for (i in this.first[f] until this.first[f + 1u64]) {
+        val p = this.corner[i].toU64()
+        n[p] = n[p] + a.scale(this.cornerAngle(f, i))
+      }
+    }
+    for (i in 0u64 until n.len) { n[i] = safeUnit(n[i]) }
+    n
+  }
+
+  // ── Editing ───────────────────────────────────────────────────────────────
+
+  // Give the picked faces another material: the place in the list that `Scene.polyMats` takes.
+  // Extrusion and subdivision hand a face's slot on to the faces made from it.
+  fun paint(&mut this, slot: U8, pick: (Vec3, Vec3) -> Bool) {
+    for (f in 0u64 until this.faceCount()) { if (pick(this.faceCenter(f), this.faceNormal(f))) { this.slot[f] = slot } }
+  }
+
+  // ── Texture coordinates ───────────────────────────────────────────────────
+  // Map after the edits that make faces (they drop the coordinates) and before or after
+  // subdivision, which keeps them. (0, 0) is the picture's lower left corner, as in Blender.
+
+  // The block gets a corner's point, its face's centre and its face's normal.
+  fun mapUv(&mut this, fn: (Vec3, Vec3, Vec3) -> Vec2) {
+    this.uv.clear()
+    for (f in 0u64 until this.faceCount()) {
+      val c = this.faceCenter(f)
+      val n = this.faceNormal(f)
+      for (i in this.first[f] until this.first[f + 1u64]) { this.uv.push(fn(this.point(this.corner[i].toU64()), c, n)) }
+    }
+  }
+
+  // Each face from the side it looks to, `size` metres for the whole picture.
+  fun mapBox(&mut this, size: F32 = 1.0f32) {
+    val k = 1.0f32 / size
+    this.mapUv { p, c, n ->
+      val x = n.x.abs()
+      val y = n.y.abs()
+      val z = n.z.abs()
+      if (z >= x && z >= y) { Vec2(if (n.z < 0.0f32) { -p.x * k } else { p.x * k }, p.y * k) }
+      else if (x >= y) { Vec2(if (n.x < 0.0f32) { -p.y * k } else { p.y * k }, p.z * k) }
+      else { Vec2(if (n.y < 0.0f32) { p.x * k } else { -p.x * k }, p.z * k) }
+    }
+  }
+
+  // Wrapped about the Z axis, `around` times; one picture is `height` metres tall. A `ball` runs
+  // from pole to pole instead.
+  fun mapRound(&mut this, around: F32 = 1.0f32, height: F32 = 1.0f32, ball: Bool = false) {
+    this.mapUv { p, c, n ->
+      val mid = c.y.atan2(c.x)
+      val flat = p.x * p.x + p.y * p.y
+      var turn = if (flat > 1.0e-10f32) { p.y.atan2(p.x) - mid } else { 0.0f32 }
+      if (turn > PI) { turn -= TAU }
+      if (turn < -PI) { turn += TAU }
+      Vec2((mid + turn) / TAU * around, if (ball) { p.z.atan2(flat.sqrt()) / PI + 0.5f32 } else { p.z / height })
+    }
+  }
+
+  // Keep edges sharp under subdivision: 0 is smooth, 1 stays sharp, between is a rounded edge
+  // (Blender's scale: weight² · 10 subdivision steps stay sharp).
+  fun crease(&mut this, weight: F32 = 1.0f32, pick: (Vec3, Vec3) -> Bool) {
+    val edges = polyEdges(this)
+    var kept = Buf<PolyCrease>()
+    for (i in 0u64 until edges.len) {
+      val e = edges[i]
+      val sharp = if (pick(this.point(e.a.toU64()), this.point(e.b.toU64()))) { weight * weight * POLY_HARD } else { e.sharp }
+      if (sharp > 0.0f32 && e.uses != 1u32) { kept.push(PolyCrease(geoEdgeKey(e.a, e.b), sharp)) }
+    }
+    this.creases.clear()
+    for (i in 0u64 until kept.len) { this.creases.push(kept[i]) }
+  }
+
+  // Push the picked faces out by `dist` as one region, their rim pulled in by `inset`.
+  // `extrude(0, inset)` is an inset; a negative `dist` cuts a pocket.
+  fun extrude(&mut this, dist: F32, inset: F32 = 0.0f32, pick: (Vec3, Vec3) -> Bool) {
+    var on = Buf<Bool>()
+    for (f in 0u64 until this.faceCount()) { on.push(pick(this.faceCenter(f), this.faceNormal(f))) }
+    val np = this.pointCount()
+    var normal = Buf<Vec3>()   // of the picked faces at a point
+    var into = Buf<Vec3>()     // toward the inside of the region at its rim
+    var copy = Buf<U32>()
+    val none = 0xffffffffu32
+    for (i in 0u64 until np) { normal.push(Vec3()); into.push(Vec3()); copy.push(none) }
+    for (f in 0u64 until on.len) {
+      if (on[f]) {
+        val a = this.faceArea(f)
+        for (i in this.first[f] until this.first[f + 1u64]) { val p = this.corner[i].toU64(); normal[p] = normal[p] + a }
+      }
+    }
+    val edges = polyEdges(this)
+    var rim = Buf<PolyEdge>()
+    for (i in 0u64 until edges.len) {
+      val e = edges[i]
+      val left = on[e.f]
+      val right = e.g != GEO_NONE && on[e.g]
+      if (left != right) {
+        // a to b runs along face f; the picked side is on the left of (from, to)
+        val from = if (left) { e.a } else { e.b }
+        val to = if (left) { e.b } else { e.a }
+        rim.push(PolyEdge(from, to, if (left) { e.f } else { e.g }, 0u64, 0.0f32, 1u32))
+        val n = this.faceNormal(if (left) { e.f } else { e.g })
+        val d = n.cross(safeUnit(this.point(to.toU64()) - this.point(from.toU64())))
+        for (k in 0u32 until 2u32) {
+          val p = (if (k == 0u32) { from } else { to }).toU64()
+          val was = into[p]
+          // two rims meet: the corner of both insets
+          into[p] = if (was.dot(was) > 0.0f32) { (was + d).scale(1.0f32 / geoMax(1.0f32 + was.dot(d), 0.2f32)) } else { d }
+        }
+      }
+    }
+    // Keep walls parallel: a point moves until every picked face there has moved by `dist`.
+    var reach = Buf<F32>()
+    for (i in 0u64 until np) { normal[i] = safeUnit(normal[i]); reach.push(0.0f32) }
+    var count = Buf<F32>()
+    for (i in 0u64 until np) { count.push(0.0f32) }
+    for (f in 0u64 until on.len) {
+      if (on[f]) {
+        val n = this.faceNormal(f)
+        for (i in this.first[f] until this.first[f + 1u64]) { val p = this.corner[i].toU64(); reach[p] = reach[p] + n.dot(normal[p]); count[p] = count[p] + 1.0f32 }
+      }
+    }
+    for (i in 0u64 until np) {
+      if (count[i] > 0.0f32) {
+        val stretch = 1.0f32 / geoMax(reach[i] / count[i], 0.35f32)
+        copy[i] = this.addPoint(this.point(i) + normal[i].scale(dist * stretch) + into[i].scale(inset))
+      }
+    }
+    for (f in 0u64 until on.len) {
+      if (on[f]) { for (i in this.first[f] until this.first[f + 1u64]) { this.corner[i] = copy[this.corner[i].toU64()] } }
+    }
+    for (i in 0u64 until rim.len) {
+      val e = rim[i]
+      val slot = this.slot[e.f]
+      this.quad(e.a, e.b, copy[e.b.toU64()], copy[e.a.toU64()], slot)
+    }
+  }
+
+  // Extrude every face on its own by the height the block returns (0 leaves a face alone).
+  // `shrink` scales the new cap about its centre: 0.2 makes it 20 % smaller.
+  fun extrudeEach(&mut this, shrink: F32 = 0.0f32, height: (Vec3, Vec3) -> F32) {
+    val nf = this.faceCount()
+    for (f in 0u64 until nf) {
+      val c = this.faceCenter(f)
+      val n = this.faceNormal(f)
+      val h = height(c, n)
+      if (h != 0.0f32) {
+        val lo = this.first[f]
+        val m = this.first[f + 1u64] - lo
+        val base = this.pointCount().truncU32()
+        val slot = this.slot[f]
+        for (k in 0u64 until m) {
+          val p = this.point(this.corner[lo + k].toU64())
+          this.addPoint(p + (c - p).scale(shrink) + n.scale(h))
+        }
+        for (k in 0u64 until m) {
+          val j = (k + 1u64) % m
+          val a = this.corner[lo + k]
+          val b = this.corner[lo + j]
+          this.quad(a, b, base + j.truncU32(), base + k.truncU32(), slot)
+        }
+        for (k in 0u64 until m) { this.corner[lo + k] = base + k.truncU32() }
+      }
+    }
+  }
+
+  // Remove the picked faces.
+  fun removeFaces(&mut this, pick: (Vec3, Vec3) -> Bool) {
+    var out = Poly(this.x.share(), this.y.share(), this.z.share(), Buf<U32>(), Buf<U64>(), this.creases.share(), Buf<U8>(), Buf<Vec2>())
+    for (f in 0u64 until this.faceCount()) {
+      if (!pick(this.faceCenter(f), this.faceNormal(f))) {
+        for (i in this.first[f] until this.first[f + 1u64]) { out.corner.push(this.corner[i]) }
+        out.closeFace(this.slot[f])
+      }
+    }
+    this = out
+  }
+
+  // Move every point: bend, twist, taper, sculpt.
+  fun deform(&mut this, fn: (Vec3) -> Vec3) {
+    for (i in 0u64 until this.pointCount()) { this.move(i, fn(this.point(i))) }
+  }
+
+  // Move every point along its normal by the block's height in metres.
+  fun displace(&mut this, fn: (Vec3, Vec3) -> F32) {
+    val n = this.pointNormals()
+    for (i in 0u64 until n.len) {
+      val p = this.point(i)
+      this.move(i, p + n[i].scale(fn(p, n[i])))
+    }
+  }
+
+  fun add(&mut this, other: &Poly) {
+    val base = this.pointCount()
+    if (this.first.len == 0u64) { this.first.push(0u64) }
+    for (f in 0u64 until other.faceCount()) { this.slot.push(other.slot[f]) }
+    for (i in 0u64 until other.pointCount()) { this.addPoint(other.point(i)) }
+    val start = this.corner.len
+    if (this.uv.len == start && other.uv.len == other.corner.len) {
+      for (i in 0u64 until other.uv.len) { this.uv.push(other.uv[i]) }
+    } else { this.uv.clear() }
+    for (i in 0u64 until other.corner.len) { this.corner.push(other.corner[i] + base.truncU32()) }
+    for (f in 0u64 until other.faceCount()) { this.first.push(start + other.first[f + 1u64]) }
+    for (i in 0u64 until other.creases.len) {
+      val c = other.creases[i]
+      this.creases.push(PolyCrease(c.key + ((base << 32) | base), c.sharp))
+    }
+  }
+
+  // The mesh and its reflection in the plane axis = 0; points on the plane are shared, and faces
+  // that lie in it (the walls an extrusion leaves along the cut) are dropped.
+  fun mirror(&mut this, axis: U8 = 0u8, merge: F32 = 0.0001f32) {
+    this.removeFacesInPlane(axis, merge)
+    val np = this.pointCount()
+    var twin = Buf<U32>()
+    for (i in 0u64 until np) {
+      val p = this.point(i)
+      val d = if (axis == POLY_X) { p.x } else if (axis == POLY_Y) { p.y } else { p.z }
+      val q = if (axis == POLY_X) { Vec3(-p.x, p.y, p.z) } else if (axis == POLY_Y) { Vec3(p.x, -p.y, p.z) } else { Vec3(p.x, p.y, -p.z) }
+      if (d.abs() <= merge) {
+        this.move(i, (p + q).scale(0.5f32))
+        twin.push(i.truncU32())
+      } else { twin.push(this.addPoint(q)) }
+    }
+    for (f in 0u64 until this.faceCount()) {
+      val lo = this.first[f]
+      val m = this.first[f + 1u64] - lo
+      for (k in 0u64 until m) { this.corner.push(twin[this.corner[lo + m - 1u64 - k].toU64()]) }
+      val slot = this.slot[f]
+      this.closeFace(slot)
+    }
+    for (i in 0u64 until this.creases.len) {
+      val c = this.creases[i]
+      val key = geoEdgeKey(twin[c.key >> 32], twin[c.key & 0xffffffffu64])
+      if (key != c.key) { this.creases.push(PolyCrease(key, c.sharp)) }
+    }
+  }
+
+  fun removeFacesInPlane(&mut this, axis: U8, merge: F32) {
+    var out = Poly(this.x.share(), this.y.share(), this.z.share(), Buf<U32>(), Buf<U64>(), this.creases.share(), Buf<U8>(), Buf<Vec2>())
+    for (f in 0u64 until this.faceCount()) {
+      var flat = true
+      for (i in this.first[f] until this.first[f + 1u64]) {
+        val p = this.point(this.corner[i].toU64())
+        val d = if (axis == POLY_X) { p.x } else if (axis == POLY_Y) { p.y } else { p.z }
+        if (d.abs() > merge) { flat = false }
+      }
+      if (!flat) {
+        for (i in this.first[f] until this.first[f + 1u64]) { out.corner.push(this.corner[i]) }
+        out.closeFace(this.slot[f])
+      }
+    }
+    this = out
+  }
+
+  // `count` copies, each `step` further.
+  fun array(&mut this, count: U32, step: Vec3) {
+    val one = this.share()
+    for (k in 1u32 until count) {
+      var c = one.share()
+      val d = step.scale(k.toF32())
+      c.deform { p -> p + d }
+      this.add(c)
+    }
+  }
+
+  // Give a sheet a thickness, inward from its surface, with walls along its open rims.
+  fun solidify(&mut this, thickness: F32) {
+    val np = this.pointCount()
+    val nf = this.faceCount()
+    val n = this.pointNormals()
+    val edges = polyEdges(this)
+    var reach = Buf<F32>()
+    var count = Buf<F32>()
+    for (i in 0u64 until np) { reach.push(0.0f32); count.push(0.0f32) }
+    for (f in 0u64 until nf) {
+      val fn = this.faceNormal(f)
+      for (i in this.first[f] until this.first[f + 1u64]) {
+        val p = this.corner[i].toU64()
+        val w = this.cornerAngle(f, i)
+        reach[p] = reach[p] + w / geoMax(fn.dot(n[p]), 0.2f32)
+        count[p] = count[p] + w
+      }
+    }
+    for (i in 0u64 until np) {
+      val even = if (count[i] > 0.0f32) { reach[i] / count[i] } else { 1.0f32 }
+      this.addPoint(this.point(i) - n[i].scale(thickness * even))
+    }
+    val inner = np.truncU32()
+    for (f in 0u64 until nf) {
+      val lo = this.first[f]
+      val m = this.first[f + 1u64] - lo
+      for (k in 0u64 until m) { this.corner.push(this.corner[lo + m - 1u64 - k] + inner) }
+      val slot = this.slot[f]
+      this.closeFace(slot)
+    }
+    for (i in 0u64 until edges.len) {
+      val e = edges[i]
+      if (e.uses == 1u32) { val slot = this.slot[e.f]; this.quad(e.b, e.a, e.a + inner, e.b + inner, slot) }
+    }
+    val had = this.creases.len
+    for (i in 0u64 until had) { val c = this.creases[i]; this.creases.push(PolyCrease(c.key + ((np << 32) | np), c.sharp)) }
+  }
+
+  // ── Subdivision ───────────────────────────────────────────────────────────
+
+  // Catmull-Clark: every level turns each face into quads. With `limit` the points land on the
+  // surface that endless subdivision would reach, as in Blender.
+  fun subdivided(&this, levels: U32 = 2u32, limit: Bool = true): Poly {
+    if (levels == 0u32) { return this.share() }
+    var p = this.share()
+    for (i in 0u32 until levels) { p = polyStep(p) }
+    if (!limit) { return p }
+    // Half-sharp edges reach the limit rules only once they are smooth; old points keep their numbers.
+    var deep = p.share()
+    for (i in 0u32 until 2u32) {
+      var soft = false
+      for (k in 0u64 until deep.creases.len) { if (deep.creases[k].sharp < POLY_HARD) { soft = true } }
+      if (soft && deep.faceCount() < 1000000u64) { deep = polyStep(deep) }
+    }
+    val at = polyLimit(deep)
+    for (i in 0u64 until p.pointCount()) { p.move(i, at[i]) }
+    p
+  }
+
+  // Triangles with normals smoothed across edges that bend less than `angle` radians.
+  // With `only`, the faces of that slot; normals still run on across its edge to the others.
+  fun toTriMesh(&this, angle: F32 = 0.7f32, only: U32 = 256u32): TriMesh {
+    val edges = polyEdges(this)
+    var group = Buf<U64>()
+    for (i in 0u64 until this.corner.len) { group.push(i) }
+    var area = Buf<Vec3>()
+    for (f in 0u64 until this.faceCount()) { area.push(this.faceArea(f)) }
+    val least = angle.cos()
+    for (i in 0u64 until edges.len) {
+      val e = edges[i]
+      if (e.g != GEO_NONE && safeUnit(area[e.f]).dot(safeUnit(area[e.g])) >= least) {
+        for (k in 0u32 until 2u32) {
+          val p = if (k == 0u32) { e.a } else { e.b }
+          geoUnion(group, polyCorner(this, e.f, p), polyCorner(this, e.g, p))
+        }
+      }
+    }
+    var sum = Buf<Vec3>()
+    for (i in 0u64 until this.corner.len) { sum.push(Vec3()) }
+    for (f in 0u64 until this.faceCount()) {
+      for (i in this.first[f] until this.first[f + 1u64]) { val g = geoRoot(group, i); sum[g] = sum[g] + area[f] }
+    }
+    var out = TriMesh()
+    var vertex = Buf<U32>()
+    val none = 0xffffffffu32
+    val mapped = this.uv.len == this.corner.len
+    var next = Buf<U32>()
+    for (i in 0u64 until this.corner.len) { vertex.push(none) }
+    for (f in 0u64 until this.faceCount()) {
+      if (only == 256u32 || only == this.slot[f].toU32()) {
+        val lo = this.first[f]
+        val hi = this.first[f + 1u64]
+        var ids = Buf<U32>()
+        for (i in lo until hi) {
+          val g = geoRoot(group, i)
+          val t = if (mapped) { this.uv[i] } else { Vec2(0.0f32, 0.0f32) }
+          // The group's vertex with these coordinates; a seam gives it several.
+          var v = vertex[g]
+          while (v != none && (out.u[v.toU64()] - t.x).abs() + (out.v[v.toU64()] - t.y).abs() > 0.00001f32) decreases (v +% 1u32) { // older ones follow
+            v = next[v.toU64()] }
+          if (v == none) {
+            v = out.addVertex(this.point(this.corner[i].toU64()), t.x, t.y)
+            out.setNormal(v.toU64(), geoUnit(sum[g]))
+            next.push(vertex[g])
+            vertex[g] = v
+          }
+          ids.push(v)
+        }
+        if (ids.len == 4u64) { // the shorter diagonal
+          val a = this.point(this.corner[lo].toU64()) - this.point(this.corner[lo + 2u64].toU64())
+          val b = this.point(this.corner[lo + 1u64].toU64()) - this.point(this.corner[lo + 3u64].toU64())
+          val s = if (a.dot(a) <= b.dot(b)) { 0u64 } else { 1u64 }
+          out.addTriangle(ids[s], ids[s + 1u64], ids[s + 2u64])
+          out.addTriangle(ids[s], ids[s + 2u64], ids[(s + 3u64) % 4u64])
+        } else { for (i in 1u64 until ids.len - 1u64) { out.addTriangle(ids[0u64], ids[i], ids[i + 1u64]) } }
+      }
+    }
+    out
+  }
+}
+
+private fun polyCorner(p: &Poly, f: U64, point: U32): U64 {
+  for (i in p.first[f] until p.first[f + 1u64]) { if (p.corner[i] == point) { return i } }
+  p.first[f]
+}
+
+// Every edge once: its ends in the order of its first face, both faces, its sharpness.
+private fun polyEdges(p: &Poly): Buf<PolyEdge> {
+  var keys = hashMapOf<U64, U64>()
+  keys.reserve(p.corner.len)
+  var edges = Buf<PolyEdge>()
+  for (f in 0u64 until p.faceCount()) {
+    val lo = p.first[f]
+    val hi = p.first[f + 1u64]
+    for (i in lo until hi) {
+      val a = p.corner[i]
+      val b = p.corner[if (i + 1u64 < hi) { i + 1u64 } else { lo }]
+      val key = geoEdgeKey(a, b)
+      val at = keys.get(key) ?: GEO_NONE
+      if (at == GEO_NONE) {
+        keys.set(key, edges.len)
+        edges.push(PolyEdge(a, b, f, GEO_NONE, 0.0f32, 1u32))
+      } else {
+        val e = edges[at]
+        edges[at] = PolyEdge(e.a, e.b, e.f, f, e.sharp, e.uses + 1u32)
+      }
+    }
+  }
+  for (i in 0u64 until p.creases.len) {
+    val c = p.creases[i]
+    val at = keys.get(c.key) ?: GEO_NONE
+    if (at != GEO_NONE) { val e = edges[at]; edges[at] = PolyEdge(e.a, e.b, e.f, e.g, c.sharp, e.uses) }
+  }
+  // An open rim, or an edge of three faces, is a crease for good.
+  for (i in 0u64 until edges.len) {
+    val e = edges[i]
+    if (e.uses != 2u32) { edges[i] = PolyEdge(e.a, e.b, e.f, e.g, POLY_HARD, e.uses) }
+  }
+  edges
+}
+
+private data PolyRing(val sum: Vec3, val n: F32, val crease: Vec3, val creases: U32, val sharp: F32)
+
+private fun polyRings(p: &Poly, edges: &Buf<PolyEdge>): Buf<PolyRing> {
+  var ring = Buf<PolyRing>()
+  for (i in 0u64 until p.pointCount()) { ring.push(PolyRing(Vec3(), 0.0f32, Vec3(), 0u32, 0.0f32)) }
+  for (i in 0u64 until edges.len) {
+    val e = edges[i]
+    for (k in 0u32 until 2u32) {
+      val v = (if (k == 0u32) { e.a } else { e.b }).toU64()
+      val o = p.point((if (k == 0u32) { e.b } else { e.a }).toU64())
+      val r = ring[v]
+      ring[v] = if (e.sharp > 0.0f32) { PolyRing(r.sum + o, r.n + 1.0f32, r.crease + o, r.creases + 1u32, r.sharp + e.sharp) }
+        else { PolyRing(r.sum + o, r.n + 1.0f32, r.crease, r.creases, r.sharp) }
+    }
+  }
+  ring
+}
+
+private fun midway(a: Vec2, b: Vec2): Vec2 = Vec2((a.x + b.x) * 0.5f32, (a.y + b.y) * 0.5f32)
+
+private fun polyStep(p: &Poly): Poly {
+  val np = p.pointCount()
+  val nf = p.faceCount()
+  val edges = polyEdges(p)
+  val ring = polyRings(p, edges)
+  var center = Buf<Vec3>()
+  var around = Buf<Vec3>()
+  for (i in 0u64 until np) { around.push(Vec3()) }
+  for (f in 0u64 until nf) {
+    val c = p.faceCenter(f)
+    center.push(c)
+    for (i in p.first[f] until p.first[f + 1u64]) { val v = p.corner[i].toU64(); around[v] = around[v] + c }
+  }
+  // Points of the new mesh: old points, then edges, then faces.
+  var out = newPoly()
+  for (i in 0u64 until np) {
+    val r = ring[i]
+    val v = p.point(i)
+    if (r.n < 2.0f32) { out.addPoint(v) } else {
+      val smooth = v.scale((r.n - 2.0f32) / r.n) + (r.sum + around[i]).scale(1.0f32 / (r.n * r.n))
+      if (r.creases < 2u32) { out.addPoint(smooth) } else {
+        val hard = if (r.creases == 2u32) { v.scale(0.75f32) + r.crease.scale(0.125f32) } else { v }
+        val s = geoMin(r.sharp / r.creases.toF32(), 1.0f32)
+        out.addPoint(smooth.scale(1.0f32 - s) + hard.scale(s))
+      }
+    }
+  }
+  var keys = hashMapOf<U64, U64>()
+  keys.reserve(edges.len)
+  for (i in 0u64 until edges.len) {
+    val e = edges[i]
+    keys.set(geoEdgeKey(e.a, e.b), i)
+    val ends = p.point(e.a.toU64()) + p.point(e.b.toU64())
+    val hard = ends.scale(0.5f32)
+    if (e.uses != 2u32) { out.addPoint(hard) } else {
+      val smooth = (ends + center[e.f] + center[e.g]).scale(0.25f32)
+      val s = geoMin(e.sharp, 1.0f32)
+      out.addPoint(smooth.scale(1.0f32 - s) + hard.scale(s))
+    }
+    val left = if (e.sharp >= POLY_HARD) { POLY_HARD } else { e.sharp - 1.0f32 }
+    if (left > 0.0f32 && e.uses == 2u32) {
+      val m = (np + i).truncU32()
+      out.creases.push(PolyCrease(geoEdgeKey(e.a, m), left))
+      out.creases.push(PolyCrease(geoEdgeKey(e.b, m), left))
+    }
+  }
+  for (f in 0u64 until nf) { out.addPoint(center[f]) }
+  for (f in 0u64 until nf) {
+    val lo = p.first[f]
+    val hi = p.first[f + 1u64]
+    for (i in lo until hi) {
+      val v = p.corner[i]
+      val next = p.corner[if (i + 1u64 < hi) { i + 1u64 } else { lo }]
+      val last = p.corner[if (i > lo) { i - 1u64 } else { hi - 1u64 }]
+      val a = keys.get(geoEdgeKey(v, next)) ?: 0u64
+      val b = keys.get(geoEdgeKey(last, v)) ?: 0u64
+      out.quad(v, (np + a).truncU32(), (np + edges.len + f).truncU32(), (np + b).truncU32(), p.slot[f])
+    }
+  }
+  if (p.uv.len == p.corner.len) {
+    for (f in 0u64 until nf) {
+      val lo = p.first[f]
+      val hi = p.first[f + 1u64]
+      var mid = Vec2(0.0f32, 0.0f32)
+      for (i in lo until hi) { mid = Vec2(mid.x + p.uv[i].x, mid.y + p.uv[i].y) }
+      mid = Vec2(mid.x / (hi - lo).toF32(), mid.y / (hi - lo).toF32())
+      for (i in lo until hi) {
+        val t = p.uv[i]
+        out.uv.push(t)
+        out.uv.push(midway(t, p.uv[if (i + 1u64 < hi) { i + 1u64 } else { lo }]))
+        out.uv.push(mid)
+        out.uv.push(midway(t, p.uv[if (i > lo) { i - 1u64 } else { hi - 1u64 }]))
+      }
+    }
+  }
+  out
+}
+
+// Where endless subdivision takes the points of an all-quad mesh.
+private fun polyLimit(p: &Poly): Buf<Vec3> {
+  val ring = polyRings(p, polyEdges(p))
+  var across = Buf<Vec3>()
+  for (i in 0u64 until p.pointCount()) { across.push(Vec3()) }
+  for (f in 0u64 until p.faceCount()) {
+    val lo = p.first[f]
+    if (p.first[f + 1u64] - lo == 4u64) {
+      for (k in 0u64 until 4u64) { val v = p.corner[lo + k].toU64(); across[v] = across[v] + p.point(p.corner[lo + (k + 2u64) % 4u64].toU64()) }
+    }
+  }
+  var out = Buf<Vec3>()
+  for (i in 0u64 until p.pointCount()) {
+    val r = ring[i]
+    val v = p.point(i)
+    out.push(if (r.n < 2.0f32 || r.creases > 2u32) { v }
+      else if (r.creases == 2u32) { v.scale(2.0f32 / 3.0f32) + r.crease.scale(1.0f32 / 6.0f32) }
+      else { (v.scale(r.n * r.n) + r.sum.scale(4.0f32) + across[i]).scale(1.0f32 / (r.n * (r.n + 5.0f32))) })
+  }
+  out
+}
+
+// ── Cages to start from ─────────────────────────────────────────────────────
+
+// A box of `size` metres about `center`, each side cut into `cuts` x `cuts` faces.
+fun polyBox(size: Vec3, center: Vec3? = null, cuts: U32 = 1u32): Poly {
+  val middle = center ?: Vec3(0.0f32, 0.0f32, 0.0f32)
+  var p = newPoly()
+  var keys = hashMapOf<U64, U32>()
+  val n = cuts
+  val m = n.toU64() + 1u64
+  for (side in 0u32 until 6u32) {
+    for (j in 0u32 until n) {
+      for (i in 0u32 until n) {
+        var ids = Buf<U32>()
+        for (k in 0u32 until 4u32) {
+          val s = i + (if (k == 1u32 || k == 2u32) { 1u32 } else { 0u32 })
+          val t = j + (if (k >= 2u32) { 1u32 } else { 0u32 })
+          val end = if (side % 2u32 == 0u32) { n } else { 0u32 }
+          // (s, t) runs counter-clockwise seen from outside
+          val a = if (side % 2u32 == 0u32) { s } else { n - s }
+          val axis = side / 2u32
+          val gx = if (axis == 0u32) { end } else if (axis == 1u32) { t } else { a }
+          val gy = if (axis == 0u32) { a } else if (axis == 1u32) { end } else { t }
+          val gz = if (axis == 0u32) { t } else if (axis == 1u32) { a } else { end }
+          val key = (gx.toU64() * m + gy.toU64()) * m + gz.toU64()
+          val had = keys.get(key) ?: 0xffffffffu32
+          if (had != 0xffffffffu32) { ids.push(had) } else {
+            val f = 1.0f32 / n.toF32()
+            val id = p.addPoint(middle + Vec3((gx.toF32() * f - 0.5f32) * size.x, (gy.toF32() * f - 0.5f32) * size.y, (gz.toF32() * f - 0.5f32) * size.z))
+            keys.set(key, id)
+            ids.push(id)
+          }
+        }
+        p.addFace(ids)
+      }
+    }
+  }
+  p
+}
+
+// A flat sheet in the ground plane, facing up.
+fun polyGrid(nx: U32, ny: U32, w: F32, h: F32): Poly {
+  var p = newPoly()
+  for (j in 0u32 until ny + 1u32) {
+    for (i in 0u32 until nx + 1u32) { p.addPoint(Vec3((i.toF32() / nx.toF32() - 0.5f32) * w, (j.toF32() / ny.toF32() - 0.5f32) * h, 0.0f32)) }
+  }
+  val row = nx + 1u32
+  for (j in 0u32 until ny) {
+    for (i in 0u32 until nx) { val a = j * row + i; p.quad(a, a + 1u32, a + 1u32 + row, a + row) }
+  }
+  p
+}
+
+// A profile turned about the Z axis: x is the radius, y the height, listed from bottom to top.
+// Ends that are off the axis stay open, or get a cap with `caps`.
+fun polyLathe(profile: &Buf<Vec2>, sides: U32 = 8u32, caps: Bool = true): Poly {
+  var p = newPoly()
+  for (k in 0u64 until profile.len) {
+    for (i in 0u32 until sides) {
+      val a = TAU * i.toF32() / sides.toF32()
+      p.addPoint(Vec3(profile[k].x * a.cos(), profile[k].x * a.sin(), profile[k].y))
+    }
+  }
+  for (k in 1u64 until profile.len) {
+    val lo = (k - 1u64).truncU32() * sides
+    for (i in 0u32 until sides) { val j = (i + 1u32) % sides; p.quad(lo + i, lo + j, lo + sides + j, lo + sides + i) }
+  }
+  if (caps && profile.len > 1u64) {
+    var low = Buf<U32>()
+    var high = Buf<U32>()
+    val top = (profile.len - 1u64).truncU32() * sides
+    for (i in 0u32 until sides) { low.push(sides - 1u32 - i); high.push(top + i) }
+    p.addFace(low); p.addFace(high)
+  }
+  p
+}
+
+// ── Noise for displacement ──────────────────────────────────────────────────
+
+private fun noiseHash(x: I32, y: I32, z: I32, seed: U32): F32 {
+  var h = (x.truncU32() *% 0x8da6b343u32) ^ (y.truncU32() *% 0xd8163841u32) ^ (z.truncU32() *% 0xcb1ab31fu32) ^ (seed *% 0x9e3779b9u32)
+  h = (h ^ (h >> 16)) *% 0x85ebca6bu32
+  h = (h ^ (h >> 13)) *% 0xc2b2ae35u32
+  h = h ^ (h >> 16)
+  (h >> 8).toF32() / 8388608.0f32 - 1.0f32
+}
+
+// Smooth noise from -1 to 1 with features one metre apart; scale the point for others.
+fun noiseAt(p: Vec3, seed: U32 = 0u32): F32 {
+  val fx = p.x.floor()
+  val fy = p.y.floor()
+  val fz = p.z.floor()
+  val x = p.x - fx
+  val y = p.y - fy
+  val z = p.z - fz
+  val u = x * x * x * (x * (x * 6.0f32 - 15.0f32) + 10.0f32)
+  val v = y * y * y * (y * (y * 6.0f32 - 15.0f32) + 10.0f32)
+  val w = z * z * z * (z * (z * 6.0f32 - 15.0f32) + 10.0f32)
+  var sum = 0.0f32
+  for (k in 0u32 until 8u32) {
+    val i = k & 1u32
+    val j = (k >> 1) & 1u32
+    val l = k >> 2
+    val weight = (if (i == 1u32) { u } else { 1.0f32 - u }) * (if (j == 1u32) { v } else { 1.0f32 - v }) * (if (l == 1u32) { w } else { 1.0f32 - w })
+    sum += weight * noiseHash(fx.truncI32() + i.truncI32(), fy.truncI32() + j.truncI32(), fz.truncI32() + l.truncI32(), seed)
+  }
+  sum
+}
+
+// Layers of noise, each twice as fine and `gain` as strong.
+fun fractalNoise(p: Vec3, octaves: U32 = 4u32, gain: F32 = 0.5f32, seed: U32 = 0u32): F32 {
+  var q = p
+  var a = 1.0f32
+  var sum = 0.0f32
+  for (k in 0u32 until octaves) {
+    sum += a * noiseAt(q, seed + k)
+    q = q.scale(2.0f32)
+    a *= gain
+  }
+  sum
+}
+
+// Place a cage's surface in the scene.
+fun Scene.poly(&mut this, mesh: &Poly, mat: Mat? = null, pos: Vec3? = null, rot: Vec3? = null, scale: Vec3? = null, angle: F32 = 0.7f32): Obj {
+  val tris = mesh.toTriMesh(angle)
+  this.triMesh(tris, mat = mat, pos = pos, rot = rot, scale = scale)
+}
+
+// The same with a material for each slot: one object for every slot in use, in the order of `mats`.
+fun Scene.polyMats(&mut this, mesh: &Poly, mats: &Buf<Mat>, pos: Vec3? = null, rot: Vec3? = null, scale: Vec3? = null, angle: F32 = 0.7f32): Buf<Obj> {
+  var made = Buf<Obj>()
+  for (k in 0u64 until mats.len) {
+    val tris = mesh.toTriMesh(angle, k.truncU32())
+    if (tris.triangleCount() > 0u64) { made.push(this.triMesh(tris, mat = mats[k].share(), pos = pos, rot = rot, scale = scale)) }
+  }
+  made
+}
