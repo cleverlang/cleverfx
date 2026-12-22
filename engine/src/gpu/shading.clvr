@@ -231,6 +231,15 @@ package cleverfx_gpu
 }
 
 // ------------------------------------------------------------------ materials
+// Specialization 0 bit 31 opts into fine-grained scene inventory. Older
+// hosts supply only the coarse mask, so keep the optional lobes enabled.
+@gpu fun sceneHas(feats: U32, feature: U32): Bool {
+  (feats & 0x80000000u32) == 0u32 || (feats & feature) != 0u32
+}
+@gpu fun hasCoat(feats: U32): Bool { sceneHas(feats, 0x00200000u32) }
+@gpu fun hasSpot(feats: U32): Bool { sceneHas(feats, 0x00400000u32) }
+@gpu fun hasSheen(feats: U32): Bool { (feats & 128u32) != 0u32 && sceneHas(feats, 0x01000000u32) }
+
 // Evaluated material (rt.clvr Mat plus v3 PBR fields). a and coatA are GGX alphas.
 @gpu data Mat(val ty: U32, val col: Float3, val rough: F32, val a: F32, val aux: Float3, val ior: F32,
     val strength: F32, val coatA: F32, val bumpAmp: F32, val bumpScale: F32, val metal: F32,
@@ -292,9 +301,10 @@ package cleverfx_gpu
 @gpu fun coatKeep(m: Mat, c: F32): F32 {
   selF(m.aux.x > 0.0, expF(m.aux.x * lnF(max(c, 0.000001))), 1.0 - m.strength * layerAlbedo(0.04, 1.0, sqrt(m.coatA), c))
 }
-@gpu fun plasticLobes(m: Mat, c: F32): Float2 {
+@gpu fun plasticLobes(feats: U32, m: Mat, c: F32): Float2 {
   val f = bodyF(m, c)
-  val pc = coatPick(m, c)
+  var pc = 0.0
+  if (hasCoat(feats) && m.strength > 0.0) { pc = coatPick(m, c) }
   Float2(pc, max(f, 0.2) * (1.0 - pc))
 }
 
@@ -502,7 +512,7 @@ package cleverfx_gpu
 @gpu fun sheenProb(m: Mat): F32 { selF(m.sheen > 0.0, min(0.5, 0.15 + 0.5 * m.sheen * max3(m.sheenCol)), 0.0) }
 @gpu fun withSheen(feats: U32, m: Mat, wi: Float3, wo: Float3, b: BsdfValue): BsdfValue {
   var r = b
-  if ((feats & 128u32) != 0u32 && m.sheen > 0.0) {
+  if (hasSheen(feats) && m.sheen > 0.0) {
     val a = clamp(m.sheenRough, 0.25, 1.0)
     val inv = 1.0 / (a * a)
     val hz = normalize(wi + wo).z
@@ -516,11 +526,12 @@ package cleverfx_gpu
   r
 }
 // The diffuse energy handed to the random walk at incidence cosine ci (optics_openpbr.h).
-@gpu fun sssEntry(m: Mat, ci: F32): F32 {
+@gpu fun sssEntry(feats: U32, m: Mat, ci: F32): F32 {
   var t = m.sss
-  if (m.sheen > 0.0) { t = t * sheenScale(m, ci) }
+  if (hasSheen(feats) && m.sheen > 0.0) { t = t * sheenScale(m, ci) }
   if (m.ty == 3u32) {
-    t = t * (1.0 - bodyAlbedo(m, ci)) * coatKeep(m, ci)
+    t = t * (1.0 - bodyAlbedo(m, ci))
+    if (hasCoat(feats)) { t = t * coatKeep(m, ci) }
   }
   max(t, 0.0)
 }
@@ -707,7 +718,7 @@ package cleverfx_gpu
       val ps = pbrSpecProb(m, wi.z)
       var f = m.col * ((1.0 - m.metal) * cosPdf * (1.0 - bodyAlbedo(m, wi.z))) + fv * g.x
       var pdf = (1.0 - ps) * cosPdf + ps * g.y
-      if (m.ty == 7u32 && m.strength > 0.0) { // clear coat
+      if (hasCoat(feats) && m.ty == 7u32 && m.strength > 0.0) { // clear coat
         val pc = coatPick(m, wi.z)
         val gc = ggxEval(m.coatA, wi, wo)
         f = f * coatKeep(m, wi.z) + Float3(gc.x * coatFresnel(m, wi.z, dot(wi, h)))
@@ -717,14 +728,14 @@ package cleverfx_gpu
     }
     if ((feats & 16384u32) != 0u32 && !lambert && !metal && !clay && !pbr) {
       // Plastic with an optional clear coat (strength).
-      val lobes = plasticLobes(m, wi.z)
+      val lobes = plasticLobes(feats, m, wi.z)
       val pd = 1.0 - lobes.x - lobes.y
       val fi = bodyAlbedo(m, wi.z)
       val gs = specEval(feats, m, wi, wo)
       val fs = bodyF(m, dot(wi, h))
       var f = m.col * ((1.0 - fi) * (1.0 - m.sss) * cosPdf) + Float3(gs.x * fs)
       var pdf = pd * cosPdf + lobes.y * gs.y
-      if (m.strength > 0.0) {
+      if (hasCoat(feats) && m.strength > 0.0) {
         val gc = ggxEval(m.coatA, wi, wo)
         f = f * coatKeep(m, wi.z) + Float3(gc.x * coatFresnel(m, wi.z, dot(wi, h)))
         pdf = pdf + lobes.x * gc.y
@@ -753,7 +764,7 @@ package cleverfx_gpu
   if ((feats & 1048576u32) != 0u32 && m.ty == 11u32) { r = hairSample(m, wi, u00, u1, u2) }
   // The fuzz lobe is sampled by the cosine; the base keeps the rest of the number.
   var u0 = u00
-  if ((feats & 128u32) != 0u32 && m.sheen > 0.0) {
+  if (hasSheen(feats) && m.sheen > 0.0) {
     val ps = sheenProb(m)
     u0 = selF(u00 < ps, 1.0, (u00 - ps) / (1.0 - ps))
   }
@@ -761,7 +772,7 @@ package cleverfx_gpu
   if ((feats & 4096u32) != 0u32 && m.ty == 6u32 && u0 < 0.15) { r = ggxSample(m.a, wi, u1, u2) }
   if ((feats & 8192u32) != 0u32 && (m.ty == 7u32 || m.ty == 9u32)) {
     var u = u0
-    if (m.ty == 7u32 && m.strength > 0.0) {
+    if (hasCoat(feats) && m.ty == 7u32 && m.strength > 0.0) {
       val pc = coatPick(m, wi.z)
       if (u0 < pc) { r = ggxSample(m.coatA, wi, u1, u2) }
       u = (u0 - pc) / (1.0 - pc)
@@ -770,9 +781,9 @@ package cleverfx_gpu
   }
   val plastic = (feats & 16384u32) != 0u32 && m.ty == 3u32
   if (plastic) {
-    val lobes = plasticLobes(m, wi.z)
+    val lobes = plasticLobes(feats, m, wi.z)
     if (u0 < lobes.x + lobes.y) { r = specSample(feats, m, wi, u1, u2) }
-    if (u0 < lobes.x) { r = ggxSample(m.coatA, wi, u1, u2) }
+    if (hasCoat(feats) && u0 < lobes.x) { r = ggxSample(m.coatA, wi, u1, u2) }
   }
   r
 }
@@ -1229,9 +1240,9 @@ package cleverfx_gpu
 
 // A spot is a sphere (kind 0) with a cone: n its axis, ux the cosine of its half angle, uy one over
 // the width of its soft edge in cosines, 0 for a lamp that shines all round. d travels to the lamp.
-@gpu fun spotCone(l: LightGpu, d: Float3): F32 {
+@gpu fun spotCone(feats: U32, l: LightGpu, d: Float3): F32 {
   var r = 1.0
-  if (l.kind == 0u32 && l.uy > 0.0) {
+  if (hasSpot(feats) && l.kind == 0u32 && l.uy > 0.0) {
     val x = clamp((0.0 - dot(d, lightNormal(l)) - l.ux) * l.uy, 0.0, 1.0)
     r = x * x * (3.0 - 2.0 * x)
   }
@@ -1240,8 +1251,8 @@ package cleverfx_gpu
 
 // What reaches p of a sphere lamp seen along d: its cone, and for a soft one (flag 8) the falloff of a
 // disk of the same size that always faces p, which stays finite where the lamp touches a surface.
-@gpu fun lampGain(l: LightGpu, p: Float3, d: Float3): F32 {
-  var r = spotCone(l, d)
+@gpu fun lampGain(feats: U32, l: LightGpu, p: Float3, d: Float3): F32 {
+  var r = spotCone(feats, l, d)
   if (l.kind == 0u32 && (l.flags & 8u32) != 0u32) {
     val dc = lightCenter(l) - p
     val x2 = dot(dc, dc) / max(l.radius * l.radius, 1.0e-20)
@@ -1261,11 +1272,11 @@ package cleverfx_gpu
 }
 
 // Selection weight with hemisphere culling (rt.clvr lightWeight).
-@gpu fun lightWeight(l: LightGpu, p: Float3, n: Float3): F32 {
+@gpu fun lightWeight(feats: U32, l: LightGpu, p: Float3, n: Float3): F32 {
   val dv = lightCenter(l) - p
   val d2 = dot(dv, dv)
   var w = 0.0
-  val offCone = l.kind == 0u32 && l.uy > 0.0 && 1.6 * l.radius - dot(dv, lightNormal(l)) < l.ux * sqrt(d2)
+  val offCone = hasSpot(feats) && l.kind == 0u32 && l.uy > 0.0 && 1.6 * l.radius - dot(dv, lightNormal(l)) < l.ux * sqrt(d2)
   val culled = (l.kind == 2u32 && dot(lightNormal(l), dv) >= 0.0) || dot(dv, n) + l.boundR <= 0.0 || offCone
   if (!culled) {
     val sphere = l.kind == 0u32
@@ -1277,9 +1288,9 @@ package cleverfx_gpu
   }
   w
 }
-@gpu fun lightWeight2(l: LightGpu, p: Float3, n: Float3, twoSided: Bool): F32 {
-  var w = lightWeight(l, p, n)
-  if (twoSided) { w = max(w, lightWeight(l, p, n * -1.0)) }
+@gpu fun lightWeight2(feats: U32, l: LightGpu, p: Float3, n: Float3, twoSided: Bool): F32 {
+  var w = lightWeight(feats, l, p, n)
+  if (twoSided) { w = max(w, lightWeight(feats, l, p, n * -1.0)) }
   w
 }
 // Solid-angle pdf of hitting the light along d at distance t (rt.clvr lightPdf).
@@ -1295,7 +1306,7 @@ package cleverfx_gpu
   pdf
 }
 // Cone-sampled sphere or area-sampled rect (rt.clvr lightSample).
-@gpu fun lightSample(l: LightGpu, p: Float3, u1: F32, u2: F32): LightSample {
+@gpu fun lightSample(feats: U32, l: LightGpu, p: Float3, u1: F32, u2: F32): LightSample {
   val c = lightCenter(l)
   val rad = Float3(l.radR, l.radG, l.radB)
   var r = LightSample(Float3(0.0), 0.0, 0.0, Float3(0.0))
@@ -1313,7 +1324,7 @@ package cleverfx_gpu
       val dir = toWorld(Float3(st * cs.x, st * cs.y, ct), basisT(w), basisB(w), w)
       val bb = dot(dc, dir)
       r = LightSample(dir, bb - sqrt(max(bb * bb - d2 + l.radius * l.radius, 0.0)),
-                      1.0 / (6.2831855 * max(om, 0.0000001)), rad * lampGain(l, p, dir))
+                      1.0 / (6.2831855 * max(om, 0.0000001)), rad * lampGain(feats, l, p, dir))
     }
   } else {
     val q = c + Float3(l.ux, l.uy, l.uz) * (u1 + u1 - 1.0) + Float3(l.vx, l.vy, l.vz) * (u2 + u2 - 1.0)
@@ -1323,7 +1334,7 @@ package cleverfx_gpu
     val dir = dv * (1.0 / dist)
     val ln = lightNormal(l)
     if (!(l.kind == 2u32 && dot(ln, dir) >= 0.0)) {
-      r = LightSample(dir, dist, d2 * l.invArea / max(abs(dot(ln, dir)), 0.0000001), rad * lampGain(l, p, dir))
+      r = LightSample(dir, dist, d2 * l.invArea / max(abs(dot(ln, dir)), 0.0000001), rad * lampGain(feats, l, p, dir))
     }
   }
   r
@@ -1623,9 +1634,9 @@ fun shadingSelfTest(@binding(0) out: &mut Array<F32, 64>, @binding(1) bn: Textur
   out[22u32] = terrain.n.z
   val wn = waterNormal(0.05, 2.0, 0.3, 1.25, Float3(1.0, 2.0, 0.0), Float3(0.0, 0.0, 1.0), normalize(Float3(0.2, 0.0, -1.0)))
   out[23u32] = wn.x
-  val ls = lightSample(lights[0u32], Float3(0.0), 0.25, 0.75)
+  val ls = lightSample(0xffffffffu32, lights[0u32], Float3(0.0), 0.25, 0.75)
   out[24u32] = ls.pdf
-  out[25u32] = lightWeight2(lights[0u32], Float3(0.0), Float3(0.0, 0.0, 1.0), true)
+  out[25u32] = lightWeight2(0xffffffffu32, lights[0u32], Float3(0.0), Float3(0.0, 0.0, 1.0), true)
   out[26u32] = lightPdf(lights[0u32], Float3(0.0), ls.dir, ls.dist)
   val sky0 = environment(sky, atlas, smp, normalize(Float3(0.3, 0.2, 0.5)), 0.0, 1.0, 0.0)
   out[27u32] = luminance(sky0)

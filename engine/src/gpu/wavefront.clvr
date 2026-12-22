@@ -471,11 +471,11 @@ fun wfShade(@builtin(global_invocation_id) gid: UInt3, @binding(0) frame: &Frame
         var skip = kind == 4u32 && mat.strength > 0.0 && dot(d, surf.geom) >= 0.0 // one-sided
         if (hasLight) {
           val l = lights[light]
-          e = e * lampGain(l, pp, d)
+          e = e * lampGain(0xffffffffu32, l, pp, d)
           skip = skip || behindOneSided(l, d) ||
                  ((flags & fGlassAfterRough()) != 0u32 && (mg.flags & 32u32) == 0u32)
           if ((flags & fSpecular()) == 0u32) {
-            val selection = lightWeight(l, pp, pn) / max(ps.lightSum, 0.0000000001)
+            val selection = lightWeight(0xffffffffu32, l, pp, pn) / max(ps.lightSum, 0.0000000001)
             weight = misPower2(ps.prevPdf, selection * lightPdf(l, pp, d, h.t))
           }
         }
@@ -577,7 +577,7 @@ fun wfShade(@builtin(global_invocation_id) gid: UInt3, @binding(0) frame: &Frame
         val leaf = kind == 8u32
         val nLights = minU(frame.lightCount, 16u32)
         var wsum = 0.0
-        for (l in 0u32 until nLights) { wsum = wsum + lightWeight2(lights[l], surf.point, n, leaf) }
+        for (l in 0u32 until nLights) { wsum = wsum + lightWeight2(0xffffffffu32, lights[l], surf.point, n, leaf) }
         val dim = 2u32 +% depth *% 4u32
         var candidates = 1u32
         if (depth <= 1u32) { candidates = minU(maxU(frame.risCandidates, 1u32), 8u32) }
@@ -594,7 +594,7 @@ fun wfShade(@builtin(global_invocation_id) gid: UInt3, @binding(0) frame: &Frame
             var wl = 0.0
             var found = false
             for (l in 0u32 until nLights) {
-              val wt = lightWeight2(lights[l], surf.point, n, leaf)
+              val wt = lightWeight2(0xffffffffu32, lights[l], surf.point, n, leaf)
               if (!found) {
                 chosen = l
                 wl = wt
@@ -602,7 +602,7 @@ fun wfShade(@builtin(global_invocation_id) gid: UInt3, @binding(0) frame: &Frame
               }
             }
             val u = sample2(blueNoise, rng, cd +% 1u32)
-            val ls = lightSample(lights[chosen], surf.point, u.x, u.y)
+            val ls = lightSample(0xffffffffu32, lights[chosen], surf.point, u.x, u.y)
             val cosl = dot(ls.dir, n)
             val facing = selF(leaf, abs(cosl), cosl)
             // Meshes reject light below the geometric plane; thin-sheet leaves take either side.
@@ -687,8 +687,9 @@ fun wfShade(@builtin(global_invocation_id) gid: UInt3, @binding(0) frame: &Frame
   var weight = Float3(1.0)
   if (!entering) { weight = glassAttenuation(mat.aux, t) }
   // Glass mixed with nothing: strength is the share that passes straight through.
-  val open = coin0 < mat.strength
-  val coin = selF(open, 1.0, (coin0 - mat.strength) / max(1.0 - mat.strength, 0.000001))
+  val pass = selF(sceneHas(feats, 0x00800000u32), mat.strength, 0.0)
+  val open = coin0 < pass
+  val coin = selF(open, 1.0, (coin0 - pass) / max(1.0 - pass, 0.000001))
   val side = faceNormal(shadeN, geom, orientedGeom, d)
   var nrm = sel3(entering, side, side * -1.0)
   if (((mg.flags & feats) & 64u32) != 0u32) { nrm = shadeN }
@@ -741,7 +742,7 @@ fun wfShade(@builtin(global_invocation_id) gid: UInt3, @binding(0) frame: &Frame
   if (!reflected) {
     weight = weight * mat.col
     // The first dispersive transmission commits the path to its hero wavelength.
-    if (lambda > 0.0 && !committed) { weight = weight * specWeight(lambda) }
+    if ((feats & 32u32) != 0u32 && lambda > 0.0 && !committed) { weight = weight * specWeight(lambda) }
   }
   GlassEvent(dir, weight, lambda, bitU(reflected), bitU(bent), bitU(ok))
 }
@@ -787,7 +788,7 @@ fun wfBounce(@builtin(global_invocation_id) gid: UInt3, @builtin(local_invocatio
     var th = traceScene(accel, pathO(ps), 0.00001, pathD(ps), 1.0e30, ps.time, rayMask(ps.flags))
     // The unlit back of a hidden panel is not there, as for shadow rays.
     var backs = 0u32
-    while (backs < 8u32 && th.hit != 0u32) {
+    while (sceneHas(feats, 0x02000000u32) && backs < 8u32 && th.hit != 0u32) {
       backs = backs +% 1u32
       val light = instances[th.instance].lightIndex
       var through = false
@@ -935,7 +936,7 @@ fun wfBounce(@builtin(global_invocation_id) gid: UInt3, @builtin(local_invocatio
     var maskA = 1u32
     var shadowB = emptyShadow()
     var shadowC = emptyShadow()
-    val useTree = (feats & 8u32) != 0u32 && (frame.flags & 8u32) != 0u32
+    val useTree = !photon && (feats & 8u32) != 0u32 && (frame.flags & 8u32) != 0u32
     val hdrOn = (feats & 2u32) != 0u32 && (sky.flags & skyHdri()) != 0u32
 
     if (isSky) {
@@ -1043,11 +1044,11 @@ fun wfBounce(@builtin(global_invocation_id) gid: UInt3, @builtin(local_invocatio
         var skip = kind == 4u32 && mat.strength > 0.0 && dot(d, surf.geom) >= 0.0 // one-sided
         if (hasLight) {
           val l = lights[light]
-          e = e * lampGain(l, pp, d)
+          e = e * lampGain(feats, l, pp, d)
           skip = skip || behindOneSided(l, d) ||
                  ((flags & fGlassAfterRough()) != 0u32 && (mg.flags & 32u32) == 0u32)
           if (!useTree && (flags & fSpecular()) == 0u32) {
-            val selection = lightWeight(l, pp, pn) / max(ps.lightSum, 0.0000000001)
+            val selection = lightWeight(feats, l, pp, pn) / max(ps.lightSum, 0.0000000001)
             weight = misPower2(ps.prevPdf, selection * lightPdf(l, pp, d, h.t))
           }
         }
@@ -1091,7 +1092,7 @@ fun wfBounce(@builtin(global_invocation_id) gid: UInt3, @builtin(local_invocatio
         if (gs.bent != 0u32) { flags = flags & (0xffffffffu32 ^ fStraight()) }
         if (gs.ok != 0u32) {
           thr = thr * gs.weight
-          if (lambda > 0.0 && !reflected) { flags = flags | fSpectral() }
+          if ((feats & 32u32) != 0u32 && lambda > 0.0 && !reflected) { flags = flags | fSpectral() }
           if ((flags & fRough()) != 0u32) { flags = flags | fGlassAfterRough() }
           flags = (flags | fSpecular()) +% selU(reflected, fGlossy(), fTransmit())
           if (overBudget(frame, flags)) { flags = flags | fLast() }
@@ -1129,7 +1130,8 @@ fun wfBounce(@builtin(global_invocation_id) gid: UInt3, @builtin(local_invocatio
                     mat.bumpScale, mat.metal,
                     mat.aniso, mat.sheen, mat.sheenRough, mat.sheenCol, mat.sss)
         }
-        var n = shadingNormal(mat, faceNormal(shadeN, surf.geom, geomN, d), surf.point, d)
+        var n = faceNormal(shadeN, surf.geom, geomN, d)
+        if ((feats & 4096u32) != 0u32) { n = shadingNormal(mat, n, surf.point, d) }
         var tb = basisT(n)
         var bb = basisB(n)
         // Hair: x runs along the fibre, and the ray's true distance off its axis tilts the normal.
@@ -1170,7 +1172,7 @@ fun wfBounce(@builtin(global_invocation_id) gid: UInt3, @builtin(local_invocatio
             bb = cross3(n, tb)
           }
           // Subsurface: choose between the walk (its share of the diffuse base) and the surface lobes.
-          val entry = sssEntry(mat, clamp(-dot(d, n), 0.0, 1.0))
+          val entry = sssEntry(feats, mat, clamp(-dot(d, n), 0.0, 1.0))
           val q = min(entry, 0.75)
           var st = hash32(hash2(ps.pixel, ps.sample *% 64u32 +% depth) ^ frame.seed)
           if (q > 0.0 && u01(st) >= q) { thr = thr * (1.0 / (1.0 - q)) }
@@ -1245,9 +1247,9 @@ fun wfBounce(@builtin(global_invocation_id) gid: UInt3, @builtin(local_invocatio
         val leaf = ((feats & 512u32) != 0u32 && kind == 8u32) || smoke || hair
         // A point in smoke or on a hair has no normal, so no light is behind it.
         val side = sel3(smoke || hair, Float3(0.0), n)
-        val nLights = selU(photon, 0u32, minU(frame.lightCount, 256u32))
+        val nLights = selU(photon || !sceneHas(feats, 0x04000000u32), 0u32, minU(frame.lightCount, 256u32))
         var wsum = 0.0
-        if (useTree) { wsum = 1.0 } else { for (l in 0u32 until nLights) { wsum = wsum + lightWeight2(lights[l], sp, side, leaf) } }
+        if (useTree) { wsum = 1.0 } else { for (l in 0u32 until nLights) { wsum = wsum + lightWeight2(feats, lights[l], sp, side, leaf) } }
         val dim = 2u32 +% depth *% 4u32
         var candidates = 1u32
         if (depth <= 1u32) { candidates = minU(maxU(frame.risCandidates, 1u32), 8u32) }
@@ -1257,7 +1259,7 @@ fun wfBounce(@builtin(global_invocation_id) gid: UInt3, @builtin(local_invocatio
         var rDist = 0.0
         var rContrib = Float3(0.0)
         var rBent = false
-        if (wsum > 0.0) {
+        if (!photon && (sceneHas(feats, 0x04000000u32) || useTree) && wsum > 0.0) {
           for (ci in 0u32 until candidates) {
             val cd = dim +% ci *% 7u32
             var pick = rand1(blueNoise, rng, cd) * wsum
@@ -1265,7 +1267,7 @@ fun wfBounce(@builtin(global_invocation_id) gid: UInt3, @builtin(local_invocatio
             var wl = 0.0
             var found = false
             if (!useTree) { for (l in 0u32 until nLights) {
-              val wt = lightWeight2(lights[l], sp, side, leaf)
+              val wt = lightWeight2(feats, lights[l], sp, side, leaf)
               if (!found) {
                 chosen = l
                 wl = wt
@@ -1297,7 +1299,7 @@ fun wfBounce(@builtin(global_invocation_id) gid: UInt3, @builtin(local_invocatio
               chosen = minU(em.light, 255u32)
             }
             var ls = LightSample(Float3(0.0, 0.0, 1.0), 0.0, 0.0, Float3(0.0))
-            if (em.kind == 0u32) { ls = lightSample(lights[chosen], sp, u.x, u.y) } else { ls = ltSample(em, sp, u.x, u.y) }
+            if (em.kind == 0u32) { ls = lightSample(feats, lights[chosen], sp, u.x, u.y) } else { ls = ltSample(em, sp, u.x, u.y) }
             val cosl = dot(ls.dir, n)
             val facing = selF(leaf, abs(cosl), cosl)
             // Meshes reject light below the geometric plane; thin-sheet leaves take either side.
@@ -1786,7 +1788,7 @@ fun wfPhoton(@builtin(global_invocation_id) gid: UInt3, @specialize(0) feats: U3
       before = q.cdf
     }
     val off = max(frame.rayOffset, 0.0001)
-    var beta = Float3(l.radR, l.radG, l.radB) * (spotCone(l, d * -1.0) * abs(cosE) / max(pLight * pdfA * pdfW, 1.0e-30))
+    var beta = Float3(l.radR, l.radG, l.radB) * (spotCone(feats, l, d * -1.0) * abs(cosE) / max(pLight * pdfA * pdfW, 1.0e-30))
     var o = p + n * selF(cosE > 0.0, off, -off)
     var live = (twoSided || cosE > 0.0) && pLight > 0.0 && pdfW > 0.0
     var lambda = 0.0
