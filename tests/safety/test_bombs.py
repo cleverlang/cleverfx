@@ -57,4 +57,22 @@ def test_png_of_nothing():
 def segment(mark, body): return bytes((0xFF, mark)) + struct.pack(">H", len(body) + 2) + body
 
 
+def jpeg(side, scans, components=1):
+    """A progressive JPEG whose every scan says "nothing more in the next 16384 blocks" again and again."""
+    ids = range(1, components + 1)
+    head = b"\xff\xd8" + segment(0xDB, b"\0" + b"\x01" * 64) + segment(0xC2, struct.pack(">BHHB", 8, side, side, components) + b"".join(bytes((i, 0x11, 0)) for i in ids))
+    # one code of one bit: DC "no difference", AC "end of band, 14 bits of length follow"
+    head += segment(0xC4, b"\x00" + b"\x01" + b"\0" * 15 + b"\x00") + segment(0xC4, b"\x10" + b"\x01" + b"\0" * 15 + b"\xe0")
+    blocks = (side // 8) ** 2
+    body = segment(0xDA, bytes((components,)) + b"".join(bytes((i, 0)) for i in ids) + b"\0\0\0") + b"\0" * (blocks * components // 8)
+    bits = 15 * (blocks // 16384)  # the code, and 14 bits of zero: a run of 16384 blocks
+    ac = ((1 << -bits % 8) - 1).to_bytes((bits + 7) // 8, "big")
+    for k in range(scans): body += segment(0xDA, bytes((1, k % components + 1, 0, 1, 63, 0))) + ac
+    return head + body + b"\xff\xd9"
+
+
+def test_jpeg_with_many_scans():
+    ask({"m.obj": TRIANGLE, "a.jpg": jpeg(6144, 250)}, textured("a.jpg"), 15)
+
+
 main(globals())
