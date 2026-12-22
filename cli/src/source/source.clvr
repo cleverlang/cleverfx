@@ -27,22 +27,22 @@ private fun tokenize(b: &Bytes, sandbox: Bool): Result<Buf<Token>, String> {
     if (c == 47u8 && i < b.len && b[i] == 47u8) {
       while (i < b.len && b[i] != 10u8) decreases (b.len - i) { i = i + 1u64 }
     } else if (c > 32u8) {
-    if (c == 34u8) {
-      while (i < b.len && b[i] != 34u8) decreases (b.len - i) {
-        if (b[i] == 92u8 || b[i] < 32u8 || b[i] == 36u8) { return Err("expected a plain string literal") }
+      if (c == 34u8) {
+        while (i < b.len && b[i] != 34u8) decreases (b.len - i) {
+          if (b[i] == 92u8 || b[i] < 32u8 || b[i] == 36u8) { return Err("expected a plain string literal") }
+          i = i + 1u64
+        }
+        if (i == b.len) { return Err("unterminated string") }
         i = i + 1u64
+      } else if (!punct(c)) {
+        while (i < b.len && b[i] > 32u8 && !punct(b[i]) && b[i] != 34u8 && b[i] != 47u8) decreases (b.len - i) { i = i + 1u64 }
       }
-      if (i == b.len) { return Err("unterminated string") }
-      i = i + 1u64
-    } else if (!punct(c)) {
-      while (i < b.len && b[i] > 32u8 && !punct(b[i]) && b[i] != 34u8 && b[i] != 47u8) decreases (b.len - i) { i = i + 1u64 }
-    }
-    val text = strRange(b, start, i)
-    if (sandbox && (text == "Fs" || text == "Net" || text == "io.fs" || text == "io.net" ||
-        text.startsWith("io.fs.") || text.startsWith("io.net."))) {
-      return Err("sandbox: forbidden capability (Fs or Net)")
-    }
-    tokens.push(Token(text, start, i))
+      val text = strRange(b, start, i)
+      if (sandbox && (text == "Fs" || text == "Net" || text == "io.fs" || text == "io.net" ||
+          text.startsWith("io.fs.") || text.startsWith("io.net."))) {
+        return Err("sandbox: forbidden capability (Fs or Net)")
+      }
+      tokens.push(Token(text, start, i))
     }
   }
   Ok(tokens)
@@ -290,35 +290,35 @@ fun literalScene(src: &Bytes, sandbox: Bool): Result<Program, String> {
   var ids = Buf<U32>()
   while (i < t.len && t[i].text != "}") decreases (t.len - i) {
     if (t[i].text == ";") { i = i + 1u64 } else {
-    var binding = ""
-    if (t[i].text == "val" && word(t,i+2u64) == "=") { binding = t[i+1u64].text.share(); i = i + 3u64 }
-    if (word(t,i+1u64) != "(") { return Err("only flat literal scene calls can be read locally") }
-    val k = t[i].text.share()
-    val start = t[i].start
-    i = i + 2u64
-    val nested = word(t,i+1u64) == "("
-    if (nested) {
-      val typ = t[i].text.toLowerAscii()
-      if (typ != k.toLowerAscii() && !(k == "camera" && typ == "cam")) { return Err("unexpected record in ${k}") }
+      var binding = ""
+      if (t[i].text == "val" && word(t,i+2u64) == "=") { binding = t[i+1u64].text.share(); i = i + 3u64 }
+      if (word(t,i+1u64) != "(") { return Err("only flat literal scene calls can be read locally") }
+      val k = t[i].text.share()
+      val start = t[i].start
       i = i + 2u64
-    }
-    val args = fields(t, i)?
-    if (word(t,i) != ")") { return Err("missing closing parenthesis") }
-    if (nested) { i = i + 1u64 }
-    if (word(t,i) != ")") { return Err("missing closing parenthesis in ${k}") }
-    val c = Call(k, start, t[i].end, args, null)
-    i = i + 1u64
-    var mat: Mat? = null
-    val ref = c.getField("mat")
-    if (ref != null) {
-      for (m in 0u64 until names.len) { if (names[m] == ref.value) { mat = Mat(ids[m]) } }
-      if (mat == null) { return Err("unknown material ${ref.value}") }
-    }
-    val before = sc.meta[1u64]
-    val mats = sc.meta[0u64]
-    emitCall(sc, c, mat)?
-    if (binding != "" && sc.meta[0u64] > mats && before == sc.meta[1u64]) { names.push(binding); ids.push(mats) }
-    if (before < sc.meta[1u64]) { calls.push(c.copy(object = before.toU64())) } else { calls.push(c) }
+      val nested = word(t,i+1u64) == "("
+      if (nested) {
+        val typ = t[i].text.toLowerAscii()
+        if (typ != k.toLowerAscii() && !(k == "camera" && typ == "cam")) { return Err("unexpected record in ${k}") }
+        i = i + 2u64
+      }
+      val args = fields(t, i)?
+      if (word(t,i) != ")") { return Err("missing closing parenthesis") }
+      if (nested) { i = i + 1u64 }
+      if (word(t,i) != ")") { return Err("missing closing parenthesis in ${k}") }
+      val c = Call(k, start, t[i].end, args, null)
+      i = i + 1u64
+      var mat: Mat? = null
+      val ref = c.getField("mat")
+      if (ref != null) {
+        for (m in 0u64 until names.len) { if (names[m] == ref.value) { mat = Mat(ids[m]) } }
+        if (mat == null) { return Err("unknown material ${ref.value}") }
+      }
+      val before = sc.meta[1u64]
+      val mats = sc.meta[0u64]
+      emitCall(sc, c, mat)?
+      if (binding != "" && sc.meta[0u64] > mats && before == sc.meta[1u64]) { names.push(binding); ids.push(mats) }
+      if (before < sc.meta[1u64]) { calls.push(c.copy(object = before.toU64())) } else { calls.push(c) }
     }
   }
   if (i >= t.len) { return Err("unclosed scene block") }

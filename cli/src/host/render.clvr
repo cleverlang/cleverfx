@@ -68,6 +68,9 @@ partial fun renderMain(out: &mut Out, err: &mut Out, inp: &mut In, fs: &mut Fs, 
   val dir = pathParent(output) ?: paths.cwd.share()
   makeDirs(fs,paths,dir)
   val film = endsWithNoCase(output,".mp4")
+  if (!film && !endsWithNoCase(output,".png") && !endsWithNoCase(output,".ppm")) {
+    return Err("use .png or .ppm for stills, or .mp4 for movies")
+  }
   val frames = jNum(options,"frames")
   val prepared = exportScene(fs,paths,scene,assets)?
   if (stream == "") { stream = prepared.stream.share() }
@@ -83,8 +86,22 @@ partial fun renderMain(out: &mut Out, err: &mut Out, inp: &mut In, fs: &mut Fs, 
   val denoiser = jStr(options,"denoiser") ?: "oidn"
   val base = jsonObject().with("w",jsonNum(w)).with("h",jsonNum(h)).with("spp",jsonNum(spp))
   var session = sessionNew(args)
+  val oraclePath = if (film) "${prepared.dir}/oracle-${clock.now()}.ppm" else output.share()
+  if (strict && film) {
+    stills = stills.plus(jsonObject().with("frame",jsonNum(0.0f64)).with("out",jsonStr(oraclePath.share())))
+  }
+  // A draft can be computed from the exact ask geometry without any service.
+  val local = preview && !film && engine != "classic" && !session.live.available() && !session.bridge.available() &&
+    !session.classic.available() && stills.size() == 0u64 && stream == ""
+  if (local) {
+    val resolved = session.resolve(scene,clock,net,fs,paths)?
+    val req = base.with("out",jsonStr(output.share()))
+    val draft = session.geometry(resolved.index,req,fs,paths)?
+    puts(err,"cleverfx: geometry preview (no live renderer connected)")
+    puts(err,draft.stringify())
+  }
   var reason = ""
-  if (engine != "classic") {
+  if (!local && engine != "classic") {
     val load = jsonObject().with("op",jsonStr("load")).with("scene",jsonStr(pathJoin(prepared.dir,"scene.cfx"))).with("asset_dir",jsonStr(prepared.assets.share()))
     val loaded = session.liveCall(net,load)
     when (loaded) {
@@ -139,9 +156,9 @@ partial fun renderMain(out: &mut Out, err: &mut Out, inp: &mut In, fs: &mut Fs, 
   }
   if (!isFile(fs,paths,output)) { return Err("renderer did not write ${output}") }
   if (strict) {
-    if (film) { return Err("strict movie analysis needs decoded frames, use a PNG or PPM") }
+    if (film) { puts(err,"cleverfx: strict movie check samples frame 0") }
     var optionsOracle = Buf<String>()
-    optionsOracle.push(output)
+    optionsOracle.push(oraclePath)
     optionsOracle.push("--strict")
     return Ok(oracleMain(out,err,inp,fs,paths,optionsOracle))
   }

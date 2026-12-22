@@ -21,7 +21,7 @@ data Session(
   val irs: Buf<Bytes>, val scenes: Buf<AskScene>,
   val tiers: TierCache,
   // [0] current scene + 1, [1] renders, [2] frame counter, [3] scene compiles, [4] cache hits,
-  // [5] the tier cache's scene + 1
+  // [5] the tier cache's scene + 1, [6] live renderer scene + 1
   val n: Buf<U64>,
   val bridge: Bridge, val live: Bridge, val classic: Bridge, val cameras: Buf<Camera>
 )
@@ -229,6 +229,10 @@ partial fun Session.render(&mut this, req: &JsonValue, dry: Bool, clock: &mut Cl
     j.endObj()
     return Ok(j.text())
   }
+  if (jHas(req,"nudge") && !this.classic.available()) {
+    val preview = this.geometry(index,req,fs,paths)?
+    return Ok(preview.with("id",req.get("id") ?: jsonNull()).stringify())
+  }
   if (this.live.available() && !this.classic.available()) {
     if (!hit || this.n[6u64] != index + 1u64) {
       val load = jsonObject().with("op",jsonStr("load")).with("scene",jsonStr(this.cfx[index].share())).with("asset_dir",jsonStr(this.assetDirs[index].share()))
@@ -257,14 +261,8 @@ partial fun Session.render(&mut this, req: &JsonValue, dry: Bool, clock: &mut Cl
     return Ok(reply.with("id",req.get("id") ?: jsonNull()).with("out",jsonStr(output)).stringify())
   }
   if (!this.bridge.available() && !this.classic.available()) {
-    var j = jsonWriter()
-    j.beginObj()
-    idOf(j, req)
-    j.kBool("ok", false)
-    j.kStr("error", noHelper("rendering (the GPU daemon out/cleverfx-rt --session)"))
-    planJson(j, plan)
-    j.endObj()
-    return Ok(j.text())
+    val preview = this.geometry(index,req,fs,paths)?
+    return Ok(preview.with("id",req.get("id") ?: jsonNull()).stringify())
   }
   this.n[1u64] = this.n[1u64] + 1u64
   this.n[2u64] = this.n[2u64] + 1u64

@@ -11,12 +11,12 @@ fun cameraRay(cam: &Camera, x: F64, y: F64): V3 {
 
 data PixelHit(val index: U64, val hit: Hit)
 
-partial fun tracePixel(sc: &AskScene, origin: V3, ray: V3): PixelHit {
+partial fun tracePixel(sc: &AskScene, origin: V3, ray: V3, moved: U64, delta: V3): PixelHit {
   var best = noHit()
   var obj = 0u64
   for (i in 0u64 until sc.objects.len) {
     if (sc.state[i] == 1u32 && !sc.objects[i].nocam) {
-      val h = shapeIntersect(sc.shapes[sc.shapeOf[i]],sc.meshes,origin,ray,if (best.ok) best.t else INF)
+      val h = shapeIntersect(sc.shapes[sc.shapeOf[i]],sc.meshes,if (moved == i) vsub(origin,delta) else origin,ray,if (best.ok) best.t else INF)
       if (h.ok && (!best.ok || h.t < best.t)) { best = h; obj = i }
     }
   }
@@ -33,7 +33,7 @@ partial fun Session.localPick(&mut this, req: &JsonValue, fs: &mut Fs, paths: &P
   for (k in 0u64 until this.scenes[index].objects.len) {
     if (!this.scenes[index].objects[k].nocam) { this.scenes[index].ensure(k,fs,paths)? }
   }
-  val hit = tracePixel(this.scenes[index],cam.pos,cameraRay(cam,x+0.5f64,y+0.5f64))
+  val hit = tracePixel(this.scenes[index],cam.pos,cameraRay(cam,x+0.5f64,y+0.5f64),0u64,vzero())
   var j = jsonWriter()
   j.beginObj()
   j.key("id"); j.value(req.get("id") ?: jsonNull())

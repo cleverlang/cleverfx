@@ -2,16 +2,9 @@ package cleverfx_cli
 import std.*
 import self.util.*
 
-// The launcher's helper: a loopback line service for what a CleverLang process cannot do
-// itself, which is starting other programs. `./cleverfx session|mcp` starts it and passes
-// CFX_HELPER_PORT and CFX_HELPER_TOKEN; without them the session serves what needs no other
-// process (.cfx scenes, ask, lint, tier planning) and reports the rest as unavailable.
-//
-// One request line `TOKEN \t verb \t arg...`, one reply line:
-//   ir   SCENE            -> ok \t RAW_IR_FILE \t hit|compiled \t MS       (compile a .clvr scene)
-//   gpu  JSON             -> the GPU daemon's reply line (out/cleverfx-rt --session)
-//   run  OUT ERR ARG...   -> status \t CODE                                (./cleverfx ARG...)
-
+// Each connection carries a single outstanding request. Native services
+// use plain JSON lines. The optional compatibility transport prefixes a
+// token and a verb for older installations.
 data Bridge(val token: String, val state: Buf<U64>, val direct: Bool)  // state: [port, connection]
 
 fun bridgeOf(args: &Args): Bridge {
@@ -34,7 +27,7 @@ fun directBridge(args: &Args, name: &String): Bridge {
 fun Bridge.available(&this): Bool = this.state[0u64] != 0u64
 
 fun noHelper(what: &String): String =
-  "${what} needs the launcher's helper (run through ./cleverfx session or ./cleverfx mcp)"
+  "${what} needs a connected renderer"
 
 // One request, one reply line (without its line break).
 partial fun Bridge.call(&mut this, net: &mut Net, line: &String): Result<String, String> {

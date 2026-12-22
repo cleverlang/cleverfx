@@ -413,7 +413,10 @@ partial fun Mcp.agentTool(&mut this, name: &String, args: &JsonValue, clock: &mu
       request = request.with("to",jsonNum(last))
     }
   }
-  val reply = this.session.liveCall(net,request)?
+  val reply = if ((see || preview) && !this.session.live.available() && !this.session.bridge.available()) {
+    val current = this.session.n[0u64]-1u64
+    this.session.geometry(current,request,fs,paths)?
+  } else this.session.liveCall(net,request)?
   requireOk(reply)?
   var result = reply.with("path",jsonStr(path))
   val clipped = jNum(reply,"clipped") ?: 0.0f64

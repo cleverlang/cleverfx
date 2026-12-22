@@ -199,6 +199,10 @@ partial fun viewportMain(
     puts(eout, "usage: cleverfx viewport <scene> [--port N] [--w W] [--h H]")
     return 2u8
   }
+  if (port == 0u64 || port > 65535u64 || height == 0u64 || width == 0u64 || width > 8388608u64 / height) {
+    puts(eout,"invalid port or viewport dimensions")
+    return 2u8
+  }
   val absScene = paths.abs(scene)
   var srcPath = absScene.share()
   if (isDir(fs, paths, srcPath)) { srcPath = pathJoin(srcPath, "src/main.clvr") }
@@ -209,8 +213,13 @@ partial fun viewportMain(
   var htmlPath = pathJoin(paths.repo, "viewport/index.html")
   if (!isFile(fs, paths, htmlPath)) { htmlPath = pathJoin(paths.pkgRoot, "viewport/index.html") }
   val htmlRes = readFile(fs, paths, htmlPath)
+  val allowRefine = args.envString("CFX_CLASSIC_PORT") != null || args.envString("CFX_HELPER_PORT") != null
   val indexHtml = when (htmlRes) {
-    is Ok -> str(htmlRes.value).replace("verified by recompiling","checked against scene declarations").utf8
+    is Ok -> {
+      val page = str(htmlRes.value).replace("verified by recompiling","checked against scene declarations")
+      // Only classic accumulates more samples on top of the last frame.
+      if (allowRefine) page.utf8 else page.replace("spp_total < 128","spp_total < 1").utf8
+    }
     is Err -> b"<html><body><h1>CleverFX Viewport</h1><p>viewport/index.html not found</p></body></html>"
   }
 
@@ -260,7 +269,7 @@ partial fun viewportMain(
               version = version + 1u64
               hasUndo = false
               conflict = true
-              sess = sessionNew(args)
+              for (k in 0u64 until sess.stamps.len) { sess.stamps[k] = "" }
               val refreshed = sess.resolve(vp.sceneAbs,clock,net,fs,paths)
               when (refreshed) {
                 is Ok -> { compileErr = "" }
@@ -343,6 +352,8 @@ partial fun viewportMain(
             r.kUint("spp", spp)
             val view = params.get("view")
             if (view != null && jIsObj(view)) { r.key("view"); r.value(view) }
+            val nudge = params.get("nudge")
+            if (nudge != null && jIsObj(nudge)) { r.key("nudge"); r.value(nudge) }
             val cont = jNum(params, "continue_from")
             if (cont != null && cont > 0.0f64) { r.kUint("continue_from", cont.truncU64()) }
             r.endObj()
