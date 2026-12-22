@@ -1,5 +1,6 @@
 package blendimport
 import std.strings.*
+import std.base64.*
 import std.io.*
 import cleverfx.scene.*
 import cleverfx.host.loaders.*
@@ -40,7 +41,7 @@ private fun fixture(ptr: U64, big: Bool): Bytes {
   b
 }
 
-fun selfTest(): Result<U64, String> {
+fun selfTest(fs: &mut Fs): Result<U64, String> {
   var magic = Bytes()
   putU32(magic, 0xfd2fb528u32)
   if (compression(magic) != "zstd") { return Err("zstd magic") }
@@ -67,6 +68,15 @@ fun selfTest(): Result<U64, String> {
     val sample = path.at(t)
     if (sample[1u64] != (if (t < 3.0f32) t else 3.0f32)) { return Err("linear interpolation") }
   }
+  val usd = "point3f[] points = [(0,0,0),(1,0,0),(0,1,0)] int[] faceVertexCounts = [3] int[] faceVertexIndices = [0,1,2]"
+  val triangle = usdMesh(usd,true)?
+  val doc = glbOpen(triangle)?
+  val json = textOf(triangle,20u64,doc.binAt-8u64)
+  val uri = base64Encode(triangle.sub(doc.binAt,doc.binLen))
+  val gltf = json.replace("\"buffers\":[{","\"buffers\":[{\"uri\":\"data:application/octet-stream;base64,$uri\",")
+  val bundled = bundleGltf(fs,"triangle.gltf",gltf.utf8)?
+  val mesh = glbLoad(bundled,"")?
+  if (mesh.triCount() != 1u64 || mesh.vertexCount() != 3u64) { return Err("USD to GLB and embedded glTF round trip") }
   Ok(4u64)
 }
 

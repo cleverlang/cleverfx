@@ -3,6 +3,15 @@
 version 1
 toolchain clever sha256:04b431f099885c16eabc88c462e8e3571de519cd1b45316750944ff1be798a02
 dep cleverfx
+  def cleverfx::/host/loaders::CFXV_F16_DENSITY const code=sha256:277e57040c66dc65c1499eb0539a65c80edb00280c00298d7cf63e03bd77e927 spec=sha256:b3286a98c283ffe5e8fc79b75c83599b324678821b2ebaf2ddb33d6975948703
+  def cleverfx::/host/loaders::CFXV_F16_TEMPERATURE const code=sha256:e01b2290ad326a3aa0ff5343dd4d16b0ab795cdd21e0bfb6ccf289db28b8c36c spec=sha256:b3286a98c283ffe5e8fc79b75c83599b324678821b2ebaf2ddb33d6975948703
+  def cleverfx::/host/loaders::CFXV_HEADER const code=sha256:8d1146fd1f0aed2c5f327856c6c443c8da4e561acabbfa100017bde7d65c0553 spec=sha256:b3286a98c283ffe5e8fc79b75c83599b324678821b2ebaf2ddb33d6975948703
+  def cleverfx::/host/loaders::CFXV_Z_UP const code=sha256:1e0ff485ccfa95fbea4e415e9258d8bb2c8e8c995378dde7400671713a97ed79 spec=sha256:b3286a98c283ffe5e8fc79b75c83599b324678821b2ebaf2ddb33d6975948703
+  def cleverfx::/host/loaders::CfxvFile data code=sha256:1567418f0e87fa86b24e5adc0157e1dc6d9be758284b3217360adef79ad51aa6 spec=sha256:861c66e2817fdc00ec6c4b692f83db0c89887833487dc640dd737b3d95db20a7
+  def cleverfx::/host/loaders::CfxvFile$fps fun code=sha256:07a599c3a03a591c7e96a5430ca03c2aa24c8fbd3e55eeeeb5a076c16048281f spec=sha256:6e1c9dafe4e4f6e67b3587c7b369b1e0b1b8de84d1c4153da24254d521cfbefd sig=(&cleverfx::/host/loaders::CfxvFile): F64
+  def cleverfx::/host/loaders::CfxvFile$hasTemperature fun code=sha256:81e2002fc76d002cd0ce30930f3f4c98de716f835d5012e8e9162ccb820b77d2 spec=sha256:6e1c9dafe4e4f6e67b3587c7b369b1e0b1b8de84d1c4153da24254d521cfbefd sig=(&cleverfx::/host/loaders::CfxvFile): Bool
+  def cleverfx::/host/loaders::CfxvFile$voxels fun code=sha256:a872f065f7c455d64191db9d376677e4e49dda804d1a84efe95e133d87cb51e2 spec=sha256:6e1c9dafe4e4f6e67b3587c7b369b1e0b1b8de84d1c4153da24254d521cfbefd sig=(&cleverfx::/host/loaders::CfxvFile): U64
+  def cleverfx::/host/loaders::CfxvFile$zUp fun code=sha256:bdc4e8359c0b10af4791b47f5c85bc2a397dfa752e683ea45ed1082ecf85fbd7 spec=sha256:6e1c9dafe4e4f6e67b3587c7b369b1e0b1b8de84d1c4153da24254d521cfbefd sig=(&cleverfx::/host/loaders::CfxvFile): Bool
   def cleverfx::/host/loaders::GLB_MAX_TRIANGLES const code=sha256:29714cfe9a7c291222ac17bade45f398a58f9402d714da133a06d8dd6ca0137f spec=sha256:b3286a98c283ffe5e8fc79b75c83599b324678821b2ebaf2ddb33d6975948703
   def cleverfx::/host/loaders::GLB_MAX_VERTICES const code=sha256:9b210160fa86d2a0b5b50e766c8230d04ced95ace56c1c0f033fe9029f4e4463 spec=sha256:b3286a98c283ffe5e8fc79b75c83599b324678821b2ebaf2ddb33d6975948703
   def cleverfx::/host/loaders::GLB_MAX_VIEWLESS const code=sha256:da4c634aaff90f5b3511e799a30fe3230b190df11b49f330c513352285f02055 spec=sha256:b3286a98c283ffe5e8fc79b75c83599b324678821b2ebaf2ddb33d6975948703
@@ -20,6 +29,7 @@ dep cleverfx
   def cleverfx::/host/loaders::Vec3f data code=sha256:955858423424af380219d6d317eb60c59da79c7ec5381e1f83c9407c7d728d39 spec=sha256:e8b27054bd09944e8c1b0bed462aa03bc57aded1759878f90f687dcd2523a409
   def cleverfx::/host/loaders::beU16 fun code=sha256:4ec4d45c1487066951702aeb8b4f0a30928fd9e5e79671d0afc9b17ce55d0bba spec=sha256:84a4586f705b253c53a0334c51814c2b2475bfaa415bb7d1f722338581d40f53 sig=(&Slice<U8>, U64): U32
   def cleverfx::/host/loaders::beU32 fun code=sha256:070ce0efb21970fe8640b367249f1cdc2d2ff278368062c5a37195a1d5ef67bb spec=sha256:84a4586f705b253c53a0334c51814c2b2475bfaa415bb7d1f722338581d40f53 sig=(&Slice<U8>, U64): U32
+  def cleverfx::/host/loaders::cfxvOpen fun code=sha256:db74b4b045c574670794231952082e08dcca7e807296e79ffe46b7577e2d5354 spec=sha256:6e1c9dafe4e4f6e67b3587c7b369b1e0b1b8de84d1c4153da24254d521cfbefd sig=(&Slice<U8>): Result<cleverfx::/host/loaders::CfxvFile, Bytes>
   def cleverfx::/host/loaders::crcTable fun code=sha256:c6c4a18b28d96b457ed92f434188f00de2fe76c816b7b532d9b92e57ce467ab7 spec=sha256:2f14855bd8e7a11fe42d40e09c1ecbb006104829b6980dcab08d116700da3bc2 sig=(): Buf<U32>
   def cleverfx::/host/loaders::crcUpdate fun code=sha256:a7f1f7e0d77bb5530cd2a028e6e2e698fe93bc610faa20a9f429bbfb1756293a spec=sha256:3cac3bf629b824e4a854010f97bcef2dc967db03365ee24b3dde6995536a8b1f sig=(&Buf<U32>, U32, &Slice<U8>, U64, U64): U32
   def cleverfx::/host/loaders::finite32 fun code=sha256:7904e42b7ed2c67d8b15ca187cbc881c110561740fff57a119d280e4cea3e544 spec=sha256:6e1c9dafe4e4f6e67b3587c7b369b1e0b1b8de84d1c4153da24254d521cfbefd sig=(F32): Bool
@@ -75,6 +85,7 @@ dep cleverfx
   def cleverfx::/host/loaders::leU16 fun code=sha256:ba04a34ecdb2ac6655445ca475ca6b266f97996102aa244c65f758db89c75627 spec=sha256:84a4586f705b253c53a0334c51814c2b2475bfaa415bb7d1f722338581d40f53 sig=(&Slice<U8>, U64): U32
   def cleverfx::/host/loaders::leU32 fun code=sha256:fca24bb75f5322df8dbf4908fde02af115a43f431bcb1fb1652553f56de64832 spec=sha256:84a4586f705b253c53a0334c51814c2b2475bfaa415bb7d1f722338581d40f53 sig=(&Slice<U8>, U64): U32
   def cleverfx::/host/loaders::leU64 fun code=sha256:02ce16288ec757091a5f9db91a2ee530d0a0a4a667db9d940dc7e258d4f7f468 spec=sha256:84a4586f705b253c53a0334c51814c2b2475bfaa415bb7d1f722338581d40f53 sig=(&Slice<U8>, U64): U64
+  def cleverfx::/host/loaders::leVec3 fun code=sha256:50c0a675747b80df7d94510eb2ee174ae01e9e0e55455be35e3b4ba6000051ff spec=sha256:84a4586f705b253c53a0334c51814c2b2475bfaa415bb7d1f722338581d40f53 sig=(&Slice<U8>, U64): cleverfx::/host/loaders::Vec3f
   def cleverfx::/host/loaders::meshComponentKeys fun code=sha256:4b7a8d4c26f5ce813651f45f877476528b43f4fa43e8365f6d74b076394d7c08 spec=sha256:84a4586f705b253c53a0334c51814c2b2475bfaa415bb7d1f722338581d40f53 sig=(U64, &Buf<U32>): Buf<U32>
   def cleverfx::/host/loaders::meshFaceNormal fun code=sha256:962f591cd0aca2372f4f81f4ba5f3f90a25258686a85268dc3eb69eec90158e1 spec=sha256:ba2d689e7bbcf4f8900fc78f4ab032cf4b6104dee7e60cd6a13a70f452a33273 sig=(&Buf<F32>, U32, U32, U32): Array<F64, 3>
   def cleverfx::/host/loaders::meshTangents fun code=sha256:2fb00e2ea143999c43f71699f00859fac59989d02591ec73b660478048691b63 spec=sha256:3cac3bf629b824e4a854010f97bcef2dc967db03365ee24b3dde6995536a8b1f sig=(&Buf<F32>, &Buf<F32>, &Buf<F32>, &Buf<U32>, &mut Buf<F32>): Unit
@@ -179,6 +190,14 @@ dep std
   def Reduced data code=sha256:0967f9d0739722c64c0a9ed3a4e23a8412c2e220760f30c66520367527991b2c spec=sha256:e8b27054bd09944e8c1b0bed462aa03bc57aded1759878f90f687dcd2523a409
   def String$contains fun code=sha256:bdddc745e399ae71bdafa5c5788c615bc82c4f44a5d1f1039d08040f64ec30c6 spec=sha256:84a4586f705b253c53a0334c51814c2b2475bfaa415bb7d1f722338581d40f53 sig=(&Bytes, &Bytes): Bool
   def String$endsWith fun code=sha256:195d5f08eaa70b636dc6d378c4dd075ebc8132bb59d49caa39c24b038ef72c48 spec=sha256:84a4586f705b253c53a0334c51814c2b2475bfaa415bb7d1f722338581d40f53 sig=(&Bytes, &Bytes): Bool
+  def String$find fun code=sha256:28516f6ecdfe918170e343c192b4393b2d3273e86e21d110e0973ec856783182 spec=sha256:84a4586f705b253c53a0334c51814c2b2475bfaa415bb7d1f722338581d40f53 sig=(&Bytes, &Bytes): U64?
+  def String$findFrom fun code=sha256:19e905b8ebb269b559ff129a2a9c233570d4c1d43427524587020f9622a37571 spec=sha256:3b72eb78da2d892127d42b0e61245d2d00184a3280dea3321874eae174caea3a sig=(&Bytes, &Bytes, U64): U64?
+  def String$isBoundary fun code=sha256:a165788bb4fbf816a5b0aedda12435428012ae90082229ec794bc237c0923dfe spec=sha256:84a4586f705b253c53a0334c51814c2b2475bfaa415bb7d1f722338581d40f53 sig=(&Bytes, U64): Bool
+  def String$replace fun code=sha256:452bdca353fddf2fa340293f9f616b0b06a10d67b034f6c1f952ccca3f8e038e spec=sha256:3b72eb78da2d892127d42b0e61245d2d00184a3280dea3321874eae174caea3a sig=(&Bytes, &Bytes, &Bytes): Bytes
+  def String$rfind fun code=sha256:7f9fb1eedf258fd631973528aebeeb0c8728cfbe11b2367c8d208da6f5bbe61b spec=sha256:84a4586f705b253c53a0334c51814c2b2475bfaa415bb7d1f722338581d40f53 sig=(&Bytes, &Bytes): U64?
+  def String$slice fun code=sha256:c2b77f74b02089a05ab2b1b7080b4ac63333e0a56d3e827381096721d2a6594a spec=sha256:3b72eb78da2d892127d42b0e61245d2d00184a3280dea3321874eae174caea3a sig=(&Bytes, U64, U64): Bytes?
+  def String$split fun code=sha256:41f9f553d7a81db17b8c997c042255ab33853e3f0156455f288e0030d8ec2ec0 spec=sha256:84a4586f705b253c53a0334c51814c2b2475bfaa415bb7d1f722338581d40f53 sig=(&Bytes, &Bytes): StringList
+  def String$startsWith fun code=sha256:59fed9c44c64795ea798fb4a4c5c7a6659d3927703dc5879bd96a78357e2b120 spec=sha256:84a4586f705b253c53a0334c51814c2b2475bfaa415bb7d1f722338581d40f53 sig=(&Bytes, &Bytes): Bool
   def String$toLowerAscii fun code=sha256:5ecb4567cddf144cdc18f3f26ecfec5b824beae88dee2a61f7072562cad6b9a5 spec=sha256:6e1c9dafe4e4f6e67b3587c7b369b1e0b1b8de84d1c4153da24254d521cfbefd sig=(&Bytes): Bytes
   def StringBuilder data code=sha256:ee8acf326dedad525ad3edb685d1ef569469b30171e65be54e37ef219cc32913 spec=sha256:6ce234266b760a07bc7c90bb160b68a3206da2c22e1d6d344837eb4d74a668f8
   def StringBuilder$add fun code=sha256:56900124a4441fbcc59902cf54ffff5fd2799871df7f5b1ab09572d60212657e spec=sha256:84a4586f705b253c53a0334c51814c2b2475bfaa415bb7d1f722338581d40f53 sig=(&mut StringBuilder, &Bytes): Unit
@@ -190,7 +209,14 @@ dep std
   def StringBuilder$build fun code=sha256:fd97a28d9658a1d977cd0f9075bf92c9296928a78ad130773ae326123197a95d spec=sha256:6e1c9dafe4e4f6e67b3587c7b369b1e0b1b8de84d1c4153da24254d521cfbefd sig=(&StringBuilder): Bytes
   def StringBuilder$clear fun code=sha256:045f9ac043595344f6d883119760e06b0b3f5529c21ee5442278f24e8f4d74c0 spec=sha256:6e1c9dafe4e4f6e67b3587c7b369b1e0b1b8de84d1c4153da24254d521cfbefd sig=(&mut StringBuilder): Unit
   def StringBuilder$size fun code=sha256:2f85e8673ed43516601987b5077f4d259fe519ad77c0b32917204d9d4c79fb81 spec=sha256:6e1c9dafe4e4f6e67b3587c7b369b1e0b1b8de84d1c4153da24254d521cfbefd sig=(&StringBuilder): U64
+  def StringList data code=sha256:d69e1bfc7a982bbadcf096ec9b44da636c7f029ab1cbcfba685bb34eac044970 spec=sha256:3486f459d94cd8da0aa6b95d716baeeaaeec06bef9f541ff2b3fdd32a3f6a893
+  def StringList$add fun code=sha256:e6245971f495cfef8b5e1e3912e0181aa145c36cade180e1976e7bc64eb7052b spec=sha256:84a4586f705b253c53a0334c51814c2b2475bfaa415bb7d1f722338581d40f53 sig=(&mut StringList, &Bytes): Unit
+  def StringList$at fun code=sha256:5aa43c43fffb18ca210dd4763aca042e3dd9a779d3c342c7c3c85e798407012c spec=sha256:84a4586f705b253c53a0334c51814c2b2475bfaa415bb7d1f722338581d40f53 sig=(&StringList, U64): Bytes
+  def StringList$join fun code=sha256:842f162b73770ecdd7cdf9bc8dfc302a307d8fef96a98bf3cc56b4da09602fa5 spec=sha256:84a4586f705b253c53a0334c51814c2b2475bfaa415bb7d1f722338581d40f53 sig=(&StringList, &Bytes): Bytes
+  def StringList$size fun code=sha256:2bdace60bdffbd929942fc014a93d8eb849cade610abe7215bc354bc1608f602 spec=sha256:6e1c9dafe4e4f6e67b3587c7b369b1e0b1b8de84d1c4153da24254d521cfbefd sig=(&StringList): U64
   def U64$toStringRadix fun code=sha256:f888132cc35dada726d024047117e3fa903f519e5bc837a0b13d5e2e6fd0af26 spec=sha256:84a4586f705b253c53a0334c51814c2b2475bfaa415bb7d1f722338581d40f53 sig=(U64, U32): Bytes
+  def base64Decode fun code=sha256:71c20a5d261f0c8e341621b7e8376e93f03b4a319e532d0b4f7cb0ee839a29cd spec=sha256:6e1c9dafe4e4f6e67b3587c7b369b1e0b1b8de84d1c4153da24254d521cfbefd sig=(&Slice<U8>): Bytes?
+  def base64Encode fun code=sha256:aa2f7a7b29761d12acca5665ddb0f1fa49b37c9d6e8c8298edc856cd8a7db888 spec=sha256:6e1c9dafe4e4f6e67b3587c7b369b1e0b1b8de84d1c4153da24254d521cfbefd sig=(&Slice<U8>): Bytes
   def bnAdd fun code=sha256:42057d9c34831c3e1fc96f64deadf4e7bbcdca644b28e432a834818894cdd46e spec=sha256:84a4586f705b253c53a0334c51814c2b2475bfaa415bb7d1f722338581d40f53 sig=(&mut Buf<U64>, &Buf<U64>): Unit
   def bnAddSmall fun code=sha256:9befa68b868f2321926a7929e3c248b8451c96fdef839eb4745242650701702b spec=sha256:84a4586f705b253c53a0334c51814c2b2475bfaa415bb7d1f722338581d40f53 sig=(&mut Buf<U64>, U64): Unit
   def bnBit fun code=sha256:d6a2836594c3e69da2382599ca317e2ebc31942b19e6e71f34398068370c6422 spec=sha256:84a4586f705b253c53a0334c51814c2b2475bfaa415bb7d1f722338581d40f53 sig=(&Buf<U64>, U64): Bool
@@ -236,6 +262,12 @@ dep std
   def parseI64In fun code=sha256:f4fc19304b916e249fcdadd2c986289cb5f0c726d1e5dd3033872f222a5e8315 spec=sha256:ba2d689e7bbcf4f8900fc78f4ab032cf4b6104dee7e60cd6a13a70f452a33273 sig=(&Slice<U8>, U64, U64, U32): Result<I64, ParseError>
   def parseJsonBytes fun code=sha256:fcb14f3d79c68404899cac0aceb972eea99016ae0e5cb99013a4823b8e5fbf8d spec=sha256:266df03faa77bd8cb658904a5745f74b63491ff1598e5c510901deeb879301f8 sig=(&Slice<U8>): Result<JsonValue, JsonError>
   def remPio2 fun code=sha256:7b96a59653beafe448fc0ac46be490612778a0724c0eb508b48fb2436b301ab0 spec=sha256:6e1c9dafe4e4f6e67b3587c7b369b1e0b1b8de84d1c4153da24254d521cfbefd sig=(F64): Reduced
+  def std::/base64::base64::B64_DEC const code=sha256:b1beedd5d7d54f2bda80d7839b783b99c71ebf3b36ed2ae6f19837ef46f70aba spec=sha256:b3286a98c283ffe5e8fc79b75c83599b324678821b2ebaf2ddb33d6975948703
+  def std::/base64::base64::B64_PAIRS const code=sha256:8006d5338eefc8a1d44d43c343f71dd26a6daee636440a9fec4a5c2288412515 spec=sha256:b3286a98c283ffe5e8fc79b75c83599b324678821b2ebaf2ddb33d6975948703
+  def std::/base64::base64::b64Chars fun code=sha256:dbcec9514622adc997ef3095aae4ce0cd415b32c4c6e8fac9525f675a901c316 spec=sha256:6e1c9dafe4e4f6e67b3587c7b369b1e0b1b8de84d1c4153da24254d521cfbefd sig=(Vec<U8, 16>): Vec<U8, 16>
+  def std::/base64::base64::b64Decode64 fun code=sha256:442d2043dae1a661433d512112cb78eaac6b913a33ac3d71af3a05c036a88e7e spec=sha256:84a4586f705b253c53a0334c51814c2b2475bfaa415bb7d1f722338581d40f53 sig=(&mut Array<U8, 48>, &Array<U8, 64>): Vec<U8, 16>
+  def std::/base64::base64::b64Encode48 fun code=sha256:a353e48c99a90ed5ad25a804c9f86729b271377cd1dfb602511774069ac5a301 spec=sha256:84a4586f705b253c53a0334c51814c2b2475bfaa415bb7d1f722338581d40f53 sig=(&mut Array<U8, 64>, &Array<U8, 48>): Unit
+  def std::/base64::base64::b64Values fun code=sha256:a9e1e780b403830e8f20b0095565404e8f19c6e91eb734a3dece1dc79152d7cd spec=sha256:6e1c9dafe4e4f6e67b3587c7b369b1e0b1b8de84d1c4153da24254d521cfbefd sig=(Vec<U8, 16>): Vec<U8, 16>
   def std::/json::json::JE_BAD_ESCAPE const code=sha256:cc7c5992d04111bb7b0db652591722ca3a571717fae32a26adc8722add453322 spec=sha256:b3286a98c283ffe5e8fc79b75c83599b324678821b2ebaf2ddb33d6975948703
   def std::/json::json::JE_BAD_NUMBER const code=sha256:f368c4369c76a833c3cf8201cb4f6f6a542faf3acf23c1a965844473f8d6857c spec=sha256:b3286a98c283ffe5e8fc79b75c83599b324678821b2ebaf2ddb33d6975948703
   def std::/json::json::JE_BAD_STRING const code=sha256:5bcc4fe3567b9fdd3cd1894d8f9e7f8d744b7cd2607247e7324e1886e0ffce59 spec=sha256:b3286a98c283ffe5e8fc79b75c83599b324678821b2ebaf2ddb33d6975948703
@@ -338,6 +370,8 @@ dep std
   def std::/strings::strings::bytesAt fun code=sha256:602590ad399059a19321f59a77dfb6995981ff45fd2e2c5573b46b9b196ee228 spec=sha256:3b72eb78da2d892127d42b0e61245d2d00184a3280dea3321874eae174caea3a sig=(&Slice<U8>, U64, &Slice<U8>): Bool
   def std::/strings::strings::bytesFind fun code=sha256:fa3110dcb09e2a8a013b0a8ff2f69078b6783bcdacdcb383731121ea7f30ea32 spec=sha256:3b72eb78da2d892127d42b0e61245d2d00184a3280dea3321874eae174caea3a sig=(&Slice<U8>, &Slice<U8>, U64): U64?
   def std::/strings::strings::bytesFind64 fun code=sha256:54e64d0e2038e2d4aeb7411f64cedd0e87f202f2fc9ede9dc19389e67f7fc0b8 spec=sha256:3aa89590b4c670fc4bf054cdbfb5548deca3e7946bcfe7167048d5213303a4b0 sig=(&Slice<U8>, &Slice<U8>, U64, U64, Vec<U8, 64>, Vec<U8, 64>): U64?
+  def std::/strings::strings::bytesRange fun code=sha256:e729722298f866190cf1fa545f6dc7ed697285f858630a2171aa6f182de0cfda spec=sha256:3b72eb78da2d892127d42b0e61245d2d00184a3280dea3321874eae174caea3a sig=(&Slice<U8>, U64, U64): Bytes
+  def std::/strings::strings::bytesRfind fun code=sha256:f959dbf1a8d8f192464f72439b1c2ac1b9486d77cd2ee00892ae6e4f0e24cd8c spec=sha256:84a4586f705b253c53a0334c51814c2b2475bfaa415bb7d1f722338581d40f53 sig=(&Slice<U8>, &Slice<U8>): U64?
   def std::/strings::strings::bytesSame fun code=sha256:7a16686cd0b7fd6fb97979b58e1726e1f17f85f2db4b7ca7ab18448ff4be8bb7 spec=sha256:84a4586f705b253c53a0334c51814c2b2475bfaa415bb7d1f722338581d40f53 sig=(&Slice<U8>, &Slice<U8>): Bool
   def std::/strings::strings::digitRun fun code=sha256:e2fc72086503d8047531ec75d25a2b7085830f1065380b87c6b4fb6e61117bb0 spec=sha256:6e1c9dafe4e4f6e67b3587c7b369b1e0b1b8de84d1c4153da24254d521cfbefd sig=(U64): U64
   def std::/strings::strings::digitValue fun code=sha256:c97eff5a43823c37b093a80a95dd62ea84f1505d779cb41f5182339a42d757ac spec=sha256:6e1c9dafe4e4f6e67b3587c7b369b1e0b1b8de84d1c4153da24254d521cfbefd sig=(U8): U64
@@ -359,6 +393,7 @@ dep std
   def std::/strings::strings::sbRadixGen fun code=sha256:7d3deab9455433ab8dc6d60365e995e94896490f7ba70823208b6e53eb8cc814 spec=sha256:3b72eb78da2d892127d42b0e61245d2d00184a3280dea3321874eae174caea3a sig=(&mut Bytes, U64, U32): Unit
   def std::/strings::strings::searchRank fun code=sha256:5a49266f87e42292f1097618837bbaf34e7e7b7d7ec88949103efa4b0825972f spec=sha256:6e1c9dafe4e4f6e67b3587c7b369b1e0b1b8de84d1c4153da24254d521cfbefd sig=(U8): U8
   def stringBuilder fun code=sha256:e0a7a398e508cdba1dd084c75422e3ab5ccd88020ee4af7d168ae6b0df3236c1 spec=sha256:2f14855bd8e7a11fe42d40e09c1ecbb006104829b6980dcab08d116700da3bc2 sig=(): StringBuilder
+  def stringList fun code=sha256:374f3f3add703378f16fbd24e37fac0ca367dd3f7025f73abd8aeb8198fe62ec spec=sha256:2f14855bd8e7a11fe42d40e09c1ecbb006104829b6980dcab08d116700da3bc2 sig=(): StringList
   def twoOverPi const code=sha256:315350c9fab64a5d80bd1ac62eed9004b58258009d9ba4a88dec3f25c7274e92 spec=sha256:b3286a98c283ffe5e8fc79b75c83599b324678821b2ebaf2ddb33d6975948703
   def utf8Encode fun code=sha256:7a660559700f08defc051eda2687673608523384a7c4eb2f761138ff1fbc1812 spec=sha256:84a4586f705b253c53a0334c51814c2b2475bfaa415bb7d1f722338581d40f53 sig=(&mut Bytes, U32): Bool
   def zeroBytes fun code=sha256:96dd22f9bbfbdd96fa29361dfa86d0c1611d076dd5e905da2362ceb6e4dd5593 spec=sha256:6e1c9dafe4e4f6e67b3587c7b369b1e0b1b8de84d1c4153da24254d521cfbefd sig=(U64): U64

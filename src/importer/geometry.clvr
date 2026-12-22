@@ -193,13 +193,18 @@ fun glbAsset(g: &Geometry, p: &Buf<Vec3>, slot: U64, flip: Bool): Bytes {
   val n = offset/32u64
   bin.append(indices)
   val json = "{\"asset\":{\"version\":\"2.0\"},\"scene\":0,\"scenes\":[{\"nodes\":[0]}],\"nodes\":[{\"mesh\":0}],\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0,\"NORMAL\":1,\"TEXCOORD_0\":2},\"indices\":3,\"material\":0}]}],\"materials\":[{\"pbrMetallicRoughness\":{\"metallicFactor\":0}}],\"buffers\":[{\"byteLength\":${bin.len}}],\"bufferViews\":[{\"buffer\":0,\"byteLength\":$offset,\"byteStride\":32},{\"buffer\":0,\"byteOffset\":$offset,\"byteLength\":${indices.len}}],\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":$n,\"type\":\"VEC3\",\"min\":${jsonVec(low)},\"max\":${jsonVec(high)}},{\"bufferView\":0,\"byteOffset\":12,\"componentType\":5126,\"count\":$n,\"type\":\"VEC3\"},{\"bufferView\":0,\"byteOffset\":24,\"componentType\":5126,\"count\":$n,\"type\":\"VEC2\"},{\"bufferView\":1,\"componentType\":5125,\"count\":${indices.len/4u64},\"type\":\"SCALAR\"}]}"
+  wrapGlb(json,bin)
+}
+
+fun wrapGlb(json: &String, bin: &Bytes): Bytes {
   val bytes = json.utf8
   val length = align4(bytes.len)
   var out = Bytes()
-  out.append(b"glTF"); putU32(out,2u32); putU32(out,(28u64 + length + bin.len).truncU32())
+  out.append(b"glTF"); putU32(out,2u32); putU32(out,(28u64 + length + align4(bin.len)).truncU32())
   putU32(out,length.truncU32()); out.append(b"JSON"); out.append(bytes)
   for (i in bytes.len until length) { out.push(32u8) }
-  putU32(out,bin.len.truncU32()); out.append(b"BIN"); out.push(0u8); out.append(bin)
+  putU32(out,align4(bin.len).truncU32()); out.append(b"BIN"); out.push(0u8); out.append(bin)
+  putZeros(out,align4(bin.len)-bin.len)
   out
 }
 

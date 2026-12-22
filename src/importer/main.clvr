@@ -62,8 +62,8 @@ fun openBlend(fs: &mut Fs, file: &String): Result<Blend,String> {
 fun run(fs: &mut Fs, args: &Args): Result<String,String> {
   val file = String.fromUtf8(args.bytes(0u64)) ?: ""
   if (file == "--test") {
-    val passed = selfTest()?
-    return Ok("PASS ${passed} SDNA layouts, truncation, compression and interpolation")
+    val passed = selfTest(fs)?
+    return Ok("PASS ${passed} SDNA layouts, truncation, compression, interpolation, USD and glTF")
   }
   val dir = String.fromUtf8(args.bytes(1u64)) ?: ""
   if (file == "" || dir == "") { return Err("usage: blendimport FILE DIR --cleverfx PATH [--frame N | --animate] [--force]") }
@@ -99,6 +99,12 @@ fun run(fs: &mut Fs, args: &Args): Result<String,String> {
     } else { return Err("unknown or incomplete option $opt") }
   }
   if (animate && at != null) { return Err("choose --frame or --animate") }
+  val parts = file.toLowerAscii().split(".")
+  val ext = parts.at(parts.size()-1u64)
+  if (ext == "glb" || ext == "gltf" || ext == "usd" || ext == "usda" || ext == "vdb" || ext == "cfxvol") {
+    val asset = interchange(fs,file,ext)?
+    return save(fs,dir,dep,asset,force)
+  }
   val d = openBlend(fs,file)?
   val output = convert(d,animate,at)?
   save(fs,dir,dep,output,force)
