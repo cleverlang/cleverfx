@@ -216,6 +216,7 @@ def main(setter):
         for name, abbe in ("red", 0), ("reddisp", 20):
             (d / f"{name}.cfx").write_text(STAINED.format(abbe))
             ask += [{"op": "load", "scene": str(d / f"{name}.cfx")}, {"op": "render", "out": str(d / "a.png"), "linear": str(d / f"{name}.pfm"), "w": 64, "h": 64, "spp": 1024, "denoise": False}]
+        ask += [{"op": "load", "scene": str(d / "slab.cfx")}, {"op": "render", "out": str(d / "a.png"), "linear": str(d / "many.pfm"), "w": 64, "h": 64, "spp": 256, "photons": 4, "denoise": False}]
         (d / "flag.cfxdeform").write_bytes(flag())
         (d / "quad.png").write_bytes(quad())
         (d / "cloth.cfx").write_text(CLOTH.format(canvas_rect(), canvas_picture()))
@@ -252,7 +253,7 @@ def main(setter):
         cubes = {k: centre(k + ".pfm") for k in ("absorb0", "absorb0.5", "scatter0", "scatter0.5")}
         bodies = centre("bodies.pfm", 3)
         dust = {k: centre(k + ".pfm") for k in ("dark0.5", "dark2", "white2")}
-        floor = {k: centre(k + ".pfm", 16) for k in ("lamp0", "slab0", "clear0")}
+        floor = {k: centre(k + ".pfm", 16) for k in ("lamp0", "slab0", "clear0")} | {"many": centre("many.pfm", 16)}
         red = {k: [centre(k + ".pfm", 16, c)[0] for c in range(3)] for k in ("red", "reddisp")}
         cloth = {k: centre(k + ".pfm", 4) for k in ("cloth0.25", "cloth0.75")}
         shown = zlib.decompressobj().decompress((d / "cloth0.25.png").read_bytes().split(b"IDAT", 1)[1])
@@ -303,6 +304,7 @@ def main(setter):
     near = lambda v, by: ([v[0] * (1 - by)], [v[0] * (1 + by)])
     check("caustics: the same light, carried by photons through glass", floor["clear0"], *near(floor["lamp0"], .01))
     check("caustics: the same, one wavelength a photon", floor["slab0"], *near(floor["lamp0"], .02))
+    check("caustics: the same, four photons a sample", floor["many"], *near(floor["lamp0"], .02))
     check("dispersion keeps the colour of a clamped lamp", red["reddisp"], [v * .97 for v in red["red"]], [v * 1.03 for v in red["red"]])
     check("cloth: a quarter of the way up, below the centre", cloth["cloth0.25"], [.9999], [1.0001])
     check("cloth: three quarters, in front of it", cloth["cloth0.75"], [0], [.0001])

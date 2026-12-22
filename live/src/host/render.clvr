@@ -5,7 +5,7 @@ import cleverfx.hal.*
 import cleverfx.host.loaders.*
 
 data Shot(val w: U64, val h: U64, val spp: U64, val denoise: Bool, val film: Bool, val agx: Bool,
-  val exposure: F64, val seed: U64, val view: View, val keep: F64, val see: U64)
+  val exposure: F64, val seed: U64, val view: View, val keep: F64, val see: U64, val photons: U64)
 data Times(val trace: U64, val denoise: U64, val gpu: U64, val exposure: F64)
 fun camera(b: &mut Buf<U8>, q: Shot) {
   val v = q.view
@@ -175,9 +175,9 @@ fun render(
       is Ok -> {}
     }
     val caustic = (s.features & CAUSTICS) != 0u32
-    val shots = smaller(d.limit, px * q.spp)
-    val photonStart = px * firstRound * per
-    val photonEnd = px * smaller(q.spp, endRound * per)
+    val shots = smaller(d.limit, px * q.spp * q.photons)
+    val photonStart = px * firstRound * per * q.photons
+    val photonEnd = px * smaller(q.spp, endRound * per) * q.photons
     val volleys = if (caustic)(photonEnd - photonStart + shots - 1) / shots else 0u64
     val wipe = caustic && d.capacity[R_SPLAT] < px * 12
     if (!buffers(
@@ -235,7 +235,9 @@ fun render(
     for (j in 0u64 until volleys) {
       val i = waves + j + 1
       val count = smaller(shots, photonEnd - photonStart - j * shots)
-      u(b, 2, 1); u(b, 3, 0); u(b, 5, photonStart + j * shots); u(b, 6, count); u(b, 11, 0)
+      val firstPhoton = photonStart + j * shots
+      u(b, 2, q.photons); u(b, 3, firstPhoton / 4294967296); u(b, 5, firstPhoton % 4294967296)
+      u(b, 6, count); u(b, 11, 0)
       if (!h.bufferWrite(d.ids[R_FRAME], i * 256, b) || !volley(
         d,
         h,

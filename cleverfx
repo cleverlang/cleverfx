@@ -400,18 +400,18 @@ live_request() {
       --no-overlay) extra+=',"overlay":false'; continue ;;
       --motion-blur) extra+=',"shutter":0.5'; continue ;;
       --no-fx) extra+=',"denoise":false'; continue ;;
-      --w|--h|--spp|--fps|--frames|--exposure|--temporal|--bitrate|--adaptive|--oidn-q|--denoiser|--grade|--codec|--dump-frame|--dump-linear) ;;
+      --w|--h|--spp|--fps|--frames|--exposure|--temporal|--bitrate|--photons|--adaptive|--oidn-q|--denoiser|--grade|--codec|--dump-frame|--dump-linear) ;;
       *) echo "$a"; return 1 ;;
     esac
     [[ $# -ge 1 ]] || { echo "$a without a value"; return 1; }
     case "$a" in
       --denoiser|--grade|--codec|--oidn-q) ;;
-      --w|--h|--spp|--fps|--frames|--bitrate|--dump-frame|--dump-linear) [[ "$1" =~ ^[0-9]+$ ]] || { echo "$a $1"; return 1; } ;;
+      --w|--h|--spp|--fps|--frames|--bitrate|--photons|--dump-frame|--dump-linear) [[ "$1" =~ ^[0-9]+$ ]] || { echo "$a $1"; return 1; } ;;
       *) [[ "$1" =~ ^[0-9]*\.?[0-9]+$ ]] || { echo "$a $1"; return 1; } ;;
     esac
     case "$a" in
       --w) w=$1 ;; --h) h=$1 ;; --spp) spp=$1 ;; --fps) fps=$1 ;; --frames) frames=$1 ;;
-      --exposure|--temporal|--bitrate) extra+=",\"${a#--}\":$(awk -v x="$1" 'BEGIN { printf "%g", x }')" ;;
+      --exposure|--temporal|--bitrate|--photons) extra+=",\"${a#--}\":$(awk -v x="$1" 'BEGIN { printf "%g", x }')" ;;
       --adaptive|--oidn-q) ;; # every pixel gets all of its samples, at the best denoiser quality
       --denoiser) case "$1" in oidn) ;; none) extra+=',"denoise":false' ;; *) echo "--denoiser $1"; return 1 ;; esac ;;
       --grade) case "$1" in none|agx|film|film-agx) grade=$1 ;; *) echo "--grade $1"; return 1 ;; esac ;;

@@ -1856,7 +1856,7 @@ fun wfPhoton(@builtin(global_invocation_id) gid: UInt3, @specialize(0) feats: U3
   if (k < frame.tilesPerWave) {
     val index = frame.firstTile +% k
     // Blocks of 65536 photons, each stratified over position, direction and choice together.
-    val rng = PathRng(index >> 16u32, 0x7a5cu32, hash32(frame.seed +% 0x7f4a7c15u32), index & 65535u32)
+    val rng = PathRng(index >> 16u32, 0x7a5cu32, hash32((frame.seed +% 0x7f4a7c15u32) ^ (frame.first *% 0x9e3779b9u32)), index & 65535u32)
     val head = photons[0u32]
     val pickU = sample2(blueNoise, rng, 160u32)
     var li = 0u32
@@ -1969,10 +1969,10 @@ fun wfPhoton(@builtin(global_invocation_id) gid: UInt3, @specialize(0) feats: U3
               val x = ((dot(dc, right) / frame.tanX - frame.shiftX) + 1.0) * 0.5 * F32(frame.width)
               val y = (1.0 - (dot(dc, up) / frame.tanY - frame.shiftY)) * 0.5 * F32(frame.height)
               if (x >= 0.0 && y >= 0.0 && x < F32(frame.width) && y < F32(frame.height)) {
-                // A photon per pixel and sample: the sum over all of them is the pixel's sum of samples.
+                // frame.samples photons per pixel and sample: their sum is the pixel's sum of samples.
                 val cosT = along / dist
                 if ((feats & 32u32) != 0u32 && committed) { beta = beta * specWeight(lambda) }
-                val w = beta * (1.0 / (4.0 * frame.tanX * frame.tanY * dist * dist * cosT * cosT * cosT))
+                val w = beta * (1.0 / (F32(frame.samples) * 4.0 * frame.tanX * frame.tanY * dist * dist * cosT * cosT * cosT))
                 val look = v * (1.0 / dist)
                 paths[k] = PathState(eye.x, eye.y, eye.z, 1.0, look.x, look.y, look.z, 0.0, w.x, w.y, w.z, 0.0, 0.0, 0.0, 0.0, 0.0,
                                      -d.x, -d.y, -d.z, dist, 0.0, 0.0, fStraight() | fSpecular() | counts,
