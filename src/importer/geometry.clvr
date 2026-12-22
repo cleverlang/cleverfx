@@ -1,0 +1,207 @@
+package blendimport
+import std.*
+import cleverfx.math.*
+import cleverfx.host.loaders.*
+
+data Corner(val v: U64, val u: F32, val t: F32)
+data Face(val start: U64, val n: U64, val slot: U64, val smooth: Bool)
+data Geometry(val points: Buf<Vec3>, val corners: Buf<Corner>, val faces: Buf<Face>, val slots: Buf<U64>,
+  val normals: Buf<Vec3>, val weights: Ref)
+
+fun layer(d: &Blend, m: Ref, domain: &String, name: &String, code: U64): Ref {
+  val a = d.ptr(d.field(m,domain),"layers")
+  for (i in 0u64 until d.records(a)) {
+    val x = d.item(a,i)
+    if ((name != "" && d.str(x,"name") == name) || d.number(x,"type") == code) { return d.ptr(x,"data") }
+  }
+  Ref()
+}
+
+fun attribute(d: &Blend, m: Ref, domain: &String, name: &String): Ref {
+  val store = d.field(m,"attribute_storage")
+  val a = d.ptr(store,"dna_attributes")
+  var uv = Ref()
+  for (i in 0u64 until d.records(a)) {
+    val x = d.item(a,i)
+    val key = d.stringAt(d.ptr(x,"name"))
+    if (key == name) { return d.ptr(d.ptr(x,"data"),"data") }
+    if (name == "UVMap" && d.number(x,"domain") == 3u64 && d.number(x,"data_type") == 6u64) {
+      uv = d.ptr(d.ptr(x,"data"),"data")
+    }
+  }
+  if (uv.p != 0u64) { return uv }
+  layer(d,m,domain,name,if (name == "UVMap") 49u64 else 999u64)
+}
+
+fun signedNormal(v: U64): F32 = v.truncI16().toF32() / 32767.0f32
+
+fun geometry(d: &Blend, m: Ref): Result<Geometry,String> {
+  val nv = d.number(m,"totvert",d.number(m,"verts_num"))
+  val np = d.number(m,"totpoly",d.number(m,"faces_num"))
+  val nf = if (np > 0u64) np else d.number(m,"totface")
+  if (nv == 0u64 || nv > 8000000u64 || nf == 0u64 || nf > 8000000u64) { return Err("empty or oversized mesh") }
+  val pos = attribute(d,m,"vdata","position")
+  var verts = d.ptr(m,"mvert")
+  if (verts.p == 0u64) { verts = layer(d,m,"vdata","",0u64) }
+  if (pos.end - pos.p < nv*12u64 && d.records(verts) < nv) { return Err("missing vertex data") }
+  var points = Buf<Vec3>()
+  var normals = Buf<Vec3>()
+  val norm = attribute(d,m,"vdata","normal")
+  for (i in 0u64 until nv) {
+    if (pos.p != 0u64) {
+      points.push(d.vec(pos,i*3u64))
+      normals.push(d.vec(norm,i*3u64))
+    } else {
+      val v = d.item(verts,i)
+      points.push(d.vec(d.field(v,"co")))
+      val no = d.field(v,"no")
+      normals.push(v3(signedNormal(d.uint(no,0u64,2u64)),signedNormal(d.uint(no,2u64,2u64)),signedNormal(d.uint(no,4u64,2u64))))
+    }
+  }
+  var offsets = d.ptr(m,"poly_offset_indices")
+  if (offsets.p == 0u64) { offsets = d.ptr(m,"face_offset_indices") }
+  val ids = attribute(d,m,"ldata",".corner_vert")
+  val material = attribute(d,m,"pdata","material_index")
+  val sharp = attribute(d,m,"pdata","sharp_face")
+  var uv = attribute(d,m,"ldata","UVMap")
+  if (uv.p == 0u64) { uv = layer(d,m,"ldata","",16u64) }
+  if (uv.p == 0u64) { uv = d.ptr(m,"mloopuv") }
+  val uvStep = if (d.kind(uv) == "MLoopUV") d.dna.sizes[uv.typ] / 4u64 else 2u64
+  var loops = d.ptr(m,"mloop")
+  if (loops.p == 0u64) { loops = layer(d,m,"ldata","",26u64) }
+  var polys = d.ptr(m,"mpoly")
+  if (polys.p == 0u64) { polys = layer(d,m,"pdata","",25u64) }
+  val old = d.ptr(m,"mface")
+  val oldUV = d.ptr(m,"mtface")
+  var faces = Buf<Face>()
+  var corners = Buf<Corner>()
+  var slots = Buf<U64>()
+  var seen = hashMapOf<U64,Bool>()
+  for (i in 0u64 until nf) {
+    var start = 0u64
+    var n = 0u64
+    var slot = 0u64
+    var smooth = true
+    val legacy = d.item(old,i)
+    if (np == 0u64) {
+      if (legacy.p == 0u64) { return Err("short MFace array") }
+      n = if (d.number(legacy,"v4") == 0u64) 3u64 else 4u64
+      slot = d.number(legacy,"mat_nr")
+      smooth = (d.number(legacy,"flag") & 1u64) != 0u64
+    } else if (offsets.p != 0u64) {
+      start = d.uint(offsets,i*4u64,4u64)
+      val stop = d.uint(offsets,i*4u64+4u64,4u64)
+      if (stop < start) { return Err("invalid face offsets") }
+      n = stop-start
+      slot = d.uint(material,if (material.end-material.p == 4u64) 0u64 else i*4u64,4u64)
+      smooth = d.uint(sharp,if (sharp.end-sharp.p == 1u64) 0u64 else i,1u64) == 0u64
+    } else {
+      val f = d.item(polys,i)
+      start = d.number(f,"loopstart"); n = d.number(f,"totloop"); slot = d.number(f,"mat_nr")
+      smooth = (d.number(f,"flag") & 1u64) != 0u64
+    }
+    if (n < 3u64 || n > 1000000u64 || corners.len+n > 24000000u64) { return Err("invalid polygon size") }
+    if (slot >= d.number(m,"totcol")) { slot = 0u64 }
+    if (!(seen.get(slot) ?: false)) { slots.push(slot); seen.set(slot,true) }
+    faces.push(Face(corners.len,n,slot,smooth))
+    for (k in 0u64 until n) {
+      val j = start + k
+      var v = 0u64
+      var u = d.floatAt(uv,j*uvStep)
+      var t = d.floatAt(uv,j*uvStep+1u64)
+      if (np == 0u64) {
+        v = d.number(legacy,"v${k+1u64}")
+        val mt = d.field(d.item(oldUV,i),"uv")
+        u = d.floatAt(mt,k*2u64); t = d.floatAt(mt,k*2u64+1u64)
+      } else if (ids.p != 0u64) {
+        if (j >= (ids.end-ids.p)/4u64) { return Err("short corner vertex array") }
+        v = d.uint(ids,j*4u64,4u64)
+      } else {
+        val l = d.item(loops,j)
+        if (l.p == 0u64) { return Err("short loop array") }
+        v = d.number(l,"v")
+      }
+      if (v >= nv) { return Err("bad vertex index") }
+      corners.push(Corner(v,u,1.0f32-t))
+    }
+  }
+  var weights = d.ptr(m,"dvert")
+  if (weights.p == 0u64) { weights = layer(d,m,"vdata","",2u64) }
+  Ok(Geometry(points,corners,faces,slots,normals,weights))
+}
+
+fun faceNormal(g: &Geometry, p: &Buf<Vec3>, f: Face): Vec3 {
+  val a = p[g.corners[f.start].v]
+  var n = Vec3()
+  for (k in 2u64 until f.n) {
+    val b = p[g.corners[f.start + k - 1u64].v]
+    val c = p[g.corners[f.start + k].v]
+    n = n + (b-a).cross(c-a)
+  }
+  n.norm()
+}
+
+fun smoothNormals(g: &Geometry, p: &Buf<Vec3>): Buf<Vec3> {
+  var sum = Buf<Vec3>()
+  for (i in 0u64 until p.len) { sum.push(Vec3()) }
+  for (i in 0u64 until g.faces.len) {
+    val f = g.faces[i]
+    val n = faceNormal(g,p,f)
+    for (k in f.start until f.start + f.n) {
+      val j = g.corners[k].v
+      sum[j] = sum[j] + n
+    }
+  }
+  for (i in 0u64 until p.len) { sum[i] = sum[i].norm() }
+  sum
+}
+
+fun putXYZ(out: &mut Buf<U8>, p: Vec3) { putF32(out,p.x); putF32(out,p.y); putF32(out,p.z) }
+fun putYup(out: &mut Buf<U8>, p: Vec3) { putF32(out,p.x); putF32(out,p.z); putF32(out,-p.y) }
+fun indexTri(out: &mut Buf<U8>, a: U64, b: U64, c: U64, flip: Bool) {
+  putU32(out,a.truncU32())
+  putU32(out,(if (flip) c else b).truncU32())
+  putU32(out,(if (flip) b else c).truncU32())
+}
+
+// Corner vertices keep hard normals and UV seams. One asset per used material slot.
+fun glbAsset(g: &Geometry, p: &Buf<Vec3>, slot: U64, flip: Bool): Bytes {
+  val normals = smoothNormals(g,p)
+  var bin = Bytes()
+  var indices = Bytes()
+  var low = v3(1.0e30f32,1.0e30f32,1.0e30f32)
+  var high = low.neg()
+  for (i in 0u64 until g.faces.len) {
+    val f = g.faces[i]
+    if (f.slot == slot) {
+      val first = bin.len / 32u64
+      val flat = faceNormal(g,p,f)
+      for (j in 0u64 until f.n) {
+        val c = g.corners[f.start+j]
+        val a = p[c.v]
+        low = minVec(low,v3(a.x,a.z,-a.y)); high = maxVec(high,v3(a.x,a.z,-a.y))
+        var n = if (f.smooth) normals[c.v] else flat
+        if (f.smooth && g.normals[c.v].len() > 0.01f32) { n = g.normals[c.v].norm() }
+        putYup(bin,a); putYup(bin,if (flip) n.neg() else n)
+        putF32(bin,c.u); putF32(bin,c.t)
+        if (j >= 2u64) { indexTri(indices,first,first+j-1u64,first+j,flip) }
+      }
+    }
+  }
+  val offset = bin.len
+  val n = offset/32u64
+  bin.append(indices)
+  val json = "{\"asset\":{\"version\":\"2.0\"},\"scene\":0,\"scenes\":[{\"nodes\":[0]}],\"nodes\":[{\"mesh\":0}],\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0,\"NORMAL\":1,\"TEXCOORD_0\":2},\"indices\":3,\"material\":0}]}],\"materials\":[{\"pbrMetallicRoughness\":{\"metallicFactor\":0}}],\"buffers\":[{\"byteLength\":${bin.len}}],\"bufferViews\":[{\"buffer\":0,\"byteLength\":$offset,\"byteStride\":32},{\"buffer\":0,\"byteOffset\":$offset,\"byteLength\":${indices.len}}],\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":$n,\"type\":\"VEC3\",\"min\":${jsonVec(low)},\"max\":${jsonVec(high)}},{\"bufferView\":0,\"byteOffset\":12,\"componentType\":5126,\"count\":$n,\"type\":\"VEC3\"},{\"bufferView\":0,\"byteOffset\":24,\"componentType\":5126,\"count\":$n,\"type\":\"VEC2\"},{\"bufferView\":1,\"componentType\":5125,\"count\":${indices.len/4u64},\"type\":\"SCALAR\"}]}"
+  val bytes = json.utf8
+  val length = align4(bytes.len)
+  var out = Bytes()
+  out.append(b"glTF"); putU32(out,2u32); putU32(out,(28u64 + length + bin.len).truncU32())
+  putU32(out,length.truncU32()); out.append(b"JSON"); out.append(bytes)
+  for (i in bytes.len until length) { out.push(32u8) }
+  putU32(out,bin.len.truncU32()); out.append(b"BIN"); out.push(0u8); out.append(bin)
+  out
+}
+
+fun maxVec(a: Vec3, b: Vec3): Vec3 = v3(maximum(a.x,b.x),maximum(a.y,b.y),maximum(a.z,b.z))
+fun minVec(a: Vec3, b: Vec3): Vec3 = maxVec(a.neg(),b.neg()).neg()
+fun jsonVec(v: Vec3): String = "[${v.x.toFixed(9u32)},${v.y.toFixed(9u32)},${v.z.toFixed(9u32)}]"

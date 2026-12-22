@@ -1,0 +1,272 @@
+package blendimport
+import std.*
+import cleverfx.math.*
+import cleverfx.host.loaders.*
+
+fun smaller(a: U64, b: U64): U64 = if (a < b) a else b
+fun maximum(a: F32, b: F32): F32 = if (a > b) a else b
+
+impl Blend {
+  fun vec(&this, r: Ref, i: U64 = 0u64): Vec3 =
+    v3(this.floatAt(r,i), this.floatAt(r,i + 1u64), this.floatAt(r,i + 2u64))
+
+  fun title(&this, r: Ref): String {
+    val n = this.field(this.field(r,"id"),"name")
+    if (n.end - n.p <= 2u64) { return "" }
+    this.stringAt(Ref(n.p + 2u64,n.typ,n.end))
+  }
+
+  fun records(&this, r: Ref): U64 {
+    val size = this.dna.sizes[r.typ]
+    if (size > 0u64) (r.end - r.p) / size else 0u64
+  }
+
+  fun refs(&this, r: Ref, key: &String): Buf<Ref> {
+    val a = this.ptr(r,key)
+    val n = smaller(this.number(r,"${key}_num"), (a.end - a.p) / this.h.ptr)
+    var out = Buf<Ref>()
+    for (i in 0u64 until n) {
+      val obj = this.indirect(a,i)
+      if (obj.p != 0u64) { out.push(obj) }
+    }
+    out
+  }
+
+  fun scene(&this): Ref {
+    var fallback = Ref()
+    for (i in 0u64 until this.blocks.len) {
+      val r = this.block(i)
+      if (this.kind(r) == "FileGlobal") {
+        val s = this.ptr(r,"curscene")
+        if (this.kind(s) == "Scene") { return s }
+      }
+      if (this.kind(r) == "Scene") { fallback = r }
+    }
+    fallback
+  }
+
+  fun property(&this, group: Ref, name: &String): Ref {
+    val props = this.list(this.field(group,"data"),"group")
+    for (i in 0u64 until props.len) {
+      if (this.str(props[i],"name") == name) { return props[i] }
+    }
+    Ref()
+  }
+
+  fun cycles(&this, r: Ref, name: &String): Ref {
+    val id = this.field(r,"id")
+    var c = this.property(this.ptr(id,"system_properties"),"cycles")
+    if (c.p == 0u64) { c = this.property(this.ptr(id,"properties"),"cycles") }
+    this.field(this.property(c,name),"data")
+  }
+}
+
+data Channel(val path: String, val index: U64, val points: Ref, val count: U64)
+fun curves(d: &Blend, owner: Ref): Buf<Channel> {
+  val ad = d.ptr(owner,"adt")
+  val act = d.ptr(ad,"action")
+  var all = d.list(act,"curves")
+  val strips = d.refs(act,"strip_keyframe_data_array")
+  if (strips.len > 0u64) { all.clear() }
+  for (i in 0u64 until strips.len) {
+    val bags = d.refs(strips[i],"channelbag_array")
+    for (j in 0u64 until bags.len) {
+      if (d.number(bags[j],"slot_handle") == d.number(ad,"slot_handle")) {
+        val fs = d.refs(bags[j],"fcurve_array")
+        for (k in 0u64 until fs.len) { all.push(fs[k]) }
+      }
+    }
+  }
+  var result = Buf<Channel>()
+  for (i in 0u64 until all.len) {
+    val f = all[i]
+    val pts = d.ptr(f,"bezt")
+    val count = smaller(d.number(f,"totvert"),d.records(pts))
+    if (count > 0u64 && (d.number(f,"flag") & 16u64) == 0u64) {
+      result.push(Channel(d.stringAt(d.ptr(f,"rna_path")),d.number(f,"array_index"),pts,count))
+    }
+  }
+  result
+}
+
+fun cubic(a: F32, b: F32, c: F32, e: F32, t: F32): F32 {
+  val s = 1.0f32 - t
+  s*s*(s*a + 3.0f32*t*b) + t*t*(3.0f32*s*c + t*e)
+}
+
+// BezTriple.vec contains the incoming handle, control point and outgoing handle.
+// Invert the time component before evaluating the value component.
+fun sample(d: &Blend, c: &Channel, frame: F32): F32 {
+  var lo = 0u64
+  var hi = c.count
+  while (lo + 1u64 < hi) decreases (hi - lo) {
+    val m = lo + (hi - lo) / 2u64
+    if (d.floatAt(d.field(d.item(c.points,m),"vec"),3u64) <= frame) { lo = m } else { hi = m }
+  }
+  val left = d.item(c.points,lo)
+  val v = d.field(left,"vec")
+  val a = d.vec(v,3u64)
+  val ipo = d.number(left,"ipo")
+  if (frame <= a.x || hi >= c.count || ipo == 0u64) { return a.y }
+  val right = d.field(d.item(c.points,hi),"vec")
+  val e = d.vec(right,3u64)
+  if (e.x <= a.x) { return e.y }
+  if (ipo != 2u64) { return lerpf(a.y,e.y,(frame - a.x)/(e.x - a.x)) }
+  val b = d.vec(v,6u64)
+  val z = d.vec(right)
+  var l = 0.0f32
+  var h = 1.0f32
+  for (k in 0u64 until 24u64) {
+    val t = (l + h) * 0.5f32
+    if (cubic(a.x,b.x,z.x,e.x,t) < frame) { l = t } else { h = t }
+  }
+  cubic(a.y,b.y,z.y,e.y,(l+h)*0.5f32)
+}
+
+fun anim(d: &Blend, all: &Buf<Channel>, path: &String, i: U64, frame: F32, base: F32): F32 {
+  for (j in 0u64 until all.len) {
+    if (all[j].index == i && all[j].path == path) { return sample(d,all[j],frame) }
+  }
+  base
+}
+
+fun animatedVec(d: &Blend, all: &Buf<Channel>, path: &String, frame: F32, base: Vec3): Vec3 =
+  v3(anim(d,all,path,0u64,frame,base.x), anim(d,all,path,1u64,frame,base.y), anim(d,all,path,2u64,frame,base.z))
+
+data Basis(val x: Vec3, val y: Vec3, val z: Vec3, val p: Vec3)
+fun identity(): Basis = Basis(v3(1.0f32,0.0f32,0.0f32),v3(0.0f32,1.0f32,0.0f32),v3(0.0f32,0.0f32,1.0f32),Vec3())
+fun matrix(d: &Blend, r: Ref): Basis {
+  if (r.end - r.p < 64u64) { return identity() }
+  Basis(d.vec(r),d.vec(r,4u64),d.vec(r,8u64),d.vec(r,12u64))
+}
+
+impl Basis {
+  fun dir(&this, v: Vec3): Vec3 = this.x.scale(v.x) + this.y.scale(v.y) + this.z.scale(v.z)
+  fun point(&this, v: Vec3): Vec3 = this.p + this.dir(v)
+  fun times(&this, m: Basis): Basis = Basis(this.dir(m.x),this.dir(m.y),this.dir(m.z),this.point(m.p))
+  fun inverse(&this): Basis {
+    val det = this.x.dot(this.y.cross(this.z))
+    if (det.abs() < 1.0e-12f32) { return identity() }
+    val a = this.y.cross(this.z).scale(1.0f32/det)
+    val b = this.z.cross(this.x).scale(1.0f32/det)
+    val c = this.x.cross(this.y).scale(1.0f32/det)
+    Basis(v3(a.x,b.x,c.x),v3(a.y,b.y,c.y),v3(a.z,b.z,c.z),v3(-a.dot(this.p),-b.dot(this.p),-c.dot(this.p)))
+  }
+  fun scales(&this): Vec3 {
+    val sign = if (this.x.cross(this.y).dot(this.z) < 0.0f32) -1.0f32 else 1.0f32
+    v3(this.x.len()*sign,this.y.len(),this.z.len())
+  }
+  fun euler(&this): Vec3 {
+    val x = if (this.scales().x < 0.0f32) this.x.norm().neg() else this.x.norm()
+    val y = this.y.norm()
+    val z = this.z.norm()
+    val flat = (x.x*x.x + x.y*x.y).sqrt()
+    if (flat < 1.0e-6f32) { return v3((-z.y).atan2(y.y),(-x.z).atan2(flat),0.0f32) }
+    v3(y.z.atan2(z.z),(-x.z).atan2(flat),x.y.atan2(x.x))
+  }
+}
+
+fun quaternion(w: F32, x: F32, y: F32, z: F32): Basis {
+  val a = 2.0f32/maximum(1.0e-15f32,w*w+x*x+y*y+z*z)
+  Basis(v3(1.0f32-a*(y*y+z*z),a*(x*y+w*z),a*(x*z-w*y)),
+    v3(a*(x*y-w*z),1.0f32-a*(x*x+z*z),a*(y*z+w*x)),
+    v3(a*(x*z+w*y),a*(y*z-w*x),1.0f32-a*(x*x+y*y)),Vec3())
+}
+
+fun rotation(r: Vec3, order: U64): Basis {
+  val x = quaternion((r.x*0.5f32).cos(),(r.x*0.5f32).sin(),0.0f32,0.0f32)
+  val y = quaternion((r.y*0.5f32).cos(),0.0f32,(r.y*0.5f32).sin(),0.0f32)
+  val z = quaternion((r.z*0.5f32).cos(),0.0f32,0.0f32,(r.z*0.5f32).sin())
+  if (order == 2u64) { return y.times(z.times(x)) }
+  if (order == 3u64) { return z.times(x.times(y)) }
+  if (order == 4u64) { return x.times(z.times(y)) }
+  if (order == 5u64) { return y.times(x.times(z)) }
+  if (order == 6u64) { return x.times(y.times(z)) }
+  z.times(y.times(x))
+}
+
+fun localPose(d: &Blend, o: Ref, frame: F32, all: &Buf<Channel>, prefix: &String): Basis {
+  val p = animatedVec(d,all,"${prefix}location",frame,d.vec(d.field(o,"loc"))) + d.vec(d.field(o,"dloc"))
+  val s = animatedVec(d,all,"${prefix}scale",frame,d.vec(d.field(o,"size")))
+  val order = d.number(o,"rotmode",1u64)
+  val e = d.vec(d.field(o,if (prefix == "") "rot" else "eul"))
+  var m = rotation(animatedVec(d,all,"${prefix}rotation_euler",frame,e),order)
+  if (order == 0u64) {
+    val q = d.field(o,"quat")
+    val path = "${prefix}rotation_quaternion"
+    m = quaternion(anim(d,all,path,0u64,frame,d.floatAt(q,0u64)),anim(d,all,path,1u64,frame,d.floatAt(q,1u64)),
+      anim(d,all,path,2u64,frame,d.floatAt(q,2u64)),anim(d,all,path,3u64,frame,d.floatAt(q,3u64)))
+  }
+  Basis(m.x.scale(s.x),m.y.scale(s.y),m.z.scale(s.z),p)
+}
+
+fun world(d: &Blend, o: Ref, frame: F32): Basis {
+  var x = o
+  var m = identity()
+  for (i in 0u64 until 64u64) {
+    if (x.p == 0u64) { break }
+    val local = localPose(d,x,frame,curves(d,x),"")
+    m = local.times(m)
+    val parent = d.ptr(x,"parent")
+    if (parent.p != 0u64) {
+      m = matrix(d,d.field(x,"parentinv")).times(m)
+      if ((d.number(x,"partype") & 15u64) == 7u64) { m = attach(d,parent,x,frame).times(m) }
+    }
+    x = parent
+  }
+  m
+}
+
+data Place(val obj: Ref, val instances: Buf<Ref>, val offsets: Buf<Vec3>)
+fun placement(d: &Blend, place: &Place, frame: F32): Basis {
+  var m = identity()
+  for (i in 0u64 until place.instances.len) {
+    val a = world(d,place.instances[i],frame)
+    m = m.times(Basis(a.x,a.y,a.z,a.point(place.offsets[i].neg())))
+  }
+  m.times(world(d,place.obj,frame))
+}
+
+private fun gather(d: &Blend, c: Ref, path: &Place, out: &mut Buf<Place>, seen: &mut HashMap<U64,Bool>,
+    depth: U64, budget: &mut U64) decreases (depth) {
+  if (depth == 0u64 || budget == 0u64 || (d.number(c,"flag") & 8u64) != 0u64) { return }
+  budget = budget - 1u64
+  val members = d.list(c,"gobject")
+  for (i in 0u64 until members.len) {
+    val o = d.ptr(members[i],"ob")
+    if (o.p != 0u64 && !(seen.get(o.p) ?: false)) {
+      seen.set(o.p,true)
+      val inst = d.ptr(o,"dup_group")
+      if (inst.p != 0u64 && (d.number(o,"restrictflag") & 4u64) == 0u64) {
+        var nested = path.share()
+        nested.instances.push(o)
+        nested.offsets.push(d.vec(d.field(inst,"dupli_ofs")))
+        var fresh = hashMapOf<U64,Bool>()
+        gather(d,inst,nested,out,fresh,depth - 1u64,budget)
+      } else {
+        out.push(Place(o,path.instances.share(),path.offsets.share()))
+      }
+    }
+  }
+  val children = d.list(c,"children")
+  for (i in 0u64 until children.len) {
+    gather(d,d.ptr(children[i],"collection"),path,out,seen,depth - 1u64,budget)
+  }
+}
+
+fun places(d: &Blend, s: Ref): Buf<Place> {
+  var out = Buf<Place>()
+  val root = d.ptr(s,"master_collection")
+  if (root.p != 0u64) {
+    var seen = hashMapOf<U64,Bool>()
+    var budget = 100000u64
+    gather(d,root,Place(Ref(),Buf<Ref>(),Buf<Vec3>()),out,seen,32u64,budget)
+  } else {
+    val bases = d.list(s,"base")
+    for (i in 0u64 until bases.len) {
+      val o = d.ptr(bases[i],"object")
+      if (o.p != 0u64) { out.push(Place(o,Buf<Ref>(),Buf<Vec3>())) }
+    }
+  }
+  out
+}

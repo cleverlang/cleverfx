@@ -46,6 +46,46 @@ partial fun main(io: Io): U8 {
 }
 fun inspect(d: &Blend, out: &mut Out, filter: &String) {
   out.println("v${d.h.version} ${d.blocks.len} blocks".utf8)
+  val ps = places(d,d.scene())
+  for (k in 0u64 until ps.len) {
+    val r = ps[k].obj
+    val meshData = d.ptr(r,"data")
+    val storage = d.field(meshData,"attribute_storage")
+    val attr = d.ptr(storage,"dna_attributes")
+    if (filter.contains(" attrs ")) {
+      for (j in 0u64 until d.records(attr)) {
+        val rec = d.item(attr,j)
+        val dataRef = d.ptr(rec,"data")
+        val name = d.stringAt(d.ptr(rec,"name"))
+        val payload = d.ptr(dataRef,"data")
+        out.println("${name} ${d.kind(dataRef)} ${payload.end - payload.p}".utf8)
+      }
+    }
+    if (filter.contains(" geo ") && d.kind(meshData) == "Mesh") {
+      val g = geometry(d,meshData)
+      when (g) {
+        is Err -> out.println(g.error.utf8)
+        is Ok -> {
+          if (filter.contains(" deform ")) {
+            val dataAsset = deformAsset(d,r,g.value,Film(1.0f32,12u64,24u64,256u64,160u64),0u64,false)
+            when (dataAsset) {
+              is Err -> out.println(dataAsset.error.utf8)
+              is Ok -> out.println("deform ${dataAsset.value.len} maxZ ${leF32(dataAsset.value,60u64).toFixed(4u32)}".utf8)
+            }
+          }
+          val bytes = glbAsset(g.value,g.value.points,g.value.slots[0u64],false)
+          val back = glbLoad(bytes,"")
+          when (back) {
+            is Err -> out.println(back.error.utf8)
+            is Ok -> out.println("points ${g.value.points.len} triangles ${back.value.triCount()}".utf8)
+          }
+        }
+      }
+    }
+    val a = placement(d,ps[k],1.0f32)
+    val b = placement(d,ps[k],12.0f32)
+    out.println("${d.title(r)} ${r.p} ${curves(d,r).len} ${a.p.x.toFixed(3u32)} -> ${b.p.x.toFixed(3u32)}".utf8)
+  }
   for (i in 0u64 until d.dna.types.len) {
     val t = d.dna.types[i].share()
     if (filter.contains(" $t ")) {
