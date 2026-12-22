@@ -13,6 +13,7 @@ import self.init.*
 import self.plugin_cmd.*
 import self.viewport.*
 import self.host.*
+import self.slice.*
 
 fun usage(o: &mut Out) {
   o.write(b"cleverfx-cli: CleverFX host tools in CleverLang\n\n")
@@ -22,6 +23,7 @@ fun usage(o: &mut Out) {
   o.write(b"  spec [SCENE] [--json]\n")
   o.write(b"  plugin list|validate|init|fetch|fetch-plan|verify-pin ...\n")
   o.write(b"  prepare RAW_IR WORK_DIR --asset-dir DIR [--shared-assets DIR] [--sandbox]\n")
+  o.write(b"  slice PACKAGE OUT_DIR\n")
   o.write(b"  oracle FILE|- [--strict]\n")
   o.write(b"  lint|inspect SCENE [--stream NDJSON|-] [--frames N] [--json] [--strict]\n")
   o.write(b"  preview | render SCENE [--engine live|auto|classic] [--out FILE] [--strict] [--no-sandbox]\n")
@@ -73,6 +75,7 @@ partial fun main(io: Io): U8 {
   if (cmd == "probe") { return probeMain(out, eout, fs, paths, rest) }
   if (cmd == "gen") { return genMain(out, eout, fs, paths, rest) }
   if (cmd == "oracle") { return oracleMain(out, eout, inp, fs, paths, rest) }
+  if (cmd == "slice") { return sliceMain(out, eout, fs, paths, rest) }
   if (cmd == "prepare") { return prepareMain(out, eout, fs, paths, rest) }
   if (cmd == "init") { return initMain(out, eout, fs, paths, rest) }
   if (cmd == "spec") { return specMain(out, eout, fs, paths, args, rest) }

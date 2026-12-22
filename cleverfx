@@ -258,6 +258,28 @@ sandbox_check() {
   fi
 }
 
+# `clever build` for a scene. The compiler reads the whole program for every build, so it gets a copy of the
+# packages in which the library holds only what the scene can reach (`cleverfx-cli slice`). An error in
+# what was left out would go unseen: the copy is used only once these library files have compiled whole.
+# Whenever the copy does not build, the scene itself is built, and its messages are the ones shown.
+build_scene() { # PACKAGE SCENE WORK FLAGS..
+  local pkg=$1 cut work=$3 libs="" ok l done=1
+  ok="$WORK_BASE/cut/compiled-$(stat -L -f '%N|%z|%Fm' "$CLEVER" | shasum | cut -c1-16)"
+  cut="$WORK_BASE/cut/$(printf '%s' "$2" | shasum | cut -c1-16)"; shift 3
+  mkdir -p "$WORK_BASE/cut"
+  if [[ "${CFX_CUT:-1}" == 1 ]] && { mkdir "$cut.lock" || { [[ -n $(find "$cut.lock" -mmin +15) ]] && touch "$cut.lock"; }; } 2>/dev/null; then
+    if libs=$(run_cli slice "$pkg" "$cut" 2>/dev/null); then
+      while IFS= read -r l; do grep -qxF -- "$l" "$ok" 2>/dev/null || done=0; done <<< "$libs"
+      [[ $done == 0 ]] || "$CLEVER" build "$cut/scene" "$@" -o "$work/bin" >/dev/null 2>&1 || done=0
+    else rm -rf -- "$cut"; done=0; fi
+    rmdir "$cut.lock" 2>/dev/null
+    [[ $done == 1 ]] && return 0
+    rm -rf -- "$work/bin"
+  fi
+  "$CLEVER" build "$pkg" "$@" -o "$work/bin" >/dev/null || return 1
+  [[ -z "$libs" ]] || printf '%s\n' "$libs" >> "$ok"
+}
+
 # Compile a .clvr scene package or standalone .clvr file and emit its raw IR into `$2`.
 # Under sandbox=1 (default), builds with CleverLang's kernel Seatbelt `--sandbox`, rejects
 # binaries that link Fs or Net capabilities, verifies `_sandbox_init`, and executes confined.
@@ -282,7 +304,7 @@ scene_ir() {
   local sbx_flag=()
   [[ "$sandbox" == 1 ]] && sbx_flag=(--sandbox)
   if [[ -n "$pkg" ]]; then
-    "$CLEVER" build "$pkg" --target exe --dev --no-lock ${sbx_flag[@]+"${sbx_flag[@]}"} -o "$work/bin" >/dev/null || { rm -rf -- "$work"; return 1; }
+    build_scene "$pkg" "$scene" "$work" --target exe --dev --no-lock ${sbx_flag[@]+"${sbx_flag[@]}"} || { rm -rf -- "$work"; return 1; }
     exe=$(find "$work/bin" -maxdepth 1 -type f -perm +111 | head -1)
   else
     "$CLEVER" c "$scene" --exe ${sbx_flag[@]+"${sbx_flag[@]}"} -o "$work/scene" >/dev/null || { rm -rf -- "$work"; return 1; }
