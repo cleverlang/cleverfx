@@ -5,10 +5,10 @@ import cleverfx.hal.*
 import cleverfx.host.loaders.*
 
 data Part(val first: U64, val count: U64, val tri: U64, val tris: U64, val surface: Surface,
-  val blas: U64, val vertex: U64, val index: U64)
+  val blas: U64, val vertex: U64, val index: U64, val source: U64)
 data Shape(val first: U64, val count: U64, val motion: U64)
 data Motion(val film: Bytes, val weld: Buf<U64>, val rig: Rig?, val curves: RigCurves,
-  val clip: U64, val speed: F64, val offset: F64, val loop: Bool, val time: F64)
+  val clip: U64, val speed: F64, val offset: F64, val loop: Bool, val time: F64, val missingLip: Bool, val voice: Bool)
 data Cache(val keys: Buf<String>, val shapes: Buf<Shape>, val parts: Buf<Part>, val motions: Buf<Motion>,
   val geo: Geo, val heap: Bytes, val ready: U64, val textures: U64, val maps: Buf<MapKey>)
 fun cache(): Cache =
@@ -40,9 +40,16 @@ fun setting(query: &String, key: &String): String {
   }
   ""
 }
-fun assetPath(dir: &String, path: &String, jail: Bool): Result<String, String> {
+data AssetRoots(val confined: Bool, val shared: String, val work: String)
+fun assetPath(dir: &String, path: &String, jail: &AssetRoots): Result<String, String> {
   val abs = absFrom(dir, path)
-  if (jail && !isWithinDir(dir, abs)) { return Err("asset outside scene directory: ${path}") }
+  if (jail.confined && !isWithinDir(dir, abs) && !(jail.shared != "" && isWithinDir(
+    jail.shared,
+    abs
+  )) && !(jail.work != "" && isWithinDir(
+    jail.work,
+    abs
+  ))) { return Err("asset outside scene directory: ${path}") }
   Ok(abs)
 }
 fun addPart(c: &mut Cache, g: &Geo, surface: Surface) {
@@ -52,6 +59,7 @@ fun addPart(c: &mut Cache, g: &Geo, surface: Surface) {
     c.geo.t.len / 16,
     g.t.len / 16,
     surface,
+    0,
     0,
     0,
     0
@@ -184,7 +192,7 @@ fun asset(
   paths: &Paths,
   dir: &String,
   name: &String,
-  jail: Bool
+  jail: &AssetRoots
 ): Result<Shape, String> {
   if (name == "box" || name == "domino_box") { return Ok(solid(c, 1, vone(), 0.0f64, false)) }
   val spec = splitAtChar(name, 63)
@@ -195,7 +203,29 @@ fun asset(
   val b = readFile(fs, paths, path)?
   var hash = 0u64
   for (i in 0u64 until b.len) { hash = (hash ^ b[i].toU64()) *% 1099511628211u64 }
-  val key = "${name} ${hash}"
+  val audio = setting(query, "audio")
+  var lip = setting(query, "lipsync")
+  var curveBytes = Bytes()
+  if (audio != "") {
+    val voice = assetPath(dir, audio, jail)?
+    if (!isFile(fs, paths, voice)) { return Err("cannot read character audio") }
+    if (lip == "1") {
+      val voiceBytes = voice.utf8
+      var end = voiceBytes.len
+      for (i in 0u64 until voice.utf8.len) {
+        if (voiceBytes[i] == 46u8) { end = i }
+        if (voiceBytes[i] == 47u8) { end = voice.utf8.len }
+      }
+      val stem = strRange(voiceBytes, 0, end)
+      val sidecar = "${stem}.curves.json"
+      if (isFile(fs, paths, sidecar)) { lip = sidecar }
+    }
+  }
+  if (lip != "" && lip != "0" && lip != "1") {
+    curveBytes = readFile(fs, paths, assetPath(dir, lip, jail)?)?
+    for (i in 0u64 until curveBytes.len) { hash = (hash ^ curveBytes[i].toU64()) *% 1099511628211u64 }
+  }
+  val key = "${name} ${hash} ${b.len} ${curveBytes.len}"
   val found = cached(c, key)
   if (found != null) { return Ok(found) }
   val start = c.parts.len
@@ -204,17 +234,27 @@ fun asset(
   val offset = pyFloat(setting(query, "t")) ?: 0.0f64
   if (hasMagic(b, 0, b"CFXD0001")) {
     val weld = cloth(c, b)?
-    c.motions.push(Motion(b, weld, null, rigCurvesNone(), 0, speed, offset, false, INF))
+    c.motions.push(Motion(
+      b,
+      weld,
+      null,
+      rigCurvesNone(),
+      0,
+      speed,
+      offset,
+      false,
+      INF,
+      false,
+      audio != ""
+    ))
     motion = c.motions.len
   } else if (hasMagic(b, 0, b"glTF")) {
     val doc = glbOpen(b)?
     var mesh = if (query == "") glbLoad(b, "")? else {
       val rig = glbRigLoad(b)?
       val clip = rigClipIndex(rig, setting(query, "clip"))?
-      val lip = setting(query, "lipsync")
       var curves = rigCurvesNone()
       if (lip != "" && lip != "0" && lip != "1") {
-        val curveBytes = readFile(fs, paths, assetPath(dir, lip, jail)?)?
         curves = rigCurvesLoad(rig, curveBytes)?
       }
       val rest = rig.mesh.share()
@@ -227,7 +267,7 @@ fun asset(
         speed,
         offset,
         setting(query, "loop") != "0",
-        INF
+        INF, lip == "1", audio != ""
       ))
       motion = c.motions.len
       rest
@@ -245,6 +285,7 @@ fun asset(
           p.triCount.toU64()
         )
         addPart(c, g, surf)
+        c.parts[c.parts.len - 1].source = p.firstVertex.toU64()
       }
     }
   } else if (hasMagic(b, 0, b"CGEO0001")) {

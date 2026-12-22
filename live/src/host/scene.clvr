@@ -9,7 +9,7 @@ data View(val pos: V3, val target: V3, val lens: F64, val radius: F64, val focus
   val sx: F64, val sy: F64, val aspect: F64, val roll: F64)
 data Pose(val pos: V3, val rot: V3, val scale: V3, val visible: Bool)
 data Object3(val kind: U64, val line: U64, val shape: Shape, val mat: U64, val flags: U64,
-  val origin: V3, val local: M3, val pose: Pose, val light: U64, val smooth: Bool,
+  val origin: V3, val local: M3, val pose: Pose, val initial: Pose, val light: U64, val smooth: Bool,
   val maps: Surface, val take: U64, val slot: U64, val reach: U64, val smoothing: F64, val rib: F64)
 data Material(val name: String, val g: Bytes, val opt: Bytes, val maps: Surface, val tri: Bool)
 data Take(
@@ -25,7 +25,7 @@ data Layer(val tokens: Buf<String>)
 data Scene(val path: String, val dir: String, val objects: Buf<Object3>, val mats: Buf<Material>,
   val lights: Bytes, val sky: Bytes, val frame: Bytes, val view: View, val takes: Buf<Take>,
   val layers: Buf<Layer>, val media: Buf<Layer>, val archives: Buf<Bytes>, val time: F64,
-  val stale: Bool, val flags: U64, val features: U32, val instances: Bytes, val original: U64, val previous: Buf<Pose>, val fraction: F64, val delta: F64, val shutter: F64, val lastView: View?, val pending: Buf<U64>, val retained: Tables)
+  val stale: Bool, val flags: U64, val features: U32, val instances: Bytes, val original: U64, val previous: Buf<Pose>, val fraction: F64, val delta: F64, val shutter: F64, val lastView: View?, val pending: Buf<U64>, val retained: Tables, val length: F64, val voice: Bool, val missingLip: Bool)
 fun blank(): Scene =
   Scene("", "", Buf<Object3>(), Buf<Material>(), Bytes(), Bytes.zeros(144), Bytes.zeros(256),
     View(
@@ -48,14 +48,14 @@ fun blank(): Scene =
       Bytes(),
       0,
       0
-    ))
+    ), 0.0f64, false, false)
 fun mapFile(
   c: &mut Cache,
   fs: &mut Fs,
   paths: &Paths,
   dir: &String,
   file: &String,
-  jail: Bool,
+  jail: &AssetRoots,
   kind: U64
 ): Result<U64, String> {
   if (file == "") { return Ok(0) }
@@ -68,7 +68,7 @@ fun maps(
   paths: &Paths,
   dir: &String,
   t: &Buf<String>,
-  jail: Bool,
+  jail: &AssetRoots,
   mesh: Bool
 ): Result<Surface, String> {
   var m = plain()
@@ -125,7 +125,7 @@ fun material(sc: &Buf<F32>, i: U64, name: &String, t: &Buf<String>, top: Surface
   Material(name.share(), g, x, top, number(t, "triplanar", 0.0f64) != 0.0f64)
 }
 fun objectAt(sc: &Buf<F32>, i: U64, line: U64, t: &Buf<String>, c: &mut Cache, fs: &mut Fs,
-  paths: &Paths, dir: &String, jail: Bool): Result<Object3, String> {
+  paths: &Paths, dir: &String, jail: &AssetRoots): Result<Object3, String> {
   val kind = sc[i].truncU64()
   val flags = sc[i + 2].truncU64()
   val light = if (sc[i + 3] < 0.0f32) 16777215u64 else sc[i + 3].truncU64()
@@ -168,7 +168,7 @@ fun objectAt(sc: &Buf<F32>, i: U64, line: U64, t: &Buf<String>, c: &mut Cache, f
     asset(c, fs, paths, dir, arg(t, "path"), jail)?
   } else solid(c, kind, size, radius, flags % 2 != 0)
   val reach = number(t, "reach", -1.0f64)
-  Ok(Object3(kind, line, shape, sc[i + 1].truncU64(), flags, origin, local, pose, light,
+  Ok(Object3(kind, line, shape, sc[i + 1].truncU64(), flags, origin, local, pose, pose, light,
     kind != 8 || sc[i + 14] != 0.0f32, top, 0, 0, if (reach < 0.0f64) 0 else reach.truncU64() + 1,
     number(t, "smooth", 0.0f64), number(t, "rib", 0.0f64)))
 }
@@ -237,7 +237,7 @@ fun load(
   paths: &Paths,
   path: &String,
   dir: &String,
-  jail: Bool
+  jail: &AssetRoots
 ): Result<Scene, String> {
   val b = readFile(fs, paths, path)?
   val pen = parsePen(b, 1920, 1080, true)
@@ -272,12 +272,21 @@ fun load(
   val lines = splitLines(b)
   for (i in 0u64 until lines.len) {
     val raw = lines[i].share()
-    val t = shlexSplit(raw, !raw.startsWith("#@"))?
+    val t = if (raw.startsWith("#@picture ")) {
+      var pair = Buf<String>()
+      pair.push("#@picture"); pair.push(strRange(raw.utf8, 10, raw.utf8.len).trim())
+      pair
+    } else shlexSplit(raw, !raw.startsWith("#@"))?
     if (t.len > 0) {
       val k = t[0].share()
       if (k == "material" || k == "arealight" || (k == "mesh" && field(t, "mat") > t.len)) {
         val at = sc[5].truncU64() + s.mats.len * 12
         if (at + 12 > sc.len || s.mats.len >= 2048) { return Err("invalid material table") }
+        if (k == "material" && (t.len < 3 || number(
+          t,
+          "texscale",
+          1.0f64
+        ) <= 0.0f64)) { return Err("invalid material or texture scale") }
         val top = if (k == "material") maps(c, fs, paths, dir, t, jail, false)? else plain()
         val name = if (k == "material") t[1].share() else ""
         s.mats.push(material(sc, at, name, t, top))
@@ -286,6 +295,10 @@ fun load(
         val at = 64 + s.objects.len * 20
         if (at + 20 > sc.len) { return Err("invalid object table") }
         val o = objectAt(sc, at, i + 1, t, c, fs, paths, dir, jail)?
+        if (o.shape.motion != 0) {
+          s.voice = s.voice || c.motions[o.shape.motion - 1].voice
+          s.missingLip = s.missingLip || c.motions[o.shape.motion - 1].missingLip
+        }
         s.objects.push(o)
       }
       if (k == "bounces") { f(s.frame, 60, number(t, "direct", 0.0f64)) }
@@ -355,6 +368,13 @@ fun load(
     }
   }
   if (s.objects.len != sc[0].truncU64() || s.mats.len != sc[2].truncU64() || s.mats.len == 0) { return Err("inconsistent scene tables") }
+  if (s.layers.len > 0) {
+    val stream = pathJoin(pathParent(path) ?: dir.share(), "stream.jsonl")
+    if (isFile(fs, paths, stream)) { s.length = streamLength(
+      splitLines(readFile(fs, paths, stream)?),
+      24.0f64
+    ) }
+  }
   checkMedia(s)?
   s.original = s.mats.len
   Ok(s)

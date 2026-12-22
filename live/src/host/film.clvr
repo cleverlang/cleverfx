@@ -4,7 +4,7 @@ import cleverfx_cli.util.*
 import cleverfx.hal.*
 import cleverfx.host.loaders.*
 
-data Session(val paths: Paths, val jail: Bool, val shaders: String)
+data Session(val paths: Paths, val jail: AssetRoots, val shaders: String)
 fun total(a: Times, b: Times): Times =
   Times(a.trace + b.trace, a.denoise + b.denoise, a.gpu + b.gpu, b.exposure)
 fun cell(r: &JsonValue, i: U64, def: U64): U64 {
@@ -95,6 +95,21 @@ fun streamLayers(frame: &JsonValue): Buf<Layer> {
   }
   layers
 }
+fun streamLength(lines: &Buf<String>, fps: F64): F64 {
+  var prev = 0.0f64; var time = 0.0f64; var count = 0u64
+  for (i in 0u64 until lines.len) {
+    if (lines[i].trim() != "") {
+      prev = time
+      val parsed = parseJson(lines[i])
+      time = when (parsed) {
+        is Ok -> jNum(parsed.value, "time") ?: count.toF64() / fps
+        is Err -> count.toF64() / fps
+      }
+      count = count + 1
+    }
+  }
+  if (count > 1) time + time - prev else 0.0f64
+}
 fun filmFrames(a: &Session, s: &mut Scene, c: &mut Cache, d: &mut Device, h: &mut GpuDevice, e: &mut GpuEncoder,
   fs: &mut Fs, clock: &mut Clock, r: &JsonValue, j: &mut Json, video: U64, q: Shot, out: &String, fps: F64): Result<Bool, String> {
   val defaultPath = pathJoin(pathParent(s.path) ?: s.dir.share(), "stream.jsonl")
@@ -105,7 +120,8 @@ fun filmFrames(a: &Session, s: &mut Scene, c: &mut Cache, d: &mut Device, h: &mu
   val from = uint(r, "from", 0)
   val untilFrame = uint(r, "to", 4000000000)
   val limit = if (path == "") untilFrame + 1 else lines.len
-  val length = smaller(limit, untilFrame + 1).toF64() / fps
+  val length = if (path == "") untilFrame.toF64() / fps else streamLength(lines, fps)
+  for (k in 0u64 until s.objects.len) { s.objects[k].pose = s.objects[k].initial }
   var sum = Times(0, 0, 0, 1.0f64)
   var n = 0u64; var done = 0u64
   var view = q.view; var exposure = 1.0f64; var aperture = 0.0f64
@@ -113,7 +129,7 @@ fun filmFrames(a: &Session, s: &mut Scene, c: &mut Cache, d: &mut Device, h: &mu
   d.history = 0
   for (i in 0u64 until limit) {
     if (n > untilFrame) { break }
-    val line = if (path == "") "{}" else lines[i].share()
+    val line = if (path == "") "{}" else lines[i].trim()
     if (line.utf8.len > 0) {
       val parsed = parseJson(line)
       val frame = when (parsed) { is Ok -> parsed.value.share()
@@ -182,6 +198,12 @@ fun filmFrames(a: &Session, s: &mut Scene, c: &mut Cache, d: &mut Device, h: &mu
     }
   }
   if (done == 0) { return Err("no frames in that range") }
+  if (s.missingLip || (video != 0 && s.voice)) {
+    j.kStr(
+      "not_rendered",
+      if (!s.missingLip) "character audio" else if (video != 0 && s.voice) "character audio, lipsync from audio" else "lipsync from audio"
+    )
+  }
   j.kUint("frames", done); timing(j, sum)
   Ok(true)
 }
@@ -194,6 +216,7 @@ fun animate(a: &Session, s: &Scene, c: &mut Cache, d: &mut Device, h: &mut GpuDe
   if (!(fps > 0.0f64 && fps <= 1000.0f64)) { return Err("invalid fps") }
   var video = 0u64
   if (out != "" && bytesFind(out.utf8, b"%", 0) == null) {
+    if (fps < 0.5f64) { return Err("video needs at least one frame per second") }
     val name = a.paths.abs(out)
     if (a.paths.fs(name) == null) { return Err("video outside filesystem root") }
     val flags = if ((jStr(r, "codec") ?: "") == "hevc") 2u32 else 0u32

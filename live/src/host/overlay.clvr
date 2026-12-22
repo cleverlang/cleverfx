@@ -136,7 +136,7 @@ fun canvasWords(items: &mut Buf<U8>, pics: &mut Buf<Picture>, hex: &Bytes): Resu
   Ok(true)
 }
 fun draw(s: &Scene, d: &mut Device, h: &mut GpuDevice, e: &mut GpuEncoder, fs: &mut Fs, paths: &Paths,
-  shaders: &String, jail: Bool, q: Shot, length: F64, extra: &Buf<Layer>): Result<Bool, String> {
+  shaders: &String, jail: &AssetRoots, q: Shot, length: F64, extra: &Buf<Layer>): Result<Bool, String> {
   if (s.layers.len + extra.len == 0) { return Ok(true) }
   if (d.atlas.len == 0) {
     val atlas = readFile(fs, paths, "${shaders}/canvas2d_atlas.bin")?

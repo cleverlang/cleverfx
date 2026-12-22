@@ -30,7 +30,8 @@ fun request(a: &Session, s: &mut Scene, c: &mut Cache, d: &mut Device, h: &mut G
     resident(c, d, h, e)?
     s = loaded
     d.history = 0
-    if (op == "load") { describeLoad(j, s, c, d.builds - before) }
+    if (op == "load") { describeLoad(j, s, c, d.builds - before)
+      if (s.missingLip) { j.kStr("not_rendered", "lipsync from audio") } }
     return Ok(true)
   }
   if (s.objects.len == 0) { return Err("load a scene first") }
@@ -89,7 +90,7 @@ fun request(a: &Session, s: &mut Scene, c: &mut Cache, d: &mut Device, h: &mut G
       a.shaders,
       a.jail,
       q,
-      0.0f64,
+      s.length,
       Buf<Layer>()
     )? }
     val start = clock.now()
@@ -162,7 +163,11 @@ partial fun main(io: Io, h: &mut GpuDevice, e: &mut GpuEncoder): U8 {
   val limit = toUint(args.envString("CFXR_PATHS") ?: "") ?: 0u64
   if (limit >= 65536 && limit <= 4194304) { d.limit = limit / 32 * 32 }
   var s = blank(); var c = cache()
-  val a = Session(paths, (args.envString("CFX_SANDBOX") ?: "1") != "0", dir)
+  val shared = args.envString("CFX_SANDBOX_SHARED") ?: ""
+  val work = args.envString("CFX_SANDBOX_WORK") ?: ""
+  val roots = AssetRoots((args.envString("CFX_SANDBOX") ?: "1") != "0",
+    if (shared == "") "" else paths.abs(shared), if (work == "") "" else paths.abs(work))
+  val a = Session(paths, roots, dir)
   var status = 0u8
   if (serve) {
     var line = Bytes()

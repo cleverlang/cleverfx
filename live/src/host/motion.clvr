@@ -120,7 +120,7 @@ fun refit(
     if (!skinDeform(rig, palette, weights, pos, nrm, tan)) { return false }
     for (i in 0u64 until s.count) {
       val p = c.parts[s.first + i]
-      val first = rig.mesh.prims[i].firstVertex.toU64()
+      val first = p.source
       for (j in 0u64 until p.count) {
         val k = (p.first + j) * 12
         vec(c.geo.v, k, fromFloats(pos, (first + j) * 3))
