@@ -4,7 +4,6 @@ device. CFX_LAUNCHER_UNDER_TEST and CFX_PACKAGER name an older launcher and pack
 import hashlib, http.server, os, re, subprocess, threading, time
 from pathlib import Path
 from common import *
-LAUNCHER = os.environ.get("CFX_LAUNCHER_UNDER_TEST", str(ROOT / "cleverfx"))
 PACKAGER = Path(os.environ.get("CFX_PACKAGER", ROOT / "tools/package_preview.sh"))
 SMALL = dict(w=64, h=64, spp=1, denoise=False)
 ARGS = ["--w", "64", "--h", "64", "--spp", "1", "--frames", "1", "--denoiser", "none"]
@@ -95,12 +94,6 @@ def test_directory_that_appears_late():
 
 def launch(*args, cwd=None, **env):
     return subprocess.run([LAUNCHER, *map(str, args)], capture_output=True, text=True, timeout=180, cwd=cwd, env={**os.environ, **env})
-
-
-def shell(*functions, then, args):
-    """Runs these functions of the launcher (those it has) and then a script."""
-    found = [re.search(rf"^{f}\(\) \{{([^\n]*\}}$|.*?^\}}$)", Path(LAUNCHER).read_text(), re.M | re.S) for f in functions]
-    return subprocess.run(["bash", "-c", "\n".join(m[0] if m else f"{f}() {{ :; }}" for m, f in zip(found, functions)) + "\n" + then, "_", *map(str, args)], capture_output=True, text=True)
 
 
 def test_launcher():

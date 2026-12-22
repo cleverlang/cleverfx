@@ -11,7 +11,9 @@ data Motion(val film: Bytes, val weld: Buf<U64>, val rig: Rig?, val curves: RigC
   val clip: U64, val speed: F64, val offset: F64, val loop: Bool, val time: F64, val missingLip: Bool, val voice: Bool)
 data Cache(val keys: Buf<String>, val shapes: Buf<Shape>, val parts: Buf<Part>, val motions: Buf<Motion>,
   val geo: Geo, val heap: Bytes, val ready: U64, val textures: U64, val maps: Buf<MapKey>, val widest: U64,
-  val marks: Buf<U64>, val moved: Bool)
+  val marks: Buf<U64>, val moved: Bool,
+  // the size that `heap` may reach while the present scene loads
+  val most: U64)
 fun cache(): Cache =
   Cache(
     Buf<String>(),
@@ -25,7 +27,8 @@ fun cache(): Cache =
     Buf<MapKey>(),
     0,
     Buf<U64>(),
-    false
+    false,
+    0
   )
 fun splitAtChar(text: &String, code: U8): Buf<String> {
   var out = Buf<String>()
@@ -44,7 +47,11 @@ fun setting(query: &String, key: &String): String {
   }
   ""
 }
+// `work` is the folder under which the engine prepares scenes, each in one of its own.
 data AssetRoots(val confined: Bool, val shared: String, val work: String)
+// What `scene` may read beside its assets: the meshes made for it, in its own folder, and nobody else's.
+fun AssetRoots.of(&this, scene: &String): AssetRoots =
+  this.copy(work = if (this.work != "" && isWithinDir(this.work, scene)) pathParent(scene) ?: "" else "")
 fun assetPath(dir: &String, path: &String, jail: &AssetRoots): Result<String, String> {
   val abs = absFrom(dir, path)
   if (jail.confined && !isWithinDir(dir, abs) && !(jail.shared != "" && isWithinDir(
@@ -113,12 +120,14 @@ fun cloth(c: &mut Cache, b: &Bytes): Result<Buf<U64>, String> {
     vertex(g, p, vzero(), real(b, uv + 2 * i), real(b, uv + 2 * i + 1))
     val hash =
       (word(b, at) *% 73856093) ^ (word(b, at + 1) *% 19349663) ^ (word(b, at + 2) *% 83492791)
-    for (k in 0u64 until slots.len) {
+    // A point that finds no place soon stays on its own: a file may give all its points the same hash.
+    for (k in 0u64 until 1024u64) {
       val j = (hash + k) % slots.len
       if (slots[j] == 0) { slots[j] = i + 1; weld.push(i); break }
       val other = slots[j] - 1
       if (veq(vector(g.v, other * 12), p)) { weld.push(other); break }
     }
+    if (weld.len == i) { weld.push(i) }
   }
   for (i in 0u64 until nt) {
     val a = 16 + 3 * i

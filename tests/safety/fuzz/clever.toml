@@ -1,0 +1,8 @@
+[package]
+name = "cleverfx_fuzz"
+
+[deps]
+cleverfx = { path = "../../.." }
+cleverfx_cli = { path = "../../../cli" }
+cleverfx_rt = { path = "../../../engine" }
+blendimport = { path = "../../../src/importer" }

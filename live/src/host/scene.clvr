@@ -103,7 +103,7 @@ fun material(sc: &Buf<F32>, i: U64, name: &String, t: &Buf<String>, top: Surface
     20,
     number(t, "filmvar", 0.0f64)
   ); f(g, 32, number(t, "texscale", 1.0f64)); f(g, 34, 1.0f64); f(g, 38, 1.0f64)
-  u(x, 0, number(t, "pattern", 0.0f64).truncU64())
+  u(x, 0, whole(number(t, "pattern", 0.0f64)))
   if (arg(t, "anisomode") == "circular") { u(x, 1, 1) }
   if (field(t, "patcol2") < t.len) { u(x, 2, 1); vec(x, 4, triple(t, "patcol2", vzero())) }
   f(x, 7, number(t, "patscale", 1.0f64)); f(x, 8, number(t, "wetness", 0.0f64))
@@ -169,7 +169,7 @@ fun objectAt(sc: &Buf<F32>, i: U64, line: U64, t: &Buf<String>, c: &mut Cache, f
   } else solid(c, kind, size, radius, flags % 2 != 0)
   val reach = number(t, "reach", -1.0f64)
   Ok(Object3(kind, line, shape, sc[i + 1].truncU64(), flags, origin, local, pose, pose, light,
-    kind != 8 || sc[i + 14] != 0.0f32, top, 0, 0, if (reach < 0.0f64) 0 else reach.truncU64() + 1,
+    kind != 8 || sc[i + 14] != 0.0f32, top, 0, 0, if (reach < 0.0f64) 0 else smaller(whole(reach), 4294967294) + 1,
     number(t, "smooth", 0.0f64), number(t, "rib", 0.0f64)))
 }
 fun environment(
@@ -241,6 +241,7 @@ fun load(
   dir: &String,
   jail: &AssetRoots
 ): Result<Scene, String> {
+  c.most = c.heap.len + d.most
   val b = readFile(fs, paths, path)?
   val pen = parsePen(b, 1920, 1080, true)
   if (pen.err.len > 0) { return Err(str(pen.err)) }
@@ -252,7 +253,7 @@ fun load(
     V3(cam.target.x.toF64(), cam.target.y.toF64(), cam.target.z.toF64()), cam.lensMm.toF64(),
     sc[20].toF64(), sc[21].toF64(), sc[57].toF64(), sc[58].toF64(), sc[59].toF64(), cam.roll.toF64())
   val fields = [33u64, 35u64, 1u64, 0u64, 30u64, 31u64, 32u64, 56u64]
-  for (i in 0u64 until 8u64) { u(s.frame, 8 + i, sc[fields[i]].truncU64()) }
+  for (i in 0u64 until 8u64) { u(s.frame, 8 + i, whole(sc[fields[i]].toF64())) }
   f(s.frame, 55, sc[34].toF64()); f(s.frame, 57, 0.0001f64); f(s.frame, 58, 1.0f64)
   vec(
     s.sky,

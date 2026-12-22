@@ -1,0 +1,321 @@
+package cleverfx_fuzz
+import std.*
+import std.json.*
+import cleverfx.math.*
+import cleverfx.font.*
+import cleverfx.plugin.*
+import cleverfx.host.loaders.*
+import cleverfx_cli.util.*
+import cleverfx_cli.ir.*
+import cleverfx_cli.ask.*
+import cleverfx_rt.scene.ir.*
+import blendimport.*
+
+// Decodes damaged copies of a valid file, one after the other in this process; tests/safety/fuzz.py drives it.
+//   cleverfx_fuzz KIND FILE FIRST COUNT     prints the number of each case before it decodes it
+//   cleverfx_fuzz KIND FILE CASE dump       writes the damaged file of one case
+// A case depends on the file and its number only.
+
+@limits(heap = 2048 MiB)
+
+data Dice(val s: U64)
+fun Dice.next(&mut this): U64 {
+  this.s = this.s +% 0x9e3779b97f4a7c15u64
+  var z = this.s
+  z = (z ^ (z >> 30u64)) *% 0xbf58476d1ce4e5b9u64
+  z = (z ^ (z >> 27u64)) *% 0x94d049bb133111ebu64
+  z ^ (z >> 31u64)
+}
+fun Dice.below(&mut this, n: U64): U64 = if (n == 0u64) 0u64 else this.next() % n
+
+// A number that readers get wrong: an end of a range, the size of the file, or a neighbour of either.
+fun sore(r: &mut Dice, size: U64): U64 {
+  val pick = r.below(14u64)
+  val v = if (pick == 0u64) 0u64 else if (pick == 1u64) 1u64 else if (pick == 2u64) 0x7fffffffu64
+    else if (pick == 3u64) 0x80000000u64 else if (pick == 4u64) 0xffffffffu64 else if (pick == 5u64) 0x7fc00000u64
+    else if (pick == 6u64) 0x7f800000u64 else if (pick == 7u64) size else if (pick == 8u64) size / 4u64
+    else if (pick == 9u64) 0xffffu64 else if (pick == 10u64) 0x55555556u64 else if (pick == 11u64) 0x10000u64
+    else if (pick == 12u64) 0xffffffffffffffffu64 else r.next()
+  if (r.below(4u64) == 0u64) v +% r.below(5u64) -% 2u64 else v
+}
+
+fun damage(b: &Bytes, r: &mut Dice): Bytes {
+  var out = Bytes()
+  out.append(b)
+  val rounds = 1u64 + r.below(4u64)
+  for (k in 0u64 until rounds) {
+    val how = r.below(12u64)
+    // The first bytes hold most counts and offsets.
+    val span = if (r.below(3u64) == 0u64) out.len else if (out.len < 256u64) out.len else 256u64
+    val at = r.below(span)
+    if (out.len == 0u64) {}
+    else if (how < 3u64) { out[at] = (r.next() & 255u64).truncU8() }
+    else if (how == 3u64) { out[at] = out[at] ^ (1u8 << (r.below(8u64)).truncU8()) }
+    else if (how < 7u64) {
+      val width = if (how == 4u64) 2u64 else if (how == 5u64) 4u64 else 8u64
+      val from = if (r.below(4u64) == 0u64) at else at / width * width
+      val v = sore(r, out.len)
+      val big = r.below(3u64) == 0u64
+      for (i in 0u64 until width) {
+        val shift = 8u64 * (if (big) width - 1u64 - i else i)
+        if (from + i < out.len) { out[from + i] = ((v >> shift) & 255u64).truncU8() }
+      }
+    } else if (how == 7u64) { out.truncate(r.below(out.len)) }
+    else {
+      // cut a piece out, or write a piece of the file once more (sometimes many times) in its middle
+      val short = r.below(2u64) == 0u64
+      val n = 1u64 + r.below(if (short) 16u64 else out.len / 4u64 + 1u64)
+      val end = if (at + n > out.len) out.len else at + n
+      var next = Bytes()
+      next.append(out.sub(0u64, at))
+      if (how == 8u64) { next.append(out.sub(end, out.len - end)) }
+      else if (how == 9u64) {
+        // another number where one is written in digits
+        var p = at
+        while (p < out.len && (out[p] < 48u8 || out[p] > 57u8)) decreases (out.len - p) { p = p + 1u64 }
+        next.append(out.sub(at, p - at))
+        while (p < out.len && out[p] >= 48u8 && out[p] <= 57u8) decreases (out.len - p) { p = p + 1u64 }
+        val text = if (r.below(6u64) == 0u64) "1e99" else if (r.below(6u64) == 0u64) "nan" else if (r.below(4u64) == 0u64) "-1" else "${sore(r, out.len)}"
+        next.append(text.utf8)
+        next.append(out.sub(p, out.len - p))
+      } else {
+        val times = if (r.below(8u64) == 0u64) 1u64 + r.below(400u64) else 1u64
+        for (i in 0u64 until times) { if (next.len < 1048576u64) { next.append(out.sub(at, end - at)) } }
+        next.append(out.sub(at, out.len - at))
+      }
+      out = next
+    }
+  }
+  out
+}
+
+// A damaged PNG gets right checksums again, or nothing past them would ever be tried.
+fun sealPng(b: &mut Bytes) {
+  val table = crcTable()
+  var at = 8u64
+  while (at + 12u64 <= b.len) decreases (b.len - at) {
+    val n = beU32(b, at).toU64()
+    if (n > b.len - at - 12u64) { return }
+    val crc = crcUpdate(table, 0u32, b, at + 4u64, at + 8u64 + n)
+    for (i in 0u64 until 4u64) { b[at + 8u64 + n + i] = ((crc >> (24u32 - 8u32 * i.truncU32())) & 255u32).truncU8() }
+    at = at + 12u64 + n
+  }
+}
+
+fun big(out: &mut Buf<U8>, v: U64) { for (i in 0u64 until 4u64) { out.push(((v >> (24u64 - 8u64 * i)) & 255u64).truncU8()) } }
+fun piece(out: &mut Buf<U8>, kind: &Bytes, body: &Bytes) { big(out, body.len); out.append(kind); out.append(body); big(out, 0u64) }
+
+// A PNG from the 13 bytes of its header, a palette of 768 bytes and its rows, stored without packing: damage to the
+// rows gets past the unpacking, to the filters, depths and palettes.
+fun rawPng(b: &Bytes): Bytes {
+  var out = Bytes()
+  out.append(x"89504e470d0a1a0a")
+  if (b.len < 790u64) { return out }
+  piece(out, b"IHDR", b.sub(0u64, 13u64))
+  piece(out, b"PLTE", b.sub(13u64, 768u64))
+  val rows = own(b.sub(781u64, b.len - 781u64))
+  var z = Bytes()
+  z.append(x"7801")
+  var at = 0u64
+  var one = 1u64; var two = 0u64
+  for (i in 0u64 until rows.len) { one = (one + rows[i].toU64()) % 65521u64; two = (two + one) % 65521u64 }
+  while (at < rows.len) decreases (rows.len - at) {
+    val n = if (rows.len - at > 65535u64) 65535u64 else rows.len - at
+    z.push(if (at + n == rows.len) 1u8 else 0u8)
+    z.push((n & 255u64).truncU8()); z.push((n >> 8u64).truncU8()); z.push(((n ^ 65535u64) & 255u64).truncU8()); z.push(((n ^ 65535u64) >> 8u64).truncU8())
+    z.append(rows.sub(at, n))
+    at = at + n
+  }
+  big(z, two * 65536u64 + one)
+  piece(out, b"IDAT", z)
+  piece(out, b"IEND", Bytes())
+  sealPng(out)
+  out
+}
+
+// The two parts of a GLB damaged one by one, in a sound shell: most of the reader lies behind the lengths.
+fun damageGlb(b: &Bytes, r: &mut Dice): Bytes {
+  val n = if (b.len > 28u64) leU32(b, 12u64).toU64() else 0u64
+  if (n == 0u64 || n + 28u64 > b.len || r.below(4u64) == 0u64) { return damage(b, r) }
+  val which = r.below(3u64)
+  var json = if (which != 1u64) damage(b.sub(20u64, n), r) else own(b.sub(20u64, n))
+  var bin = if (which != 0u64) damage(b.sub(28u64 + n, b.len - n - 28u64), r) else own(b.sub(28u64 + n, b.len - n - 28u64))
+  while (json.len % 4u64 != 0u64) decreases (4u64 - json.len % 4u64) { json.push(32u8) }
+  while (bin.len % 4u64 != 0u64) decreases (4u64 - bin.len % 4u64) { bin.push(0u8) }
+  var out = Bytes()
+  out.append(b.sub(0u64, 8u64))
+  putU32(out, (28u64 + json.len + bin.len).truncU32()); putU32(out, json.len.truncU32()); putU32(out, 0x4e4f534au32); out.append(json)
+  putU32(out, bin.len.truncU32()); putU32(out, 0x004e4942u32); out.append(bin)
+  out
+}
+
+fun blendFile(b: Bytes): Bool {
+  val r = unpack(b)
+  when (r) {
+    is Err -> false
+    is Ok -> {
+      val doc = parseBlend(r.value.share())
+      when (doc) {
+        is Err -> false
+        is Ok -> convert(doc.value, false, null).isOk()
+      }
+    }
+  }
+}
+
+fun own(b: &Bytes): Bytes {
+  var out = Bytes()
+  out.append(b)
+  out
+}
+
+fun glb(b: &Bytes): Bool {
+  val rigged = glbRigLoad(b)
+  when (rigged) {
+    is Ok -> {
+      val rig = rigged.value.share()
+      var palette = Buf<F32>(); var weights = Buf<F32>(); var pos = Buf<F32>(); var nrm = Buf<F32>(); var tan = Buf<F32>()
+      for (c in 0u64 until (if (rig.clipCount() < 3u64) rig.clipCount() else 3u64)) {
+        rigPose(rig, c, rigClipTime(rig, c, 0.4f32, 0.0f32, 1.0f32, true), palette, weights)
+        skinDeform(rig, palette, weights, pos, nrm, tan)
+      }
+    }
+    is Err -> {}
+  }
+  val doc = glbOpen(b)
+  when (doc) {
+    is Ok -> { for (i in 0u32 until 8u32) { glbMaterialName(doc.value, i) } }
+    is Err -> {}
+  }
+  glbLoad(b, "").isOk()
+}
+
+fun cgeo(b: &Bytes): Bool {
+  val r = cgeoOpen(b)
+  when (r) {
+    is Err -> false
+    is Ok -> {
+      val doc = r.value
+      var sum = 0u32
+      for (i in 0u32 until doc.partCount) {
+        val p = cgeoPart(b, doc, i)
+        for (k in 0u32 until p.vertCount) { sum = sum ^ cgeoVertex(b, doc, p.vertOffset + k).p.x.toBits() }
+        for (k in 0u32 until p.triCount) { for (j in 0u32 until 3u32) { sum = sum ^ (cgeoPartVertex(b, doc, p, k, j) - p.vertOffset) } }
+      }
+      true
+    }
+  }
+}
+
+fun take(b: &Bytes): Bool {
+  val r = cfxtOpen(b)
+  when (r) {
+    is Err -> false
+    is Ok -> {
+      for (i in 0u32 until (if (r.value.bodyCount < 64u32) r.value.bodyCount else 64u32)) {
+        cfxtBody(b, i)
+        cfxtSample(b, r.value, 0.13f64, i); cfxtSample(b, r.value, 1.0e30f64, i); cfxtSample(b, r.value, -5.0f64, i)
+      }
+      true
+    }
+  }
+}
+
+fun volume(b: &Bytes): Bool {
+  val r = cfxvOpen(b)
+  when (r) {
+    is Err -> false
+    is Ok -> {
+      cfxvFrameStats(b, r.value, 0u32)
+      cfxvSample(b, r.value, 0u32, Vec3f(0.1f32, 0.2f32, 0.3f32)); cfxvSample(b, r.value, 0u32, Vec3f(1.0e30f32, -1.0e30f32, 0.0f32))
+      true
+    }
+  }
+}
+
+fun strands(b: &Bytes): Bool {
+  val packed = if (hasMagic(b, 0u64, strandMagic())) own(b) else packStrands(b) ?: return false
+  // the checksum over the rest must hold
+  var again = Bytes()
+  again.append(packed)
+  if (again.len >= 32u64) { again.storeLe64(24u64, contentHash(again, 32u64)) }
+  readStrands(again).isOk()
+}
+
+fun ir(b: &Bytes): Bool {
+  val split = splitAssets(splitStream(b).ir)
+  when (split) {
+    is Err -> false
+    is Ok -> {
+      parsePen(split.value.ir, 640u32, 360u32, true)
+      val assets = split.value.assets.share()
+      askParse(split.value.ir, assets, "/").isOk()
+    }
+  }
+}
+
+partial fun font(b: &Bytes): Bool {
+  val f = parseTtf(b)
+  for (i in 0u64 until f.glyphs.len) { flattenCurves(removeOverlaps(f.glyphs[i], 0.5f32), 0.5f32) }
+  f.glyphs.len > 0u64
+}
+
+partial fun decode(kind: &Bytes, b: &Bytes): Bool {
+  if (kind == b"obj") { return objLoad(b).isOk() }
+  if (kind == b"glb") { return glb(b) }
+  if (kind == b"png") { val a = pngDecode16(b).isOk(); return pngDecode(b).isOk() || a }
+  if (kind == b"raw") { val png = rawPng(b); val a = pngDecode16(png).isOk(); return pngDecode(png).isOk() || a }
+  if (kind == b"jpg") { return jpegDecode(b).isOk() }
+  if (kind == b"blend") { return blendFile(own(b)) }
+  if (kind == b"usd") {
+    val copy = own(b)
+    val text = String.fromUtf8(copy) ?: return false
+    return usdMesh(text, true).isOk()
+  }
+  if (kind == b"hdr") { return hdrDecode(b).isOk() }
+  if (kind == b"exr") { return exrRead(b).isOk() }
+  if (kind == b"cgeo") { return cgeo(b) }
+  if (kind == b"cfxtake") { return take(b) }
+  if (kind == b"cfxvol") { return volume(b) }
+  if (kind == b"strands") { return strands(b) }
+  if (kind == b"cfx") { return ir(b) }
+  if (kind == b"ttf") { return font(b) }
+  if (kind == b"json") { return parseJsonBytes(b).isOk() }
+  if (kind == b"toml") {
+    val copy = own(b)
+    val text = String.fromUtf8(copy) ?: return false
+    var errors = StringList(Bytes(), Buf<U64>())
+    return parsePluginManifest(text, errors) != null
+  }
+  false
+}
+
+fun number(b: &Bytes): U64 {
+  var v = 0u64
+  for (i in 0u64 until b.len) { v = v *% 10u64 +% (b[i] -% 48u8).toU64() }
+  v
+}
+
+partial fun main(io: Io): U8 {
+  val (sout, serr, _, fs0, _, _, _, args) = io
+  var out = sout
+  var err = serr
+  var fs = fs0
+  val kind = args.bytes(0u64)
+  val file = fs.readFile(args.bytes(1u64)) ?: { err.println(b"no such file"); return 2u8 }
+  val first = number(args.bytes(2u64))
+  val only = args.bytes(3u64) == b"dump"
+  val count = if (only) 1u64 else number(args.bytes(3u64))
+  val salt = contentHash(file, 0u64)
+  var good = 0u64
+  for (n in first until first + count) {
+    var r = Dice(salt ^ (n *% 0x2545f4914f6cdd1du64))
+    var b = if (kind == b"glb") damageGlb(file, r) else damage(file, r)
+    if (kind == b"png") { sealPng(b) }
+    if (only) { out.write(b); return 0u8 }
+    out.println("$n".utf8)
+    if (decode(kind, b)) { good = good + 1u64 }
+  }
+  out.println("done $good".utf8)
+  0u8
+}

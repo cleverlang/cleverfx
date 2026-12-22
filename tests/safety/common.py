@@ -1,11 +1,13 @@
 """Safety tests: hostile files and requests must get an error reply, never a crash, a hang or lost files.
 Everything happens in a fresh temporary directory. Needs out/cleverfx-live, out/cleverfx-cli and the kernels.
-CFX_LIVE and CFX_CLI name other binaries, to see a test fail on an older build."""
-import json, os, select, subprocess, sys, tempfile, time
+CFX_LIVE and CFX_CLI name other binaries, CFX_LAUNCHER_UNDER_TEST another launcher in the repo's root, to see a test
+fail on an older build."""
+import json, os, re, select, subprocess, sys, tempfile, time
 from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 LIVE = os.environ.get("CFX_LIVE", str(ROOT / "out/cleverfx-live"))
 CLI = os.environ.get("CFX_CLI", str(ROOT / "out/cleverfx-cli"))
+LAUNCHER = os.environ.get("CFX_LAUNCHER_UNDER_TEST", str(ROOT / "cleverfx"))
 KERNELS = os.environ.get("CFXR_SHADERS", str(ROOT / "out/build/live"))
 HEAD = "camera pos 0 -4 1 target 0 0 0 lens 50\nsky zenith 1 1 1 nadir 1 1 1\nmaterial m1 plastic col 0.5 0.3 0.2 rough 0.3\n"
 BALL = HEAD + "sphere c 0 0 0 r 1 mat m1\n"
@@ -58,6 +60,12 @@ class Live:
             self.p.stdin.close()
             try: self.p.wait(10)
             except subprocess.TimeoutExpired: self.p.kill(); self.p.wait()
+
+
+def shell(*functions, then, args, **env):
+    """Runs these functions of the launcher (those it has) and then a script."""
+    found = [re.search(rf"^{f}\(\) \{{([^\n]*\}}$|.*?^\}}$)", Path(LAUNCHER).read_text(), re.M | re.S) for f in functions]
+    return subprocess.run(["bash", "-c", "\n".join(m[0] if m else f"{f}() {{ :; }}" for m, f in zip(found, functions)) + "\n" + then, "_", *map(str, args)], capture_output=True, text=True, env={**os.environ, **env})
 
 
 def scratch():

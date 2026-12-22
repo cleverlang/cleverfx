@@ -13,8 +13,12 @@ fun channel(img: &Image8, i: U64, c: U64): U8 {
   img.px[i * n + (if (n < 3) 0u64 else c)]
 }
 data MapKey(val hash: U64, val len: U64, val kind: U64, val offset: U64)
-fun decodePicture(b: &Bytes): Result<Image8, String> =
-  if (hasMagic(b, 0, x"ffd8")) jpegDecode(b) else pngDecode(b)
+// `most` pixels: a PNG that says it has more is refused before a gigabyte is unpacked for it.
+fun decodePicture(b: &Bytes, most: U64): Result<Image8, String> {
+  if (hasMagic(b, 0, x"ffd8")) { return jpegDecode(b) }
+  if (b.len >= 24 && beU32(b, 16).toU64() * beU32(b, 20).toU64() > most) { return Err("picture has more than ${most} pixels") }
+  pngDecode(b)
+}
 fun addMap(c: &mut Cache, b: &Bytes, kind: U64): Result<U64, String> {
   var hash = 0u64
   for (i in 0u64 until b.len) { hash = (hash ^ b[i].toU64()) *% 1099511628211u64 }
@@ -22,16 +26,20 @@ fun addMap(c: &mut Cache, b: &Bytes, kind: U64): Result<U64, String> {
     val m = c.maps[i]
     if (m.hash == hash && m.len == b.len && m.kind == kind) { return Ok(m.offset) }
   }
-  val offset = packMap(c.heap, b, kind)?
+  val offset = packMap(c.heap, b, kind, c.most)?
   c.maps.push(MapKey(hash, b.len, kind, offset))
   Ok(offset)
 }
 // A reference points to a 16-word header. Mip offsets are relative to that header.
-fun packMap(heap: &mut Buf<U8>, b: &Bytes, kind: U64): Result<U64, String> {
-  val img = decodePicture(b)?
+fun packMap(heap: &mut Buf<U8>, b: &Bytes, kind: U64, most: U64): Result<U64, String> {
+  val img = decodePicture(b, 8192 * 8192)?
   var w = img.w.toU64()
   var h = img.h.toU64()
   if (w > 8192 || h > 8192) { return Err("texture exceeds 8192 pixels per side") }
+  // four bytes for each pixel, and a third more for the smaller levels
+  if (heap.len + w * h * 16 / 3 > most) {
+    return Err("the scene's textures need more than ${most / 1048576} MB: use smaller ones, or set CFXR_TEXTURE_MB")
+  }
   val at = heap.len / 4
   putZeros(heap, 64)
   u(heap, at, w + h * 65536)
@@ -128,7 +136,7 @@ fun glbSurface(cache: &mut Cache, b: &Bytes, doc: &GlbDoc, id: U32): Result<Surf
           b,
           doc,
           color,
-          3 + 256 * (255.0f64 * cutoff / opacity).ceil().truncU64()
+          3 + 256 * whole((255.0f64 * cutoff / opacity).ceil())
         )? }
         opacity = 1.0f64
       }

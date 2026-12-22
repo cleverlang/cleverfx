@@ -828,12 +828,64 @@ cmd_plugin() {
 
 # ---- loopback helper for session / mcp / viewport (100% pure CleverLang + bash, zero Python/Perl) ----
 
+# These packages and all that they name by path, and those by theirs, each once.
+package_closure() {
+  local todo=("$@") seen=$'\n' at line path="^[^#]*path[[:space:]]*=[[:space:]]*[\"']([^\"']*)[\"']"
+  while (( ${#todo[@]} )); do
+    at=$(cd -P -- "${todo[0]}" 2>/dev/null && pwd -P) || at=""
+    todo=(${todo[@]+"${todo[@]:1}"})
+    [[ -n "$at" && "$seen" != *$'\n'"$at"$'\n'* ]] || continue
+    seen+="$at"$'\n'; printf '%s\n' "$at"
+    [[ -f "$at/clever.toml" ]] || continue
+    while IFS= read -r line || [[ -n "$line" ]]; do
+      [[ "$line" =~ $path ]] || continue
+      line=${BASH_REMATCH[1]}; [[ "$line" == /* ]] || line="$at/$line"
+      todo+=("$line")
+    done < "$at/clever.toml"
+  done
+}
+
 # Changes whenever a source file, mesh or compiler that can alter the scene's IR does.
 scene_fingerprint() {
-  local pkg=$1
+  local pkg=$1 at sources=()
   [[ $(basename "$(dirname "$1")") == src ]] && pkg=$(dirname "$(dirname "$1")")
-  find "$pkg" "$PKG_ROOT/src" ${CLEVER:+"$CLEVER"} "$CLI" -type f \( -name '*.clvr' -o -name '*.toml' -o -name '*.obj' -o -name '*.glb' -o -name '*.cfx' -o -perm +111 \) \
-    -exec stat -f '%N|%z|%Fm' {} + 2>/dev/null | sort | shasum | cut -c1-40
+  while IFS= read -r at; do sources+=("$at/src" "$at/clever.toml"); done < <(package_closure "$pkg" "$PKG_ROOT")
+  { find "$pkg" ${CLEVER:+"$CLEVER"} "$CLI" -type f \( -name '*.clvr' -o -name '*.toml' -o -name '*.obj' -o -name '*.glb' -o -name '*.cfx' -o -perm +111 \) \
+      -exec stat -f '%N|%z|%Fm' {} + 2>/dev/null || true
+    find -L "${sources[@]}" ${CLEVER_HOME:+"$CLEVER_HOME/lib"} -type f \( -name '*.clvr' -o -name '*.toml' \) -exec stat -L -f '%N|%z|%Fm' {} + 2>/dev/null || true
+  } | sort -u | shasum | cut -c1-40
+}
+
+# Exports take space. Of each scene the three newest stay, and all that were asked for in the last hour. An older one
+# goes only with proof that it is ours, whole and idle: a folder, not a link, named by us, whose marker lists exactly
+# what is in it, and whose scene no running renderer has open (cleverfx-live keeps it open while it is loaded).
+export_listing() { (cd -P -- "$1" && find . -mindepth 1 ! -path ./.cleverfx-export -exec stat -f '%N|%HT|%z|%Fm' {} + | sort); }
+prune_exports() { # FOLDER_OF_THE_SCENE NEWEST
+  local base mark old name list held kept=0 idle=() scenes=()
+  [[ ! -L "$1" ]] && base=$(cd -P -- "$1" && pwd -P) && command -v lsof >/dev/null || return 0
+  while IFS= read -r mark; do
+    old=${mark%/*}; name=${old##*/}
+    [[ "$name" == old.* ]] || (( ++kept > 3 )) || continue
+    [[ "$name" =~ ^(old\.)?[0-9a-f]{40}$ && ! -L "$old" && -O "$old" && -f "$mark" && ! -L "$mark" && -n "$(find "$mark" -mmin +60)" ]] || continue
+    list=$(export_listing "$old") || continue
+    [[ "$list" == *"./scene.cfx|Regular File|"* && "$list" == "$(cat "$mark")" ]] || continue
+    idle+=("$old"); scenes+=("$old/scene.cfx")
+  done < <(/bin/ls -1td "$base"/*/.cleverfx-export 2>/dev/null)
+  (( ${#idle[@]} )) || return 0
+  # The file that we hold open ourselves shows that lsof can tell.
+  mark="$base/$(basename "$2")/ready"; exec 9< "$mark"
+  held=$'\n'$(lsof -Fn -- "$mark" "${scenes[@]}" 2>/dev/null || true)$'\n'; exec 9<&-
+  [[ "$held" == *$'\n'"n$mark"$'\n'* ]] || return 0
+  for old in "${idle[@]}"; do
+    [[ "$held" != *$'\n'"n$old/scene.cfx"$'\n'* ]] || continue
+    if [[ "${old##*/}" != old.* ]]; then
+      name="$base/old.${old##*/}"; [[ ! -e "$name" && ! -L "$name" ]] && mv "$old" "$name" || continue
+      # Somebody asked for it just now: put it back.
+      [[ -n "$(find "$name/.cleverfx-export" -mmin +60)" ]] || { [[ -e "$old" ]] || mv "$name" "$old"; continue; }
+      old=$name
+    fi
+    rm -rf -- "$old"
+  done
 }
 
 # `export SCENE`: the prepared scene (scene.cfx, stream.jsonl, meshes) in a directory that stays the
@@ -848,6 +900,7 @@ cmd_export() {
   key=$(printf '%s|%s' "$scene" "$sandbox" | shasum | cut -c1-12)
   base="$WORK_BASE/live/$key"
   dir="$base/$(scene_fingerprint "$scene")"
+  [[ ! -f "$dir/.cleverfx-export" ]] || touch -c "$dir/.cleverfx-export"
   if [[ ! -e "$dir/ready" ]]; then
     mkdir -p "$base"
     tmp=$(mktemp -d "$base/new.XXXXXX")
@@ -861,6 +914,8 @@ cmd_export() {
     mkdir "$dir" 2>/dev/null && mine=1
     run_cli prepare "$tmp/raw.cfx" "$dir" --asset-dir "$assets" ${flags[@]+"${flags[@]}"} >&2 && bake_sims "$dir" || { [[ "$mine" == 0 ]] || rm -rf -- "$dir"; exit 1; }
     : > "$dir/ready"
+    [[ "$mine" == 0 ]] || export_listing "$dir" > "$dir/.cleverfx-export"
+    prune_exports "$base" "$dir" || true
   fi
   printf '%s\n' "$dir"
 }
@@ -923,7 +978,9 @@ helper_gpu_died() {
 
 # The live renderer (`cleverfx live`) as a child: one JSON request, one reply line.
 helper_live() {
-  local line
+  local line work="$WORK_BASE"  # as `work` in cli/src/util/files.clvr; the renderer narrows it to the loaded scene's own folder
+  [[ "$LAYOUT" == bundle ]] || work="$(cd -P "$ROOT" && pwd -P)/out"
+  work=${CFX_WORK:-$work}
   if [[ -z "$live_dir" ]]; then
     if [[ ! -x "$LIVE" || ! -f "$CFXR_SHADERS/wavefront.metallib" ]]; then
       printf '{"ok":false,"error":"live renderer not built (run cleverfx build)"}\n'
@@ -931,7 +988,7 @@ helper_live() {
     fi
     live_dir=$(mktemp -d "$helper_dir/live.XXXXXX")
     mkfifo "$live_dir/in" "$live_dir/out"
-    (exec env CLEVER_ROOT=/ CFX_CWD="$PWD" "$LIVE" --serve < "$live_dir/in" > "$live_dir/out" 2> "$live_dir/stderr.txt") &
+    (exec env CLEVER_ROOT=/ CFX_CWD="$PWD" CFX_SANDBOX_WORK="$work" "$LIVE" --serve < "$live_dir/in" > "$live_dir/out" 2> "$live_dir/stderr.txt") &
     live_pid=$!
     exec 5> "$live_dir/in" 6< "$live_dir/out"
   fi

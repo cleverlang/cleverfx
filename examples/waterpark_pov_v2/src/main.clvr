@@ -215,7 +215,7 @@ fun Scene.slide(&mut this, rings: &mut Buf<Obj>, ringAngles: &mut Buf<Vec3>, cor
     rad = rgb(3.2f32, 0.42f32, 1.85f32), oneside = false))
 }
 
-fun Scene.slab(&mut this, x: F32, y: F32, z: F32, hx: F32, hy: F32, hz: F32, mat: Mat) {
+fun Scene.plate(&mut this, x: F32, y: F32, z: F32, hx: F32, hy: F32, hz: F32, mat: Mat) {
   box(Box(c = v3(x, y, z), half = v3(hx, hy, hz), mat = mat))
 }
 
@@ -271,7 +271,7 @@ fun Scene.duckMarquee(&mut this, fixed: &mut Buf<Obj>, shapes: &mut Buf<Pose>, g
 }
 
 fun Scene.cabana(&mut this, x: F32, y: F32, linen: Mat, stripe: Mat, wood: Mat, dark: Mat) {
-  slab(x, y, 0.52f32, 1.83f32, 1.42f32, 0.13f32, wood)
+  plate(x, y, 0.52f32, 1.83f32, 1.42f32, 0.13f32, wood)
   for (side in 0u32 until 2u32) {
     val s = side.toF32() * 2.0f32 - 1.0f32
     for (end in 0u32 until 2u32) {
@@ -288,8 +288,8 @@ fun Scene.cabana(&mut this, x: F32, y: F32, linen: Mat, stripe: Mat, wood: Mat, 
       rect(ridge + edge + v3(off, 0.0f32, 0.0f32), v3(0.337f32, 0.0f32, 0.0f32), edge, color)
     }
   }
-  slab(x, y + 0.52f32, 0.83f32, 1.08f32, 0.48f32, 0.19f32, dark)
-  slab(x, y + 0.53f32, 1.05f32, 1.09f32, 0.46f32, 0.055f32, linen)
+  plate(x, y + 0.52f32, 0.83f32, 1.08f32, 0.48f32, 0.19f32, dark)
+  plate(x, y + 0.53f32, 1.05f32, 1.09f32, 0.46f32, 0.055f32, linen)
 }
 
 fun Scene.launchTower(&mut this, ivory: Mat, steel: Mat, teal: Mat) {
@@ -307,7 +307,7 @@ fun Scene.launchTower(&mut this, ivory: Mat, steel: Mat, teal: Mat) {
     }
     beam(v3(x, -29.3f32, 19.18f32), v3(x, -25.5f32, 19.18f32), 0.064f32, teal)
   }
-  slab(-12.5f32, -28.0f32, 16.78f32, 3.18f32, 2.31f32, 0.24f32, steel)
+  plate(-12.5f32, -28.0f32, 16.78f32, 3.18f32, 2.31f32, 0.24f32, steel)
 }
 
 fun Scene.sideFlume(&mut this, start: Vec3, width: F32, run: F32, twist: F32, mat: Mat, trim: Mat) {
@@ -330,21 +330,21 @@ fun Scene.pool(&mut this, ivory: Mat, teal: Mat, coral: Mat, gold: Mat, stone: M
   val ink = surfacing(rgb(0.017f32, 0.21f32, 0.43f32), 0.27f32)
   val water = water(Water(col = rgb(0.94f32, 0.993f32, 0.995f32), absorb = rgb(0.40f32, 0.067f32, 0.087f32),
     waveAmp = 0.178f32, waveScale = 4.45f32, rough = 0.011f32))
-  slab(-2.0f32, 11.5f32, -0.245f32, 12.0f32, 11.5f32, 0.705f32, water)
-  slab(-2.0f32, 11.5f32, -1.05f32, 12.0f32, 11.5f32, 0.082f32, mosaic)
+  plate(-2.0f32, 11.5f32, -0.245f32, 12.0f32, 11.5f32, 0.705f32, water)
+  plate(-2.0f32, 11.5f32, -1.05f32, 12.0f32, 11.5f32, 0.082f32, mosaic)
   for (i in 0u32 until 5u32) {
     val x = -11.55f32 + i.toF32() * 4.62f32
     rect(v3(x, 11.5f32, -0.959f32), v3(0.29f32, 0.0f32, 0.0f32), v3(0.0f32, 10.94f32, 0.0f32), ivory)
     rect(v3(x, 11.5f32, -0.958f32), v3(0.09f32, 0.0f32, 0.0f32), v3(0.0f32, 10.93f32, 0.0f32), ink)
   }
-  slab(-29.15f32, 11.5f32, 0.20f32, 14.85f32, 11.5f32, 0.32f32, stone)
-  slab(27.15f32, 11.5f32, 0.20f32, 16.85f32, 11.5f32, 0.32f32, stone)
-  slab(0.0f32, -22.0f32, 0.20f32, 44.0f32, 22.0f32, 0.32f32, sand)
-  slab(0.0f32, 35.0f32, 0.20f32, 44.0f32, 12.0f32, 0.32f32, sand)
-  slab(-14.05f32, 11.5f32, 0.41f32, 0.29f32, 11.5f32, 0.16f32, ivory)
-  slab(10.05f32, 11.5f32, 0.41f32, 0.29f32, 11.5f32, 0.16f32, ivory)
-  slab(-2.0f32, 23.15f32, 0.41f32, 12.34f32, 0.31f32, 0.16f32, ivory)
-  slab(-2.0f32, -0.13f32, 0.37f32, 12.34f32, 0.14f32, 0.16f32, ivory)
+  plate(-29.15f32, 11.5f32, 0.20f32, 14.85f32, 11.5f32, 0.32f32, stone)
+  plate(27.15f32, 11.5f32, 0.20f32, 16.85f32, 11.5f32, 0.32f32, stone)
+  plate(0.0f32, -22.0f32, 0.20f32, 44.0f32, 22.0f32, 0.32f32, sand)
+  plate(0.0f32, 35.0f32, 0.20f32, 44.0f32, 12.0f32, 0.32f32, sand)
+  plate(-14.05f32, 11.5f32, 0.41f32, 0.29f32, 11.5f32, 0.16f32, ivory)
+  plate(10.05f32, 11.5f32, 0.41f32, 0.29f32, 11.5f32, 0.16f32, ivory)
+  plate(-2.0f32, 23.15f32, 0.41f32, 12.34f32, 0.31f32, 0.16f32, ivory)
+  plate(-2.0f32, -0.13f32, 0.37f32, 12.34f32, 0.14f32, 0.16f32, ivory)
 
   val glow = rgb(0.15f32, 3.5f32, 5.8f32)
   val lamp = emit(Emit(rad = glow))
@@ -416,7 +416,7 @@ fun Scene.resort(&mut this, fixed: &mut Buf<Obj>, shapes: &mut Buf<Pose>,
   fixed.push(cyl(Cyl(a = v3(0.0f32, 47.0f32, -1.4f32), b = v3(0.0f32, 47.0f32, 0.15f32),
     r = 20.0f32, mat = sand)))
   shapes.push(Pose(scale = v3(3.14f32, 0.85f32, 1.0f32)))
-  slab(-2.2f32, 26.8f32, 0.42f32, 13.1f32, 1.68f32, 0.03f32, stone)
+  plate(-2.2f32, 26.8f32, 0.42f32, 13.1f32, 1.68f32, 0.03f32, stone)
   for (i in 0u32 until 4u32) {
     val x = -11.0f32 + i.toF32() * 6.35f32
     val color = if (i % 2u32 == 0u32) coral else teal

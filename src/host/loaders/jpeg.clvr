@@ -73,6 +73,8 @@ private fun jpegBlock(b: &Bytes, s: &mut JpegBits, coef: &mut Buf<I32>, base: U6
     }
     k = 1
   }
+  // inside a run of empty blocks
+  if (s.skip > 0 && !band.refine) { s.skip = s.skip - 1; return Ok(pred) }
   var run = 0u64
   var value = 0i64
   var pending = false
@@ -84,6 +86,7 @@ private fun jpegBlock(b: &Bytes, s: &mut JpegBits, coef: &mut Buf<I32>, base: U6
       pending = true
       if (size == 0 && run < 15) {
         s.skip = (1u64 << run) + jpegRead(b, s, run)?
+        if (!band.refine) { break }
       } else {
         if (band.refine && size > 1) { return Err("invalid JPEG refinement") }
         value = jpegValue(b, s, size)? * bit
@@ -136,6 +139,7 @@ private fun jpegScan(b: &Bytes, at: U64, end: U64, frame: &JpegFrame, tables: &A
   if (n < 1 || n > frame.planes.len || end - at != n * 2 + 4) { return Err("bad JPEG scan length") }
   val start = b[end - 3].toU64(); val last = b[end - 2].toU64(); val approx = b[end - 1].toU64()
   if (last > 63 || start > last || approx % 16 > 13) { return Err("bad JPEG band") }
+  if (n > 1 && start > 0) { return Err("bad JPEG scan: only one component may follow the first coefficient") }
   val band = JpegBand(start, last, approx >= 16, (1u64 << (approx % 16)).truncI64())
   var ids = [0u64; 3]
   var dc = [0u64; 3]; var ac = [0u64; 3]
@@ -239,7 +243,7 @@ fun jpegDecode(b: &Bytes): Result<Image8, String> {
   var frame = JpegFrame(0, 0, 0, 0, Buf<JpegPlane>(), 0)
   var coef = Buf<I32>()
   var quant = [0u64; 256]; var tables = [0u64; 8]
-  var restart = 0u64; var scans = 0u64
+  var restart = 0u64; var scans = 0u64; var refined = 0u64
   var at = 2u64
   while (at + 1 < b.len) decreases (b.len - at) {
     if (b[at] != 255u8) { return Err("expected JPEG marker") }
@@ -284,6 +288,11 @@ fun jpegDecode(b: &Bytes): Result<Image8, String> {
     } else if (marker == 218) {
       scans = scans + 1
       if (scans > 256) { return Err("JPEG has too many scans") }
+      // A scan that refines visits every coefficient however few bits it has, and each has at most 13 bits to refine.
+      if (end - pos >= 6 && b[end - 1] >= 16u8 && b[end - 2] >= b[end - 3]) {
+        refined = refined + frame.count / 64 * (b[end - 2] - b[end - 3]).toU64()
+        if (refined > frame.count * 16 * frame.planes.len) { return Err("JPEG refines its picture too often") }
+      }
       at = jpegScan(b, pos, end, frame, tables, restart, coef)?
     }
   }

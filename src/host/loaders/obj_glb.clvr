@@ -207,9 +207,10 @@ fun objLoad(b: &Bytes): Result<HostMesh, String> {
         val te = objTokenEnd(b, p, end)
         val key = objCorner(b, p, te, px.len / 3u64, uvs.len / 2u64, normals.len / 3u64)
           ?: return Err("OBJ line $lineNo: invalid face corner")
-        // A position usually has only a few UV/normal variants.
+        // A position usually has only a few UV/normal variants. One with very many gets some of them twice, or a
+        // file with every corner at one point would take hours.
         var link = posFirst[key.p.toU64()]
-        var steps = vertP.len + 1u64
+        var steps = 1024u64
         while (link != 0u32 && steps > 0u64 &&
                (vertT[(link - 1u32).toU64()] != key.t || vertN[(link - 1u32).toU64()] != key.n))
           decreases (steps) {
@@ -217,7 +218,7 @@ fun objLoad(b: &Bytes): Result<HostMesh, String> {
           steps = steps - 1u64
         }
         var i = 0u32
-        if (link != 0u32) {
+        if (link != 0u32 && steps > 0u64) {
           i = link - 1u32
         } else {
           if (vertP.len >= 0xfffffffeu64) { return Err("OBJ has too many vertices") }
