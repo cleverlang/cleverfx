@@ -26,7 +26,8 @@ package cleverfx_gpu
 // control words: 0 active count, 1 groups, 2 live (sorted) count, 3 bounce,
 //   4..7 active dispatch args, 8..11 shade dispatch args, 12..15 resolve dispatch args,
 //   16..31 bucket starts, 32..47 bucket counts.
-// Capacity: 4194304 paths a wave (4096 sort groups), 16 lights, 64 materials, 65536 instances.
+// Fused wfBounce uses 4194304 paths, 256 lights and 4096 materials.
+// The split sort and shadow tables support 524288 paths (4096 groups).
 
 // ------------------------------------------------------------------ helpers
 @gpu fun dispatch128(count: U32): U32 { (count +% 127u32) >> 7u32 }
@@ -778,6 +779,8 @@ fun wfShade(@builtin(global_invocation_id) gid: UInt3, @binding(0) frame: &Frame
 // 1024 haze, 2048 water, 4096 clay, 8192 mesh PBR, 16384 plastic, 32768 metal, 65536 lambert,
 // 131072 terrain, 262144 partly covered surfaces, 524288 smoke, 1048576 hair, 1 << 30 the first bounce,
 // 1 << 28 photons carry the caustics in view, 1 << 29 land those photons.
+// 4 enables DI reuse on a light tree, 1 << 27 enables graphs. Bit 31 selects
+// the extended inventory in bits 21..26 (see PERF_DONE.md).
 // One bounce of one path: closest hit, shading, both shadow rays and the append of a surviving
 // path to the next queue. The path is read and written once and nothing else goes through memory.
 @ray @compute @workgroup_size(128)
@@ -1385,8 +1388,17 @@ fun wfBounce(@builtin(global_invocation_id) gid: UInt3, @builtin(local_invocatio
               if (max3(f.f) > 0.0) {
                 val lp = wl / wsum * ls.pdf
                 // A lamp that ignores walls is found this way only: its rays would meet them.
-                val walls = em.kind == 0u32 && (lights[chosen].flags & 4u32) != 0u32
-                val spent = em.kind == 0u32 && lights[chosen].reach != 0u32 && depth >= lights[chosen].reach
+                // A triangle has no LightGpu slot. Keep even speculative
+                // indexing out of the mesh-only path on both backends.
+                var walls = false
+                var spent = false
+                var bends = false
+                if (em.kind == 0u32) {
+                  val lamp = lights[chosen]
+                  walls = (lamp.flags & 4u32) != 0u32
+                  spent = lamp.reach != 0u32 && depth >= lamp.reach
+                  bends = (lamp.flags & 1u32) != 0u32
+                }
                 val contrib = f.f * ls.rad * selF(spent, 0.0, selF(walls, 1.0, misPower2(lp, f.pdf)))
                 val phat = luminance(contrib)
                 var w = phat / max(lp, 0.0000000001)
@@ -1398,7 +1410,7 @@ fun wfBounce(@builtin(global_invocation_id) gid: UInt3, @builtin(local_invocatio
                   rDir = ls.dir
                   rDist = selF(walls, 0.00001, ls.dist * 0.999)
                   rContrib = contrib
-                  rBent = em.kind == 0u32 && (lights[chosen].flags & 1u32) != 0u32
+                  rBent = bends
                 }
               }
             }
