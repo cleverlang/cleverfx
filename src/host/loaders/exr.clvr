@@ -475,6 +475,8 @@ fun exrRead(b: &Bytes): Result<ExrImage, String> {
   val rowsPerChunk = if (compression == EXR_ZIP) 16u64 else 1u64
   val chunks = (h + rowsPerChunk - 1u64) / rowsPerChunk
   if (!inRange(at, chunks, 8u64, b.len)) { return Err("offset table is truncated") }
+  // Deflate makes at most 1032 bytes of one: refuse a small file that claims to be large before taking the memory.
+  if (h * rowBytes / 1032u64 > b.len) { return Err("file is too short for the size of its image") }
   val pixels = w * h
   var planes = Buf<F32>()
   for (i in 0u64 until pixels * names.len) { planes.push(0.0f32) }

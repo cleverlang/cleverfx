@@ -54,6 +54,18 @@ def test_png_of_nothing():
     ask({"m.obj": TRIANGLE, "a.png": png(16384, 16384, 8, 6, b"".join(out) + squeeze.flush())}, textured("a.png"), 30)
 
 
+def test_exr_that_claims_a_size():
+    def attribute(name, kind, body): return name + b"\0" + kind + b"\0" + struct.pack("<I", len(body)) + body
+    window = struct.pack("<4i", 0, 0, 16383, 16383)
+    data = b"\x76\x2f\x31\x01\2\0\0\0" + attribute(b"channels", b"chlist", b"R\0" + struct.pack("<4I", 2, 0, 1, 1) + b"\0") + \
+        attribute(b"compression", b"compression", b"\3") + attribute(b"dataWindow", b"box2i", window) + b"\0" + b"\0" * 8 * 1024
+    with scratch() as t:
+        f = Path(t) / "a.exr"; f.write_bytes(data)
+        r = subprocess.run(["/usr/bin/time", "-l", CLI, "probe", str(f)], capture_output=True, text=True, env={**os.environ, "CLEVER_ROOT": "/"})
+        high = int(re.search(r"(\d+)  peak memory footprint", r.stderr)[1]) >> 20
+        assert r.returncode == 1 and high < 200, f"{len(data)} bytes: {high} MB, {r.stderr[:200]}"
+
+
 def segment(mark, body): return bytes((0xFF, mark)) + struct.pack(">H", len(body) + 2) + body
 
 
