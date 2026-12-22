@@ -1,0 +1,141 @@
+package cleverfx_live
+import std.*
+import cleverfx_cli.util.*
+import cleverfx.hal.*
+import cleverfx.host.loaders.*
+
+// The GPU ABI is expressed in 32-bit words. No native struct packing is involved.
+fun u(b: &mut Buf<U8>, i: U64, x: U64) { b.storeLe32(i*4, x.truncU32()) }
+fun f(b: &mut Buf<U8>, i: U64, x: F64) { b.storeLe32(i*4, x.toF32().toBits()) }
+fun word(b: &Bytes, i: U64): U64 = b.loadLe32(i*4).toU64()
+fun real(b: &Bytes, i: U64): F64 = F32.fromBits(b.loadLe32(i*4)).toF64()
+fun vec(b: &mut Buf<U8>, i: U64, x: V3) { f(b,i,x.x); f(b,i+1,x.y); f(b,i+2,x.z) }
+fun vector(b: &Bytes, i: U64): V3 = V3(real(b,i),real(b,i+1),real(b,i+2))
+fun pushVec(b: &mut Buf<U8>, x: V3) { putF32(b,x.x.toF32()); putF32(b,x.y.toF32()); putF32(b,x.z.toF32()) }
+fun fromFloats(b: &Buf<F32>, i: U64): V3 = V3(b[i].toF64(),b[i+1].toF64(),b[i+2].toF64())
+fun toVec(x: Vec3f): V3 = V3(x.x.toF64(),x.y.toF64(),x.z.toF64())
+fun product(a: V3, b: V3): V3 = V3(a.x*b.x,a.y*b.y,a.z*b.z)
+fun diag(s: V3): M3 = M3(V3(s.x,0.0f64,0.0f64),V3(0.0f64,s.y,0.0f64),V3(0.0f64,0.0f64,s.z))
+fun axis(i: U64): V3 = vset(vzero(),(i%3).truncU32(),1.0f64)
+fun ortho(n: V3): V3 = vnorm(vcross(if (n.z.abs() < 0.9f64) axis(2) else axis(0),n))
+fun field(t: &Buf<String>, key: &String): U64 {
+  for (i in 1u64 until t.len) { if (t[i] == key) { return i+1 } }
+  t.len+1
+}
+fun arg(t: &Buf<String>, key: &String): String {
+  val k = field(t,key)
+  if (k < t.len) t[k].share() else ""
+}
+fun number(t: &Buf<String>, key: &String, def: F64): F64 = pyFloat(arg(t,key)) ?: def
+fun triple(t: &Buf<String>, key: &String, def: V3): V3 {
+  val i = field(t,key)
+  if (i+2 >= t.len) { return def }
+  V3(pyFloat(t[i]) ?: def.x,pyFloat(t[i+1]) ?: def.y,pyFloat(t[i+2]) ?: def.z)
+}
+
+data Geo(val v: Bytes, val t: Bytes)
+fun geometry(): Geo = Geo(Bytes(),Bytes())
+fun vertex(g: &mut Geo, p: V3, n: V3, s: F64, t: F64) {
+  pushVec(g.v,p); pushVec(g.v,n); putF32(g.v,s.toF32()); putF32(g.v,t.toF32()); putZeros(g.v,16)
+}
+fun triangle(g: &mut Geo, a: U64, b: U64, c: U64, flip: Bool, surface: U32) {
+  putU32(g.t,a.truncU32()); putU32(g.t,(if (flip) c else b).truncU32())
+  putU32(g.t,(if (flip) b else c).truncU32()); putU32(g.t,surface)
+}
+fun grid(g: &mut Geo, start: U64, w: U64, height: U64, flip: Bool) {
+  for (j in 0u64 until height) {
+    for (i in 0u64 until w) {
+      val a = start+j*(w+1)+i
+      triangle(g,a,a+1,a+w+2,flip,0)
+      triangle(g,a,a+w+2,a+w+1,flip,0)
+    }
+  }
+}
+fun edge(x: F64, r: F64, i: U64, n: U64): F64 {
+  val s = if (i*2 < n) -1.0f64 else 1.0f64
+  s*(x-fmin(r,x*0.99f64)*(1.0f64-(PI*smaller(i,n-i).toF64()/16.0f64).cos()))
+}
+fun primitive(kind: U64, size: V3, radius: F64, flip: Bool): Geo {
+  var g = geometry()
+  val sign = if (flip) -1.0f64 else 1.0f64
+  if (kind == 1 || kind == 2 || kind == 5 || kind == 6) {
+    val box = kind == 1 || kind == 2
+    val n = if (radius > 0.0f64 && box) 17u64 else 1u64
+    val faces = if (box) 6u64 else 1u64
+    val core = vmax(vzero(),vsub(size,vmul(vone(),radius)))
+    for (a in 0u64 until faces) {
+      val start = g.v.len/48
+      val z = if (box) a/2 else 2u64
+      val side = if (box && a%2 == 0) -1.0f64 else 1.0f64
+      val x = (z+1)%3
+      val y = (z+2)%3
+      for (j in 0u64 until n+1) {
+        for (i in 0u64 until n+1) {
+          var normal = vmul(axis(z),side)
+          var p = if (box) product(normal,size) else vzero()
+          p = vset(p,x.truncU32(),edge(vget(size,x.truncU32()),radius,i,n))
+          p = vset(p,y.truncU32(),edge(vget(size,y.truncU32()),radius,j,n))
+          if (radius > 0.0f64) {
+            val mid = vmin(core,vmax(vmul(core,-1.0f64),p))
+            normal = vnorm(vsub(p,mid))
+            p = vadd(mid,vmul(normal,radius))
+          }
+          vertex(g,p,vmul(normal,sign),i.toF64()/n.toF64(),j.toF64()/n.toF64())
+        }
+      }
+      grid(g,start,n,n,flip != (side < 0.0f64))
+    }
+  } else {
+    val w = if (kind == 3) 128u64 else 192u64
+    val h = if (kind == 3) 1u64 else if (kind == 0) 96u64 else 64u64
+    for (j in 0u64 until h+1) {
+      val y = j.toF64()/h.toF64()
+      val b = if (kind == 0) PI*y else 2.0f64*PI*(j%h).toF64()/h.toF64()
+      for (i in 0u64 until w+1) {
+        val a = 2.0f64*PI*(i%w).toF64()/w.toF64()
+        val radial = V3(a.cos(),a.sin(),0.0f64)
+        val norm = if (kind == 0) vadd(vmul(radial,b.sin()),vmul(axis(2),b.cos()))
+          else vadd(vmul(radial,b.cos()),vmul(axis(2),b.sin()))
+        val p = if (kind == 0) norm else if (kind == 3) vadd(radial,vmul(axis(2),y-0.5f64))
+          else vadd(vmul(radial,size.x),vmul(norm,size.y))
+        vertex(g,p,vmul(norm,sign),i.toF64()/w.toF64(),y)
+      }
+    }
+    grid(g,0,w,h,flip != (kind == 0))
+    if (kind == 3) {
+      for (j in 0u64 until 2u64) {
+        val c = g.v.len/48
+        val z = j.toF64()-0.5f64
+        val n = vmul(axis(2),2.0f64*z*sign)
+        vertex(g,vmul(axis(2),z),n,0.5f64,0.5f64)
+        for (i in 0u64 until w+1) {
+          val a = 2.0f64*PI*(i%w).toF64()/w.toF64()
+          vertex(g,V3(a.cos(),a.sin(),z),n,0.5f64+0.5f64*a.cos(),0.5f64+0.5f64*a.sin())
+          if (i > 0) { triangle(g,c,c+i,c+i+1,flip != (j == 0),0) }
+        }
+      }
+    }
+  }
+  g
+}
+fun meshGeo(m: &HostMesh, start: U64, count: U64, first: U64, tris: U64): Geo {
+  var g = geometry()
+  for (i in start until start+count) {
+    vertex(g,fromFloats(m.pos,i*3),fromFloats(m.nrm,i*3),m.uv[i*2].toF64(),m.uv[i*2+1].toF64())
+    if (i*4+3 < m.tan.len) {
+      vec(g.v,(i-start)*12+8,fromFloats(m.tan,i*4))
+      f(g.v,(i-start)*12+11,-m.tan[i*4+3].toF64())
+    }
+  }
+  for (i in first until first+tris) {
+    val k = i*3
+    val surface = if (i < m.triKey.len) m.triKey[i] << 16u32 else 0u32
+    triangle(g,m.idx[k].toU64()-start,m.idx[k+1].toU64()-start,m.idx[k+2].toU64()-start,false,surface)
+  }
+  g
+}
+law boxLayout(): {
+  val g = primitive(1,vone(),0.0f64,false)
+  g.v.len == 24*48 && g.t.len == 12*16
+}
+

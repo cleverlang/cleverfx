@@ -199,7 +199,7 @@ fun bindAt(d: &Device, h: &mut GpuDevice, k: U64, name: &Bytes, slot: U64, off: 
 fun bindResources(d: &mut Device, h: &mut GpuDevice): Bool {
   if (!d.dirty) { return true }
   for (k in 0u64 until GRADE + 1) {
-    if (k >= PHOTON && k <= DEPOSIT && (d.bits & CAUSTICS) == 0u32) { continue }
+    if (k < PHOTON || k > DEPOSIT || (d.bits & CAUSTICS) != 0u32) {
     val p = d.pipes[k]
     val swap = k == ODD || k == LAND || k == SPLAT
     if ((k == BEGIN || k == FIRST || k == EVEN || k == ODD || k == ADVANCE || k == GATHER || k == PHOTON || k == LAND || k == SPLAT) && !h.bind(p, b"control", d.ids[R_CONTROL], 0)) { return false }
@@ -241,6 +241,7 @@ fun bindResources(d: &mut Device, h: &mut GpuDevice): Bool {
     if ((k == GRADE) && !h.bind(p, b"bloom", d.ids[R_BLOOM], 0)) { return false }
     if ((k == GRADE) && !h.bind(p, b"streak", d.ids[R_STREAK], 0)) { return false }
   }
+  }
   if (!bindAt(d,h,PACK,b"p",R_PARAMS,0) || !bindAt(d,h,RGB,b"p",R_PARAMS,256) ||
       !bindAt(d,h,GRADE,b"p",R_PARAMS,256) || !bindAt(d,h,STABLE,b"p",R_PARAMS,512)) { return false }
   d.dirty = false
@@ -251,3 +252,4 @@ fun submit(d: &mut Device, h: &GpuDevice, e: &mut GpuEncoder, cmd: U64): Bool {
   d.gpuNs = d.gpuNs + h.info(d.dev, GPU_INFO_LAST_GPU_NS)
   true
 }
+
