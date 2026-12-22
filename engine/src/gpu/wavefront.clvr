@@ -94,6 +94,21 @@ package cleverfx_gpu
   w
 }
 
+// No random fetch for deterministic survival. A zero contribution can
+// finish immediately, even before rrDepth, without storing another path.
+@gpu fun continuationWeight(f: FrameUniforms, depth: U32, thr: Float3, bn: Texture2DF32, rng: PathRng): F32 {
+  val peak = max3(abs(thr))
+  var w = 0.0
+  if (peak > 0.0 && depth < 31u32) {
+    w = 1.0
+    if (depth >= f.rrDepth && peak < 1.0) {
+      val q = sqrt(peak)
+      w = selF(rand1(bn, rng, 128u32 +% depth) < q, 1.0 / q, 0.0)
+    }
+  }
+  w
+}
+
 // Surface at a mesh hit, in world space. geom and n face outward (the triangle winding).
 @gpu data HitSurface(val point: Float3, val geom: Float3, val n: Float3, val uv: Float2, val tangent: Float4, val leafKey: F32)
 @gpu fun normalToWorld(x: HwRtInstance, v: Float3): Float3 { x.nrm0 * v.x + x.nrm1 * v.y + x.nrm2 * v.z }
@@ -429,7 +444,7 @@ fun wfShade(@builtin(global_invocation_id) gid: UInt3, @binding(0) frame: &Frame
     if (isSky) {
       var pdf = ps.prevPdf
       if ((flags & fSpecular()) != 0u32) { pdf = 0.0 }
-      rad = rad + clampSum(thr * environment(sky, hdri, smp, d, pdf, 1.0, frame.animTime), limit)
+      rad = rad + clampSum(thr * environment(0xffffffffu32, sky, hdri, smp, d, pdf, 1.0, frame.animTime), limit)
     } else {
       val inst = instances[h.instance]
       val xf = xforms[h.instance]
@@ -951,7 +966,7 @@ fun wfBounce(@builtin(global_invocation_id) gid: UInt3, @builtin(local_invocatio
         val cell = (hdriCdf[iy +% 1u32] - hdriCdf[iy]) * (hdriCdf[row +% ix +% 1u32] - hdriCdf[row +% ix])
         hdriWeight = misPower2(pdf, cell * hdriDensity(sky, iy))
       }
-      rad = rad + clampSum(thr * environment(sky, hdri, smp, d, pdf, hdriWeight, frame.animTime), limit)
+      rad = rad + clampSum(thr * environment(feats, sky, hdri, smp, d, pdf, hdriWeight, frame.animTime), limit)
     } else {
       val inst = instances[h.instance]
       val xf = xforms[h.instance]
@@ -1081,12 +1096,16 @@ fun wfBounce(@builtin(global_invocation_id) gid: UInt3, @builtin(local_invocatio
         if (!skip) { rad = rad + clampSum(thr * e * weight, limit) }
       }
 
-      if (glass && !last) {
+      if (glass && !last && !photon) {
         // Dielectric interface: water waves, absorption, hero-wavelength dispersion, Airy film.
         val dim = 2u32 +% depth *% 4u32
+        var facet = Float2(0.0)
+        if (mat.rough > 0.001) { facet = sample2(blueNoise, rng, dim +% 2u32) }
+        var wavelength = 0.0
+        if ((feats & 32u32) != 0u32 && mg.abbe > 0.0 && lambda <= 0.0) { wavelength = rand1(blueNoise, rng, 223u32) }
         val gs = glassScatter(feats, mg, mat, d, h.t, surf.point, shadeN, surf.geom, orientedGeom, entering, lambda,
-                              (flags & fSpectral()) != 0u32, frame.animTime, sample2(blueNoise, rng, dim +% 2u32),
-                              rand1(blueNoise, rng, dim +% 3u32), rand1(blueNoise, rng, 223u32))
+                              (flags & fSpectral()) != 0u32, frame.animTime, facet,
+                              rand1(blueNoise, rng, dim +% 3u32), wavelength)
         val reflected = gs.reflected != 0u32
         lambda = gs.lambda
         if (gs.bent != 0u32) { flags = flags & (0xffffffffu32 ^ fStraight()) }
@@ -1098,7 +1117,7 @@ fun wfBounce(@builtin(global_invocation_id) gid: UInt3, @builtin(local_invocatio
           if (overBudget(frame, flags)) { flags = flags | fLast() }
           no = surf.point + orientedGeom * selF(reflected, off, -off)
           nd = gs.dir
-          val rr = rouletteWeight(frame, depth, thr, rand1(blueNoise, rng, 128u32 +% depth))
+          val rr = continuationWeight(frame, depth, thr, blueNoise, rng)
           thr = thr * rr
           alive = rr > 0.0 && depth < 31u32
         }
@@ -1265,15 +1284,18 @@ fun wfBounce(@builtin(global_invocation_id) gid: UInt3, @builtin(local_invocatio
             var pick = rand1(blueNoise, rng, cd) * wsum
             var chosen = 0u32
             var wl = 0.0
-            var found = false
-            if (!useTree) { for (l in 0u32 until nLights) {
-              val wt = lightWeight2(feats, lights[l], sp, side, leaf)
-              if (!found) {
-                chosen = l
-                wl = wt
-                if (pick < wt) { found = true } else { pick = pick - wt }
+            if (!useTree) {
+              var cursor = 0u32
+              while (cursor < nLights) {
+                val wt = lightWeight2(feats, lights[cursor], sp, side, leaf)
+                if (wt > 0.0) {
+                  chosen = cursor
+                  wl = wt
+                }
+                cursor = selU(pick < wt, nLights, cursor +% 1u32)
+                pick = pick - wt
               }
-            } }
+            }
             val u = sample2(blueNoise, rng, cd +% 1u32)
             var em = LtEmitter(0.0, 0.0, 0.0, 0u32, 0.0, 0.0, 0.0, 0u32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0u32)
             if (useTree) {
@@ -1417,7 +1439,7 @@ fun wfBounce(@builtin(global_invocation_id) gid: UInt3, @builtin(local_invocatio
           flags = ((flags & (0xffffffffu32 ^ (fStraight() | fSpecular()))) | fRough()) +% selU(smoke || (hair && transmitted), fTransmit(), selU(glossy || hair, fGlossy(), fDiffuse()))
           flags = (flags & (0xffffffffu32 ^ fSeen())) | selU(depth == 0u32 && !smoke && !exited, fSeen(), 0u32)
           if (overBudget(frame, flags)) { flags = flags | fLast() }
-          val rr = rouletteWeight(frame, depth, thr, rand1(blueNoise, rng, 128u32 +% depth))
+          val rr = continuationWeight(frame, depth, thr, blueNoise, rng)
           thr = thr * rr
           alive = rr > 0.0
           pp = sp
@@ -1434,7 +1456,8 @@ fun wfBounce(@builtin(global_invocation_id) gid: UInt3, @builtin(local_invocatio
     // (mask 1) block; glass (mask 2) tints, at most four walls, when the scene has any.
     var add = Float3(0.0)
     val glassShadows = (feats & 16u32) != 0u32 && (frame.flags & 4u32) != 0u32
-    for (si in 0u32 until 3u32) {
+    val slots = selU(hdrOn, 3u32, selU((feats & 1u32) != 0u32, 2u32, 1u32))
+    for (si in 0u32 until slots) {
       var sh = shadowA
       val second = si == 1u32
       val third = si == 2u32
@@ -1445,7 +1468,7 @@ fun wfBounce(@builtin(global_invocation_id) gid: UInt3, @builtin(local_invocatio
         val sd = Float3(sh.dx, sh.dy, sh.dz)
         if (!occluded(accel, so, sd, sh.tmax, 1.0, selU(si == 0u32, maskA, 1u32))) {
           var tint = Float3(1.0)
-          if (glassShadows) {
+          if (glassShadows && (si != 0u32 || maskA == 1u32)) {
             var from = 0.0001
             var walls = 0u32
             while (walls < 4u32 && from < sh.tmax) {
@@ -1577,7 +1600,7 @@ fun wfBounce(@builtin(global_invocation_id) gid: UInt3, @builtin(local_invocatio
     if (alive) {
       paths[pathIndex] = PathState(no.x, no.y, no.z, ps.time, nd.x, nd.y, nd.z, lambda, thr.x, thr.y, thr.z, prevPdf,
                                    rad.x, rad.y, rad.z, lightSum, pp.x, pp.y, pp.z, pn.x, pn.y, pn.z,
-                                   flags +% bitU(alive), ps.pixel, ps.sample, bitU(alive))
+                                   flags +% 1u32, ps.pixel, ps.sample, 1u32)
       keepPath = true
       survivor = pathIndex
     } else { radiance[pathIndex] = toAccum(sel3(photon, landed, rad)) }

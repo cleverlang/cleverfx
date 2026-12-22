@@ -25,7 +25,7 @@ package cleverfx_gpu
 
 // sRGB OETF (exact piecewise curve).
 @gpu fun srgbEncode(a: F32): F32 {
-  var r = 1.055 * pow(max(a, 0.0), 0.41666667) - 0.055
+  var r = 1.055 * expF(lnF(max(a, 1.0e-30)) * 0.41666667) - 0.055
   if (a <= 0.0031308) { r = a * 12.92 }
   r
 }
@@ -591,7 +591,9 @@ fun fireflyExcess(@builtin(global_invocation_id) gid: UInt3, @binding(0) src: &A
       val plane = abs(dot(a.n, dP)) + abs(dot(b.n, dP))
       val footprint = (a.z + b.z) * p.tx / F32(p.w) * F32(p.step)
       val da = abs(a.alb - b.alb)
-      w = spec * pow(clamp(dot(a.n, b.n), 0.0, 1.0), p.sigmaNormal) *
+      val cosine = clamp(dot(a.n, b.n), 0.0, 1.0)
+      val normalWeight = selF(cosine <= 0.0 && p.sigmaNormal > 0.0, 0.0, expF(lnF(max(cosine, 1.0e-30)) * p.sigmaNormal))
+      w = spec * normalWeight *
           expF(-plane / (p.sigmaPlane * footprint + 0.000001)) * expF(-sum3(da) / p.sigmaAlbedo)
       if (p.sigmaLum > 0.0) { w = w * expF(-abs(a.lum - b.lum) / (p.sigmaLum * (a.lum + b.lum) + 0.0001)) }
     }
