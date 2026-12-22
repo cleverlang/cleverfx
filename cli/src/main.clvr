@@ -77,7 +77,7 @@ partial fun main(io: Io): U8 {
   if (cmd == "init") { return initMain(out, eout, fs, paths, rest) }
   if (cmd == "spec") { return specMain(out, eout, fs, paths, args, rest) }
   if (cmd == "plugin") { return pluginMain(out, eout, fs, paths, args, rest) }
-  if (cmd == "viewport") { return viewportMain(eout, clock, net, fs, paths, args, rest) }
+  if (cmd == "viewport") { return viewportMain(out, eout, clock, net, fs, paths, args, rest) }
   if (cmd == "render" || cmd == "preview") {
     val result = renderMain(out,eout,inp,fs,paths,clock,net,args,rest,cmd == "preview")
     when (result) {

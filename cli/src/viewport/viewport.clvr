@@ -174,6 +174,7 @@ partial fun buildViewportStateJson(
 }
 
 partial fun viewportMain(
+  out: &mut Out,
   eout: &mut Out,
   clock: &mut Clock,
   net: &mut Net,
@@ -199,7 +200,7 @@ partial fun viewportMain(
     puts(eout, "usage: cleverfx viewport <scene> [--port N] [--w W] [--h H]")
     return 2u8
   }
-  if (port == 0u64 || port > 65535u64 || height == 0u64 || width == 0u64 || width > 8388608u64 / height) {
+  if (port > 65535u64 || height == 0u64 || width == 0u64 || width > 8388608u64 / height) {
     puts(eout,"invalid port or viewport dimensions")
     return 2u8
   }
@@ -228,7 +229,8 @@ partial fun viewportMain(
     puts(eout, "cleverfx viewport: cannot listen on 127.0.0.1:${port}")
     return 1u8
   }
-  puts(eout, "cleverfx viewport: http://127.0.0.1:${port}/  scene ${absScene}")
+  port = net.port(listener) // --port 0 lets the system choose
+  puts(out, "cleverfx viewport: http://127.0.0.1:${port}/  scene ${absScene}")
 
   var vp = ViewportState(absScene, srcPath, hasSrc, workDir, width, height, Buf<U64>(), Buf<String>())
   var sess = sessionNew(args)
