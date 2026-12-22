@@ -11,11 +11,11 @@ fun resident(
   e: &mut GpuEncoder
 ): Result<Bool, String> {
   if (c.heap.len != c.textures) {
-    if (!upload(d, h, R_TEXELS, c.heap)) { return Err(failure(h)) }
+    if (!upload(d, h, e, R_TEXELS, c.heap)) { return Err(failure(h)) }
     c.textures = c.heap.len
   }
   if (c.ready == c.parts.len) { return Ok(true) }
-  if (!upload(d, h, R_VERTS, c.geo.v) || !upload(d, h, R_TRIS, c.geo.t)) { return Err(failure(h)) }
+  if (!upload(d, h, e, R_VERTS, c.geo.v) || !upload(d, h, e, R_TRIS, c.geo.t)) { return Err(failure(h)) }
   for (i in c.ready until c.parts.len) {
     val p = c.parts[i]
     var ix = Bytes.zeros(p.tris * 12)

@@ -1069,8 +1069,11 @@ package cleverfx_gpu
 @gpu fun anisoTangent(s: OpticsGpu, fromCenter: Float3, n: Float3, fallback: Float3): Float3 {
   val axis = Float3(s.axisX, s.axisY, s.axisZ)
   var t = sel3(s.anisoCircular != 0u32, cross3(axis, fromCenter), axis)
+  // Relative to its length: where the grooves run straight into the surface, what is left is rounding
+  // error that grows with the distance from the centre, and every GPU rounds it differently.
+  val least = max(dot(t, t) * 0.000001, 0.000000000001)
   t = t - n * dot(n, t)
-  if (dot(t, t) < 0.000000000001) {
+  if (dot(t, t) < least) {
     t = cross3(axis, sel3(abs(axis.x) < 0.9, Float3(1.0, 0.0, 0.0), Float3(0.0, 1.0, 0.0)))
     t = t - n * dot(n, t)
   }

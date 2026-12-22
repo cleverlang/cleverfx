@@ -286,7 +286,8 @@ fun bake(
   ); f(t.xf, xf + 28 + i * 5, 1.0f64) }
   t.bits = t.bits | 524288
 }
-fun volumes(t: &mut Tables, s: &Scene, d: &mut Device, h: &mut GpuDevice): Result<Bool, String> {
+fun volumes(t: &mut Tables, s: &Scene, d: &mut Device, h: &mut GpuDevice,
+  e: &mut GpuEncoder): Result<Bool, String> {
   var vol = Bytes.zeros(384); var heap = Bytes()
   var index = 0u64
   var settings = Buf<String>()
@@ -304,6 +305,6 @@ fun volumes(t: &mut Tables, s: &Scene, d: &mut Device, h: &mut GpuDevice): Resul
     }
   }
   if (index < n) { val g = dust(s, settings)?; bake(t, vol, heap, index, n, g, settings) }
-  if (!upload(d, h, R_VOLUMES, vol) || !upload(d, h, R_VOXELS, heap)) { return Err(failure(h)) }
+  if (!upload(d, h, e, R_VOLUMES, vol) || !upload(d, h, e, R_VOXELS, heap)) { return Err(failure(h)) }
   Ok(true)
 }

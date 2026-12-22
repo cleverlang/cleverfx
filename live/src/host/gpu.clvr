@@ -70,14 +70,16 @@ const R_PARAMS: U64 = 42u64
 const R_STABLEA: U64 = 43u64
 const R_STABLEB: U64 = 44u64
 const R_SCRATCH: U64 = 45u64
+const R_STAGE: U64 = 46u64
 const CAUSTICS: U32 = 268435456u32
 
 data Variant(val bits: U32, val pipes: Array<U64, 5>)
 data Device(val dev: U64, val name: String, val binary: Bytes, val reflection: Bytes,
   val pipes: Array<U64, 18>, val variants: Buf<Variant>, val bits: U32,
-  val ids: Array<U64, 46>, val capacity: Array<U64, 46>,
+  val ids: Array<U64, 47>, val capacity: Array<U64, 47>,
   val dirty: Bool, val builds: U64, val topBuilds: U64, val renders: U64,
-  val history: U64, val gpuNs: U64, val limit: U64, val atlas: Bytes, val previous: Bytes, val camera: Bytes, val rgba: Bytes, val png: Bytes, val rows: Bytes, val compressed: Bytes, val deflate: DeflateWork, val tree: LightTree, val caustic: Bool)
+  val history: U64, val gpuNs: U64, val limit: U64, val atlas: Bytes, val previous: Bytes, val camera: Bytes, val rgba: Bytes, val png: Bytes, val rows: Bytes, val compressed: Bytes, val deflate: DeflateWork, val tree: LightTree, val caustic: Bool,
+  val staged: Bool)
 
 fun smaller(a: U64, b: U64): U64 = if (a < b) a else b
 fun larger(a: U64, b: U64): U64 = if (a > b) a else b
@@ -97,10 +99,22 @@ fun reserve(d: &mut Device, h: &mut GpuDevice, slot: U64, size: U64, host: Bool)
   d.dirty = true
   true
 }
-fun upload(d: &mut Device, h: &mut GpuDevice, slot: U64, b: &Bytes): Bool {
-  if (!reserve(d, h, slot, b.len, true)) { return false }
-  if (b.len == 0) { return h.bufferWrite(d.ids[slot], 0, Bytes.zeros(16)) }
-  h.bufferWrite(d.ids[slot], 0, b)
+// Overwrite part of a slot. On Vulkan a buffer the CPU can write is system memory, which the card would
+// read over the bus at every ray hit, so tables live on the card and are filled through a staging buffer.
+fun patch(d: &mut Device, h: &mut GpuDevice, e: &mut GpuEncoder, slot: U64, at: U64, b: &Bytes): Bool {
+  if (!d.staged) { return h.bufferWrite(d.ids[slot], at, b) }
+  val bytes = (b.len + 3) / 4 * 4
+  if (!reserve(d, h, R_STAGE, bytes, true) || !h.bufferWrite(d.ids[R_STAGE], 0, b)) { return false }
+  val cmd = e.begin(d.dev)
+  if (cmd == 0) { return false }
+  if (!e.copyBuffer(cmd, d.ids[R_STAGE], 0, d.ids[slot], at, bytes)) { h.release(cmd); return false }
+  e.barrier(cmd)
+  e.submitWait(cmd)
+}
+fun upload(d: &mut Device, h: &mut GpuDevice, e: &mut GpuEncoder, slot: U64, b: &Bytes): Bool {
+  if (!reserve(d, h, slot, if (d.staged) (b.len + 3) / 4 * 4 else b.len, !d.staged)) { return false }
+  if (b.len == 0) { return patch(d, h, e, slot, 0, Bytes.zeros(16)) }
+  patch(d, h, e, slot, 0, b)
 }
 fun texture(
   d: &mut Device,
@@ -137,7 +151,7 @@ fun startup(
   var desc = Bytes.zeros(256)
   val n = h.describe(dev, desc)
   var d = Device(dev, strRange(desc, 0, smaller(n, desc.len)), wf, wj, [0u64; 18], Buf<Variant>(),
-    0xffffffffu32, [0u64; 46], [0u64; 46], true, 0, 0, 0, 0, 0, 4194304, Bytes(), Bytes(), Bytes.zeros(76), Bytes(), Bytes(), Bytes(), Bytes(), deflateWork(), emptyTree(), true)
+    0xffffffffu32, [0u64; 47], [0u64; 47], true, 0, 0, 0, 0, 0, 4194304, Bytes(), Bytes(), Bytes.zeros(76), Bytes(), Bytes(), Bytes(), Bytes(), deflateWork(), emptyTree(), true, !metal)
   d.pipes[BEGIN] = h.pipelineLoad(dev, d.binary, d.reflection, b"wfBegin")
   if (d.pipes[BEGIN] == 0) { return Err(failure(h)) }
   d.pipes[ADVANCE] = h.pipelineLoad(dev, d.binary, d.reflection, b"wfAdvance")
@@ -176,7 +190,7 @@ fun startup(
       !texture(d, h, R_HDRI, 1, 1, GPU_FMT_RGBA32F, Bytes.zeros(16)) ||
       !reserve(d, h, R_CONTROL, 256, false) || !reserve(d, h, R_ADAPTIVEARGS, 16, false) ||
       !reserve(d, h, R_PARAMS, 8192, true) ||
-      !upload(d, h, R_HDRICDF, Bytes.zeros(16))) { return Err(failure(h)) }
+      !reserve(d, h, R_HDRICDF, 16, true) || !h.bufferWrite(d.ids[R_HDRICDF], 0, Bytes.zeros(16))) { return Err(failure(h)) }
   Ok(d)
 }
 fun choose(d: &mut Device, h: &mut GpuDevice, bits: U32): Bool {
@@ -406,7 +420,7 @@ fun dispose(d: &Device, c: &Cache, h: &mut GpuDevice) {
   for (i in 0u64 until d.variants.len) {
     for (k in 0u64 until 5u64) { h.release(d.variants[i].pipes[k]) }
   }
-  for (k in 0u64 until 46u64) { h.release(d.ids[k]) }
+  for (k in 0u64 until 47u64) { h.release(d.ids[k]) }
   for (k in 0u64 until c.ready) {
     val p = c.parts[k]
     h.release(p.blas); h.release(p.vertex); h.release(p.index)

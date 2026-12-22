@@ -199,7 +199,7 @@ fun render(
     if ((q.denoise || q.see > 0) && instant == instants / 2) {
       val i = waves + volleys + 1
       u(b, 11, 0)
-      if (q.keep > 0.0f64 && !moves(d, h, s, b)) { h.release(cmd); return Err(failure(h)) }
+      if (q.keep > 0.0f64 && !moves(d, h, e, s, b)) { h.release(cmd); return Err(failure(h)) }
       if (!h.bufferWrite(
         d.ids[R_FRAME],
         i * 256,
