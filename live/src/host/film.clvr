@@ -113,9 +113,14 @@ fun streamLength(lines: &Buf<String>, fps: F64): F64 {
 fun filmFrames(a: &Session, s: &mut Scene, c: &mut Cache, d: &mut Device, h: &mut GpuDevice, e: &mut GpuEncoder,
   fs: &mut Fs, clock: &mut Clock, r: &JsonValue, j: &mut Json, video: U64, q: Shot, out: &String, fps: F64): Result<Bool, String> {
   val defaultPath = pathJoin(pathParent(s.path) ?: s.dir.share(), "stream.jsonl")
-  val path = jStr(r, "stream") ?: if (isFile(fs, a.paths, defaultPath)) defaultPath else ""
+  var path = jStr(r, "stream") ?: if (isFile(fs, a.paths, defaultPath)) defaultPath else ""
   val lines =
     if (path != "") splitLines(readFile(fs, a.paths, a.paths.abs(path))?) else Buf<String>()
+  var hasStreamLine = false
+  for (i in 0u64 until lines.len) {
+    if (lines[i].trim().utf8.len > 0) { hasStreamLine = true; break }
+  }
+  if (path != "" && jStr(r, "stream") == null && !hasStreamLine) { path = "" }
   if (path == "" && !jHas(r, "to")) { return Err("animate needs to or stream") }
   val from = uint(r, "from", 0)
   val untilFrame = uint(r, "to", 4000000000)
