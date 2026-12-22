@@ -1,0 +1,220 @@
+package cleverfx
+import std.*
+import self.math.*
+import self.geo.detail.*
+import self.host.loaders.*
+
+// Only the export map is dense. Index zero is vacuum, preserved by all
+// passes. xyzw padding for Float3 must be supplied when uploading Vec3.
+data Smoke(val nx: U32, val ny: U32, val nz: U32, val origin: Vec3, val h: F32,
+    val cells: Buf<U32>, val neighbors: Buf<U32>, val velocity: Buf<Vec3>, val state: Buf<Vec3>)
+data Fire(val lift: F32 = 0.001f32, val weight: F32 = 0.1f32, val confinement: F32 = 0.2f32,
+    val ignition: F32 = 650.0f32, val burn: F32 = 1.0f32, val heat: F32 = 1800.0f32,
+    val soot: F32 = 0.5f32, val cooling: F32 = 0.5f32, val ambient: F32 = 293.0f32)
+
+private fun neighborKey(s: &Smoke, cell: U32, k: U32): U32 {
+  val x = cell % s.nx + k % 3u32
+  val y = cell / s.nx % s.ny + k / 3u32 % 3u32
+  val z = cell / s.nx / s.ny + k / 9u32
+  if (x == 0u32 || y == 0u32 || z == 0u32 || x > s.nx || y > s.ny || z > s.nz) { return 0xffffffffu32 }
+  x - 1u32 + s.nx * (y - 1u32 + s.ny * (z - 1u32))
+}
+
+// The first occurrence of each seed retains its order. Add a halo of
+// empty cells for advection. Rebuild with the previous cells as seeds
+// to grow a moving simulation without changing existing compact IDs.
+fun sparseSmoke(nx: U32, ny: U32, nz: U32, origin: Vec3, h: F32, seeds: &Buf<U32>,
+    halo: U32 = 1u32): Result<Smoke, String> {
+  if (nx == 0u32 || ny == 0u32 || nz == 0u32 || nx > 4096u32 || ny > 4096u32 ||
+      nz > 4096u32 || nx.toU64() * ny.toU64() * nz.toU64() > 0xffffffffu64 ||
+      !geoFinite3(origin) || !geoFinite(h) || h <= 0.0f32) { return Err("Invalid grid dimensions") }
+  var s = Smoke(nx, ny, nz, origin, h, Buf<U32>(), Buf<U32>(), Buf<Vec3>(), Buf<Vec3>())
+  s.cells.push(0xffffffffu32)
+  var ids = hashMapOf<U32,U32>()
+  for (j in 0u64 until seeds.len) {
+    val key = seeds[j]
+    if (key >= nx * ny * nz) { return Err("Seed outside volume") }
+    if ((ids.get(key) ?: 0u32) == 0u32) {
+      if (s.cells.len >= 1048576u64) { return Err("Active atlas full") }
+      ids.set(key, s.cells.len.truncU32())
+      s.cells.push(key)
+    }
+  }
+  var begin = 1u64
+  for (layer in 0u32 until halo) {
+    val end = s.cells.len
+    if (begin >= end) { break }
+    for (j in begin until end) {
+      for (k in 0u32 until 27u32) {
+        val key = neighborKey(s, s.cells[j], k)
+        if (key != 0xffffffffu32 && (ids.get(key) ?: 0u32) == 0u32) {
+          if (s.cells.len >= 1048576u64) { return Err("Active atlas full") }
+          ids.set(key, s.cells.len.truncU32())
+          s.cells.push(key)
+        }
+      }
+    }
+    begin = end
+  }
+  for (j in 0u64 until s.cells.len) {
+    s.velocity.push(Vec3()); s.state.push(Vec3())
+    for (k in 0u32 until 27u32) {
+      val id = if (j == 0u64) { 0u32 } else { ids.get(neighborKey(s, s.cells[j], k)) ?: 0u32 }
+      s.neighbors.push(id)
+    }
+  }
+  Ok(s)
+}
+
+private fun low3(a: Vec3, b: Vec3): Vec3 = Vec3(geoMin(a.x,b.x),geoMin(a.y,b.y),geoMin(a.z,b.z))
+private fun high3(a: Vec3, b: Vec3): Vec3 = Vec3(geoMax(a.x,b.x),geoMax(a.y,b.y),geoMax(a.z,b.z))
+private fun axisIndex(bit: U32, v: F32): U32 = if (v < 0.0f32) { 1u32 - bit } else { 1u32 + bit }
+private fun axisWeight(bit: U32, v: F32): F32 {
+  val t = geoMin(v.abs(), 1.0f32)
+  if (bit == 0u32) { 1.0f32 - t } else { t }
+}
+private data Trace(val value: Vec3, val lo: Vec3, val hi: Vec3)
+private fun traceCell(s: &Smoke, field: &Buf<Vec3>, i: U64, dt: F32): Trace {
+  val d = s.velocity[i].scale(dt / s.h)
+  var value = Vec3()
+  var lo = field[i]
+  var hi = lo
+  for (k in 0u32 until 8u32) {
+    val x = k & 1u32
+    val y = (k >> 1) & 1u32
+    val z = k >> 2
+    val j = axisIndex(x,d.x) + 3u32 * axisIndex(y,d.y) + 9u32 * axisIndex(z,d.z)
+    val w = axisWeight(x,d.x) * axisWeight(y,d.y) * axisWeight(z,d.z)
+    val q = field[s.neighbors[27u64 * i + j.toU64()].toU64()]
+    value = value + q.scale(w)
+    lo = low3(lo, q); hi = high3(hi, q)
+  }
+  Trace(value, lo, hi)
+}
+
+fun advectField(s: &Smoke, field: &Buf<Vec3>, dt: F32): Buf<Vec3> {
+  var forward = Buf<Vec3>()
+  var bounds = Buf<Trace>()
+  for (i in 0u64 until field.len) {
+    val sample = traceCell(s, field, i, -dt)
+    forward.push(sample.value)
+    bounds.push(sample)
+  }
+  var out = Buf<Vec3>()
+  for (i in 0u64 until field.len) {
+    val reverse = traceCell(s, forward, i, dt)
+    val corrected = forward[i] + (field[i] - reverse.value).scale(0.5f32)
+    out.push(low3(bounds[i].hi, high3(bounds[i].lo, corrected)))
+  }
+  out
+}
+
+private fun neighbor(s: &Smoke, i: U64, k: U64): U64 = s.neighbors[27u64 * i + k].toU64()
+
+fun flowDivergence(s: &Smoke, i: U64): F32 {
+  val q = s.velocity[i]
+  s.velocity[neighbor(s,i,14u64)].x - q.x + s.velocity[neighbor(s,i,16u64)].y - q.y +
+    s.velocity[neighbor(s,i,22u64)].z - q.z
+}
+
+private fun pressure(s: &Smoke, p: &Buf<F32>, i: U64, k: U64): F32 {
+  val id = neighbor(s, i, k)
+  if (id == 0u64) { p[i] } else { p[id] }
+}
+
+fun projectFlow(s: &mut Smoke, iterations: U32) {
+  var rhs = Buf<F32>()
+  var p = Buf<F32>()
+  var next = Buf<F32>()
+  for (i in 0u64 until s.cells.len) {
+    val v = s.velocity[i]
+    s.velocity[i] = Vec3(if (neighbor(s,i,12u64) == 0u64) { 0.0f32 } else { v.x },
+      if (neighbor(s,i,10u64) == 0u64) { 0.0f32 } else { v.y },
+      if (neighbor(s,i,4u64) == 0u64) { 0.0f32 } else { v.z })
+    p.push(0.0f32); next.push(0.0f32)
+  }
+  for (i in 0u64 until s.cells.len) { rhs.push(flowDivergence(s, i)) }
+  val dirs = [12u64,14u64,10u64,16u64,4u64,22u64]
+  for (iteration in 0u32 until iterations) {
+    for (i in 1u64 until s.cells.len) {
+      var sum = 0.0f32
+      for (k in 0u64 until 6u64) { sum += pressure(s, p, i, dirs[k]) }
+      next[i] = p[i] + (sum - rhs[i] - 6.0f32 * p[i]) * 0.125f32
+    }
+    val tmp = p.share()
+    p = next.share()
+    next = tmp.share()
+  }
+  for (i in 1u64 until s.cells.len) {
+    val back = Vec3(pressure(s,p,i,12u64), pressure(s,p,i,10u64), pressure(s,p,i,4u64))
+    s.velocity[i] = s.velocity[i] - (gray(p[i]) - back)
+  }
+}
+
+private fun radiance(temp: F32): Vec3 {
+  val inv = 1.0f32 / geoMax(1.0f32, temp)
+  Vec3(10000.0f32 / ((22135.0f32 * inv).exp() - 1.0f32),
+    23055.0f32 / ((26160.0f32 * inv).exp() - 1.0f32),
+    62875.0f32 / ((31973.0f32 * inv).exp() - 1.0f32))
+}
+
+// One CFL-limited substep. The returned array holds RGB fire emission.
+// Set burn, lift, weight and confinement to zero for passive ink in fluid.
+fun smokeStep(s: &mut Smoke, dt: F32, cfg: Fire, iterations: U32): Buf<Vec3> {
+  val state = advectField(s, s.state, dt)
+  val v = advectField(s, s.velocity, dt)
+  var curl = Buf<Vec3>()
+  var emission = Buf<Vec3>()
+  curl.push(Vec3()); emission.push(Vec3())
+  val cold = radiance(cfg.ambient)
+  for (i in 1u64 until state.len) {
+    val q = state[i]
+    val consumed = if (q.y + cfg.ambient >= cfg.ignition) { geoMin(q.z, cfg.burn * dt) } else { 0.0f32 }
+    val hot = (q.y + consumed * cfg.heat) * (-cfg.cooling * dt).exp()
+    s.state[i] = Vec3(q.x + consumed * cfg.soot, hot, q.z - consumed)
+    emission.push(radiance(cfg.ambient + hot) - cold)
+    val x = v[neighbor(s,i,14u64)] - v[neighbor(s,i,12u64)]
+    val y = v[neighbor(s,i,16u64)] - v[neighbor(s,i,10u64)]
+    val z = v[neighbor(s,i,22u64)] - v[neighbor(s,i,4u64)]
+    curl.push(Vec3(y.z - z.y, z.x - x.z, x.y - y.x).scale(0.5f32 / s.h))
+  }
+  for (i in 1u64 until state.len) {
+    val grad = Vec3(curl[neighbor(s,i,14u64)].len() - curl[neighbor(s,i,12u64)].len(),
+      curl[neighbor(s,i,16u64)].len() - curl[neighbor(s,i,10u64)].len(),
+      curl[neighbor(s,i,22u64)].len() - curl[neighbor(s,i,4u64)].len())
+    val spin = grad.scale(1.0f32 / geoMax(grad.len(), 1.0e-10f32)).cross(curl[i]).scale(cfg.confinement * s.h)
+    val rise = cfg.lift * s.state[i].y - cfg.weight * s.state[i].x
+    s.velocity[i] = v[i] + (spin + Vec3(0.0f32, 0.0f32, rise)).scale(dt)
+  }
+  projectFlow(s, iterations)
+  emission
+}
+// Compact-to-dense indirection for the GPU pack pass. For larger volumes
+// request successive slabs and bind the corresponding output byte offset.
+fun Smoke.exportMap(&this, first: U32, count: U32): Buf<U32> {
+  var map = Buf<U32>()
+  for (i in 0u32 until count) { map.push(0u32) }
+  for (i in 1u64 until this.cells.len) {
+    val key = this.cells[i]
+    if (key >= first && key - first < count) { map[(key - first).toU64()] = i.truncU32() }
+  }
+  map
+}
+
+fun Smoke.beginVolume(&this, out: &mut Buf<U8>, frames: U32, fps: U32, temperature: Bool = false): Result<U32, String> {
+  val hi = this.origin + Vec3(this.nx.toF32(), this.ny.toF32(), this.nz.toF32()).scale(this.h)
+  val lo = this.origin
+  cfxvBegin(out, this.nx, this.ny, this.nz, frames, fps, 1u32, Vec3f(lo.x,lo.y,lo.z),
+    Vec3f(hi.x,hi.y,hi.z), temperature, true)
+}
+
+fun Smoke.appendVolume(&this, out: &mut Buf<U8>, temperature: Bool = false, ambient: F32 = 293.0f32) {
+  var ids = hashMapOf<U32,U64>()
+  for (i in 1u64 until this.cells.len) { ids.set(this.cells[i], i) }
+  for (key in 0u32 until this.nx * this.ny * this.nz) {
+    val id = ids.get(key) ?: 0u64
+    val q = this.state[id]
+    cfxvAppendVoxel(out, clampf(q.x, 0.0f32, 65504.0f32),
+      if (id > 0u64) { clampf(ambient + q.y, 0.0f32, 65504.0f32) } else { 0.0f32 }, temperature)
+  }
+}

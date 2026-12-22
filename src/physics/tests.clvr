@@ -93,6 +93,50 @@ private fun main(io: Io): U8 {
   if (!coupled()) { io.out.println(b"FAIL coupled"); return 2u8 }
   if (!replay()) { io.out.println(b"FAIL take"); return 3u8 }
   if (!contacts()) { io.out.println(b"FAIL contact"); return 4u8 }
+  if (!flowChecks()) { io.out.println(b"FAIL flow"); return 5u8 }
+  io.out.println(b"PASS transport, projection, combustion and CFXV0001")
   io.out.println(b"PASS energy, cloth, hair, tetrahedron, contacts, breakage, deterministic BodyPose48")
   0u8
+}
+private fun flowChecks(): Bool {
+  var seeds = Buf<U32>()
+  seeds.push(62u32)
+  val grid = sparseSmoke(5u32, 5u32, 5u32, Vec3(), 1.0f32, seeds)
+  when (grid) {
+    is Err -> false
+    is Ok -> {
+      var s = grid.value.share()
+      if (s.cells.len != 28u64 || s.neighbors.len != 756u64) { return false }
+      val map = s.exportMap(0u32,125u32)
+      if (map[62u64] != 1u32 || map[0u64] != 0u32) { return false }
+      s.state[1u64] = Vec3(0.25f32, 1000.0f32, 1.0f32)
+      val glow = smokeStep(s, 0.5f32, Fire(), 32u32)
+      if (s.state[1u64].x != 0.5f32 || s.state[1u64].z != 0.5f32 || glow[1u64].x <= 0.0f32) { return false }
+      var bytes = Bytes()
+      val header = s.beginVolume(bytes, 2u32, 24u32)
+      when (header) { is Err -> { return false } is Ok -> {} }
+      s.appendVolume(bytes)
+      s.state[1u64] = Vec3(1.5f32)
+      s.appendVolume(bytes)
+      val file = cfxvOpen(bytes)
+      when (file) {
+        is Err -> { return false }
+        is Ok -> {
+          if (bytes.len != 564u64 || !file.value.zUp() || file.value.hasTemperature() ||
+              cfxvDensity(bytes,file.value,0u32,2u32,2u32,2u32) != 0.5f32 ||
+              cfxvDensity(bytes,file.value,1u32,2u32,2u32,2u32) != 1.5f32 ||
+              cfxvFrameStats(bytes,file.value,1u32).occupied != 1u64) { return false }
+        }
+      }
+      for (i in 1u64 until s.cells.len) { s.velocity[i] = Vec3(1.0f32) }
+      val advected = advectField(s, s.state, 1.0f32)
+      if (advected[map[63u64].toU64()].x != 1.5f32 || advected[1u64].x != 0.0f32) { return false }
+      for (i in 1u64 until s.cells.len) { s.velocity[i] = Vec3() }
+      s.velocity[1u64] = Vec3(1.0f32)
+      projectFlow(s, 100u32)
+      var residual = 0.0f32
+      for (i in 1u64 until s.cells.len) { residual += flowDivergence(s,i).abs() }
+      residual < 0.0001f32
+    }
+  }
 }
