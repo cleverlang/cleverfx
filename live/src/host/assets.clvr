@@ -10,7 +10,7 @@ data Shape(val first: U64, val count: U64, val motion: U64)
 data Motion(val film: Bytes, val weld: Buf<U64>, val rig: Rig?, val curves: RigCurves,
   val clip: U64, val speed: F64, val offset: F64, val loop: Bool, val time: F64, val missingLip: Bool, val voice: Bool)
 data Cache(val keys: Buf<String>, val shapes: Buf<Shape>, val parts: Buf<Part>, val motions: Buf<Motion>,
-  val geo: Geo, val heap: Bytes, val ready: U64, val textures: U64, val maps: Buf<MapKey>)
+  val geo: Geo, val heap: Bytes, val ready: U64, val textures: U64, val maps: Buf<MapKey>, val widest: U64)
 fun cache(): Cache =
   Cache(
     Buf<String>(),
@@ -21,7 +21,8 @@ fun cache(): Cache =
     Bytes.zeros(64),
     0,
     0,
-    Buf<MapKey>()
+    Buf<MapKey>(),
+    0
   )
 fun splitAtChar(text: &String, code: U8): Buf<String> {
   var out = Buf<String>()

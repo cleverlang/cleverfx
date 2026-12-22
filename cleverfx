@@ -350,7 +350,7 @@ cmd_doctor() {
 # On NVIDIA a running engine holds one cache file until it exits, and the next engine uses another file, so
 # --engines N fills one for each of N engines that will run at the same time. Metal shares one cache.
 # Exit codes: 0 done, 1 not possible here (the reason is on stderr), 130 interrupted. Nothing needs undoing
-# after a failure: what was compiled stays usable, and the next run goes on from there.
+# after a failure, but NVIDIA's driver keeps nothing of an interrupted run.
 cmd_warm() {
   need_live
   local n=1 i status=0 pids=()

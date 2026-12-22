@@ -258,9 +258,9 @@ fun choose(d: &mut Device, h: &mut GpuDevice, bits: U32): Bool {
         return false
       }
     }
-    if (index < 24) { d.variants.push(Variant(bits, pipes)) }
+    if (index < 64) { d.variants.push(Variant(bits, pipes)) }
     else {
-      index = (d.renders % 24)
+      index = (d.renders % 64)
       for (i in 0u64 until 5u64) { if (d.variants[index].pipes[i] != 0) { h.release(d.variants[index].pipes[i]) } }
       d.variants[index] = Variant(bits, pipes)
     }

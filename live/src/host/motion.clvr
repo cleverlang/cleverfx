@@ -48,6 +48,51 @@ fun resident(
   }
   Ok(true)
 }
+// The cache makes the next load fast when it shares files with the open scene, as an edited scene does. What
+// the open scene does not use may stay up to this many bytes; without a bound a session that opens scene
+// after scene would keep all of them, in memory and on the card.
+const SPARE: U64 = 536870912u64
+fun outgrown(c: &Cache, s: &Scene): Bool {
+  var held = c.geo.v.len + c.geo.t.len + c.heap.len
+  for (i in 0u64 until c.motions.len) { held = held + c.motions[i].film.len }
+  if (held <= SPARE) { return false }
+  var needed = c.widest // textures: the most that one load brought in
+  var seen = Bytes.zeros(c.parts.len)
+  for (i in 0u64 until s.objects.len) {
+    val shape = s.objects[i].shape
+    if (shape.count > 0 && seen[shape.first] == 0u8) {
+      for (k in shape.first until shape.first + shape.count) {
+        if (seen[k] == 0u8) { seen[k] = 1u8; needed = needed + c.parts[k].count * 48 + c.parts[k].tris * 16 }
+      }
+      if (shape.motion > 0) { needed = needed + c.motions[shape.motion - 1].film.len }
+    }
+  }
+  held > needed + SPARE
+}
+// Opens a scene file in place of `s`. If the files are at fault, `s` stays open. If the card cannot hold
+// them, everything is let go, so that the next load starts clean.
+fun openScene(d: &mut Device, h: &mut GpuDevice, e: &mut GpuEncoder, c: &mut Cache, fs: &mut Fs, paths: &Paths, s: &mut Scene,
+  file: &String, dir: &String, jail: &AssetRoots): Result<Bool, String> {
+  if (outgrown(c, s)) {
+    var fresh = cache()
+    val loaded = load(d, h, e, fresh, fs, paths, file, dir, jail)?
+    disposeCache(c, h)
+    resetSceneBuffers(d, h)
+    c = fresh
+    c.widest = c.heap.len
+    s = loaded
+  } else {
+    val before = c.heap.len
+    val loaded = load(d, h, e, c, fs, paths, file, dir, jail)?
+    if (c.heap.len - before > c.widest) { c.widest = c.heap.len - before }
+    s = loaded
+  }
+  val ready = resident(c, d, h, e)
+  when (ready) {
+    is Err -> { disposeCache(c, h); c = cache(); s = blank(); Err(ready.error.share()) }
+    is Ok -> Ok(true)
+  }
+}
 fun clothPose(g: &mut Geo, p: Part, m: &Motion, t: F64) {
   val frames = word(m.film, 6)
   val x =
