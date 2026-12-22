@@ -14,106 +14,95 @@ fun loadInput(fs: &mut Fs, path: &Bytes): Result<Bytes, String> {
   Ok(b)
 }
 
+fun writeBytes(fs: &mut Fs, path: &String, b: &Bytes): Bool {
+  val fd = fs.open(path.utf8,1u64)
+  if (fd == 0u64) { return false }
+  var off = 0u64
+  while (off < b.len) decreases (b.len-off) {
+    val size = smaller(1048576u64,b.len-off)
+    val n = fs.write(fd,b.sub(off,size))
+    if (n == 0u64 || n > size) { break }
+    off = off+n
+  }
+  fs.close(fd)
+  off == b.len
+}
+
+fun exists(fs: &mut Fs, path: &String): Bool {
+  val fd = fs.open(path.utf8,0u64)
+  if (fd == 0u64) { return false }
+  fs.close(fd)
+  true
+}
+
+fun save(fs: &mut Fs, dir: &String, dep: &String, output: &Output, force: Bool): Result<String,String> {
+  val manifest = "$dir/clever.toml"
+  val entry = "$dir/src/main.clvr"
+  if (!force && (exists(fs,manifest) || exists(fs,entry))) { return Err("scene exists. Pass --force to overwrite") }
+  fs.mkdir(dir.utf8)
+  fs.mkdir("$dir/src".utf8)
+  fs.mkdir("$dir/assets".utf8)
+  for (i in 0u64 until output.assets.len) {
+    val path = "$dir/${output.assets[i].path}"
+    if (!force && exists(fs,path)) { return Err("asset exists. Pass --force to overwrite") }
+    if (!writeBytes(fs,path,output.assets[i].bytes)) { return Err("cannot write $path") }
+  }
+  val toml = "[package]\nname = \"imported_scene\"\n\n[deps]\ncleverfx = { path = ${quote(dep)} }\n"
+  if (!writeBytes(fs,entry,output.source.utf8) || !writeBytes(fs,manifest,toml.utf8)) { return Err("cannot write package in $dir") }
+  Ok(output.report.share())
+}
+
+fun openBlend(fs: &mut Fs, file: &String): Result<Blend,String> {
+  val raw = loadInput(fs,file.utf8)?
+  val bytes = unpack(raw)?
+  parseBlend(bytes)
+}
+
+fun run(fs: &mut Fs, args: &Args): Result<String,String> {
+  val file = String.fromUtf8(args.bytes(0u64)) ?: ""
+  if (file == "--test") {
+    val passed = selfTest()?
+    return Ok("PASS ${passed} SDNA layouts, truncation, compression, interpolation and scene stream")
+  }
+  val dir = String.fromUtf8(args.bytes(1u64)) ?: ""
+  if (file == "" || dir == "") { return Err("usage: blendimport FILE DIR --cleverfx PATH [--frame N | --animate] [--force]") }
+  var dep = ".."
+  val pathBytes = dir.utf8
+  for (i in 0u64 until pathBytes.len) { if (pathBytes[i] == 47u8) { dep = "$dep/.." } }
+  var animate = false
+  var force = false
+  var at: F32? = null
+  var i = 2u64
+  val n = args.len()
+  while (i < n) decreases (n-i) {
+    val opt = String.fromUtf8(args.bytes(i)) ?: ""
+    i = i+1u64
+    if (opt == "--animate") { animate = true }
+    else if (opt == "--force") { force = true }
+    else if (opt == "--cleverfx" && i < n) { dep = String.fromUtf8(args.bytes(i)) ?: ""; i = i+1u64 }
+    else if (opt == "--frame" && i < n) {
+      val number = parseI64(String.fromUtf8(args.bytes(i)) ?: "",10u32)
+      when (number) {
+        is Err -> { return Err("invalid --frame") }
+        is Ok -> { at = number.value.toF32() }
+      }
+      i = i+1u64
+    } else { return Err("unknown or incomplete option $opt") }
+  }
+  if (animate && at != null) { return Err("choose --frame or --animate") }
+  val d = openBlend(fs,file)?
+  val output = convert(d,animate,at)?
+  save(fs,dir,dep,output,force)
+}
+
 partial fun main(io: Io): U8 {
   val (sout, serr, _, fs0, _, _, _, args) = io
   var out = sout
   var err = serr
   var fs = fs0
-  if (args.bytes(0u64) == b"--test") {
-    val test = selfTest()
-    when (test) {
-      is Err -> { err.println(test.error.utf8); return 1u8 }
-      is Ok -> { out.println(b"PASS"); return 0u8 }
-    }
-  }
-  val raw = loadInput(fs, args.bytes(0u64))
-  when (raw) {
-    is Err -> { err.println(raw.error.utf8); return 1u8 }
-    is Ok -> {
-      val decoded = unpack(raw.value)
-      when (decoded) {
-        is Err -> { err.println(decoded.error.utf8); return 1u8 }
-        is Ok -> { val result = parseBlend(decoded.value.share())
-          val what = String.fromUtf8(args.bytes(1u64)) ?: ""
-          when (result) {
-            is Err -> { err.println(result.error.utf8); return 1u8 }
-            is Ok -> inspect(result.value,out," $what ")
-          } }
-      }
-    }
-  }
-  0u8
-}
-fun inspect(d: &Blend, out: &mut Out, filter: &String) {
-  out.println("v${d.h.version} ${d.blocks.len} blocks".utf8)
-  val ps = places(d,d.scene())
-  for (k in 0u64 until ps.len) {
-    val r = ps[k].obj
-    val meshData = d.ptr(r,"data")
-    val storage = d.field(meshData,"attribute_storage")
-    val attr = d.ptr(storage,"dna_attributes")
-    if (filter.contains(" attrs ")) {
-      for (j in 0u64 until d.records(attr)) {
-        val rec = d.item(attr,j)
-        val dataRef = d.ptr(rec,"data")
-        val name = d.stringAt(d.ptr(rec,"name"))
-        val payload = d.ptr(dataRef,"data")
-        out.println("${name} ${d.kind(dataRef)} ${payload.end - payload.p}".utf8)
-      }
-    }
-    if (filter.contains(" geo ") && d.kind(meshData) == "Mesh") {
-      val g = geometry(d,meshData)
-      when (g) {
-        is Err -> out.println(g.error.utf8)
-        is Ok -> {
-          if (filter.contains(" deform ")) {
-            val dataAsset = deformAsset(d,r,g.value,Film(1.0f32,12u64,24u64,256u64,160u64),0u64,false)
-            when (dataAsset) {
-              is Err -> out.println(dataAsset.error.utf8)
-              is Ok -> out.println("deform ${dataAsset.value.len} maxZ ${leF32(dataAsset.value,60u64).toFixed(4u32)}".utf8)
-            }
-          }
-          val bytes = glbAsset(g.value,g.value.points,g.value.slots[0u64],false)
-          val back = glbLoad(bytes,"")
-          when (back) {
-            is Err -> out.println(back.error.utf8)
-            is Ok -> out.println("points ${g.value.points.len} triangles ${back.value.triCount()}".utf8)
-          }
-        }
-      }
-    }
-    val a = placement(d,ps[k],1.0f32)
-    val b = placement(d,ps[k],12.0f32)
-    out.println("${d.title(r)} ${r.p} ${curves(d,r).len} ${a.p.x.toFixed(3u32)} -> ${b.p.x.toFixed(3u32)}".utf8)
-  }
-  for (i in 0u64 until d.dna.types.len) {
-    val t = d.dna.types[i].share()
-    if (filter.contains(" $t ")) {
-    var s = stringBuilder()
-    s.add("$t ")
-    for (j in d.dna.first[i] until d.dna.first[i] + d.dna.counts[i]) {
-      val f = d.dna.fields[j].share()
-      if (f.pointer) { s.add("*") }
-      s.add("${f.name} ")
-    }
-    out.println(s.build().utf8) }
-  }
-  for (i in 0u64 until d.blocks.len) {
-    val r = d.block(i)
-    val t = d.kind(r)
-    if (filter.contains(" +$t ")) {
-    var s = stringBuilder()
-    s.add("$t ${r.p} ${d.blocks[i].count} ")
-    for (j in d.dna.first[r.typ] until d.dna.first[r.typ] + d.dna.counts[r.typ]) {
-      val f = d.dna.fields[j].share()
-      val n = f.name.share()
-      if (f.pointer) {
-        val x = d.ptr(r,n)
-        if (x.p != 0u64) { s.add("$n=*${d.kind(x)}:${x.p} ") }
-      } else if (d.dna.types[f.typ] == "float") { s.add("$n=${d.real(r,n).toFixed(3u32)} ") }
-      else if (d.dna.types[f.typ] == "char" && f.size > 1u64) { s.add("$n=${d.str(r,n)} ") }
-      else if (f.size <= 8u64) { s.add("$n=${d.number(r,n)} ") }
-    }
-    out.println(s.build().utf8) }
+  val result = run(fs,args)
+  when (result) {
+    is Err -> { err.println(result.error.utf8); 1u8 }
+    is Ok -> { out.println(result.value.utf8); 0u8 }
   }
 }

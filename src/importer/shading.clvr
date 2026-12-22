@@ -1,0 +1,170 @@
+package blendimport
+import std.*
+import cleverfx.math.*
+import cleverfx.host.loaders.*
+
+fun treeOf(d: &Blend, owner: Ref): Ref = d.ptr(owner,"nodetree")
+fun nodeOf(d: &Blend, tree: Ref, kind: &String): Ref {
+  val nodes = d.list(tree,"nodes")
+  var candidate = Ref()
+  for (i in 0u64 until nodes.len) {
+    if (d.str(nodes[i],"idname") == kind) {
+      candidate = nodes[i]
+      if ((d.number(candidate,"flag") & 64u64) != 0u64) { break }
+    }
+  }
+  candidate
+}
+
+fun socket(d: &Blend, node: Ref, key: &String): Ref {
+  var x = d.ptr(d.field(node,"inputs"),"first")
+  for (i in 0u64 until 256u64) {
+    if (x.p == 0u64) { break }
+    if (key == "#$i" || d.str(x,"name") == key || d.str(x,"identifier") == key) { return x }
+    x = d.ptr(x,"next")
+  }
+  Ref()
+}
+fun fromNode(d: &Blend, s: Ref): Ref = d.ptr(d.ptr(s,"link"),"fromnode")
+fun source(d: &Blend, node: Ref, name: &String): Ref = fromNode(d,socket(d,node,name))
+fun valueOf(d: &Blend, s: Ref): Ref {
+  val link = d.ptr(s,"link")
+  val kind = d.str(d.ptr(link,"fromnode"),"idname")
+  if (kind == "ShaderNodeRGB" || kind == "ShaderNodeValue") { return d.ptr(d.ptr(link,"fromsock"),"default_value") }
+  d.ptr(s,"default_value")
+}
+fun scalar(d: &Blend, node: Ref, name: &String, fallback: F32): F32 =
+  d.real(valueOf(d,socket(d,node,name)),"value",fallback)
+fun color(d: &Blend, node: Ref, name: &String, fallback: Vec3): Vec3 {
+  val v = d.field(valueOf(d,socket(d,node,name)),"value")
+  if (v.p == 0u64) fallback else d.vec(v)
+}
+fun rgbOf(d: &Blend, r: Ref, fallback: F32): Vec3 =
+  v3(d.real(r,"r",fallback),d.real(r,"g",fallback),d.real(r,"b",fallback))
+
+fun packed(d: &Blend, image: Ref): Bytes {
+  var packed = d.ptr(image,"packedfile")
+  val images = d.list(image,"packedfiles")
+  if (images.len > 0u64) { packed = d.ptr(images[0u64],"packedfile") }
+  val bytes = d.ptr(packed,"data")
+  val size = d.number(packed,"size")
+  var out = Bytes()
+  if (size > 0u64 && size <= bytes.end-bytes.p) { out.append(d.bytes.sub(bytes.p,size)) }
+  out
+}
+
+fun imageMap(d: &Blend, n: Ref, project: &mut Project, field: &String): String {
+  if (d.str(n,"idname") != "ShaderNodeTexImage") { return "" }
+  val image = d.ptr(n,"id")
+  val bytes = packed(d,image)
+  val ext = if (bytes.len > 3u64 && bytes[0u64] == 137u8) "png" else if (bytes.len > 2u64 && bytes[0u64] == 255u8) "jpg" else "bin"
+  if (bytes.len == 0u64) { val path = d.str(image,"name"); project.loss("External texture $path requires relinking"); return "" }
+  val path = "assets/image${image.p}.$ext"
+  project.asset(path.share(),bytes)
+  if (ext == "bin") { project.loss("Unsupported packed image saved at $path"); return "" }
+  ", $field = \"$path\""
+}
+
+data Surface(val kind: String, val node: Ref, val col: Vec3, val rough: F32, val glow: Vec3,
+  val extra: String, val flip: Bool = false)
+
+fun shader(d: &Blend, n: Ref, project: &mut Project, depth: U64): Surface decreases (depth) {
+  val kind = d.str(n,"idname")
+  val col = color(d,n,"Base Color",color(d,n,"Color",gray(0.8f32)))
+  val rough = scalar(d,n,"Roughness",0.5f32)
+  val black = Vec3()
+  if (kind == "ShaderNodeMixShader" && depth > 0u64) {
+    val fac = socket(d,n,"#0")
+    val control = fromNode(d,fac)
+    val output = d.str(d.ptr(d.ptr(fac,"link"),"fromsock"),"name")
+    val a = shader(d,source(d,n,"#1"),project,depth-1u64)
+    val b = shader(d,source(d,n,"#2"),project,depth-1u64)
+    val f = scalar(d,n,"#0",0.5f32)
+    if (a.kind == "clear" || b.kind == "clear") {
+      val main = if (a.kind == "clear") b.share() else a.share()
+      val clear = if (a.kind == "clear") 1.0f32-f else f
+      if (main.kind == "glass") {
+        return Surface("glass",main.node,a.col.lerp(b.col,f),main.rough,black,"${main.extra}, clear = ${num(clear)}")
+      }
+      if (main.kind == "emit" && output == "Backfacing") {
+        return Surface("emit",main.node,black,rough,main.glow,", oneside = true",a.kind == "clear")
+      }
+      project.loss("Partial transparency reduced to the opaque shader")
+      return main
+    }
+    if (b.kind == "metal" && (a.kind == "plastic" || a.kind == "metal")) {
+      var facing = 0.0f32
+      if (d.str(control,"idname") == "ShaderNodeLayerWeight" && output == "Facing") {
+        val w = scalar(d,control,"Blend",0.5f32)
+        facing = if (w < 0.5f32) 2.0f32*w else 0.5f32/maximum(0.001f32,1.0f32-w)
+      }
+      val coat = (b.col.x+b.col.y+b.col.z)/3.0f32 * (if (facing > 0.0f32) 1.0f32 else f)
+      return Surface("plastic",a.node,a.col,a.rough,black,"${a.extra}, coat = ${num(coat)}, coatRough = ${num(b.rough)}, coatFacing = ${num(facing)}")
+    }
+    project.loss("Shader mix approximated by constant interpolation")
+    return Surface("plastic",n,a.col.lerp(b.col,f),lerpf(a.rough,b.rough,f),black,"")
+  }
+  if (kind == "ShaderNodeEmission") { return Surface("emit",n,black,rough,col.scale(scalar(d,n,"Strength",1.0f32)),"") }
+  if (kind == "ShaderNodeBsdfTransparent") { return Surface("clear",n,col,0.0f32,black,", ior = 1.0001f32") }
+  val ior = scalar(d,n,"IOR",1.5f32)
+  if (kind == "ShaderNodeBsdfGlass" || kind == "ShaderNodeBsdfRefraction" ||
+      scalar(d,n,"Transmission Weight",scalar(d,n,"Transmission",0.0f32)) > 0.5f32) {
+    return Surface("glass",n,col,rough,black,", ior = ${num(ior)}")
+  }
+  if (kind == "ShaderNodeBsdfHairPrincipled" || kind == "ShaderNodeBsdfHair") {
+    return Surface("hair",n,col,rough,black,"")
+  }
+  if (kind == "ShaderNodeBsdfDiffuse") { return Surface("plastic",n,col,1.0f32,black,", ior = 1.0001f32") }
+  val glossy = kind == "ShaderNodeBsdfGlossy" || kind == "ShaderNodeBsdfAnisotropic" || kind == "ShaderNodeBsdfMetallic"
+  if (!glossy && kind != "ShaderNodeBsdfPrincipled") { project.loss("Unsupported shader $kind") }
+  var tex = source(d,n,"Base Color")
+  if (tex.p == 0u64) { tex = source(d,n,"Color") }
+  val albedo = imageMap(d,tex,project,"tex")
+  val bump = source(d,n,"Normal")
+  val normal = imageMap(d,source(d,bump,"Color"),project,"normalMap")
+  val roughMap = imageMap(d,source(d,n,"Roughness"),project,"roughMap")
+  val base = if (albedo == "") col else gray(1.0f32)
+  val r = if (roughMap == "") rough else 1.0f32
+  val maps = "$albedo$normal$roughMap"
+  if (glossy || scalar(d,n,"Metallic",0.0f32) > 0.5f32) {
+    val beck = if (glossy && d.number(n,"custom1") == 2u64) ", beckmann = true" else ""
+    return Surface("metal",n,base,r,black,"$maps$beck")
+  }
+  val emission = color(d,n,"Emission Color",color(d,n,"Emission",black)).scale(scalar(d,n,"Emission Strength",1.0f32))
+  if (emission.len() > 0.0f32) {
+    project.loss("Combined Principled emission and reflection reduced to emission")
+    return Surface("emit",n,base,r,emission,"")
+  }
+  val coat = scalar(d,n,"Coat Weight",0.0f32)
+  val coatR = scalar(d,n,"Coat Roughness",0.03f32)
+  val finish = if (coat > 0.0f32) ", coat = ${num(coat)}, coatRough = ${num(coatR)}" else ""
+  Surface("plastic",n,base,r,black,", ior = ${num(ior)}$finish$maps")
+}
+
+fun materialRef(d: &Blend, o: Ref, slot: U64): Ref {
+  if (d.uint(d.ptr(o,"matbits"),slot,1u64) != 0u64) { return d.indirect(d.ptr(o,"mat"),slot) }
+  d.indirect(d.ptr(d.ptr(o,"data"),"mat"),slot)
+}
+
+fun look(d: &Blend, mat: Ref, project: &mut Project): Surface {
+  val tree = treeOf(d,mat)
+  val nodes = d.list(tree,"nodes")
+  for (i in 0u64 until nodes.len) {
+    val kind = d.str(nodes[i],"idname")
+    if (!" ShaderNodeOutputMaterial ShaderNodeBsdfPrincipled ShaderNodeEmission ShaderNodeBsdfDiffuse ShaderNodeBsdfAnisotropic ShaderNodeBsdfGlossy ShaderNodeBsdfMetallic ShaderNodeBsdfGlass ShaderNodeBsdfRefraction ShaderNodeBsdfTransparent ShaderNodeMixShader ShaderNodeLayerWeight ShaderNodeNewGeometry ShaderNodeTexImage ShaderNodeNormalMap ShaderNodeBsdfHairPrincipled ShaderNodeBsdfHair ShaderNodeRGB ShaderNodeValue ".contains(" $kind ")) {
+      project.loss("Unsupported material node $kind on ${d.title(mat)}")
+    }
+  }
+  val n = source(d,nodeOf(d,tree,"ShaderNodeOutputMaterial"),"Surface")
+  if (n.p != 0u64) { return shader(d,n,project,8u64) }
+  Surface(if (d.real(mat,"metallic") > 0.5f32) "metal" else "plastic",Ref(),rgbOf(d,mat,0.8f32),d.real(mat,"roughness",0.5f32),Vec3(),"")
+}
+
+fun materialSource(s: &Surface): String {
+  val base = "col = ${vec(s.col)}, rough = ${num(s.rough)}${s.extra}"
+  if (s.kind == "metal") { return "metal(Metal($base))" }
+  if (s.kind == "glass" || s.kind == "clear") { return "glass(Glass($base))" }
+  if (s.kind == "emit") { return "emit(Emit(rad = ${vec(s.glow)}${s.extra}))" }
+  if (s.kind == "hair") { return "hairMat(HairMat($base))" }
+  "plastic(Plastic($base))"
+}
