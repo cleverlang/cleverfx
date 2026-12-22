@@ -1,0 +1,79 @@
+import std.*
+import cleverfx.*
+import cleverfx.lib.materials.*
+import cleverfx.lib.studio.*
+import cleverfx.lib.motion.*
+
+// A rotary studio controller. All the off-axis details rotate around one spindle.
+fun main(io: Io): U8 {
+  val (stdout, _, _, _, _, _, _, _) = io
+  var out = stdout
+  runScene(out) {
+    val subject = v3(0.0f32, 0.0f32, 1.38f32)
+    camera(heroRevealCam(0.0f32, subject, radius = 7.8f32, shiftX = -0.33f32))
+    appleKeynotePedestal(subject)
+    bounces(Bounces(glossy = 8u32, trans = 10u32, total = 12u32, clamp = 22.0f32))
+    val silver = anodizedAluminumSilver()
+    val graphite = anodizedAluminumBlack()
+    val bright = chromeMirror()
+    val blue = sapphireCrystal()
+    val dark = obsidianVolcanic()
+    val ember = neonAmber()
+    val ink = oledScreen()
+    val accent = copperPolished()
+    val floorMat = carPaintMidnight()
+    floor(mat = floorMat)
+    studioBank(v3(3.7f32, -1.85f32, 2.2f32), subject, 0.41f32, 4.4f32, rgb(4.0f32, 3.6f32, 3.3f32))
+
+    val shell = rbox(RBox(c = v3(0.0f32, 0.0f32, 1.43f32), half = v3(0.64f32, 0.235f32, 1.11f32), r = 0.11f32, mat = silver))
+    val bezel = rbox(RBox(c = v3(0.0f32, -0.235f32, 1.43f32), half = v3(0.562f32, 0.024f32, 1.035f32), r = 0.023f32, mat = graphite))
+    val face = rbox(RBox(c = v3(0.0f32, -0.264f32, 1.43f32), half = v3(0.54f32, 0.007f32, 1.013f32), r = 0.006f32, mat = blue))
+
+    val dial = cyl(Cyl(a = v3(0.0f32, -0.275f32, 1.72f32), b = v3(0.0f32, -0.356f32, 1.72f32), r = 0.398f32, mat = graphite))
+    val rim = torus(Torus(c = v3(0.0f32, -0.353f32, 1.72f32), axis = 121u8, major = 0.377f32, minor = 0.014f32, mat = bright))
+    val ring = torus(Torus(c = v3(0.0f32, -0.361f32, 1.72f32), axis = 121u8, major = 0.318f32, minor = 0.005f32, mat = accent))
+    val hub = cyl(Cyl(a = v3(0.0f32, -0.358f32, 1.72f32), b = v3(0.0f32, -0.38f32, 1.72f32), r = 0.29f32, mat = dark))
+    val index = cyl(Cyl(a = v3(0.13f32, -0.386f32, 1.851f32), b = v3(0.2f32, -0.386f32, 1.921f32), r = 0.011f32, mat = ember))
+    val lamp = sphere(Sphere(c = v3(0.0f32, -0.279f32, 2.302f32), r = 0.023f32, mat = ember))
+    var marks = Buf<Obj>()
+    var offsets = Buf<Vec3>()
+    for (i in 0u32 until 41u32) {
+      val a = (i.toF32() - 20.0f32) * 0.119f32
+      val r = if (i % 5u32 == 0u32) { 0.013f32 } else { 0.006f32 }
+      val p = v3(0.448f32 * a.sin(), -0.28f32, 1.72f32 + 0.448f32 * a.cos())
+      offsets.push(p)
+      marks.push(sphere(Sphere(c = p, r = r, mat = if (i < 28u32) { ink } else { silver })))
+    }
+    for (i in 0u32 until 9u32) {
+      val x = (i.toF32() - 4.0f32) * 0.082f32
+      val p = v3(x, -0.282f32, 0.71f32)
+      offsets.push(p)
+      marks.push(rbox(RBox(c = p, half = v3(0.016f32, 0.011f32, 0.142f32), r = 0.01f32, mat = dark)))
+    }
+    val brand = raisedTitle("FORMA", v3(-0.222f32, -0.281f32, 0.986f32), silver, 0.076f32)
+
+    animate(120u32, 24u32) { f, seconds ->
+      val t = f.toF32() / 119.0f32
+      camera(heroRevealCam(t, subject, radius = 7.8f32, shiftX = -0.33f32))
+      val spin = 0.022f32 - TAU * 0.022f32 * easeInOut(t)
+      set(shell, turntablePose(0.0f32, start = spin))
+      set(bezel, turntablePose(0.0f32, v3(0.0f32, -0.235f32, 0.0f32), start = spin))
+      set(face, turntablePose(0.0f32, v3(0.0f32, -0.264f32, 0.0f32), start = spin))
+      set(dial, turntablePose(0.0f32, v3(0.0f32, -0.3155f32, 0.0f32), start = spin))
+      set(rim, turntablePose(0.0f32, v3(0.0f32, -0.353f32, 0.0f32), start = spin))
+      set(ring, turntablePose(0.0f32, v3(0.0f32, -0.361f32, 0.0f32), start = spin))
+      set(hub, turntablePose(0.0f32, v3(0.0f32, -0.369f32, 0.0f32), start = spin))
+      set(index, turntablePose(0.0f32, v3(0.165f32, -0.386f32, 0.0f32), start = spin))
+      set(lamp, turntablePose(0.0f32, v3(0.0f32, -0.279f32, 0.0f32), start = spin))
+      set(brand, turntablePose(0.0f32, v3(-0.222f32, -0.281f32, 0.0f32), start = spin))
+      for (i in 0u64 until marks.len) {
+        set(marks[i], turntablePose(0.0f32, offsets[i], start = spin))
+      }
+      canvas2d {
+        val warm = rgb(0.99f32, 0.72f32, 0.43f32)
+        titleCard("Forma 01", "STUDIO CONTROLLER", seconds + 0.375f32, y = 538.0f32, size = 138.0f32, accent = warm)
+        specBadge("ANODIZED ALUMINUM  /  SAPPHIRE", seconds - 0.3f32, y = 387.0f32)
+      }
+    }
+  }
+}
