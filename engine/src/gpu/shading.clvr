@@ -269,6 +269,33 @@ package cleverfx_gpu
       selF(metal >= 0.0, metal, m.metal), m.aniso, m.sheen, m.sheenRough, m.sheenCol, m.sss)
 }
 
+// A graph mixes the mesh BSDF with the existing dielectric event. Draw
+// once with the mixture probability, so no second throughput factor applies.
+// Specular scales the opaque dielectric F0. Keep physical IOR for refraction.
+@gpu fun graphMaterial(g: GraphOutput, transmit: Bool): Mat {
+  val r = (g.ior - 1.0) / (g.ior + 1.0)
+  val rs = min(r * sqrt(g.specular), 0.999)
+  val index = selF(transmit, g.ior, (1.0 + rs) / (1.0 - rs))
+  val ty = selU(transmit, 2u32, 7u32)
+  Mat(ty, g.base, g.rough, alphaOf(ty, g.rough), Float3(0.0), index,
+      selF(transmit, 0.0, g.coat), max(g.coatRough * g.coatRough, 0.001),
+      0.0, 0.0, g.metallic, 0.0, g.sheen, 0.5, Float3(1.0), 0.0)
+}
+
+// Strand geometry stores radius in U and root-to-tip distance in V.
+// The stable per-strand key supplies a non-degenerate horizontal coordinate.
+@gpu fun hairMaterial(m: Mat, mg: MaterialGpu, v: F32, key: F32, atlas: Texture2DF32, smp: Sampler): Mat {
+  val along = clamp(v, 0.0, 1.0)
+  var colour = m.col
+  if ((mg.flags & 0x04000000u32) != 0u32) { colour = mix(colour, m.aux, along) }
+  if (mg.rectAw > 0.0 && mg.rectAh > 0.0) {
+    val uv = Float2(mg.rectAx + key * mg.rectAw, mg.rectAy + along * mg.rectAh)
+    colour = colour * texSampleLevel(atlas, smp, uv, 0.0).xyz
+  }
+  Mat(m.ty, colour, m.rough, m.a, m.aux, m.ior, m.strength, m.coatA, m.bumpAmp, m.bumpScale,
+      m.metal, m.aniso, m.sheen, m.sheenRough, m.sheenCol, m.sss)
+}
+
 // Head-on reflectance of the body, from its refractive index.
 @gpu fun bodyF0(m: Mat): F32 {
   val r = (m.ior - 1.0) / (m.ior + 1.0)

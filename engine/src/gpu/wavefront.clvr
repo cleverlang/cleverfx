@@ -132,6 +132,17 @@ package cleverfx_gpu
              Float2(a.u, a.v) * w + Float2(b.u, b.v) * h.u + Float2(c.u, c.v) * h.v,
              Float4(tangentToWorld(x, tangent.xyz), tangent.w), F32(surfaceWord >> 16u32) * 0.0000152587890625)
 }
+// Graph materials reserve one row of the ORM atlas for their instructions.
+@gpu fun graphEnabled(m: MaterialGpu): Bool { (m.flags & 0x08000000u32) != 0u32 }
+@gpu fun graphSurface(code: Texture2DF32, atlas: Texture2DF32, smp: Sampler, m: MaterialGpu, s: HitSurface, d: Float3): GraphOutput {
+  graphEval(code, atlas, smp, m, s.point, s.uv, s.n, s.tangent, d)
+}
+@gpu fun graphAlpha(code: Texture2DF32, atlas: Texture2DF32, smp: Sampler, m: MaterialGpu,
+    hit: TraceHit, o: Float3, d: Float3, a: MeshVert, b: MeshVert, c: MeshVert, xf: HwRtInstance, inst: InstanceShade): F32 {
+  val h = HitGpu(hit.t, hit.instance, hit.prim, hit.u, hit.v, 0u32)
+  val s = resolveSurface(h, o, d, a, b, c, xf, (inst.flags & meshSmooth()) != 0u32, 0u32)
+  graphSurface(code, atlas, smp, m, s, d).alpha
+}
 // UV footprint of a `width` metre wide ray: the triangle's texture density along the ray.
 @gpu fun uvWidth(a: MeshVert, b: MeshVert, c: MeshVert, x: HwRtInstance, d: Float3, width: F32): F32 {
   val t = Float2(b.u - a.u, b.v - a.v)
@@ -792,6 +803,7 @@ fun wfBounce(@builtin(global_invocation_id) gid: UInt3, @builtin(local_invocatio
   val k = gid.x
   if (k < control[0u32]) {
     // The first bounce makes its own camera rays, so a path is only stored once it has scattered.
+    val graphs = (feats & 0x08000000u32) != 0u32
     val camera = (feats & 1073741824u32) != 0u32
     var pathIndex = k
     var ps = PathState(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
@@ -827,7 +839,15 @@ fun wfBounce(@builtin(global_invocation_id) gid: UInt3, @builtin(local_invocatio
         if ((materials[inst.materialId].texMode & 64u32) != 0u32) {
           val op = optics[inst.materialId]
           var alpha = op.alpha
-          if (op.texAlpha != 0u32) {
+          val alphaMat1 = materials[inst.materialId]
+          val useGraph1 = graphs && graphEnabled(alphaMat1)
+          if (useGraph1) {
+            val alphaFace1 = tris[inst.triOffset +% th.prim]
+            alpha = graphAlpha(ormAtlas, albedoAtlas, smp, alphaMat1, th, o, d,
+                               verts[inst.vertOffset +% alphaFace1.i0], verts[inst.vertOffset +% alphaFace1.i1],
+                               verts[inst.vertOffset +% alphaFace1.i2], xforms[th.instance], inst)
+          }
+          if (!useGraph1 && op.texAlpha != 0u32) {
             val tri = tris[inst.triOffset +% th.prim]
             val a = verts[inst.vertOffset +% tri.i0]
             val b = verts[inst.vertOffset +% tri.i1]
@@ -987,7 +1007,7 @@ fun wfBounce(@builtin(global_invocation_id) gid: UInt3, @builtin(local_invocatio
         mat = matTextured(mat, ts.col * ts.ao, ts.rough, ts.metal)
         shadeN = ts.n
       }
-      if ((feats & 256u32) != 0u32 && mg.texMode != 0u32) {
+      if ((feats & 256u32) != 0u32 && mg.texMode != 0u32 && !(graphs && graphEnabled(mg))) {
         // Rays that have scattered widen, so their maps come from coarser, cheaper mips.
         val op = optics[inst.materialId]
         val spread = 2.0 * frame.tanX / F32(frame.width) * selF((flags & fSpecular()) != 0u32 || depth == 0u32, 1.0, 16.0)
@@ -1035,6 +1055,16 @@ fun wfBounce(@builtin(global_invocation_id) gid: UInt3, @builtin(local_invocatio
           }
           rad = rad + clampSum(thr * glow, limit)
         }
+      }
+      if (graphs && graphEnabled(mg)) {
+        val graph = graphSurface(ormAtlas, albedoAtlas, smp, mg, surf, d)
+        val throughGraph = rand1(blueNoise, rng, 700u32 +% depth) < graph.transmission * (1.0 - graph.metallic)
+        mat = graphMaterial(graph, throughGraph)
+        shadeN = graph.n
+        rad = rad + clampSum(thr * graph.emission, limit)
+      }
+      if ((feats & 1048576u32) != 0u32 && mg.kind == 11u32) {
+        mat = hairMaterial(mat, mg, surf.uv.y, surf.leafKey, albedoAtlas, smp)
       }
       if ((feats & 512u32) != 0u32) { mat = leafVary(mat, surf.leafKey) }
       if (((mg.flags & feats) & 64u32) != 0u32) {
@@ -1528,7 +1558,15 @@ fun wfBounce(@builtin(global_invocation_id) gid: UInt3, @builtin(local_invocatio
                 val gi = instances[gh.instance]
                 val op = optics[gi.materialId]
                 var alpha = op.alpha
-                if (op.texAlpha != 0u32) {
+                val alphaMat2 = materials[gi.materialId]
+                val useGraph2 = graphs && graphEnabled(alphaMat2)
+                if (useGraph2) {
+                  val alphaFace2 = tris[gi.triOffset +% gh.prim]
+                  alpha = graphAlpha(ormAtlas, albedoAtlas, smp, alphaMat2, gh, so, sd,
+                                     verts[gi.vertOffset +% alphaFace2.i0], verts[gi.vertOffset +% alphaFace2.i1],
+                                     verts[gi.vertOffset +% alphaFace2.i2], xforms[gh.instance], gi)
+                }
+                if (!useGraph2 && op.texAlpha != 0u32) {
                   val tri = tris[gi.triOffset +% gh.prim]
                   val a = verts[gi.vertOffset +% tri.i0]
                   val b = verts[gi.vertOffset +% tri.i1]
@@ -2007,7 +2045,15 @@ fun wfPrimaryGbuf(@builtin(global_invocation_id) gid: UInt3, @binding(0) frame: 
       if ((materials[inst.materialId].texMode & 64u32) != 0u32) {
         val op = optics[inst.materialId]
         var alpha = op.alpha
-        if (op.texAlpha != 0u32) {
+        val alphaMat3 = materials[inst.materialId]
+        val useGraph3 = graphEnabled(alphaMat3)
+        if (useGraph3) {
+          val alphaFace3 = tris[inst.triOffset +% th.prim]
+          alpha = graphAlpha(ormAtlas, albedoAtlas, smp, alphaMat3, th, ray.o, ray.d,
+                             verts[inst.vertOffset +% alphaFace3.i0], verts[inst.vertOffset +% alphaFace3.i1],
+                             verts[inst.vertOffset +% alphaFace3.i2], xforms[th.instance], inst)
+        }
+        if (!useGraph3 && op.texAlpha != 0u32) {
           val tri = tris[inst.triOffset +% th.prim]
           val a = verts[inst.vertOffset +% tri.i0]
           val b = verts[inst.vertOffset +% tri.i1]
@@ -2039,7 +2085,13 @@ fun wfPrimaryGbuf(@builtin(global_invocation_id) gid: UInt3, @binding(0) frame: 
         mat = matTextured(mat, ts.col * ts.ao, ts.rough, ts.metal)
         n = ts.n
       }
-      if (mg.texMode != 0u32) {
+      if (graphEnabled(mg)) {
+        val graph = graphSurface(ormAtlas, albedoAtlas, smp, mg, surf, ray.d)
+        mat = graphMaterial(graph, graph.transmission * (1.0 - graph.metallic) >= 0.5)
+        n = graph.n
+      }
+      if (mg.kind == 11u32) { mat = hairMaterial(mat, mg, surf.uv.y, surf.leafKey, albedoAtlas, smp) }
+      if (mg.texMode != 0u32 && !graphEnabled(mg)) {
         // The guides want no noise: every plane and bilinear neighbour by its weight.
         val op = optics[inst.materialId]
         val xf = xforms[th.instance]
@@ -2110,7 +2162,7 @@ fun wfPrimaryGbuf(@builtin(global_invocation_id) gid: UInt3, @binding(0) frame: 
       }
       val mv = prevPixel(frame, before) - Float2(F32(gid.x) + 0.5, F32(gid.y) + 0.5)
       g = GBufferTexel(diffuse.x, diffuse.y, diffuse.z, spec.x, spec.y, spec.z, n.x, n.y, n.z, mat.rough, depth,
-                       mv.x, mv.y, 0.0, selF(mat.ty == 2u32, 1.0, 0.0), F32(inst.userID) + 1.0)
+                       mv.x, mv.y, F32(th.instance), selF(mat.ty == 2u32, 1.0, 0.0), F32(inst.userID) + 1.0)
     }
     if (th.hit == 0u32) { // the sky moves with the camera's turn
       val mv = prevPixel(frame, Float3(frame.pPosX, frame.pPosY, frame.pPosZ) + ray.d) - Float2(F32(gid.x) + 0.5, F32(gid.y) + 0.5)

@@ -1,0 +1,153 @@
+package cleverfx_gpu
+
+// Topologically ordered bytecode. One RGBA32F texel per instruction. The
+// first channel holds the exact integer op | dst<<8 | a<<11 | b<<14 | c<<17,
+// the other three a vector literal. A row starts with a length (<=64) at x=0.
+// Recycle a register after its last use. Values are linear RGB or xyz triples.
+@gpu data GraphRegs(val r0: Float3, val r1: Float3, val r2: Float3, val r3: Float3,
+    val r4: Float3, val r5: Float3, val r6: Float3, val r7: Float3)
+@gpu fun graphRead(r: GraphRegs, i: U32): Float3 {
+  val lo = sel3(i < 2u32, sel3(i < 1u32, r.r0, r.r1), sel3(i < 3u32, r.r2, r.r3))
+  val hi = sel3(i < 6u32, sel3(i < 5u32, r.r4, r.r5), sel3(i < 7u32, r.r6, r.r7))
+  sel3(i < 4u32, lo, hi)
+}
+@gpu fun graphWrite(r: GraphRegs, i: U32, v: Float3): GraphRegs {
+  GraphRegs(sel3(i == 0u32, v, r.r0), sel3(i == 1u32, v, r.r1), sel3(i == 2u32, v, r.r2), sel3(i == 3u32, v, r.r3),
+            sel3(i == 4u32, v, r.r4), sel3(i == 5u32, v, r.r5), sel3(i == 6u32, v, r.r6), sel3(i == 7u32, v, r.r7))
+}
+@gpu fun graphHash(p: Float3): Float3 {
+  Float3(noiseHash(p), noiseHash(p + Float3(17.0, 43.0, 11.0)), noiseHash(p + Float3(83.0, 7.0, 53.0)))
+}
+@gpu fun graphPerlin(p: Float3): F32 {
+  val cell = floor(p)
+  val t = p - cell
+  val fade = t * t * t * (t * (t * 6.0 - Float3(15.0)) + Float3(10.0))
+  var sum = 0.0
+  for (k in 0u32 until 8u32) {
+    val corner = Float3(F32(k & 1u32), F32((k >> 1u32) & 1u32), F32(k >> 2u32))
+    val grad = unitOr(graphHash(cell + corner) * 2.0 - Float3(1.0), Float3(1.0, 0.0, 0.0))
+    val w = Float3(1.0) - abs(corner - fade)
+    sum = sum + dot(t - corner, grad) * w.x * w.y * w.z
+  }
+  clamp(0.5 + sum * 0.75, 0.0, 1.0)
+}
+@gpu fun graphVoronoi(p: Float3): F32 {
+  val cell = floor(p)
+  val t = p - cell
+  var d2 = 4.0
+  for (x in 0u32 until 3u32) {
+    for (y in 0u32 until 3u32) {
+      for (z in 0u32 until 3u32) {
+        val delta = Float3(F32(x), F32(y), F32(z)) - Float3(1.0)
+        val diff = delta + graphHash(cell + delta) - t
+        d2 = min(d2, dot(diff, diff))
+      }
+    }
+  }
+  sqrt(d2)
+}
+@gpu fun graphDivide(a: F32, b: F32): F32 {
+  var result = 0.0
+  if (abs(b) > 1.0e-12) { result = a / b }
+  result
+}
+@gpu data GraphOutput(val base: Float3, val n: Float3, val emission: Float3,
+    val metallic: F32, val rough: F32, val specular: F32, val ior: F32,
+    val coat: F32, val coatRough: F32, val sheen: F32, val transmission: F32, val alpha: F32)
+@gpu fun graphEval(code: Texture2DF32, atlas: Texture2DF32, smp: Sampler, mg: MaterialGpu,
+    p: Float3, uv: Float2, n: Float3, tangent: Float4, d: Float3): GraphOutput {
+  val row = I32(mg.pattern & 65535u32)
+  val count = U32(clamp(texLoad(code, Int2(0i32, row), 0i32).x, 0.0, 64.0))
+  val zero = Float3(0.0)
+  var base = Float3(mg.colR, mg.colG, mg.colB)
+  var regs = GraphRegs(base, Float3(uv.x, uv.y, 0.0), p, n, zero, zero, zero, zero)
+  var normal = n
+  var emission = zero
+  var metal = mg.metallic
+  var rough = mg.rough
+  var specular = 1.0
+  var ior = mg.ior
+  var coat = mg.strength
+  var coatRough = mg.coatRough
+  var sheen = 0.0
+  var transmission = 0.0
+  var alpha = 1.0
+  val t = unitOr(tangent.xyz - n * dot(n, tangent.xyz), basisT(n))
+  val bitangent = cross3(n, t) * sgnF(tangent.w)
+  for (pc in 0u32 until count) {
+    val word = texLoad(code, Int2(I32(pc +% 1u32), row), 0i32)
+    val bits = U32(clamp(word.x, 0.0, 1048575.0))
+    val op = bits & 255u32
+    val dst = (bits >> 8u32) & 7u32
+    val a = graphRead(regs, (bits >> 11u32) & 7u32)
+    val b = graphRead(regs, (bits >> 14u32) & 7u32)
+    val c = graphRead(regs, (bits >> 17u32) & 7u32)
+    if (op < 32u32) {
+      var v = word.yzw
+      if (op == 1u32) { v = a + b }
+      if (op == 2u32) { v = a - b }
+      if (op == 3u32) { v = a * b }
+      if (op == 4u32) { v = Float3(graphDivide(a.x, b.x), graphDivide(a.y, b.y), graphDivide(a.z, b.z)) }
+      if (op == 5u32) { v = min(a, b) }
+      if (op == 6u32) { v = max(a, b) }
+      if (op == 7u32) { v = clamp(a, min(b, c), max(b, c)) }
+      if (op == 8u32) { v = mix(a, b, c.x) }
+      if (op == 9u32) { // One ramp segment. Chain segments for additional stops.
+        val f = clamp(graphDivide(a.x - word.y, word.z - word.y), 0.0, 1.0)
+        v = mix(b, c, selF(word.w > 0.0, f * f * (3.0 - 2.0 * f), f))
+      }
+      if (op == 10u32) { v = Float3(valueNoise(a)) }
+      if (op == 11u32) { v = Float3(graphPerlin(a)) }
+      if (op == 12u32) { v = Float3(graphVoronoi(a)) }
+      if (op == 13u32) { v = Float3(1.0 - clamp(abs(dot(d, normal)), 0.0, 1.0)) }
+      if (op == 14u32) {
+        val eta = max(a.x, 1.0001)
+        v = Float3(glassFresnel(selF(dot(d, normal) < 0.0, 1.0 / eta, eta), clamp(abs(dot(d, normal)), 0.0, 1.0)).x)
+      }
+      if (op == 15u32) { v = texSampleLevel(atlas, smp, a.xy, max(word.y, 0.0)).xyz }
+      if (op == 16u32) { // Tangent-space normal map
+        val map = a * 2.0 - Float3(1.0)
+        v = unitOr(t * (map.x * word.y) + bitangent * (map.y * word.y) + n * map.z, n)
+      }
+      if (op == 17u32) { // Heights at p, p+du and p+dv. y is strength / step.
+        v = unitOr(n - (t * (b.x - a.x) + bitangent * (c.x - a.x)) * word.y, n)
+      }
+      if (op == 18u32) { v = Float3(dot(a, b)) }
+      if (op == 19u32) { v = Float3(a.x, b.x, c.x) }
+      if (op == 20u32) { v = Float3(selF(word.y < 0.5, a.x, selF(word.y < 1.5, a.y, a.z))) }
+      if (op == 21u32) { v = abs(a) }
+      if (op == 22u32) { v = Float3(sinF(a.x), sinF(a.y), sinF(a.z)) }
+      if (op == 23u32) { v = expV(clamp(log2(max(a, Float3(1.0e-20))) * b * 0.6931472, Float3(-80.0), Float3(80.0))) }
+      regs = graphWrite(regs, dst, v)
+    } else {
+      if (op == 32u32) { base = max(a, zero) }
+      if (op == 33u32) { metal = a.x }
+      if (op == 34u32) { rough = a.x }
+      if (op == 35u32) { specular = a.x }
+      if (op == 36u32) { ior = a.x }
+      if (op == 37u32) { coat = a.x }
+      if (op == 38u32) { coatRough = a.x }
+      if (op == 39u32) { sheen = a.x }
+      if (op == 40u32) { transmission = a.x }
+      if (op == 41u32) { emission = max(a, zero) }
+      if (op == 42u32) { alpha = a.x }
+      if (op == 43u32) { normal = unitOr(a, n) }
+    }
+  }
+  GraphOutput(base, normal, emission, clamp(metal, 0.0, 1.0), clamp(rough, 0.0, 1.0),
+              clamp(specular, 0.0, 2.0), clamp(ior, 1.0001, 4.0), clamp(coat, 0.0, 1.0),
+              clamp(coatRough, 0.0, 1.0), clamp(sheen, 0.0, 1.0), clamp(transmission, 0.0, 1.0), clamp(alpha, 0.0, 1.0))
+}
+
+// Independent evaluator for previews and material baking.
+@gpu data GraphSite(val p: Float3, val uv: Float2, val n: Float3, val tangent: Float4, val d: Float3, val material: U32)
+@compute @workgroup_size(64)
+fun graphEvaluate(@builtin(global_invocation_id) gid: UInt3, @binding(0) count: &Array<U32, 1>,
+    @binding(1) sites: &Array<GraphSite, 4194304>, @binding(2) result: &mut Array<GraphOutput, 4194304>,
+    @binding(15) smp: Sampler, @binding(16) materials: &Array<MaterialGpu, 4096>,
+    @binding(22) atlas: Texture2DF32, @binding(24) code: Texture2DF32) {
+  if (gid.x < count[0u32]) {
+    val site = sites[gid.x]
+    result[gid.x] = graphEval(code, atlas, smp, materials[site.material], site.p, site.uv, site.n, site.tangent, site.d)
+  }
+}
