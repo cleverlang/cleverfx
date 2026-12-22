@@ -1,0 +1,5 @@
+[package]
+name = "neon_noir_stage"
+
+[deps]
+cleverfx = { path = "../../.." }
