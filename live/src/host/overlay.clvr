@@ -121,8 +121,10 @@ fun canvasWords(items: &mut Buf<U8>, pics: &mut Buf<Picture>, hex: &Bytes): Resu
   }
   for (i in 0u64 until hex.len / 128) {
     val k = first + i * 16
-    if (word(items, k) == 6 && real(items, k + 11) < 1.0f64) {
-      val id = real(items, k + 10).truncU64()
+    // The place and size of a picture among the texels are given here only: the kernel reads there unchecked.
+    if (word(items, k) == 6) {
+      if (!(real(items, k + 11) < 1.0f64)) { return Err("invalid canvas picture") }
+      val id = whole(real(items, k + 10))
       if (id >= pics.len) { return Err("missing canvas picture") }
       val p = pics[id]
       if (real(items, k + 8) <= 0.0f64) {
