@@ -218,7 +218,7 @@ package cleverfx_gpu
     val tonemap: U32, val bloom: F32, val streak: F32, val vignette: F32,
     val saturation: F32, val grain: F32, val pad0: F32, val pad1: F32)                // 64 B
 // G-buffer: 16 floats a pixel (rt.clvr renderPrimaryGbuf): diffuse albedo, specular albedo,
-// normal, roughness, view depth, motion xy, spare, reactive mask, hit flag.
+// normal, roughness, view depth, motion xy, TLAS index, reactive mask, hit flag.
 // hit: 0 for the sky, otherwise 1 + the object index.
 @gpu data GBufferTexel(val dr: F32, val dg: F32, val db: F32, val sr: F32, val sg: F32, val sb: F32,
     val nx: F32, val ny: F32, val nz: F32, val rough: F32, val depth: F32, val mvx: F32, val mvy: F32,

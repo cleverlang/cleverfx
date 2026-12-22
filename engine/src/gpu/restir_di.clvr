@@ -1,0 +1,196 @@
+package cleverfx_gpu
+
+// The common sample space is (emitter index, u, v), NOT solid angle at
+// the source pixel. Replaying u,v at the destination also works for sphere
+// lights whose subtended cone changes. Divide by the local conditional
+// solid-angle PDF exactly once. All densities below are in this common space.
+@gpu data DiSettings(val emitters: U32, val candidates: U32, val neighbours: U32, val radius: U32,
+    val epoch: U32, val history: U32, val seed: U32, val maxHistory: U32)
+@gpu data DiReservoir(val id: U32, val u: F32, val v: F32, val weight: F32,
+    val count: F32, val epoch: U32, val visible: U32, val mask: U32,
+    val px: F32, val py: F32, val pz: F32, val pad: F32)
+@gpu fun diBlank(): LightSample { LightSample(Float3(0.0), 0.0, 0.0, Float3(0.0)) }
+@gpu fun diEmpty(): DiReservoir {
+  DiReservoir(0u32, 0.0, 0.0, 0.0, 0.0, 0u32, 0u32, 0u32, 0.0, 0.0, 0.0, 0.0)
+}
+@gpu fun diPoint(f: FrameUniforms, g: GBufferTexel, x: U32, y: U32): Float3 {
+  val ray = cameraRay(f, x, y, Float2(0.5), Float2(0.0), 1.0)
+  val axis = Float3(f.fwdX, f.fwdY, f.fwdZ)
+  val eye = Float3(f.posX, f.posY, f.posZ)
+  ray.o + ray.d * ((g.depth - dot(ray.o - eye, axis)) / max(dot(ray.d, axis), 1.0e-6))
+}
+@gpu fun diNormal(g: GBufferTexel): Float3 { Float3(g.nx, g.ny, g.nz) }
+@gpu fun diMatch(a: GBufferTexel, b: GBufferTexel): Bool {
+  a.hit == b.hit && a.hit > 0.0 && abs(a.depth - b.depth) <= 0.05 * a.depth &&
+    dot(diNormal(a), diNormal(b)) > 0.92 && abs(a.rough - b.rough) < 0.2 && b.reactive < 0.5
+}
+// A strictly positive guide gives even back-facing samples full support
+// after a shift. The true BSDF, MIS and visibility are evaluated in wfBounce.
+@gpu fun diTarget(s: LightSample, n: Float3): F32 {
+  var t = 0.0
+  if (s.pdf > 0.0) { t = luminance(s.rad) * max(dot(n, s.dir), 0.0) / s.pdf }
+  max(t, 1.0e-6)
+}
+@gpu fun diSame(a: Float3, b: Float3): Bool {
+  a.x == b.x && a.y == b.y && a.z == b.z
+}
+// A small floor at each split keeps all leaves reachable, including a
+// sibling culled for this normal. Use an independent draw at every level.
+@gpu fun diLeft(a: LtNode, b: LtNode, p: Float3, n: Float3): F32 {
+  val x = ltImportance(a, p, n, false)
+  val y = ltImportance(b, p, n, false)
+  var chance = 0.5
+  if (x + y > 0.0) { chance = clamp(x / (x + y), 0.01, 0.99) }
+  chance
+}
+
+@compute @workgroup_size(8, 8)
+fun diInitial(@builtin(global_invocation_id) gid: UInt3, @specialize(0) feats: U32,
+    @binding(0) frame: &FrameUniforms, @binding(1) cfg: &DiSettings,
+    @binding(2) fresh: &mut Array<DiReservoir, 8388608>, @binding(9) nodes: &Array<LtNode, 1048576>,
+    @binding(10) emitters: &Array<LtEmitter, 4194304>, @binding(17) lights: &Array<LightGpu, 256>,
+    @binding(27) guides: &Array<GBufferTexel, 8388608>) {
+  if (gid.x < frame.width && gid.y < frame.height) {
+    val i = gid.y *% frame.width +% gid.x
+    val g = guides[i]
+    var result = diEmpty()
+    if (cfg.emitters > 0u32 && g.hit > 0.0 && g.reactive < 0.5) {
+      val p = diPoint(frame, g, gid.x, gid.y)
+      val n = diNormal(g)
+      val m = minU(maxU(cfg.candidates, 1u32), 32u32)
+      var sum = 0.0
+      var target = 1.0
+      var chosen = 0u32
+      var uv = Float2(0.0)
+      for (j in 0u32 until m) {
+        val seed = hash2(i, cfg.seed +% j *% 0x9e3779b9u32)
+        var child = nodes[0u32].child
+        var pmf = 1.0
+        var level = 0u32
+        while (child < 0x80000000u32) {
+          val left = diLeft(nodes[child], nodes[child +% 1u32], p, n)
+          val right = u01(hash2(seed, level)) >= left
+          pmf = pmf * selF(right, 1.0 - left, left)
+          child = nodes[child +% bitU(right)].child
+          level = level +% 1u32
+        }
+        val id = child & 0x7fffffffu32
+        val e = emitters[id]
+        val xi = Float2(u01(hash2(seed, 0xfffffff1u32)), u01(hash2(seed, 0xfffffff2u32)))
+        var sample = diBlank()
+        if (e.kind == 0u32) { sample = lightSample(feats, lights[e.light], p, xi.x, xi.y) } else { sample = ltSample(e, p, xi.x, xi.y) }
+        val t = diTarget(sample, n)
+        val w = t / pmf
+        sum = sum + w
+        if (u01(hash2(seed, 0xfffffff3u32)) * sum < w) {
+          chosen = id
+          uv = xi
+          target = t
+        }
+      }
+      result = DiReservoir(chosen, uv.x, uv.y, sum / (F32(m) * target), F32(m), cfg.epoch,
+                           0u32, 0u32, p.x, p.y, p.z, 0.0)
+    }
+    fresh[i] = result
+  }
+}
+
+// Use immutable fresh and previous-frame inputs. Cap the represented mass
+// independently of the selected sample. The same mass enters numerator and
+// denominator. The current frame must use a different seed from history.
+@ray @compute @workgroup_size(8, 8)
+fun diReuse(@builtin(global_invocation_id) gid: UInt3, @specialize(0) feats: U32,
+    @binding(0) frame: &FrameUniforms, @binding(1) cfg: &DiSettings,
+    @binding(2) fresh: &Array<DiReservoir, 8388608>, @binding(3) history: &Array<DiReservoir, 8388608>,
+    @binding(4) past: &Array<GBufferTexel, 8388608>, @binding(5) next: &mut Array<DiReservoir, 8388608>,
+    @binding(10) emitters: &Array<LtEmitter, 4194304>, @binding(11) accel: AccelStruct,
+    @binding(17) lights: &Array<LightGpu, 256>, @binding(27) guides: &Array<GBufferTexel, 8388608>,
+    @binding(28) table: &mut Array<F32, 67108864>) {
+  if (gid.x < frame.width && gid.y < frame.height) {
+    val i = gid.y *% frame.width +% gid.x
+    val g = guides[i]
+    val at = frame.stride +% 8u32 *% i
+    var best = diEmpty()
+    var mass = 0.0
+    var total = 0.0
+    var target = 1.0
+    var visible = 0u32
+    var mask = 0u32
+    val p = diPoint(frame, g, gid.x, gid.y)
+    val n = diNormal(g)
+    if (fresh[i].count > 0.0) {
+      val size = F32(minU(cfg.radius, 64u32))
+      val seed = hash2(i, cfg.seed ^ 0x54f13d71u32)
+      for (j in 0u32 until 2u32 +% minU(cfg.neighbours, 8u32)) {
+        val entropy = hash2(seed, j)
+        var candidate = diEmpty()
+        var shift = Float2(0.0)
+        if (j > 1u32) {
+          val angle = cosSin2Pi(u01(hash32(entropy)))
+          shift = angle * (size * sqrt(u01(hash32(entropy +% 1u32))))
+        }
+        if (j == 1u32) { shift = Float2(g.mvx, g.mvy) }
+        val xy = floor(Float2(F32(gid.x), F32(gid.y)) + shift + Float2(0.5))
+        if (xy.x >= 0.0 && xy.y >= 0.0 && xy.x < F32(frame.width) && xy.y < F32(frame.height)) {
+          val k = U32(xy.y) *% frame.width +% U32(xy.x)
+          if (j == 1u32) {
+            if (cfg.history != 0u32 && cfg.maxHistory > 0u32) {
+              if (diMatch(g, past[k])) { candidate = history[k] }
+            }
+          } else {
+            if (j < 1u32 || (k != i && diMatch(g, guides[k]))) { candidate = fresh[k] }
+          }
+        }
+        if (candidate.count > 0.0 && candidate.epoch == cfg.epoch && candidate.id < cfg.emitters) {
+          val e = emitters[candidate.id]
+          var s = diBlank()
+          var rayMaskDI = 1u32
+          if (e.kind == 0u32) {
+            val lamp = lights[e.light]
+            s = lightSample(feats, lamp, p, candidate.u, candidate.v)
+            if ((lamp.flags & 1u32) != 0u32) { rayMaskDI = 3u32 }
+            if ((lamp.flags & 4u32) != 0u32) { rayMaskDI = 0u32 }
+          } else { s = ltSample(e, p, candidate.u, candidate.v) }
+          var known = 0u32
+          if (candidate.mask == rayMaskDI && diSame(p, Float3(candidate.px, candidate.py, candidate.pz))) {
+            known = candidate.visible
+          }
+          if (rayMaskDI == 0u32) { known = 1u32 }
+          // A cached blocker lowers selection probability but never erases support.
+          val t = diTarget(s, n) * selF(known == 2u32, 0.05, 1.0)
+          val m = selF(j == 1u32, min(candidate.count, F32(cfg.maxHistory)), candidate.count)
+          val w = t * candidate.weight * m
+          mass = mass + m
+          total = total + w
+          if (u01(hash32(entropy +% 2u32)) * total < w) {
+            best = candidate
+            target = t
+            visible = known
+            mask = rayMaskDI
+          }
+        }
+      }
+      if (visible == 0u32) {
+        val emitter = emitters[best.id]
+        var ls = diBlank()
+        if (emitter.kind == 0u32) { ls = lightSample(feats, lights[emitter.light], p, best.u, best.v) } else { ls = ltSample(emitter, p, best.u, best.v) }
+        if (ls.pdf > 0.0 && ls.dist * 0.999 > max(frame.rayOffset, 0.0001)) {
+          val q = rayQueryTraceAny(accel, p + ls.dir * max(frame.rayOffset, 0.0001), ls.dir, 0.0, ls.dist * 0.999 - max(frame.rayOffset, 0.0001), mask)
+          visible = selU(rayQueryCommittedHit(q), 2u32, 1u32)
+        }
+      }
+    }
+    var normalization = 0.0
+    if (mass > 0.0) { normalization = total / (mass * target) }
+    next[i] = DiReservoir(best.id, best.u, best.v, normalization, mass, cfg.epoch, visible, mask, p.x, p.y, p.z, 0.0)
+    // Unused tail of the HDR CDF binding. Sign of the count codes blocked.
+    table[at] = F32(best.id)
+    table[at +% 1u32] = best.u
+    table[at +% 2u32] = best.v
+    table[at +% 3u32] = normalization
+    table[at +% 4u32] = p.x
+    table[at +% 5u32] = p.y
+    table[at +% 6u32] = p.z
+    table[at +% 7u32] = F32(cfg.emitters) * selF(visible == 2u32, -1.0, 1.0)
+  }
+}

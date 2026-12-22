@@ -65,8 +65,8 @@ fun presentStable(@builtin(global_invocation_id) gid: UInt3, @binding(0) color: 
       }
       var m1 = Float3(0.0)
       var m2 = Float3(0.0)
-      for (k in 0u32 until 9u32) {
-        val c = stableYcocg(color[clampCoord(gid.y, udiv(k, 3u32), 1u32, p.h) *% p.w +% clampCoord(gid.x, k -% udiv(k, 3u32) *% 3u32, 1u32, p.w)])
+      for (neighbour in 0u32 until 9u32) {
+        val c = stableYcocg(color[clampCoord(gid.y, udiv(neighbour, 3u32), 1u32, p.h) *% p.w +% clampCoord(gid.x, neighbour -% udiv(neighbour, 3u32) *% 3u32, 1u32, p.w)])
         m1 = m1 + c
         m2 = m2 + c * c
       }
@@ -87,9 +87,9 @@ fun presentGlare(@builtin(global_invocation_id) gid: UInt3, @binding(0) color: &
     for (k in 0u32 until 16u32) { s = s + color[((gid.y << 2u32) +% (k >> 2u32)) *% p.w +% (gid.x << 2u32) +% (k & 3u32)].xyz }
     val a = max(s, Float3(0.0)) * (p.exposure * 0.0625)
     val m = max3(a)
-    var k = 0.0
-    if (m > 1.1) { k = min((m - 1.1) / m, 1.0) }
-    dst[gid.y *% p.w4 +% gid.x] = Float4(a * k, 1.0)
+    var gain = 0.0
+    if (m > 1.1) { gain = min((m - 1.1) / m, 1.0) }
+    dst[gid.y *% p.w4 +% gid.x] = Float4(a * gain, 1.0)
   }
 }
 @compute @workgroup_size(8, 8)
@@ -211,40 +211,75 @@ fun presentCanvas(@builtin(global_invocation_id) gid: UInt3, @binding(0) head: &
           for (tap in 0u32 until 4u32) {
             val x = clamp((d.x + (F32(tap & 1u32) - 0.5) * 0.5 / scale) / i.p2 * i.q2 - 0.5, 0.0, i.q2 - 1.0)
             val y = clamp((1.0 - (d.y + (F32(tap >> 1u32) - 0.5) * 0.5 / scale) / i.p3) * i.q3 - 0.5, 0.0, i.q3 - 1.0)
-            val x0 = U32(x)
-            val x1 = minU(x0 +% 1u32, pw -% 1u32)
-            val y0 = U32(i.q1) +% U32(y) *% pw
-            val y1 = U32(i.q1) +% minU(U32(y) +% 1u32, ph -% 1u32) *% pw
-            val tx = x - floor(x)
-            val ty = y - floor(y)
-            t = t + ((canvasTexel(atlas[y0 +% x0]) * (1.0 - tx) + canvasTexel(atlas[y0 +% x1]) * tx) * (1.0 - ty) +
-                     (canvasTexel(atlas[y1 +% x0]) * (1.0 - tx) + canvasTexel(atlas[y1 +% x1]) * tx) * ty) * 0.25
+            val left = U32(x)
+            val right = minU(left +% 1u32, pw -% 1u32)
+            val top = U32(i.q1) +% U32(y) *% pw
+            val bottom = U32(i.q1) +% minU(U32(y) +% 1u32, ph -% 1u32) *% pw
+            val fracX = x - floor(x)
+            val fracY = y - floor(y)
+            t = t + ((canvasTexel(atlas[top +% left]) * (1.0 - fracX) + canvasTexel(atlas[top +% right]) * fracX) * (1.0 - fracY) +
+                     (canvasTexel(atlas[bottom +% left]) * (1.0 - fracX) + canvasTexel(atlas[bottom +% right]) * fracX) * fracY) * 0.25
           }
           val whole = max(t.w, 0.0001)
           ink = Float4(t.x / whole, t.y / whole, t.z / whole, t.w * ink.w)
         }
         if (i.kind == 7u32) {
-          val b = Float2(i.p2, i.p3)
+          val cornerB = Float2(i.p2, i.p3)
           val c = Float2(i.q0, i.q1)
-          val e0 = (b.x - p.x) * d.y - (b.y - p.y) * d.x
-          val e1 = (c.x - b.x) * (at.y - b.y) - (c.y - b.y) * (at.x - b.x)
+          val e0 = (cornerB.x - p.x) * d.y - (cornerB.y - p.y) * d.x
+          val e1 = (c.x - cornerB.x) * (at.y - cornerB.y) - (c.y - cornerB.y) * (at.x - cornerB.x)
           val e2 = (p.x - c.x) * (at.y - c.y) - (p.y - c.y) * (at.x - c.x)
-          dist = min(canvasSegment(at, p, b), min(canvasSegment(at, b, c), canvasSegment(at, c, p)))
+          dist = min(canvasSegment(at, p, cornerB), min(canvasSegment(at, cornerB, c), canvasSegment(at, c, p)))
           if ((e0 >= 0.0 && e1 >= 0.0 && e2 >= 0.0) || (e0 <= 0.0 && e1 <= 0.0 && e2 <= 0.0)) { dist = -dist }
         }
         // One pixel of antialiasing, widened by `soft` units for shadows and glows.
-        val t = clamp(0.5 - dist * scale / (1.0 + 2.0 * i.soft * scale), 0.0, 1.0)
-        val c = ink
-        val a = c.w * selF(i.soft > 0.0, t * t * (3.0 - 2.0 * t), t)
-        sum = Float4(c.x * a, c.y * a, c.z * a, a) + sum * (1.0 - a)
+        val blend = clamp(0.5 - dist * scale / (1.0 + 2.0 * i.soft * scale), 0.0, 1.0)
+        val colour = ink
+        val opacity = colour.w * selF(i.soft > 0.0, blend * blend * (3.0 - 2.0 * blend), blend)
+        sum = Float4(colour.x * opacity, colour.y * opacity, colour.z * opacity, opacity) + sum * (1.0 - opacity)
       }
     }
     if (sum.w > 0.0) {
-      val i = gid.y *% head.w +% gid.x
-      val under = out[i]
+      val index = gid.y *% head.w +% gid.x
+      val under = out[index]
       val keep = (1.0 - sum.w) * 0.003921569
-      out[i] = toByte(sum.x + F32(under & 255u32) * keep) | (toByte(sum.y + F32((under >> 8u32) & 255u32) * keep) << 8u32) |
+      out[index] = toByte(sum.x + F32(under & 255u32) * keep) | (toByte(sum.y + F32((under >> 8u32) & 255u32) * keep) << 8u32) |
                (toByte(sum.z + F32((under >> 16u32) & 255u32) * keep) << 16u32) | (255u32 << 24u32)
     }
+  }
+}
+
+// Single-sample AOVs. The matte buffer is an RGBA32F bit layout with one
+// ID/coverage pair and an empty second pair. Name hashes come from the
+// host's Cryptomatte manifest, indexed by TLAS slot. The spare guide word
+// carries that slot so the full integer userID survives even above 2^24.
+@gpu data MattePair(val hashBits: U32, val coverage: F32, val secondBits: U32, val secondCoverage: F32)
+@compute @workgroup_size(8, 8)
+fun presentAov(@builtin(global_invocation_id) gid: UInt3, @binding(1) gbuf: &Array<GBufferTexel, 8388608>,
+    @binding(2) p: &PackParams, @binding(4) albedo: &mut Array<Float4, 8388608>,
+    @binding(5) normal: &mut Array<Float4, 8388608>, @binding(6) depth: &mut Array<F32, 8388608>,
+    @binding(7) objectId: &mut Array<U32, 8388608>, @binding(8) matte: &mut Array<MattePair, 8388608>,
+    @binding(9) hashes: &Array<U32, 65536>, @binding(12) instances: &Array<InstanceShade, 65536>) {
+  if (gid.x < p.w && gid.y < p.h) {
+    val i = gid.y *% p.w +% gid.x
+    val across = (p.w +% 7u32) & 0xfffffff8u32
+    val g = gbuf[gid.y *% across +% gid.x]
+    var id = kMiss()
+    var bits = 0u32
+    var coverage = 0.0
+    if (g.hit > 0.0) {
+      val slot = U32(g.spare)
+      id = instances[slot].userID
+      bits = hashes[slot]
+      val exponent = (bits >> 23u32) & 255u32
+      if (exponent == 0u32 || exponent == 255u32) { bits = bits ^ 0x00800000u32 }
+      coverage = 1.0
+    }
+    val colour = Float3(g.dr + g.sr, g.dg + g.sg, g.db + g.sb)
+    albedo[i] = Float4(clamp(colour, Float3(0.0), Float3(1.0)), coverage)
+    normal[i] = Float4(g.nx, g.ny, g.nz, coverage)
+    depth[i] = g.depth
+    objectId[i] = id
+    matte[i] = MattePair(bits, coverage, 0u32, 0.0)
   }
 }

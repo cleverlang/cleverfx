@@ -26,7 +26,8 @@ package cleverfx_gpu
 // control words: 0 active count, 1 groups, 2 live (sorted) count, 3 bounce,
 //   4..7 active dispatch args, 8..11 shade dispatch args, 12..15 resolve dispatch args,
 //   16..31 bucket starts, 32..47 bucket counts.
-// Capacity: 4194304 paths a wave (4096 sort groups), 16 lights, 64 materials, 65536 instances.
+// Fused wfBounce uses 4194304 paths, 256 lights and 4096 materials.
+// The split sort and shadow tables support 524288 paths (4096 groups).
 
 // ------------------------------------------------------------------ helpers
 @gpu fun dispatch128(count: U32): U32 { (count +% 127u32) >> 7u32 }
@@ -94,6 +95,21 @@ package cleverfx_gpu
   w
 }
 
+// No random fetch for deterministic survival. A zero contribution can
+// finish immediately, even before rrDepth, without storing another path.
+@gpu fun continuationWeight(f: FrameUniforms, depth: U32, thr: Float3, bn: Texture2DF32, rng: PathRng): F32 {
+  val peak = max3(abs(thr))
+  var w = 0.0
+  if (peak > 0.0 && depth < 31u32) {
+    w = 1.0
+    if (depth >= f.rrDepth && peak < 1.0) {
+      val q = sqrt(peak)
+      w = selF(rand1(bn, rng, 128u32 +% depth) < q, 1.0 / q, 0.0)
+    }
+  }
+  w
+}
+
 // Surface at a mesh hit, in world space. geom and n face outward (the triangle winding).
 @gpu data HitSurface(val point: Float3, val geom: Float3, val n: Float3, val uv: Float2, val tangent: Float4, val leafKey: F32)
 @gpu fun normalToWorld(x: HwRtInstance, v: Float3): Float3 { x.nrm0 * v.x + x.nrm1 * v.y + x.nrm2 * v.z }
@@ -116,6 +132,17 @@ package cleverfx_gpu
   HitSurface(o + d * h.t, geom, unitOr(normalToWorld(x, nObj), geom),
              Float2(a.u, a.v) * w + Float2(b.u, b.v) * h.u + Float2(c.u, c.v) * h.v,
              Float4(tangentToWorld(x, tangent.xyz), tangent.w), F32(surfaceWord >> 16u32) * 0.0000152587890625)
+}
+// Graph materials reserve one row of the ORM atlas for their instructions.
+@gpu fun graphEnabled(m: MaterialGpu): Bool { (m.flags & 0x08000000u32) != 0u32 }
+@gpu fun graphSurface(code: Texture2DF32, atlas: Texture2DF32, smp: Sampler, m: MaterialGpu, s: HitSurface, d: Float3): GraphOutput {
+  graphEval(code, atlas, smp, m, s.point, s.uv, s.n, s.tangent, d)
+}
+@gpu fun graphAlpha(code: Texture2DF32, atlas: Texture2DF32, smp: Sampler, m: MaterialGpu,
+    hit: TraceHit, o: Float3, d: Float3, a: MeshVert, b: MeshVert, c: MeshVert, xf: HwRtInstance, inst: InstanceShade): F32 {
+  val h = HitGpu(hit.t, hit.instance, hit.prim, hit.u, hit.v, 0u32)
+  val s = resolveSurface(h, o, d, a, b, c, xf, (inst.flags & meshSmooth()) != 0u32, 0u32)
+  graphSurface(code, atlas, smp, m, s, d).alpha
 }
 // UV footprint of a `width` metre wide ray: the triangle's texture density along the ray.
 @gpu fun uvWidth(a: MeshVert, b: MeshVert, c: MeshVert, x: HwRtInstance, d: Float3, width: F32): F32 {
@@ -334,8 +361,8 @@ fun wfSortScan(@builtin(local_invocation_index) lane: U32, @binding(5) control: 
   var excl = scan[lane] -% sum
   var bucket = udiv(base, maxU(groups, 1u32))
   var first = base -% bucket *% groups
-  for (i in 0u32 until run) {
-    val idx = base +% i
+  for (entryOffset in 0u32 until run) {
+    val idx = base +% entryOffset
     if (idx < entries) {
       val v = groupCounts[idx]
       groupCounts[idx] = excl
@@ -429,7 +456,7 @@ fun wfShade(@builtin(global_invocation_id) gid: UInt3, @binding(0) frame: &Frame
     if (isSky) {
       var pdf = ps.prevPdf
       if ((flags & fSpecular()) != 0u32) { pdf = 0.0 }
-      rad = rad + clampSum(thr * environment(sky, hdri, smp, d, pdf, 1.0, frame.animTime), limit)
+      rad = rad + clampSum(thr * environment(0xffffffffu32, sky, hdri, smp, d, pdf, 1.0, frame.animTime), limit)
     } else {
       val inst = instances[h.instance]
       val xf = xforms[h.instance]
@@ -465,21 +492,21 @@ fun wfShade(@builtin(global_invocation_id) gid: UInt3, @binding(0) frame: &Frame
         // Emission with power-heuristic MIS against the light NEE of the previous vertex.
         var e = mat.aux * max(mg.emitScale, 0.0)
         if (kind == 5u32) { e = mat.aux * brandColor(surf.uv.x * 2.0 - 1.0, surf.uv.y * 2.0 - 1.0) }
-        var weight = 1.0
+        var emissionWeight = 1.0
         val light = inst.lightIndex
         val hasLight = light < minU(frame.lightCount, 16u32)
         var skip = kind == 4u32 && mat.strength > 0.0 && dot(d, surf.geom) >= 0.0 // one-sided
         if (hasLight) {
           val l = lights[light]
-          e = e * lampGain(l, pp, d)
+          e = e * lampGain(0xffffffffu32, l, pp, d)
           skip = skip || behindOneSided(l, d) ||
                  ((flags & fGlassAfterRough()) != 0u32 && (mg.flags & 32u32) == 0u32)
           if ((flags & fSpecular()) == 0u32) {
-            val selection = lightWeight(l, pp, pn) / max(ps.lightSum, 0.0000000001)
-            weight = misPower2(ps.prevPdf, selection * lightPdf(l, pp, d, h.t))
+            val selection = lightWeight(0xffffffffu32, l, pp, pn) / max(ps.lightSum, 0.0000000001)
+            emissionWeight = misPower2(ps.prevPdf, selection * lightPdf(l, pp, d, h.t))
           }
         }
-        if (!skip) { rad = rad + clampSum(thr * e * weight, limit) }
+        if (!skip) { rad = rad + clampSum(thr * e * emissionWeight, limit) }
       }
 
       if (glass && !last) {
@@ -494,39 +521,39 @@ fun wfShade(@builtin(global_invocation_id) gid: UInt3, @binding(0) frame: &Frame
           ior = specCauchy(ior, mg.abbe, lambda)
         }
         val eta = selF(entering, 1.0 / ior, ior)
-        val n = sel3(entering, nrm, nrm * -1.0)
-        val dim = 2u32 +% depth *% 4u32
+        val glassN = sel3(entering, nrm, nrm * -1.0)
+        val glassDim = 2u32 +% depth *% 4u32
         var reflected = false
-        var dir = d
+        var glassDir = d
         var weight = Float3(1.0)
         var ok = true
         if (mat.rough > 0.001) {
-          val u = sample2(blueNoise, rng, dim +% 2u32)
-          val gs = sampleFrostedGlass(d, n, eta, max(mat.rough * mat.rough, 0.000001), u.x, u.y, rand1(blueNoise, rng, dim +% 3u32))
+          val facet = sample2(blueNoise, rng, glassDim +% 2u32)
+          val gs = sampleFrostedGlass(d, glassN, eta, max(mat.rough * mat.rough, 0.000001), facet.x, facet.y, rand1(blueNoise, rng, glassDim +% 3u32))
           ok = gs.weight > 0.0
           reflected = gs.reflected != 0u32
-          dir = gs.dir
+          glassDir = gs.dir
           weight = Float3(gs.weight)
           flags = flags & (0xffffffffu32 ^ fStraight())
         } else {
-          val c = clamp(abs(dot(d, n)), 0.0, 1.0)
-          val fres = glassFresnel(eta, c)
+          val glassCos = clamp(abs(dot(d, glassN)), 0.0, 1.0)
+          val fres = glassFresnel(eta, glassCos)
           var fr = fres.x
           val noRefl = (mg.flags & 8u32) != 0u32
           if (fr < 1.0 && noRefl) { fr = 0.0 }
-          val coin = rand1(blueNoise, rng, dim +% 3u32)
+          val coin = rand1(blueNoise, rng, glassDim +% 3u32)
           reflected = coin < fr
           if (mg.filmNm > 0.0 && fres.x < 1.0) {
             // Lossless coating: T = 1 - R per channel; one averaged choice, the weights carry hue.
-            val thick = filmThickness(mg.filmNm, mg.filmVar, surf.point)
-            var film = airyDielectric(max(c, 0.0001), selF(entering, 1.0, ior), selF(mg.filmIor > 0.0, mg.filmIor, 1.38),
-                                      selF(entering, ior, 1.0), thick)
-            if (noRefl) { film = Float3(0.0) }
-            val pr = clamp(sum3(film) * 0.33333334, 0.02, 0.98)
+            val glassThickness = filmThickness(mg.filmNm, mg.filmVar, surf.point)
+            var glassFilm = airyDielectric(max(glassCos, 0.0001), selF(entering, 1.0, ior), selF(mg.filmIor > 0.0, mg.filmIor, 1.38),
+                                      selF(entering, ior, 1.0), glassThickness)
+            if (noRefl) { glassFilm = Float3(0.0) }
+            val pr = clamp(sum3(glassFilm) * 0.33333334, 0.02, 0.98)
             reflected = coin < pr
-            weight = sel3(reflected, film * (1.0 / pr), (Float3(1.0) - film) * (1.0 / (1.0 - pr)))
+            weight = sel3(reflected, glassFilm * (1.0 / pr), (Float3(1.0) - glassFilm) * (1.0 / (1.0 - pr)))
           }
-          dir = sel3(reflected, d + n * (2.0 * c), normalize(d * eta + n * (eta * c - fres.y)))
+          glassDir = sel3(reflected, d + glassN * (2.0 * glassCos), normalize(d * eta + glassN * (eta * glassCos - fres.y)))
           if (reflected) { flags = flags & (0xffffffffu32 ^ fStraight()) }
         }
         if (ok) {
@@ -543,10 +570,10 @@ fun wfShade(@builtin(global_invocation_id) gid: UInt3, @binding(0) frame: &Frame
           flags = (flags | fSpecular()) +% selU(reflected, fGlossy(), fTransmit())
           if (overBudget(frame, flags)) { flags = flags | fLast() }
           no = surf.point + orientedGeom * selF(reflected, off, -off)
-          nd = dir
-          val rr = rouletteWeight(frame, depth, thr, rand1(blueNoise, rng, 128u32 +% depth))
-          thr = thr * rr
-          alive = rr > 0.0 && depth < 31u32
+          nd = glassDir
+          val glassRR = rouletteWeight(frame, depth, thr, rand1(blueNoise, rng, 128u32 +% depth))
+          thr = thr * glassRR
+          alive = glassRR > 0.0 && depth < 31u32
         }
       }
 
@@ -577,7 +604,7 @@ fun wfShade(@builtin(global_invocation_id) gid: UInt3, @binding(0) frame: &Frame
         val leaf = kind == 8u32
         val nLights = minU(frame.lightCount, 16u32)
         var wsum = 0.0
-        for (l in 0u32 until nLights) { wsum = wsum + lightWeight2(lights[l], surf.point, n, leaf) }
+        for (lampIndex in 0u32 until nLights) { wsum = wsum + lightWeight2(0xffffffffu32, lights[lampIndex], surf.point, n, leaf) }
         val dim = 2u32 +% depth *% 4u32
         var candidates = 1u32
         if (depth <= 1u32) { candidates = minU(maxU(frame.risCandidates, 1u32), 8u32) }
@@ -593,16 +620,16 @@ fun wfShade(@builtin(global_invocation_id) gid: UInt3, @binding(0) frame: &Frame
             var chosen = 0u32
             var wl = 0.0
             var found = false
-            for (l in 0u32 until nLights) {
-              val wt = lightWeight2(lights[l], surf.point, n, leaf)
+            for (pickIndex in 0u32 until nLights) {
+              val wt = lightWeight2(0xffffffffu32, lights[pickIndex], surf.point, n, leaf)
               if (!found) {
-                chosen = l
+                chosen = pickIndex
                 wl = wt
                 if (pick < wt) { found = true } else { pick = pick - wt }
               }
             }
-            val u = sample2(blueNoise, rng, cd +% 1u32)
-            val ls = lightSample(lights[chosen], surf.point, u.x, u.y)
+            val lightUv = sample2(blueNoise, rng, cd +% 1u32)
+            val ls = lightSample(0xffffffffu32, lights[chosen], surf.point, lightUv.x, lightUv.y)
             val cosl = dot(ls.dir, n)
             val facing = selF(leaf, abs(cosl), cosl)
             // Meshes reject light below the geometric plane; thin-sheet leaves take either side.
@@ -628,33 +655,33 @@ fun wfShade(@builtin(global_invocation_id) gid: UInt3, @binding(0) frame: &Frame
         }
         if (rPhat > 0.0 && rWsum > 0.0) {
           val so = surf.point + geomN * selF(dot(rDir, geomN) < 0.0, -off, off)
-          val c = thr * rContrib * (rWsum / F32(candidates) / rPhat)
-          shadowA = ShadowGpu(so.x, so.y, so.z, rDist, rDir.x, rDir.y, rDir.z, pathIndex, c.x, c.y, c.z, limit)
+          val areaValue = thr * rContrib * (rWsum / F32(candidates) / rPhat)
+          shadowA = ShadowGpu(so.x, so.y, so.z, rDist, rDir.x, rDir.y, rDir.z, pathIndex, areaValue.x, areaValue.y, areaValue.z, limit)
         }
         val sunOn = (sky.flags & skySun()) != 0u32
         if (sunOn) {
           val es = sunSample(sky, sample2(blueNoise, rng, 160u32 +% depth *% 2u32), frame.animTime)
-          val cosl = dot(es.dir, n)
-          val facing = selF(leaf, abs(cosl), cosl)
-          if (max3(es.light) > 0.0 && facing > 0.0) {
-            val f = bsdfEval(0xffffffffu32, mat, wi, Float3(dot(es.dir, tb), dot(es.dir, bb), cosl))
-            val c = thr * f.f * es.light * (misPower2(es.pdf, f.pdf) / es.pdf)
-            if (max3(c) > 0.0) {
-              val so = surf.point + geomN * selF(dot(es.dir, geomN) < 0.0, -off, off)
-              shadowB = ShadowGpu(so.x, so.y, so.z, 1.0e30, es.dir.x, es.dir.y, es.dir.z, pathIndex, c.x, c.y, c.z, limit)
+          val sunCos = dot(es.dir, n)
+          val sunFacing = selF(leaf, abs(sunCos), sunCos)
+          if (max3(es.light) > 0.0 && sunFacing > 0.0) {
+            val sunBsdf = bsdfEval(0xffffffffu32, mat, wi, Float3(dot(es.dir, tb), dot(es.dir, bb), sunCos))
+            val sunValue = thr * sunBsdf.f * es.light * (misPower2(es.pdf, sunBsdf.pdf) / es.pdf)
+            if (max3(sunValue) > 0.0) {
+              val sunOrigin = surf.point + geomN * selF(dot(es.dir, geomN) < 0.0, -off, off)
+              shadowB = ShadowGpu(sunOrigin.x, sunOrigin.y, sunOrigin.z, 1.0e30, es.dir.x, es.dir.y, es.dir.z, pathIndex, sunValue.x, sunValue.y, sunValue.z, limit)
             }
           }
         }
         // Continuation.
-        val u = sample2(blueNoise, rng, dim +% 2u32)
-        val wo = bsdfSampleDir(0xffffffffu32, mat, wi, rand1(blueNoise, rng, dim +% 3u32), u.x, u.y)
-        val f = bsdfEval(0xffffffffu32, mat, wi, wo)
+        val bsdfUv = sample2(blueNoise, rng, dim +% 2u32)
+        val wo = bsdfSampleDir(0xffffffffu32, mat, wi, rand1(blueNoise, rng, dim +% 3u32), bsdfUv.x, bsdfUv.y)
+        val continuation = bsdfEval(0xffffffffu32, mat, wi, wo)
         val dir = tb * wo.x + bb * wo.y + n * wo.z
         val transmitted = leaf && wo.z < 0.0
         // Shading-normal directions that leave on the wrong side of the true surface are dropped.
         val wrongSide = (!transmitted && dot(dir, geomN) <= 0.0) || (transmitted && dot(dir, geomN) >= 0.0)
-        if (f.pdf > 0.0 && !wrongSide && depth < 31u32) {
-          thr = thr * f.f * (1.0 / f.pdf)
+        if (continuation.pdf > 0.0 && !wrongSide && depth < 31u32) {
+          thr = thr * continuation.f * (1.0 / continuation.pdf)
           val glossy = kind == 1u32 || (kind == 3u32 && mat.a < 0.5) || ((kind == 7u32 || kind == 9u32) && mat.a < 0.25)
           flags = ((flags & (0xffffffffu32 ^ (fStraight() | fSpecular()))) | fRough()) +% selU(glossy, fGlossy(), fDiffuse())
           if (overBudget(frame, flags)) { flags = flags | fLast() }
@@ -663,7 +690,7 @@ fun wfShade(@builtin(global_invocation_id) gid: UInt3, @binding(0) frame: &Frame
           alive = rr > 0.0
           pp = surf.point
           pn = n
-          prevPdf = f.pdf
+          prevPdf = continuation.pdf
           lightSum = wsum
           no = surf.point + geomN * selF(transmitted, -off, off)
           nd = dir
@@ -687,8 +714,9 @@ fun wfShade(@builtin(global_invocation_id) gid: UInt3, @binding(0) frame: &Frame
   var weight = Float3(1.0)
   if (!entering) { weight = glassAttenuation(mat.aux, t) }
   // Glass mixed with nothing: strength is the share that passes straight through.
-  val open = coin0 < mat.strength
-  val coin = selF(open, 1.0, (coin0 - mat.strength) / max(1.0 - mat.strength, 0.000001))
+  val pass = selF(sceneHas(feats, 0x00800000u32), mat.strength, 0.0)
+  val open = coin0 < pass
+  val coin = selF(open, 1.0, (coin0 - pass) / max(1.0 - pass, 0.000001))
   val side = faceNormal(shadeN, geom, orientedGeom, d)
   var nrm = sel3(entering, side, side * -1.0)
   if (((mg.flags & feats) & 64u32) != 0u32) { nrm = shadeN }
@@ -741,7 +769,7 @@ fun wfShade(@builtin(global_invocation_id) gid: UInt3, @binding(0) frame: &Frame
   if (!reflected) {
     weight = weight * mat.col
     // The first dispersive transmission commits the path to its hero wavelength.
-    if (lambda > 0.0 && !committed) { weight = weight * specWeight(lambda) }
+    if ((feats & 32u32) != 0u32 && lambda > 0.0 && !committed) { weight = weight * specWeight(lambda) }
   }
   GlassEvent(dir, weight, lambda, bitU(reflected), bitU(bent), bitU(ok))
 }
@@ -751,10 +779,12 @@ fun wfShade(@builtin(global_invocation_id) gid: UInt3, @binding(0) frame: &Frame
 // 1024 haze, 2048 water, 4096 clay, 8192 mesh PBR, 16384 plastic, 32768 metal, 65536 lambert,
 // 131072 terrain, 262144 partly covered surfaces, 524288 smoke, 1048576 hair, 1 << 30 the first bounce,
 // 1 << 28 photons carry the caustics in view, 1 << 29 land those photons.
+// 4 enables DI reuse on a light tree, 1 << 27 enables graphs. Bit 31 selects
+// the extended inventory in bits 21..26 (see PERF_DONE.md).
 // One bounce of one path: closest hit, shading, both shadow rays and the append of a surviving
 // path to the next queue. The path is read and written once and nothing else goes through memory.
 @ray @compute @workgroup_size(128)
-fun wfBounce(@builtin(global_invocation_id) gid: UInt3, @specialize(0) feats: U32, @binding(0) frame: &FrameUniforms,
+fun wfBounce(@builtin(global_invocation_id) gid: UInt3, @builtin(local_invocation_index) lane: U32, @specialize(0) feats: U32, @binding(0) frame: &FrameUniforms,
     @binding(1) sky: &SkyUniforms, @binding(2) paths: &mut Array<PathState, 4194304>,
     @binding(3) queue: &Array<U32, 4194304>, @binding(5) control: &mut Array<U32, 64>,
     @binding(8) sortedQueue: &mut Array<U32, 4194304>, @binding(11) accel: AccelStruct,
@@ -768,9 +798,15 @@ fun wfBounce(@builtin(global_invocation_id) gid: UInt3, @specialize(0) feats: U3
     @binding(18) texels: &Array<U32, 268435456>, @binding(19) radiance: &mut Array<AccumRgb, 4194304>,
     @binding(4) volumes: &Array<VolumeGrid, 4>, @binding(6) voxels: &Array<U32, 1073741824>,
     @binding(9) ltNodes: &Array<LtNode, 1048576>, @binding(10) ltEmitters: &Array<LtEmitter, 4194304>) {
+  @shared var ranks: Array<U32, 128>
+  @shared var totals: Array<U32, 16>
+  @shared var offsets: Array<U32, 17>
+  var keepPath = false
+  var survivor = 0u32
   val k = gid.x
   if (k < control[0u32]) {
     // The first bounce makes its own camera rays, so a path is only stored once it has scattered.
+    val graphs = (feats & 0x08000000u32) != 0u32
     val camera = (feats & 1073741824u32) != 0u32
     var pathIndex = k
     var ps = PathState(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
@@ -782,12 +818,12 @@ fun wfBounce(@builtin(global_invocation_id) gid: UInt3, @specialize(0) feats: U3
     var th = traceScene(accel, pathO(ps), 0.00001, pathD(ps), 1.0e30, ps.time, rayMask(ps.flags))
     // The unlit back of a hidden panel is not there, as for shadow rays.
     var backs = 0u32
-    while (backs < 8u32 && th.hit != 0u32) {
+    while (sceneHas(feats, 0x02000000u32) && backs < 8u32 && th.hit != 0u32) {
       backs = backs +% 1u32
-      val light = instances[th.instance].lightIndex
-      var through = false
-      if (light < frame.lightCount) { through = (lights[light].flags & 2u32) != 0u32 && behindOneSided(lights[light], pathD(ps)) }
-      if (through) { th = traceScene(accel, pathO(ps), th.t + max(th.t * 0.000001, 0.00001), pathD(ps), 1.0e30, ps.time, rayMask(ps.flags)) } else { backs = 8u32 }
+      val backLight = instances[th.instance].lightIndex
+      var passBack = false
+      if (backLight < frame.lightCount) { passBack = (lights[backLight].flags & 2u32) != 0u32 && behindOneSided(lights[backLight], pathD(ps)) }
+      if (passBack) { th = traceScene(accel, pathO(ps), th.t + max(th.t * 0.000001, 0.00001), pathD(ps), 1.0e30, ps.time, rayMask(ps.flags)) } else { backs = 8u32 }
     }
     val rng = pathRng(frame, ps)
     val d = pathD(ps)
@@ -796,28 +832,36 @@ fun wfBounce(@builtin(global_invocation_id) gid: UInt3, @specialize(0) feats: U3
     val depth = pathDepth(flags)
     if ((feats & 262144u32) != 0u32) {
       // Partly covered surfaces: the ray goes on through one with probability 1 - alpha.
-      var u = rand1(blueNoise, rng, 403u32 +% depth *% 4u32)
-      val jit = sample2(blueNoise, rng, 600u32 +% depth)
-      val spread = 2.0 * frame.tanX / F32(frame.width) * selF((flags & fSpecular()) != 0u32 || depth == 0u32, 1.0, 16.0)
+      var coverageCoin = rand1(blueNoise, rng, 403u32 +% depth *% 4u32)
+      val coverageJitter = sample2(blueNoise, rng, 600u32 +% depth)
+      val coverageSpread = 2.0 * frame.tanX / F32(frame.width) * selF((flags & fSpecular()) != 0u32 || depth == 0u32, 1.0, 16.0)
       var layer = 0u32
       while (layer < 32u32 && th.hit != 0u32) {
-        val inst = instances[th.instance]
+        val coverageInst = instances[th.instance]
         layer = layer +% 1u32
-        if ((materials[inst.materialId].texMode & 64u32) != 0u32) {
-          val op = optics[inst.materialId]
-          var alpha = op.alpha
-          if (op.texAlpha != 0u32) {
-            val tri = tris[inst.triOffset +% th.prim]
-            val a = verts[inst.vertOffset +% tri.i0]
-            val b = verts[inst.vertOffset +% tri.i1]
-            val c = verts[inst.vertOffset +% tri.i2]
-            val uv = Float2(a.u, a.v) * (1.0 - th.u - th.v) + Float2(b.u, b.v) * th.u + Float2(c.u, c.v) * th.v
-            val size = texels[op.texAlpha]
-            val level = texLevel(size, texels[op.texAlpha +% 1u32], uvWidth(a, b, c, xforms[th.instance], d, th.t * spread), 0.5)
-            alpha = alpha * texData(texels[op.texAlpha +% texels[op.texAlpha +% 2u32 +% level] +% texIndex(size, level, uv, jit)]).x
+        if ((materials[coverageInst.materialId].texMode & 64u32) != 0u32) {
+          val coverageOptics = optics[coverageInst.materialId]
+          var alpha = coverageOptics.alpha
+          val alphaMat1 = materials[coverageInst.materialId]
+          val useGraph1 = graphs && graphEnabled(alphaMat1)
+          if (useGraph1) {
+            val alphaFace1 = tris[coverageInst.triOffset +% th.prim]
+            alpha = graphAlpha(ormAtlas, albedoAtlas, smp, alphaMat1, th, o, d,
+                               verts[coverageInst.vertOffset +% alphaFace1.i0], verts[coverageInst.vertOffset +% alphaFace1.i1],
+                               verts[coverageInst.vertOffset +% alphaFace1.i2], xforms[th.instance], coverageInst)
           }
-          if (u < alpha) { layer = 64u32 } else {
-            u = min((u - alpha) / max(1.0 - alpha, 1.0e-6), 0.99999994)
+          if (!useGraph1 && coverageOptics.texAlpha != 0u32) {
+            val coverageTri = tris[coverageInst.triOffset +% th.prim]
+            val a = verts[coverageInst.vertOffset +% coverageTri.i0]
+            val b = verts[coverageInst.vertOffset +% coverageTri.i1]
+            val c = verts[coverageInst.vertOffset +% coverageTri.i2]
+            val coverageUv = Float2(a.u, a.v) * (1.0 - th.u - th.v) + Float2(b.u, b.v) * th.u + Float2(c.u, c.v) * th.v
+            val coverageSize = texels[coverageOptics.texAlpha]
+            val coverageLevel = texLevel(coverageSize, texels[coverageOptics.texAlpha +% 1u32], uvWidth(a, b, c, xforms[th.instance], d, th.t * coverageSpread), 0.5)
+            alpha = alpha * texData(texels[coverageOptics.texAlpha +% texels[coverageOptics.texAlpha +% 2u32 +% coverageLevel] +% texIndex(coverageSize, coverageLevel, coverageUv, coverageJitter)]).x
+          }
+          if (coverageCoin < alpha) { layer = 64u32 } else {
+            coverageCoin = min((coverageCoin - alpha) / max(1.0 - alpha, 1.0e-6), 0.99999994)
             th = traceScene(accel, o, th.t + max(th.t * 0.000001, 0.00001), d, 1.0e30, ps.time, rayMask(ps.flags))
           }
         } else { layer = 64u32 }
@@ -835,9 +879,9 @@ fun wfBounce(@builtin(global_invocation_id) gid: UInt3, @specialize(0) feats: U3
         var gd = Float3(dot(d, Float3(g.r0x, g.r0y, g.r0z)), dot(d, Float3(g.r1x, g.r1y, g.r1z)), dot(d, Float3(g.r2x, g.r2y, g.r2z)))
         gd = Float3(selF(abs(gd.x) < 1.0e-9, 1.0e-9, gd.x), selF(abs(gd.y) < 1.0e-9, 1.0e-9, gd.y), selF(abs(gd.z) < 1.0e-9, 1.0e-9, gd.z))
         val inv = Float3(1.0) / gd
-        val size = Float3(F32(g.nx), F32(g.ny), F32(g.nz))
+        val gridSize = Float3(F32(g.nx), F32(g.ny), F32(g.nz))
         val pa = go * inv * -1.0
-        val pb = (size - go) * inv
+        val pb = (gridSize - go) * inv
         val lo = min(pa, pb)
         val hi = max(pa, pb)
         var t = max(max(lo.x, lo.y), max(lo.z, 0.0))
@@ -846,11 +890,11 @@ fun wfBounce(@builtin(global_invocation_id) gid: UInt3, @specialize(0) feats: U3
           // Cells front to back; tentative collisions at the cell's majorant, each looking up one voxel:
           // jittered by up to half a voxel it is the trilinear density on average, which is all that
           // tracking needs.
-          val last = Float3(F32(g.cx), F32(g.cy), F32(g.cz)) - Float3(1.0)
-          var c = clamp(floor((go + gd * t) * 0.125), Float3(0.0), last)
+          val lastCell = Float3(F32(g.cx), F32(g.cy), F32(g.cz)) - Float3(1.0)
+          var cell = clamp(floor((go + gd * t) * 0.125), Float3(0.0), lastCell)
           val up = Float3(selF(gd.x > 0.0, 1.0, 0.0), selF(gd.y > 0.0, 1.0, 0.0), selF(gd.z > 0.0, 1.0, 0.0))
           val walk = up * 2.0 - Float3(1.0)
-          var next = ((c + up) * 8.0 - go) * inv
+          var next = ((cell + up) * 8.0 - go) * inv
           val delta = abs(inv) * 8.0
           st = hash32(st +% 0x9e3779b9u32)
           var rest = log2(1.0 - u01(st)) * -0.6931472
@@ -858,7 +902,7 @@ fun wfBounce(@builtin(global_invocation_id) gid: UInt3, @specialize(0) feats: U3
           while (steps < 2048u32 && t < t1) {
             steps = steps +% 1u32
             val tn = min(min(next.x, next.y), min(next.z, t1))
-            val top = voxels[g.majorants +% U32(c.x) +% g.cx *% (U32(c.y) +% g.cy *% U32(c.z))]
+            val top = voxels[g.majorants +% U32(cell.x) +% g.cx *% (U32(cell.y) +% g.cy *% U32(cell.z))]
             val m = F32(top) * g.scale
             if (rest < (tn - t) * m) {
               t = t + rest / m
@@ -869,7 +913,7 @@ fun wfBounce(@builtin(global_invocation_id) gid: UInt3, @specialize(0) feats: U3
               st = hash32(st +% 0x9e3779b9u32)
               val v = floor(go + gd * t - Float3(0.5) + Float3(jx, jy, u01(st)))
               var share = 0.0
-              if (v.x >= 0.0 && v.y >= 0.0 && v.z >= 0.0 && v.x < size.x && v.y < size.y && v.z < size.z) {
+              if (v.x >= 0.0 && v.y >= 0.0 && v.z >= 0.0 && v.x < gridSize.x && v.y < gridSize.y && v.z < gridSize.z) {
                 val at = U32(v.x) +% g.nx *% (U32(v.y) +% g.ny *% U32(v.z))
                 val pair = voxels[g.voxels +% (at >> 1u32)]
                 share = F32(selU((at & 1u32) != 0u32, pair >> 16u32, pair & 65535u32)) / F32(maxU(top, 1u32))
@@ -887,18 +931,18 @@ fun wfBounce(@builtin(global_invocation_id) gid: UInt3, @specialize(0) feats: U3
               rest = rest - max(tn - t, 0.0) * m
               t = tn
               if (next.x <= next.y && next.x <= next.z) {
-                c = Float3(c.x + walk.x, c.y, c.z)
+                cell = Float3(cell.x + walk.x, cell.y, cell.z)
                 next = Float3(next.x + delta.x, next.y, next.z)
               } else {
                 if (next.y <= next.z) {
-                  c = Float3(c.x, c.y + walk.y, c.z)
+                  cell = Float3(cell.x, cell.y + walk.y, cell.z)
                   next = Float3(next.x, next.y + delta.y, next.z)
                 } else {
-                  c = Float3(c.x, c.y, c.z + walk.z)
+                  cell = Float3(cell.x, cell.y, cell.z + walk.z)
                   next = Float3(next.x, next.y, next.z + delta.z)
                 }
               }
-              if (min(c.x, min(c.y, c.z)) < 0.0 || c.x > last.x || c.y > last.y || c.z > last.z) { steps = 4096u32 }
+              if (min(cell.x, min(cell.y, cell.z)) < 0.0 || cell.x > lastCell.x || cell.y > lastCell.y || cell.z > lastCell.z) { steps = 4096u32 }
             }
           }
         }
@@ -928,9 +972,10 @@ fun wfBounce(@builtin(global_invocation_id) gid: UInt3, @specialize(0) feats: U3
     var pn = Float3(ps.pnx, ps.pny, ps.pnz)
     var shadowA = emptyShadow()
     var maskA = 1u32
+    var visibilityA = 0u32
     var shadowB = emptyShadow()
     var shadowC = emptyShadow()
-    val useTree = (feats & 8u32) != 0u32 && (frame.flags & 8u32) != 0u32
+    val useTree = !photon && (feats & 8u32) != 0u32 && (frame.flags & 8u32) != 0u32
     val hdrOn = (feats & 2u32) != 0u32 && (sky.flags & skyHdri()) != 0u32
 
     if (isSky) {
@@ -938,14 +983,14 @@ fun wfBounce(@builtin(global_invocation_id) gid: UInt3, @specialize(0) feats: U3
       if ((flags & fSpecular()) != 0u32) { pdf = 0.0 }
       var hdriWeight = 1.0
       if (hdrOn && pdf > 0.0) {
-        val uv = hdriUv(sky, d)
-        val ix = minU(U32(uv.x * F32(sky.hdriWidth)), sky.hdriWidth -% 1u32)
-        val iy = minU(U32(uv.y * F32(sky.hdriHeight)), sky.hdriHeight -% 1u32)
-        val row = sky.hdriHeight +% 1u32 +% iy *% (sky.hdriWidth +% 1u32)
-        val cell = (hdriCdf[iy +% 1u32] - hdriCdf[iy]) * (hdriCdf[row +% ix +% 1u32] - hdriCdf[row +% ix])
-        hdriWeight = misPower2(pdf, cell * hdriDensity(sky, iy))
+        val skyUv = hdriUv(sky, d)
+        val ix = minU(U32(skyUv.x * F32(sky.hdriWidth)), sky.hdriWidth -% 1u32)
+        val skyY = minU(U32(skyUv.y * F32(sky.hdriHeight)), sky.hdriHeight -% 1u32)
+        val skyRow = sky.hdriHeight +% 1u32 +% skyY *% (sky.hdriWidth +% 1u32)
+        val skyMass = (hdriCdf[skyY +% 1u32] - hdriCdf[skyY]) * (hdriCdf[skyRow +% ix +% 1u32] - hdriCdf[skyRow +% ix])
+        hdriWeight = misPower2(pdf, skyMass * hdriDensity(sky, skyY))
       }
-      rad = rad + clampSum(thr * environment(sky, hdri, smp, d, pdf, hdriWeight, frame.animTime), limit)
+      rad = rad + clampSum(thr * environment(feats, sky, hdri, smp, d, pdf, hdriWeight, frame.animTime), limit)
     } else {
       val inst = instances[h.instance]
       val xf = xforms[h.instance]
@@ -965,7 +1010,7 @@ fun wfBounce(@builtin(global_invocation_id) gid: UInt3, @specialize(0) feats: U3
         mat = matTextured(mat, ts.col * ts.ao, ts.rough, ts.metal)
         shadeN = ts.n
       }
-      if ((feats & 256u32) != 0u32 && mg.texMode != 0u32) {
+      if ((feats & 256u32) != 0u32 && mg.texMode != 0u32 && !(graphs && graphEnabled(mg))) {
         // Rays that have scattered widen, so their maps come from coarser, cheaper mips.
         val op = optics[inst.materialId]
         val spread = 2.0 * frame.tanX / F32(frame.width) * selF((flags & fSpecular()) != 0u32 || depth == 0u32, 1.0, 16.0)
@@ -984,35 +1029,45 @@ fun wfBounce(@builtin(global_invocation_id) gid: UInt3, @specialize(0) feats: U3
         var tr = 1.0
         var tm = -1.0
         if (op.texColor != 0u32) {
-          val size = texels[op.texColor]
-          val level = texLevel(size, texels[op.texColor +% 1u32], site.width, mip)
-          val c = texData(texels[op.texColor +% texels[op.texColor +% 2u32 +% level] +% texIndex(size, level, site.uv, jit)])
-          tint = c * c
+          val colourSize = texels[op.texColor]
+          val colourLevel = texLevel(colourSize, texels[op.texColor +% 1u32], site.width, mip)
+          val colourTexel = texData(texels[op.texColor +% texels[op.texColor +% 2u32 +% colourLevel] +% texIndex(colourSize, colourLevel, site.uv, jit)])
+          tint = colourTexel * colourTexel
         }
         if (op.texRough != 0u32) {
-          val size = texels[op.texRough]
-          val level = texLevel(size, texels[op.texRough +% 1u32], site.width, mip)
-          val c = texData(texels[op.texRough +% texels[op.texRough +% 2u32 +% level] +% texIndex(size, level, site.uv, jit)])
-          tr = c.y
-          if ((mg.texMode & 8u32) == 0u32) { tm = c.z * mg.metallic }
+          val roughSize = texels[op.texRough]
+          val roughLevel = texLevel(roughSize, texels[op.texRough +% 1u32], site.width, mip)
+          val roughTexel = texData(texels[op.texRough +% texels[op.texRough +% 2u32 +% roughLevel] +% texIndex(roughSize, roughLevel, site.uv, jit)])
+          tr = roughTexel.y
+          if ((mg.texMode & 8u32) == 0u32) { tm = roughTexel.z * mg.metallic }
         }
         mat = matTextured(mat, tint, tr, tm)
         if (op.texNormal != 0u32) {
-          val size = texels[op.texNormal]
-          val level = texLevel(size, texels[op.texNormal +% 1u32], site.width, mip)
-          val c = texData(texels[op.texNormal +% texels[op.texNormal +% 2u32 +% level] +% texIndex(size, level, site.uv, jit)])
-          shadeN = texNormalAt(c, mg.normalScale, surf.n, surf.tangent, xf, site.plane)
+          val normalSize = texels[op.texNormal]
+          val normalLevel = texLevel(normalSize, texels[op.texNormal +% 1u32], site.width, mip)
+          val normalTexel = texData(texels[op.texNormal +% texels[op.texNormal +% 2u32 +% normalLevel] +% texIndex(normalSize, normalLevel, site.uv, jit)])
+          shadeN = texNormalAt(normalTexel, mg.normalScale, surf.n, surf.tangent, xf, site.plane)
         }
         if ((mg.texMode & 32u32) != 0u32) {
           var glow = Float3(op.emitR, op.emitG, op.emitB)
           if (op.texEmit != 0u32) {
-            val size = texels[op.texEmit]
-            val level = texLevel(size, texels[op.texEmit +% 1u32], site.width, mip)
-            val c = texData(texels[op.texEmit +% texels[op.texEmit +% 2u32 +% level] +% texIndex(size, level, site.uv, jit)])
-            glow = glow * c * c
+            val glowSize = texels[op.texEmit]
+            val glowLevel = texLevel(glowSize, texels[op.texEmit +% 1u32], site.width, mip)
+            val glowTexel = texData(texels[op.texEmit +% texels[op.texEmit +% 2u32 +% glowLevel] +% texIndex(glowSize, glowLevel, site.uv, jit)])
+            glow = glow * glowTexel * glowTexel
           }
           rad = rad + clampSum(thr * glow, limit)
         }
+      }
+      if (graphs && graphEnabled(mg)) {
+        val graph = graphSurface(ormAtlas, albedoAtlas, smp, mg, surf, d)
+        val throughGraph = rand1(blueNoise, rng, 700u32 +% depth) < graph.transmission * (1.0 - graph.metallic)
+        mat = graphMaterial(graph, throughGraph)
+        shadeN = graph.n
+        rad = rad + clampSum(thr * graph.emission, limit)
+      }
+      if ((feats & 1048576u32) != 0u32 && mg.kind == 11u32) {
+        mat = hairMaterial(mat, mg, surf.uv.y, surf.leafKey, albedoAtlas, smp)
       }
       if ((feats & 512u32) != 0u32) { mat = leafVary(mat, surf.leafKey) }
       if (((mg.flags & feats) & 64u32) != 0u32) {
@@ -1038,61 +1093,71 @@ fun wfBounce(@builtin(global_invocation_id) gid: UInt3, @specialize(0) feats: U3
         var skip = kind == 4u32 && mat.strength > 0.0 && dot(d, surf.geom) >= 0.0 // one-sided
         if (hasLight) {
           val l = lights[light]
-          e = e * lampGain(l, pp, d)
+          e = e * lampGain(feats, l, pp, d)
           skip = skip || behindOneSided(l, d) ||
                  ((flags & fGlassAfterRough()) != 0u32 && (mg.flags & 32u32) == 0u32)
           if (!useTree && (flags & fSpecular()) == 0u32) {
-            val selection = lightWeight(l, pp, pn) / max(ps.lightSum, 0.0000000001)
+            val selection = lightWeight(feats, l, pp, pn) / max(ps.lightSum, 0.0000000001)
             weight = misPower2(ps.prevPdf, selection * lightPdf(l, pp, d, h.t))
           }
         }
         if (useTree && (hasLight || (inst.flags & 16u32) != 0u32) && (flags & fSpecular()) == 0u32) {
           // Probability of this emitter: the descent's ratios from its leaf back to the root.
           val first = light +% selU(hasLight && (inst.flags & 16u32) == 0u32, 0u32, h.prim)
-          val em = ltEmitters[first]
-          var node = em.leaf
+          val hitEmitter = ltEmitters[first]
+          var hitNode = hitEmitter.leaf
           var pmf = 1.0
-          var up = ltNodes[node].parent
-          while (up != 0xffffffffu32) {
-            val pair = ltNodes[up].child
-            val i0 = ltImportance(ltNodes[pair], pp, pn, false)
-            val i1 = ltImportance(ltNodes[pair +% 1u32], pp, pn, false)
-            pmf = pmf * selF(node == pair, i0, i1) / max(i0 + i1, 1.0e-30)
-            node = up
-            up = ltNodes[up].parent
+          var parent = ltNodes[hitNode].parent
+          // ReSTIR uses a fixed MIS partition in emitter/UV space. Negative
+          // lightSum carries -1/N on the continuation, independent of reuse.
+          if ((feats & 4u32) != 0u32 && ps.lightSum < 0.0) {
+            parent = 0xffffffffu32
+            pmf = -ps.lightSum
           }
-          var pdf = 0.0
-          if (em.kind == 0u32) { pdf = lightPdf(lights[minU(em.light, 255u32)], pp, d, h.t) } else { pdf = ltPdf(em, d, h.t) }
-          weight = misPower2(ps.prevPdf, pmf * pdf)
+          while (parent != 0xffffffffu32) {
+            val siblings = ltNodes[parent].child
+            val leftImportance = ltImportance(ltNodes[siblings], pp, pn, false)
+            val rightImportance = ltImportance(ltNodes[siblings +% 1u32], pp, pn, false)
+            pmf = pmf * selF(hitNode == siblings, leftImportance, rightImportance) / max(leftImportance + rightImportance, 1.0e-30)
+            hitNode = parent
+            parent = ltNodes[parent].parent
+          }
+          var hitPdf = 0.0
+          if (hitEmitter.kind == 0u32) { hitPdf = lightPdf(lights[minU(hitEmitter.light, 255u32)], pp, d, h.t) } else { hitPdf = ltPdf(hitEmitter, d, h.t) }
+          weight = misPower2(ps.prevPdf, pmf * hitPdf)
         }
         if (hasLight) {
-          val l = lights[minU(light, 255u32)]
-          if ((l.flags & 4u32) != 0u32 && (flags & fSpecular()) == 0u32) { skip = true }
-          if (l.reach != 0u32 && depth > l.reach) { skip = true }
+          val hitLamp = lights[minU(light, 255u32)]
+          if ((hitLamp.flags & 4u32) != 0u32 && (flags & fSpecular()) == 0u32) { skip = true }
+          if (hitLamp.reach != 0u32 && depth > hitLamp.reach) { skip = true }
         }
         // Photons carry what reaches a surface in view through nothing but glass.
         if ((feats & 268435456u32) != 0u32 && (flags & (fSeen() | fGlassAfterRough())) == (fSeen() | fGlassAfterRough())) { skip = true }
         if (!skip) { rad = rad + clampSum(thr * e * weight, limit) }
       }
 
-      if (glass && !last) {
+      if (glass && !last && !photon) {
         // Dielectric interface: water waves, absorption, hero-wavelength dispersion, Airy film.
         val dim = 2u32 +% depth *% 4u32
+        var facet = Float2(0.0)
+        if (mat.rough > 0.001) { facet = sample2(blueNoise, rng, dim +% 2u32) }
+        var wavelength = 0.0
+        if ((feats & 32u32) != 0u32 && mg.abbe > 0.0 && lambda <= 0.0) { wavelength = rand1(blueNoise, rng, 223u32) }
         val gs = glassScatter(feats, mg, mat, d, h.t, surf.point, shadeN, surf.geom, orientedGeom, entering, lambda,
-                              (flags & fSpectral()) != 0u32, frame.animTime, sample2(blueNoise, rng, dim +% 2u32),
-                              rand1(blueNoise, rng, dim +% 3u32), rand1(blueNoise, rng, 223u32))
+                              (flags & fSpectral()) != 0u32, frame.animTime, facet,
+                              rand1(blueNoise, rng, dim +% 3u32), wavelength)
         val reflected = gs.reflected != 0u32
         lambda = gs.lambda
         if (gs.bent != 0u32) { flags = flags & (0xffffffffu32 ^ fStraight()) }
         if (gs.ok != 0u32) {
           thr = thr * gs.weight
-          if (lambda > 0.0 && !reflected) { flags = flags | fSpectral() }
+          if ((feats & 32u32) != 0u32 && lambda > 0.0 && !reflected) { flags = flags | fSpectral() }
           if ((flags & fRough()) != 0u32) { flags = flags | fGlassAfterRough() }
           flags = (flags | fSpecular()) +% selU(reflected, fGlossy(), fTransmit())
           if (overBudget(frame, flags)) { flags = flags | fLast() }
           no = surf.point + orientedGeom * selF(reflected, off, -off)
           nd = gs.dir
-          val rr = rouletteWeight(frame, depth, thr, rand1(blueNoise, rng, 128u32 +% depth))
+          val rr = continuationWeight(frame, depth, thr, blueNoise, rng)
           thr = thr * rr
           alive = rr > 0.0 && depth < 31u32
         }
@@ -1110,21 +1175,22 @@ fun wfBounce(@builtin(global_invocation_id) gid: UInt3, @specialize(0) feats: U3
         if ((feats & 32u32) != 0u32 && mg.filmNm > 0.0) {
           // Airy film over the base (optics_msl.h): conductor interference replaces a metal's F0,
           // a dielectric film tints any other base.
-          val c = max(clamp(abs(dot(geomN, d)), 0.0, 1.0), 0.0001)
+          val filmCos = max(clamp(abs(dot(geomN, d)), 0.0, 1.0), 0.0001)
           val thick = filmThickness(mg.filmNm, mg.filmVar, surf.point)
           val filmIor = selF(mg.filmIor > 0.0, mg.filmIor, 1.38)
           var base = mat.col
           if (kind == 1u32) {
-            base = airyConductor(c, filmIor, clamp(mat.col, Float3(0.0), Float3(1.0)), thick)
+            base = airyConductor(filmCos, filmIor, clamp(mat.col, Float3(0.0), Float3(1.0)), thick)
           } else {
-            val film = airyDielectric(c, 1.0, filmIor, 1.5, thick)
+            val film = airyDielectric(filmCos, 1.0, filmIor, 1.5, thick)
             base = mat.col * mix(Float3(0.72), Float3(1.0), film * (1.0 / max(max3(film), 0.0001)))
           }
           mat = Mat(mat.ty, base, mat.rough, mat.a, mat.aux, mat.ior, mat.strength, mat.coatA, mat.bumpAmp,
                     mat.bumpScale, mat.metal,
                     mat.aniso, mat.sheen, mat.sheenRough, mat.sheenCol, mat.sss)
         }
-        var n = shadingNormal(mat, faceNormal(shadeN, surf.geom, geomN, d), surf.point, d)
+        var n = faceNormal(shadeN, surf.geom, geomN, d)
+        if ((feats & 4096u32) != 0u32) { n = shadingNormal(mat, n, surf.point, d) }
         var tb = basisT(n)
         var bb = basisB(n)
         // Hair: x runs along the fibre, and the ray's true distance off its axis tilts the normal.
@@ -1158,45 +1224,45 @@ fun wfBounce(@builtin(global_invocation_id) gid: UInt3, @specialize(0) feats: U3
         var walked = true
         var exited = false
         if (((mg.flags & feats) & 128u32) != 0u32) {
-          val op = optics[inst.materialId]
-          mat = withOpenPbr(mat, op)
+          val lobesOptics = optics[inst.materialId]
+          mat = withOpenPbr(mat, lobesOptics)
           if (mat.aniso > 0.0) {
-            tb = anisoTangent(op, sp - xf.origin, n, tb)
+            tb = anisoTangent(lobesOptics, sp - xf.origin, n, tb)
             bb = cross3(n, tb)
           }
           // Subsurface: choose between the walk (its share of the diffuse base) and the surface lobes.
-          val entry = sssEntry(mat, clamp(-dot(d, n), 0.0, 1.0))
+          val entry = sssEntry(feats, mat, clamp(-dot(d, n), 0.0, 1.0))
           val q = min(entry, 0.75)
-          var st = hash32(hash2(ps.pixel, ps.sample *% 64u32 +% depth) ^ frame.seed)
-          if (q > 0.0 && u01(st) >= q) { thr = thr * (1.0 / (1.0 - q)) }
-          if (q > 0.0 && u01(st) < q) {
+          var walkSeed = hash32(hash2(ps.pixel, ps.sample *% 64u32 +% depth) ^ frame.seed)
+          if (q > 0.0 && u01(walkSeed) >= q) { thr = thr * (1.0 / (1.0 - q)) }
+          if (q > 0.0 && u01(walkSeed) < q) {
             // Random walk (Chiang et al. 2016; optics_openpbr.h) with one-sample spectral MIS.
             val alb = clamp(mat.col, Float3(0.0), Float3(1.0))
-            val alpha = (Float3(1.0) - expV(alb * (alb * (Float3(2.61188) - alb * 4.31805) - Float3(5.09406)))) * 1.0011138
+            val walkAlbedo = (Float3(1.0) - expV(alb * (alb * (Float3(2.61188) - alb * 4.31805) - Float3(5.09406)))) * 1.0011138
             val e8 = alb - Float3(0.8)
-            val sigma = Float3(1.0) / (max(Float3(op.mfpR, op.mfpG, op.mfpB), Float3(0.000001)) * (Float3(1.9) - alb + e8 * e8 * 3.5))
-            st = hash32(st +% 0x9e3779b9u32)
-            val r1 = u01(st)
-            st = hash32(st +% 0x9e3779b9u32)
-            val cs = cosSin2Pi(u01(st))
+            val sigma = Float3(1.0) / (max(Float3(lobesOptics.mfpR, lobesOptics.mfpG, lobesOptics.mfpB), Float3(0.000001)) * (Float3(1.9) - alb + e8 * e8 * 3.5))
+            walkSeed = hash32(walkSeed +% 0x9e3779b9u32)
+            val r1 = u01(walkSeed)
+            walkSeed = hash32(walkSeed +% 0x9e3779b9u32)
+            val cs = cosSin2Pi(u01(walkSeed))
             val inN = geomN * -1.0
             var wd = basisT(inN) * (sqrt(r1) * cs.x) + basisB(inN) * (sqrt(r1) * cs.y) + inN * sqrt(max(1.0 - r1, 0.0))
             var wo = sp - geomN * off
             var ww = Float3(1.0)
-            var steps = 0u32
-            while (steps < 256u32) {
-              steps = steps +% 1u32
+            var walkSteps = 0u32
+            while (walkSteps < 256u32) {
+              walkSteps = walkSteps +% 1u32
               val pc = ww * (1.0 / max(sum3(ww), 1.0e-30))
-              st = hash32(st +% 0x9e3779b9u32)
-              val xi = u01(st)
-              st = hash32(st +% 0x9e3779b9u32)
+              walkSeed = hash32(walkSeed +% 0x9e3779b9u32)
+              val xi = u01(walkSeed)
+              walkSeed = hash32(walkSeed +% 0x9e3779b9u32)
               val sg = selF(xi < pc.x, sigma.x, selF(xi < pc.x + pc.y, sigma.y, sigma.z))
-              val t = -lnF(max(1.0 - u01(st), 1.0e-30)) / sg
+              val walkDistance = -lnF(max(1.0 - u01(walkSeed), 1.0e-30)) / sg
               val wh = traceScene(accel, wo, 0.0, wd, 1.0e30, ps.time, 15u32)
-              if (wh.hit == 0u32) { steps = 1000u32 }
-              if (wh.hit != 0u32 && t >= wh.t) {
-                val tr = expV(sigma * -wh.t)
-                ww = ww * tr * (1.0 / max(dot(pc, tr), 1.0e-30))
+              if (wh.hit == 0u32) { walkSteps = 1000u32 }
+              if (wh.hit != 0u32 && walkDistance >= wh.t) {
+                val exitTransmittance = expV(sigma * -wh.t)
+                ww = ww * exitTransmittance * (1.0 / max(dot(pc, exitTransmittance), 1.0e-30))
                 val wi2 = instances[wh.instance]
                 val wt = tris[wi2.triOffset +% wh.prim]
                 val ws = resolveSurface(HitGpu(wh.t, wh.instance, wh.prim, wh.u, wh.v, 0u32), wo, wd,
@@ -1204,22 +1270,22 @@ fun wfBounce(@builtin(global_invocation_id) gid: UInt3, @specialize(0) feats: U3
                                         verts[wi2.vertOffset +% wt.i2], xforms[wh.instance], (wi2.flags & meshSmooth()) != 0u32, wt.surface)
                 sp = ws.point
                 geomN = sel3(dot(ws.geom, wd) < 0.0, ws.geom * -1.0, ws.geom)
-                steps = 1000u32
+                walkSteps = 1000u32
               }
-              if (steps < 1000u32) {
-                val tr = expV(sigma * -t) * sigma
-                ww = ww * alpha * tr * (1.0 / max(dot(pc, tr), 1.0e-30))
-                wo = wo + wd * t
-                st = hash32(st +% 0x9e3779b9u32)
-                val p1 = u01(st)
-                st = hash32(st +% 0x9e3779b9u32)
-                wd = phaseDir(wd, op.sssAniso, p1, u01(st))
+              if (walkSteps < 1000u32) {
+                val stepTransmittance = expV(sigma * -walkDistance) * sigma
+                ww = ww * walkAlbedo * stepTransmittance * (1.0 / max(dot(pc, stepTransmittance), 1.0e-30))
+                wo = wo + wd * walkDistance
+                walkSeed = hash32(walkSeed +% 0x9e3779b9u32)
+                val p1 = u01(walkSeed)
+                walkSeed = hash32(walkSeed +% 0x9e3779b9u32)
+                wd = phaseDir(wd, lobesOptics.sssAniso, p1, u01(walkSeed))
                 val keep = max3(ww)
                 if (keep < 1.0) {
-                  st = hash32(st +% 0x9e3779b9u32)
-                  if (u01(st) >= keep) {
+                  walkSeed = hash32(walkSeed +% 0x9e3779b9u32)
+                  if (u01(walkSeed) >= keep) {
                     walked = false
-                    steps = 1000u32
+                    walkSteps = 1000u32
                   }
                   ww = ww * (1.0 / max(keep, 1.0e-30))
                 }
@@ -1240,10 +1306,10 @@ fun wfBounce(@builtin(global_invocation_id) gid: UInt3, @specialize(0) feats: U3
         val leaf = ((feats & 512u32) != 0u32 && kind == 8u32) || smoke || hair
         // A point in smoke or on a hair has no normal, so no light is behind it.
         val side = sel3(smoke || hair, Float3(0.0), n)
-        val nLights = selU(photon, 0u32, minU(frame.lightCount, 256u32))
+        val nLights = selU(photon || !sceneHas(feats, 0x04000000u32), 0u32, minU(frame.lightCount, 256u32))
         var wsum = 0.0
-        if (useTree) { wsum = 1.0 } else { for (l in 0u32 until nLights) { wsum = wsum + lightWeight2(lights[l], sp, side, leaf) } }
-        val dim = 2u32 +% depth *% 4u32
+        if (useTree) { wsum = 1.0 } else { for (lampIndex in 0u32 until nLights) { wsum = wsum + lightWeight2(feats, lights[lampIndex], sp, side, leaf) } }
+        val bsdfDim = 2u32 +% depth *% 4u32
         var candidates = 1u32
         if (depth <= 1u32) { candidates = minU(maxU(frame.risCandidates, 1u32), 8u32) }
         var rWsum = 0.0
@@ -1252,47 +1318,67 @@ fun wfBounce(@builtin(global_invocation_id) gid: UInt3, @specialize(0) feats: U3
         var rDist = 0.0
         var rContrib = Float3(0.0)
         var rBent = false
-        if (wsum > 0.0) {
+        var diWeight = 0.0
+        var diBase = 0u32
+        var diCount = 1.0
+        if ((feats & 4u32) != 0u32 && camera && useTree && !leaf && !exited) {
+          diBase = frame.stride +% 8u32 *% (rng.y *% frame.width +% rng.x)
+          diWeight = hdriCdf[diBase +% 3u32]
+          diCount = hdriCdf[diBase +% 7u32]
+        }
+        val reuse = (feats & 4u32) != 0u32 && diWeight > 0.0
+        if (reuse) { candidates = 1u32 }
+        if (!photon && (sceneHas(feats, 0x04000000u32) || useTree) && wsum > 0.0) {
           for (ci in 0u32 until candidates) {
-            val cd = dim +% ci *% 7u32
+            val cd = bsdfDim +% ci *% 7u32
             var pick = rand1(blueNoise, rng, cd) * wsum
             var chosen = 0u32
             var wl = 0.0
-            var found = false
-            if (!useTree) { for (l in 0u32 until nLights) {
-              val wt = lightWeight2(lights[l], sp, side, leaf)
-              if (!found) {
-                chosen = l
-                wl = wt
-                if (pick < wt) { found = true } else { pick = pick - wt }
+            if (!useTree) {
+              var cursor = 0u32
+              while (cursor < nLights) {
+                val lampWeight = lightWeight2(feats, lights[cursor], sp, side, leaf)
+                if (lampWeight > 0.0) {
+                  chosen = cursor
+                  wl = lampWeight
+                }
+                cursor = selU(pick < lampWeight, nLights, cursor +% 1u32)
+                pick = pick - lampWeight
               }
-            } }
-            val u = sample2(blueNoise, rng, cd +% 1u32)
+            }
+            var u = Float2(0.0)
+            if (!reuse) { u = sample2(blueNoise, rng, cd +% 1u32) }
             var em = LtEmitter(0.0, 0.0, 0.0, 0u32, 0.0, 0.0, 0.0, 0u32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0u32)
-            if (useTree) {
+            if (reuse) {
+              em = ltEmitters[U32(hdriCdf[diBase])]
+              chosen = minU(em.light, 255u32)
+              u = Float2(hdriCdf[diBase +% 1u32], hdriCdf[diBase +% 2u32])
+              wl = 1.0 / abs(diCount)
+            }
+            if (useTree && !reuse) {
               // Stochastic descent in proportion to importance; deep levels draw fresh bits.
               var node = 0u32
               var child = ltNodes[0u32].child
-              var level = 0u32
+              var treeLevel = 0u32
               wl = 1.0
               while (child < 0x80000000u32) {
                 val i0 = ltImportance(ltNodes[child], sp, side, leaf)
                 val i1 = ltImportance(ltNodes[child +% 1u32], sp, side, leaf)
                 if (i0 + i1 <= 0.0) { wl = 0.0 }
                 val p0 = i0 / max(i0 + i1, 1.0e-30)
-                if (level > 5u32) { pick = u01(hash32(hash2(ps.pixel, ps.sample *% 512u32 +% depth *% 8u32 +% ci) +% level *% 0x9e3779b9u32)) }
+                if (treeLevel > 5u32) { pick = u01(hash32(hash2(ps.pixel, ps.sample *% 512u32 +% depth *% 8u32 +% ci) +% treeLevel *% 0x9e3779b9u32)) }
                 val right = pick >= p0
                 wl = wl * selF(right, 1.0 - p0, p0)
                 pick = min(selF(right, (pick - p0) / max(1.0 - p0, 1.0e-30), pick / max(p0, 1.0e-30)), 0.99999994)
                 node = child +% bitU(right)
                 child = ltNodes[node].child
-                level = level +% 1u32
+                treeLevel = treeLevel +% 1u32
               }
               em = ltEmitters[child & 0x7fffffffu32]
               chosen = minU(em.light, 255u32)
             }
             var ls = LightSample(Float3(0.0, 0.0, 1.0), 0.0, 0.0, Float3(0.0))
-            if (em.kind == 0u32) { ls = lightSample(lights[chosen], sp, u.x, u.y) } else { ls = ltSample(em, sp, u.x, u.y) }
+            if (em.kind == 0u32) { ls = lightSample(feats, lights[chosen], sp, u.x, u.y) } else { ls = ltSample(em, sp, u.x, u.y) }
             val cosl = dot(ls.dir, n)
             val facing = selF(leaf, abs(cosl), cosl)
             // Meshes reject light below the geometric plane; thin-sheet leaves take either side.
@@ -1302,11 +1388,21 @@ fun wfBounce(@builtin(global_invocation_id) gid: UInt3, @specialize(0) feats: U3
               if (max3(f.f) > 0.0) {
                 val lp = wl / wsum * ls.pdf
                 // A lamp that ignores walls is found this way only: its rays would meet them.
-                val walls = em.kind == 0u32 && (lights[chosen].flags & 4u32) != 0u32
-                val spent = em.kind == 0u32 && lights[chosen].reach != 0u32 && depth >= lights[chosen].reach
+                // A triangle has no LightGpu slot. Keep even speculative
+                // indexing out of the mesh-only path on both backends.
+                var walls = false
+                var spent = false
+                var bends = false
+                if (em.kind == 0u32) {
+                  val lamp = lights[chosen]
+                  walls = (lamp.flags & 4u32) != 0u32
+                  spent = lamp.reach != 0u32 && depth >= lamp.reach
+                  bends = (lamp.flags & 1u32) != 0u32
+                }
                 val contrib = f.f * ls.rad * selF(spent, 0.0, selF(walls, 1.0, misPower2(lp, f.pdf)))
                 val phat = luminance(contrib)
-                val w = phat / max(lp, 0.0000000001)
+                var w = phat / max(lp, 0.0000000001)
+                if (reuse) { w = phat * diWeight / ls.pdf }
                 rWsum = rWsum + w
                 val take = ci < 1u32 || rand1(blueNoise, rng, cd +% 51u32) * rWsum < w
                 if (take) {
@@ -1314,7 +1410,7 @@ fun wfBounce(@builtin(global_invocation_id) gid: UInt3, @specialize(0) feats: U3
                   rDir = ls.dir
                   rDist = selF(walls, 0.00001, ls.dist * 0.999)
                   rContrib = contrib
-                  rBent = em.kind == 0u32 && (lights[chosen].flags & 1u32) != 0u32
+                  rBent = bends
                 }
               }
             }
@@ -1327,96 +1423,102 @@ fun wfBounce(@builtin(global_invocation_id) gid: UInt3, @specialize(0) feats: U3
             so = sp + rDir * clear
             rDist = max(rDist - clear, 0.0)
           }
-          val c = thr * rContrib * (rWsum / F32(candidates) / rPhat)
+          val areaValue = thr * rContrib * (rWsum / F32(candidates) / rPhat)
           // Light flagged `caustics` arrives through glass along its real, bent paths only.
           if (rBent) { maskA = 3u32 }
-          shadowA = ShadowGpu(so.x, so.y, so.z, rDist, rDir.x, rDir.y, rDir.z, pathIndex, c.x, c.y, c.z, limit)
+          if (reuse && rDist > off) {
+            so = sp + rDir * off
+            rDist = rDist - off
+            val cached = Float3(hdriCdf[diBase +% 4u32], hdriCdf[diBase +% 5u32], hdriCdf[diBase +% 6u32])
+            if (diSame(sp, cached)) { visibilityA = selU(diCount < 0.0, 2u32, 1u32) }
+          }
+          shadowA = ShadowGpu(so.x, so.y, so.z, rDist, rDir.x, rDir.y, rDir.z, pathIndex, areaValue.x, areaValue.y, areaValue.z, limit)
         }
         val sunOn = (feats & 1u32) != 0u32 && (sky.flags & skySun()) != 0u32
         if (sunOn) {
           val es = sunSample(sky, sample2(blueNoise, rng, 160u32 +% depth *% 2u32), frame.animTime)
-          val cosl = dot(es.dir, n)
-          val facing = selF(leaf, abs(cosl), cosl)
-          if (max3(es.light) > 0.0 && facing > 0.0) {
-            val f = bsdfEval(feats, mat, wi, Float3(dot(es.dir, tb), dot(es.dir, bb), cosl))
-            val c = thr * f.f * es.light * (misPower2(es.pdf, f.pdf) / es.pdf)
-            if (max3(c) > 0.0) {
-              var so = sp + geomN * selF(dot(es.dir, geomN) < 0.0, -off, off)
-              if (hair) { so = sp + es.dir * hairClear(fibre, es.dir, bb, n) }
-              shadowB = ShadowGpu(so.x, so.y, so.z, 1.0e30, es.dir.x, es.dir.y, es.dir.z, pathIndex, c.x, c.y, c.z, limit)
+          val sunCos = dot(es.dir, n)
+          val sunFacing = selF(leaf, abs(sunCos), sunCos)
+          if (max3(es.light) > 0.0 && sunFacing > 0.0) {
+            val sunBsdf = bsdfEval(feats, mat, wi, Float3(dot(es.dir, tb), dot(es.dir, bb), sunCos))
+            val sunValue = thr * sunBsdf.f * es.light * (misPower2(es.pdf, sunBsdf.pdf) / es.pdf)
+            if (max3(sunValue) > 0.0) {
+              var sunOrigin = sp + geomN * selF(dot(es.dir, geomN) < 0.0, -off, off)
+              if (hair) { sunOrigin = sp + es.dir * hairClear(fibre, es.dir, bb, n) }
+              shadowB = ShadowGpu(sunOrigin.x, sunOrigin.y, sunOrigin.z, 1.0e30, es.dir.x, es.dir.y, es.dir.z, pathIndex, sunValue.x, sunValue.y, sunValue.z, limit)
             }
           }
         }
         if (hdrOn) {
           // One importance sample of the HDRI: row by solid-angle-weighted luminance, then texel.
-          val xi = sample2(blueNoise, rng, 161u32 +% depth *% 2u32)
-          var lo = 0u32
-          var hi = sky.hdriHeight
-          while (hi -% lo > 1u32) {
-            val mid = (lo +% hi) >> 1u32
-            if (hdriCdf[mid] <= xi.x) { lo = mid } else { hi = mid }
+          val envXi = sample2(blueNoise, rng, 161u32 +% depth *% 2u32)
+          var envLow = 0u32
+          var envHigh = sky.hdriHeight
+          while (envHigh -% envLow > 1u32) {
+            val mid = (envLow +% envHigh) >> 1u32
+            if (hdriCdf[mid] <= envXi.x) { envLow = mid } else { envHigh = mid }
           }
-          val iy = lo
+          val iy = envLow
           val row = sky.hdriHeight +% 1u32 +% iy *% (sky.hdriWidth +% 1u32)
-          lo = 0u32
-          hi = sky.hdriWidth
-          while (hi -% lo > 1u32) {
-            val mid = (lo +% hi) >> 1u32
-            if (hdriCdf[row +% mid] <= xi.y) { lo = mid } else { hi = mid }
+          envLow = 0u32
+          envHigh = sky.hdriWidth
+          while (envHigh -% envLow > 1u32) {
+            val columnMid = (envLow +% envHigh) >> 1u32
+            if (hdriCdf[row +% columnMid] <= envXi.y) { envLow = columnMid } else { envHigh = columnMid }
           }
           val pRow = hdriCdf[iy +% 1u32] - hdriCdf[iy]
-          val pCol = hdriCdf[row +% lo +% 1u32] - hdriCdf[row +% lo]
-          val fy = clamp((xi.x - hdriCdf[iy]) / max(pRow, 0.0000000001), 0.0, 1.0)
-          val fx = clamp((xi.y - hdriCdf[row +% lo]) / max(pCol, 0.0000000001), 0.0, 1.0)
-          val dir = hdriDirection(sky, (F32(lo) + fx) / F32(sky.hdriWidth), iy, fy)
-          val pdf = pRow * pCol * hdriDensity(sky, iy)
-          val cosl = dot(dir, n)
-          val facing = selF(leaf, abs(cosl), cosl)
-          if (pdf > 0.0 && facing > 0.0 && (leaf || dot(dir, geomN) > 0.0)) {
-            val f = bsdfEval(feats, mat, wi, Float3(dot(dir, tb), dot(dir, bb), cosl))
-            val light = texSampleLevel(hdri, smp, hdriUv(sky, dir), 0.0).xyz * sky.hdriStrength
-            val c = thr * f.f * light * (misPower2(pdf, f.pdf) / pdf)
-            if (max3(c) > 0.0) {
-              var so = sp + geomN * selF(dot(dir, geomN) < 0.0, -off, off)
-              if (hair) { so = sp + dir * hairClear(fibre, dir, bb, n) }
-              shadowC = ShadowGpu(so.x, so.y, so.z, 1.0e30, dir.x, dir.y, dir.z, pathIndex, c.x, c.y, c.z, limit)
+          val pCol = hdriCdf[row +% envLow +% 1u32] - hdriCdf[row +% envLow]
+          val fy = clamp((envXi.x - hdriCdf[iy]) / max(pRow, 0.0000000001), 0.0, 1.0)
+          val fx = clamp((envXi.y - hdriCdf[row +% envLow]) / max(pCol, 0.0000000001), 0.0, 1.0)
+          val envDir = hdriDirection(sky, (F32(envLow) + fx) / F32(sky.hdriWidth), iy, fy)
+          val envPdf = pRow * pCol * hdriDensity(sky, iy)
+          val envCos = dot(envDir, n)
+          val envFacing = selF(leaf, abs(envCos), envCos)
+          if (envPdf > 0.0 && envFacing > 0.0 && (leaf || dot(envDir, geomN) > 0.0)) {
+            val envBsdf = bsdfEval(feats, mat, wi, Float3(dot(envDir, tb), dot(envDir, bb), envCos))
+            val envLight = texSampleLevel(hdri, smp, hdriUv(sky, envDir), 0.0).xyz * sky.hdriStrength
+            val envValue = thr * envBsdf.f * envLight * (misPower2(envPdf, envBsdf.pdf) / envPdf)
+            if (max3(envValue) > 0.0) {
+              var envOrigin = sp + geomN * selF(dot(envDir, geomN) < 0.0, -off, off)
+              if (hair) { envOrigin = sp + envDir * hairClear(fibre, envDir, bb, n) }
+              shadowC = ShadowGpu(envOrigin.x, envOrigin.y, envOrigin.z, 1.0e30, envDir.x, envDir.y, envDir.z, pathIndex, envValue.x, envValue.y, envValue.z, limit)
             }
           }
         }
         if (photon) {
           // A photon arrived here from direction pp: it lands in the pixel that sees this point.
-          val glossy = mat.ty == 1u32 || (mat.ty == 3u32 && mat.a < 0.5) || ((kind == 7u32 || kind == 9u32) && mat.a < 0.25)
+          val photonGlossy = mat.ty == 1u32 || (mat.ty == 3u32 && mat.a < 0.5) || ((kind == 7u32 || kind == 9u32) && mat.a < 0.25)
           val to = Float3(dot(pp, tb), dot(pp, bb), dot(pp, n))
           val under = dot(pp, geomN)
           val through = leaf && to.z < 0.0
           val seen = abs(h.t - ps.pnx) <= 0.001 * ps.pnx + 0.0001
           if (seen && walked && !exited && !hair && kind != 2u32 && (through || to.z > 0.0) && through == (under < 0.0) &&
-              !overBudget(frame, flags +% selU(glossy, fGlossy(), fDiffuse()))) {
-            val f = bsdfEval(feats, mat, wi, to)
-            landed = thr * f.f * (abs(dot(d, geomN)) / max(abs(under), 0.0001))
+              !overBudget(frame, flags +% selU(photonGlossy, fGlossy(), fDiffuse()))) {
+            val landingBsdf = bsdfEval(feats, mat, wi, to)
+            landed = thr * landingBsdf.f * (abs(dot(d, geomN)) / max(abs(under), 0.0001))
           }
         }
         // Continuation.
-        val u = sample2(blueNoise, rng, dim +% 2u32)
-        val wo = bsdfSampleDir(feats, mat, wi, rand1(blueNoise, rng, dim +% 3u32), u.x, u.y)
-        val f = bsdfEval(feats, mat, wi, wo)
-        val dir = tb * wo.x + bb * wo.y + n * wo.z
-        val transmitted = leaf && wo.z < 0.0
+        val bsdfUv = sample2(blueNoise, rng, bsdfDim +% 2u32)
+        val bsdfOut = bsdfSampleDir(feats, mat, wi, rand1(blueNoise, rng, bsdfDim +% 3u32), bsdfUv.x, bsdfUv.y)
+        val continuation = bsdfEval(feats, mat, wi, bsdfOut)
+        val dir = tb * bsdfOut.x + bb * bsdfOut.y + n * bsdfOut.z
+        val transmitted = leaf && bsdfOut.z < 0.0
         // Shading-normal directions that leave on the wrong side of the true surface are dropped.
         val wrongSide = !hair && ((!transmitted && dot(dir, geomN) <= 0.0) || (transmitted && dot(dir, geomN) >= 0.0))
-        if (!photon && f.pdf > 0.0 && !wrongSide && walked && depth < 31u32) {
-          thr = thr * f.f * (1.0 / f.pdf)
+        if (!photon && continuation.pdf > 0.0 && !wrongSide && walked && depth < 31u32) {
+          thr = thr * continuation.f * (1.0 / continuation.pdf)
           val glossy = mat.ty == 1u32 || (mat.ty == 3u32 && mat.a < 0.5) || ((kind == 7u32 || kind == 9u32) && mat.a < 0.25)
           flags = ((flags & (0xffffffffu32 ^ (fStraight() | fSpecular()))) | fRough()) +% selU(smoke || (hair && transmitted), fTransmit(), selU(glossy || hair, fGlossy(), fDiffuse()))
           flags = (flags & (0xffffffffu32 ^ fSeen())) | selU(depth == 0u32 && !smoke && !exited, fSeen(), 0u32)
           if (overBudget(frame, flags)) { flags = flags | fLast() }
-          val rr = rouletteWeight(frame, depth, thr, rand1(blueNoise, rng, 128u32 +% depth))
-          thr = thr * rr
-          alive = rr > 0.0
+          val survivalWeight = continuationWeight(frame, depth, thr, blueNoise, rng)
+          thr = thr * survivalWeight
+          alive = survivalWeight > 0.0
           pp = sp
           pn = side
-          prevPdf = f.pdf
-          lightSum = wsum
+          prevPdf = continuation.pdf
+          lightSum = selF(reuse, -1.0 / max(abs(diCount), 1.0), wsum)
           no = sp + geomN * selF(transmitted, -off, off)
           if (hair) { no = sp + dir * hairClear(fibre, dir, bb, n) }
           nd = dir
@@ -1427,142 +1529,156 @@ fun wfBounce(@builtin(global_invocation_id) gid: UInt3, @specialize(0) feats: U3
     // (mask 1) block; glass (mask 2) tints, at most four walls, when the scene has any.
     var add = Float3(0.0)
     val glassShadows = (feats & 16u32) != 0u32 && (frame.flags & 4u32) != 0u32
-    for (si in 0u32 until 3u32) {
+    val slots = selU(hdrOn, 3u32, selU((feats & 1u32) != 0u32, 2u32, 1u32))
+    for (si in 0u32 until slots) {
       var sh = shadowA
       val second = si == 1u32
       val third = si == 2u32
       if (second) { sh = shadowB }
       if (third) { sh = shadowC }
       if (sh.tmax > 0.0) {
-        val so = Float3(sh.ox, sh.oy, sh.oz)
+        val shadowOrigin = Float3(sh.ox, sh.oy, sh.oz)
         val sd = Float3(sh.dx, sh.dy, sh.dz)
-        if (!occluded(accel, so, sd, sh.tmax, 1.0, selU(si == 0u32, maskA, 1u32))) {
-          var tint = Float3(1.0)
-          if (glassShadows) {
+        val cachedVisibility = selU(si == 0u32, visibilityA, 0u32)
+        var visibleNow = cachedVisibility == 1u32
+        if (cachedVisibility == 0u32) {
+          visibleNow = !occluded(accel, shadowOrigin, sd, sh.tmax, 1.0, selU(si == 0u32, maskA, 1u32))
+        }
+        if (visibleNow) {
+          var transmittance = Float3(1.0)
+          if (glassShadows && (si != 0u32 || maskA == 1u32)) {
             var from = 0.0001
-            var walls = 0u32
-            while (walls < 4u32 && from < sh.tmax) {
-              val gh = traceScene(accel, so, from, sd, sh.tmax, 1.0, 2u32)
+            var glassWalls = 0u32
+            while (glassWalls < 4u32 && from < sh.tmax) {
+              val gh = traceScene(accel, shadowOrigin, from, sd, sh.tmax, 1.0, 2u32)
               if (gh.hit != 0u32) {
                 val gm = materials[instances[gh.instance].materialId]
-                tint = tint * Float3(gm.colR, gm.colG, gm.colB) * 0.92
+                transmittance = transmittance * Float3(gm.colR, gm.colG, gm.colB) * 0.92
                 from = gh.t + 0.0002
-                walls = walls +% 1u32
-              } else { walls = 4u32 }
+                glassWalls = glassWalls +% 1u32
+              } else { glassWalls = 4u32 }
             }
           }
           if ((feats & 262144u32) != 0u32) {
             // Partly covered surfaces dim the light by what they cover: exact, so without noise.
-            var from = 0.00001
-            var layer = 0u32
-            while (layer < 32u32 && from < sh.tmax) {
-              layer = layer +% 1u32
-              val gh = traceScene(accel, so, from, sd, sh.tmax, 1.0, 16u32)
-              if (gh.hit != 0u32) {
-                val gi = instances[gh.instance]
-                val op = optics[gi.materialId]
-                var alpha = op.alpha
-                if (op.texAlpha != 0u32) {
-                  val tri = tris[gi.triOffset +% gh.prim]
-                  val a = verts[gi.vertOffset +% tri.i0]
-                  val b = verts[gi.vertOffset +% tri.i1]
-                  val c = verts[gi.vertOffset +% tri.i2]
-                  val uv = Float2(a.u, a.v) * (1.0 - gh.u - gh.v) + Float2(b.u, b.v) * gh.u + Float2(c.u, c.v) * gh.v
-                  val size = texels[op.texAlpha]
-                  val width = (h.t + gh.t) * 2.0 * frame.tanX / F32(frame.width)
-                  val level = texLevel(size, texels[op.texAlpha +% 1u32], uvWidth(a, b, c, xforms[gh.instance], sd, width), 0.5)
-                  alpha = alpha * texData(texels[op.texAlpha +% texels[op.texAlpha +% 2u32 +% level] +% texIndex(size, level, uv, Float2(0.5))]).x
+            var alphaFrom = 0.00001
+            var alphaLayer = 0u32
+            while (alphaLayer < 32u32 && alphaFrom < sh.tmax) {
+              alphaLayer = alphaLayer +% 1u32
+              val alphaHit = traceScene(accel, shadowOrigin, alphaFrom, sd, sh.tmax, 1.0, 16u32)
+              if (alphaHit.hit != 0u32) {
+                val alphaInst = instances[alphaHit.instance]
+                val alphaOptics = optics[alphaInst.materialId]
+                var shadowAlpha = alphaOptics.alpha
+                val alphaMat2 = materials[alphaInst.materialId]
+                val useGraph2 = graphs && graphEnabled(alphaMat2)
+                if (useGraph2) {
+                  val alphaFace2 = tris[alphaInst.triOffset +% alphaHit.prim]
+                  shadowAlpha = graphAlpha(ormAtlas, albedoAtlas, smp, alphaMat2, alphaHit, shadowOrigin, sd,
+                                     verts[alphaInst.vertOffset +% alphaFace2.i0], verts[alphaInst.vertOffset +% alphaFace2.i1],
+                                     verts[alphaInst.vertOffset +% alphaFace2.i2], xforms[alphaHit.instance], alphaInst)
                 }
-                tint = tint * (1.0 - alpha)
-                from = gh.t + max(gh.t * 0.000001, 0.00001)
-                if (max3(tint) < 0.001) {
-                  tint = Float3(0.0)
-                  layer = 64u32
+                if (!useGraph2 && alphaOptics.texAlpha != 0u32) {
+                  val alphaTri = tris[alphaInst.triOffset +% alphaHit.prim]
+                  val alphaA = verts[alphaInst.vertOffset +% alphaTri.i0]
+                  val alphaB = verts[alphaInst.vertOffset +% alphaTri.i1]
+                  val alphaC = verts[alphaInst.vertOffset +% alphaTri.i2]
+                  val alphaUv = Float2(alphaA.u, alphaA.v) * (1.0 - alphaHit.u - alphaHit.v) + Float2(alphaB.u, alphaB.v) * alphaHit.u + Float2(alphaC.u, alphaC.v) * alphaHit.v
+                  val alphaSize = texels[alphaOptics.texAlpha]
+                  val alphaWidth = (h.t + alphaHit.t) * 2.0 * frame.tanX / F32(frame.width)
+                  val alphaLevel = texLevel(alphaSize, texels[alphaOptics.texAlpha +% 1u32], uvWidth(alphaA, alphaB, alphaC, xforms[alphaHit.instance], sd, alphaWidth), 0.5)
+                  shadowAlpha = shadowAlpha * texData(texels[alphaOptics.texAlpha +% texels[alphaOptics.texAlpha +% 2u32 +% alphaLevel] +% texIndex(alphaSize, alphaLevel, alphaUv, Float2(0.5))]).x
                 }
-              } else { layer = 64u32 }
+                transmittance = transmittance * (1.0 - shadowAlpha)
+                alphaFrom = alphaHit.t + max(alphaHit.t * 0.000001, 0.00001)
+                if (max3(transmittance) < 0.001) {
+                  transmittance = Float3(0.0)
+                  alphaLayer = 64u32
+                }
+              } else { alphaLayer = 64u32 }
             }
           }
           if ((feats & 524288u32) != 0u32) {
-            var st = hash32(hash2(ps.pixel, ps.sample *% 128u32 +% depth *% 4u32 +% si) ^ frame.seed ^ 0x2f6e2b1u32)
+            var shadowSeed = hash32(hash2(ps.pixel, ps.sample *% 128u32 +% depth *% 4u32 +% si) ^ frame.seed ^ 0x2f6e2b1u32)
             var pass = 1.0
-            for (gi in 0u32 until volumes[0u32].count) {
-              val g = volumes[gi]
-              val go = Float3(dot(so, Float3(g.r0x, g.r0y, g.r0z)) + g.r0w, dot(so, Float3(g.r1x, g.r1y, g.r1z)) + g.r1w, dot(so, Float3(g.r2x, g.r2y, g.r2z)) + g.r2w)
-              var gd = Float3(dot(sd, Float3(g.r0x, g.r0y, g.r0z)), dot(sd, Float3(g.r1x, g.r1y, g.r1z)), dot(sd, Float3(g.r2x, g.r2y, g.r2z)))
-              gd = Float3(selF(abs(gd.x) < 1.0e-9, 1.0e-9, gd.x), selF(abs(gd.y) < 1.0e-9, 1.0e-9, gd.y), selF(abs(gd.z) < 1.0e-9, 1.0e-9, gd.z))
-              val inv = Float3(1.0) / gd
-              val size = Float3(F32(g.nx), F32(g.ny), F32(g.nz))
-              val pa = go * inv * -1.0
-              val pb = (size - go) * inv
-              val lo = min(pa, pb)
-              val hi = max(pa, pb)
-              var t = max(max(lo.x, lo.y), max(lo.z, 0.0))
-              val t1 = min(min(hi.x, hi.y), min(hi.z, sh.tmax))
-              if (t < t1) {
+            for (gridIndex in 0u32 until volumes[0u32].count) {
+              val grid = volumes[gridIndex]
+              val gridOrigin = Float3(dot(shadowOrigin, Float3(grid.r0x, grid.r0y, grid.r0z)) + grid.r0w, dot(shadowOrigin, Float3(grid.r1x, grid.r1y, grid.r1z)) + grid.r1w, dot(shadowOrigin, Float3(grid.r2x, grid.r2y, grid.r2z)) + grid.r2w)
+              var gridDir = Float3(dot(sd, Float3(grid.r0x, grid.r0y, grid.r0z)), dot(sd, Float3(grid.r1x, grid.r1y, grid.r1z)), dot(sd, Float3(grid.r2x, grid.r2y, grid.r2z)))
+              gridDir = Float3(selF(abs(gridDir.x) < 1.0e-9, 1.0e-9, gridDir.x), selF(abs(gridDir.y) < 1.0e-9, 1.0e-9, gridDir.y), selF(abs(gridDir.z) < 1.0e-9, 1.0e-9, gridDir.z))
+              val gridInv = Float3(1.0) / gridDir
+              val extent = Float3(F32(grid.nx), F32(grid.ny), F32(grid.nz))
+              val entryPlane = gridOrigin * gridInv * -1.0
+              val exitPlane = (extent - gridOrigin) * gridInv
+              val lower = min(entryPlane, exitPlane)
+              val upper = max(entryPlane, exitPlane)
+              var distance = max(max(lower.x, lower.y), max(lower.z, 0.0))
+              val endDistance = min(min(upper.x, upper.y), min(upper.z, sh.tmax))
+              if (distance < endDistance) {
                 // Cells front to back; tentative collisions at the cell's majorant, each looking up one voxel:
                 // jittered by up to half a voxel it is the trilinear density on average, which is all that
                 // tracking needs.
-                val last = Float3(F32(g.cx), F32(g.cy), F32(g.cz)) - Float3(1.0)
-                var c = clamp(floor((go + gd * t) * 0.125), Float3(0.0), last)
-                val up = Float3(selF(gd.x > 0.0, 1.0, 0.0), selF(gd.y > 0.0, 1.0, 0.0), selF(gd.z > 0.0, 1.0, 0.0))
-                val walk = up * 2.0 - Float3(1.0)
-                var next = ((c + up) * 8.0 - go) * inv
-                val delta = abs(inv) * 8.0
-                st = hash32(st +% 0x9e3779b9u32)
-                var rest = log2(1.0 - u01(st)) * -0.6931472
-                var steps = 0u32
-                while (steps < 2048u32 && t < t1) {
-                  steps = steps +% 1u32
-                  val tn = min(min(next.x, next.y), min(next.z, t1))
-                  val top = voxels[g.majorants +% U32(c.x) +% g.cx *% (U32(c.y) +% g.cy *% U32(c.z))]
-                  val m = F32(top) * g.scale
-                  if (rest < (tn - t) * m) {
-                    t = t + rest / m
-                    st = hash32(st +% 0x9e3779b9u32)
-                    val jx = u01(st)
-                    st = hash32(st +% 0x9e3779b9u32)
-                    val jy = u01(st)
-                    st = hash32(st +% 0x9e3779b9u32)
-                    val v = floor(go + gd * t - Float3(0.5) + Float3(jx, jy, u01(st)))
-                    var share = 0.0
-                    if (v.x >= 0.0 && v.y >= 0.0 && v.z >= 0.0 && v.x < size.x && v.y < size.y && v.z < size.z) {
-                      val at = U32(v.x) +% g.nx *% (U32(v.y) +% g.ny *% U32(v.z))
-                      val pair = voxels[g.voxels +% (at >> 1u32)]
-                      share = F32(selU((at & 1u32) != 0u32, pair >> 16u32, pair & 65535u32)) / F32(maxU(top, 1u32))
+                val maxCell = Float3(F32(grid.cx), F32(grid.cy), F32(grid.cz)) - Float3(1.0)
+                var voxelCell = clamp(floor((gridOrigin + gridDir * distance) * 0.125), Float3(0.0), maxCell)
+                val positive = Float3(selF(gridDir.x > 0.0, 1.0, 0.0), selF(gridDir.y > 0.0, 1.0, 0.0), selF(gridDir.z > 0.0, 1.0, 0.0))
+                val increment = positive * 2.0 - Float3(1.0)
+                var boundary = ((voxelCell + positive) * 8.0 - gridOrigin) * gridInv
+                val interval = abs(gridInv) * 8.0
+                shadowSeed = hash32(shadowSeed +% 0x9e3779b9u32)
+                var remaining = log2(1.0 - u01(shadowSeed)) * -0.6931472
+                var shadowSteps = 0u32
+                while (shadowSteps < 2048u32 && distance < endDistance) {
+                  shadowSteps = shadowSteps +% 1u32
+                  val endCell = min(min(boundary.x, boundary.y), min(boundary.z, endDistance))
+                  val majorant = voxels[grid.majorants +% U32(voxelCell.x) +% grid.cx *% (U32(voxelCell.y) +% grid.cy *% U32(voxelCell.z))]
+                  val extinction = F32(majorant) * grid.scale
+                  if (remaining < (endCell - distance) * extinction) {
+                    distance = distance + remaining / extinction
+                    shadowSeed = hash32(shadowSeed +% 0x9e3779b9u32)
+                    val jitterX = u01(shadowSeed)
+                    shadowSeed = hash32(shadowSeed +% 0x9e3779b9u32)
+                    val jitterY = u01(shadowSeed)
+                    shadowSeed = hash32(shadowSeed +% 0x9e3779b9u32)
+                    val voxel = floor(gridOrigin + gridDir * distance - Float3(0.5) + Float3(jitterX, jitterY, u01(shadowSeed)))
+                    var fraction = 0.0
+                    if (voxel.x >= 0.0 && voxel.y >= 0.0 && voxel.z >= 0.0 && voxel.x < extent.x && voxel.y < extent.y && voxel.z < extent.z) {
+                      val address = U32(voxel.x) +% grid.nx *% (U32(voxel.y) +% grid.ny *% U32(voxel.z))
+                      val packed = voxels[grid.voxels +% (address >> 1u32)]
+                      fraction = F32(selU((address & 1u32) != 0u32, packed >> 16u32, packed & 65535u32)) / F32(maxU(majorant, 1u32))
                     }
-                    pass = pass * (1.0 - share)
+                    pass = pass * (1.0 - fraction)
                     if (pass < 0.1) {
-                      st = hash32(st +% 0x9e3779b9u32)
-                      pass = selF(u01(st) < 0.5, 0.0, pass * 2.0)
-                      if (pass <= 0.0) { steps = 4096u32 }
+                      shadowSeed = hash32(shadowSeed +% 0x9e3779b9u32)
+                      pass = selF(u01(shadowSeed) < 0.5, 0.0, pass * 2.0)
+                      if (pass <= 0.0) { shadowSteps = 4096u32 }
                     }
-                    st = hash32(st +% 0x9e3779b9u32)
-                    rest = log2(1.0 - u01(st)) * -0.6931472
+                    shadowSeed = hash32(shadowSeed +% 0x9e3779b9u32)
+                    remaining = log2(1.0 - u01(shadowSeed)) * -0.6931472
                   } else {
-                    rest = rest - max(tn - t, 0.0) * m
-                    t = tn
-                    if (next.x <= next.y && next.x <= next.z) {
-                      c = Float3(c.x + walk.x, c.y, c.z)
-                      next = Float3(next.x + delta.x, next.y, next.z)
+                    remaining = remaining - max(endCell - distance, 0.0) * extinction
+                    distance = endCell
+                    if (boundary.x <= boundary.y && boundary.x <= boundary.z) {
+                      voxelCell = Float3(voxelCell.x + increment.x, voxelCell.y, voxelCell.z)
+                      boundary = Float3(boundary.x + interval.x, boundary.y, boundary.z)
                     } else {
-                      if (next.y <= next.z) {
-                        c = Float3(c.x, c.y + walk.y, c.z)
-                        next = Float3(next.x, next.y + delta.y, next.z)
+                      if (boundary.y <= boundary.z) {
+                        voxelCell = Float3(voxelCell.x, voxelCell.y + increment.y, voxelCell.z)
+                        boundary = Float3(boundary.x, boundary.y + interval.y, boundary.z)
                       } else {
-                        c = Float3(c.x, c.y, c.z + walk.z)
-                        next = Float3(next.x, next.y, next.z + delta.z)
+                        voxelCell = Float3(voxelCell.x, voxelCell.y, voxelCell.z + increment.z)
+                        boundary = Float3(boundary.x, boundary.y, boundary.z + interval.z)
                       }
                     }
-                    if (min(c.x, min(c.y, c.z)) < 0.0 || c.x > last.x || c.y > last.y || c.z > last.z) { steps = 4096u32 }
+                    if (min(voxelCell.x, min(voxelCell.y, voxelCell.z)) < 0.0 || voxelCell.x > maxCell.x || voxelCell.y > maxCell.y || voxelCell.z > maxCell.z) { shadowSteps = 4096u32 }
                   }
                 }
               }
             }
-            tint = tint * pass
+            transmittance = transmittance * pass
           }
           var fog = 1.0
-          if ((feats & 1024u32) != 0u32) { fog = expF(-hazeDepth(sky, so, sd, sh.tmax)) }
-          add = add + clampSum(Float3(sh.cr, sh.cg, sh.cb) * tint * fog, sh.limit)
+          if ((feats & 1024u32) != 0u32) { fog = expF(-hazeDepth(sky, shadowOrigin, sd, sh.tmax)) }
+          add = add + clampSum(Float3(sh.cr, sh.cg, sh.cb) * transmittance * fog, sh.limit)
         }
       }
     }
@@ -1570,11 +1686,37 @@ fun wfBounce(@builtin(global_invocation_id) gid: UInt3, @specialize(0) feats: U3
     if (alive) {
       paths[pathIndex] = PathState(no.x, no.y, no.z, ps.time, nd.x, nd.y, nd.z, lambda, thr.x, thr.y, thr.z, prevPdf,
                                    rad.x, rad.y, rad.z, lightSum, pp.x, pp.y, pp.z, pn.x, pn.y, pn.z,
-                                   flags +% bitU(alive), ps.pixel, ps.sample, bitU(alive))
-      val dst = atomicAdd(control[2u32], 1u32)
-      sortedQueue[dst] = pathIndex
+                                   flags +% 1u32, ps.pixel, ps.sample, 1u32)
+      keepPath = true
+      survivor = pathIndex
     } else { radiance[pathIndex] = toAccum(sel3(photon, landed, rad)) }
   }
+  // Scan eight adjacent votes per run. Each run has a single writer and
+  // disjoint storage. Tail lanes vote zero and participate in every barrier.
+  ranks[lane] = bitU(keepPath)
+  workgroupBarrier()
+  if (lane < 16u32) {
+    var within = 0u32
+    for (j8 in 0u32 until 8u32) {
+      val slot8 = lane *% 8u32 +% j8
+      val vote = ranks[slot8]
+      ranks[slot8] = within
+      within = within +% vote
+    }
+    totals[lane] = within
+  }
+  workgroupBarrier()
+  if (lane < 16u32) {
+    var prefix = 0u32
+    for (r16 in 0u32 until lane) { prefix = prefix +% totals[r16] }
+    offsets[lane] = prefix
+    if (lane > 14u32 && prefix +% totals[15u32] > 0u32) {
+      val startAt = atomicAdd(control[2u32], prefix +% totals[15u32])
+      offsets[16u32] = startAt
+    }
+  }
+  workgroupBarrier()
+  if (keepPath) { sortedQueue[offsets[16u32] +% offsets[lane >> 3u32] +% ranks[lane]] = survivor }
 }
 
 // Visibility of both deferred shadow rays of one path, attenuated by haze; one thread per path
@@ -1599,10 +1741,10 @@ fun wfTraceShadow(@builtin(global_invocation_id) gid: UInt3, @binding(1) sky: &S
     }
     if (b.tmax > 0.0) {
       target = b.path
-      val o = Float3(b.ox, b.oy, b.oz)
-      val d = Float3(b.dx, b.dy, b.dz)
-      if (!occluded(accel, o, d, b.tmax, 1.0, 15u32)) {
-        add = add + clampSum(Float3(b.cr, b.cg, b.cb) * expF(-hazeDepth(sky, o, d, b.tmax)), b.limit)
+      val sunOrigin = Float3(b.ox, b.oy, b.oz)
+      val sunDir = Float3(b.dx, b.dy, b.dz)
+      if (!occluded(accel, sunOrigin, sunDir, b.tmax, 1.0, 15u32)) {
+        add = add + clampSum(Float3(b.cr, b.cg, b.cb) * expF(-hazeDepth(sky, sunOrigin, sunDir, b.tmax)), b.limit)
       }
     }
     if (max3(add) > 0.0) {
@@ -1746,16 +1888,16 @@ fun wfPhoton(@builtin(global_invocation_id) gid: UInt3, @specialize(0) feats: U3
     // The density of d: the cosine share and every cone that holds it.
     var pdfW = share * selF(twoSided, abs(cosE) * 0.5, max(cosE, 0.0)) * 0.31830987
     var before = 0.0
-    for (ti in 0u32 until head.m) {
-      val q = photons[9u32 +% ti]
-      val cm = coneCos(q, p)
-      if (cm <= -1.0 || dot(d, unitOr(Float3(q.x, q.y, q.z) - p, n)) >= cm) {
-        pdfW = pdfW + (1.0 - share) * (q.cdf - before) / (6.2831855 * max(1.0 - cm, 1.0e-12))
+    for (targetIndex in 0u32 until head.m) {
+      val target = photons[9u32 +% targetIndex]
+      val cm = coneCos(target, p)
+      if (cm <= -1.0 || dot(d, unitOr(Float3(target.x, target.y, target.z) - p, n)) >= cm) {
+        pdfW = pdfW + (1.0 - share) * (target.cdf - before) / (6.2831855 * max(1.0 - cm, 1.0e-12))
       }
-      before = q.cdf
+      before = target.cdf
     }
     val off = max(frame.rayOffset, 0.0001)
-    var beta = Float3(l.radR, l.radG, l.radB) * (spotCone(l, d * -1.0) * abs(cosE) / max(pLight * pdfA * pdfW, 1.0e-30))
+    var beta = Float3(l.radR, l.radG, l.radB) * (spotCone(feats, l, d * -1.0) * abs(cosE) / max(pLight * pdfA * pdfW, 1.0e-30))
     var o = p + n * selF(cosE > 0.0, off, -off)
     var live = (twoSided || cosE > 0.0) && pLight > 0.0 && pdfW > 0.0
     var lambda = 0.0
@@ -1810,8 +1952,8 @@ fun wfPhoton(@builtin(global_invocation_id) gid: UInt3, @specialize(0) feats: U3
             var eye = pos
             if (frame.lensRadius > 0.0) {
               val ul = sample2(blueNoise, rng, 211u32)
-              val cs = cosSin2Pi(ul.y)
-              eye = pos + (right * (cs.x * selF(frame.aspect > 0.0, frame.aspect, 1.0)) + up * cs.y) * (frame.lensRadius * sqrt(ul.x))
+              val lensAngle = cosSin2Pi(ul.y)
+              eye = pos + (right * (lensAngle.x * selF(frame.aspect > 0.0, frame.aspect, 1.0)) + up * lensAngle.y) * (frame.lensRadius * sqrt(ul.x))
             }
             val v = point - eye
             val dist = len3(v)
@@ -1910,20 +2052,28 @@ fun wfPrimaryGbuf(@builtin(global_invocation_id) gid: UInt3, @binding(0) frame: 
     var layer = 0u32
     while (layer < 32u32 && th.hit != 0u32) {
       // The guides show the first surface that covers at least half of the pixel's ray.
-      val inst = instances[th.instance]
+      val coverInst = instances[th.instance]
       layer = layer +% 1u32
-      if ((materials[inst.materialId].texMode & 64u32) != 0u32) {
-        val op = optics[inst.materialId]
-        var alpha = op.alpha
-        if (op.texAlpha != 0u32) {
-          val tri = tris[inst.triOffset +% th.prim]
-          val a = verts[inst.vertOffset +% tri.i0]
-          val b = verts[inst.vertOffset +% tri.i1]
-          val c = verts[inst.vertOffset +% tri.i2]
-          val uv = Float2(a.u, a.v) * (1.0 - th.u - th.v) + Float2(b.u, b.v) * th.u + Float2(c.u, c.v) * th.v
-          val size = texels[op.texAlpha]
-          val level = texLevel(size, texels[op.texAlpha +% 1u32], uvWidth(a, b, c, xforms[th.instance], ray.d, th.t * 2.0 * frame.tanX / F32(frame.width)), 0.5)
-          alpha = alpha * texData(texels[op.texAlpha +% texels[op.texAlpha +% 2u32 +% level] +% texIndex(size, level, uv, Float2(0.5))]).x
+      if ((materials[coverInst.materialId].texMode & 64u32) != 0u32) {
+        val coverOptics = optics[coverInst.materialId]
+        var alpha = coverOptics.alpha
+        val alphaMat3 = materials[coverInst.materialId]
+        val useGraph3 = graphEnabled(alphaMat3)
+        if (useGraph3) {
+          val alphaFace3 = tris[coverInst.triOffset +% th.prim]
+          alpha = graphAlpha(ormAtlas, albedoAtlas, smp, alphaMat3, th, ray.o, ray.d,
+                             verts[coverInst.vertOffset +% alphaFace3.i0], verts[coverInst.vertOffset +% alphaFace3.i1],
+                             verts[coverInst.vertOffset +% alphaFace3.i2], xforms[th.instance], coverInst)
+        }
+        if (!useGraph3 && coverOptics.texAlpha != 0u32) {
+          val coverTri = tris[coverInst.triOffset +% th.prim]
+          val a = verts[coverInst.vertOffset +% coverTri.i0]
+          val b = verts[coverInst.vertOffset +% coverTri.i1]
+          val coverC = verts[coverInst.vertOffset +% coverTri.i2]
+          val uv = Float2(a.u, a.v) * (1.0 - th.u - th.v) + Float2(b.u, b.v) * th.u + Float2(coverC.u, coverC.v) * th.v
+          val coverSize = texels[coverOptics.texAlpha]
+          val coverLevel = texLevel(coverSize, texels[coverOptics.texAlpha +% 1u32], uvWidth(a, b, coverC, xforms[th.instance], ray.d, th.t * 2.0 * frame.tanX / F32(frame.width)), 0.5)
+          alpha = alpha * texData(texels[coverOptics.texAlpha +% texels[coverOptics.texAlpha +% 2u32 +% coverLevel] +% texIndex(coverSize, coverLevel, uv, Float2(0.5))]).x
         }
         if (alpha >= 0.5) { layer = 64u32 } else {
           th = traceScene(accel, ray.o, th.t + max(th.t * 0.000001, 0.00001), ray.d, 1.0e30, 1.0, 27u32)
@@ -1947,7 +2097,13 @@ fun wfPrimaryGbuf(@builtin(global_invocation_id) gid: UInt3, @binding(0) frame: 
         mat = matTextured(mat, ts.col * ts.ao, ts.rough, ts.metal)
         n = ts.n
       }
-      if (mg.texMode != 0u32) {
+      if (graphEnabled(mg)) {
+        val graph = graphSurface(ormAtlas, albedoAtlas, smp, mg, surf, ray.d)
+        mat = graphMaterial(graph, graph.transmission * (1.0 - graph.metallic) >= 0.5)
+        n = graph.n
+      }
+      if (mg.kind == 11u32) { mat = hairMaterial(mat, mg, surf.uv.y, surf.leafKey, albedoAtlas, smp) }
+      if (mg.texMode != 0u32 && !graphEnabled(mg)) {
         // The guides want no noise: every plane and bilinear neighbour by its weight.
         val op = optics[inst.materialId]
         val xf = xforms[th.instance]
@@ -1975,19 +2131,19 @@ fun wfPrimaryGbuf(@builtin(global_invocation_id) gid: UInt3, @binding(0) frame: 
               var q = Float3(1.0, 1.0, 1.0)
               var m = Float3(0.5, 0.5, 1.0)
               if (op.texColor != 0u32) {
-                val size = texels[op.texColor]
-                val level = texLevel(size, texels[op.texColor +% 1u32], site.width, 0.5)
-                c = texData(texels[op.texColor +% texels[op.texColor +% 2u32 +% level] +% texIndex(size, level, site.uv, jit)])
+                val colourSize = texels[op.texColor]
+                val colourLevel = texLevel(colourSize, texels[op.texColor +% 1u32], site.width, 0.5)
+                c = texData(texels[op.texColor +% texels[op.texColor +% 2u32 +% colourLevel] +% texIndex(colourSize, colourLevel, site.uv, jit)])
               }
               if (op.texRough != 0u32) {
-                val size = texels[op.texRough]
-                val level = texLevel(size, texels[op.texRough +% 1u32], site.width, 0.5)
-                q = texData(texels[op.texRough +% texels[op.texRough +% 2u32 +% level] +% texIndex(size, level, site.uv, jit)])
+                val roughSize = texels[op.texRough]
+                val roughLevel = texLevel(roughSize, texels[op.texRough +% 1u32], site.width, 0.5)
+                q = texData(texels[op.texRough +% texels[op.texRough +% 2u32 +% roughLevel] +% texIndex(roughSize, roughLevel, site.uv, jit)])
               }
               if (op.texNormal != 0u32) {
-                val size = texels[op.texNormal]
-                val level = texLevel(size, texels[op.texNormal +% 1u32], site.width, 0.5)
-                m = texData(texels[op.texNormal +% texels[op.texNormal +% 2u32 +% level] +% texIndex(size, level, site.uv, jit)])
+                val normalSize = texels[op.texNormal]
+                val normalLevel = texLevel(normalSize, texels[op.texNormal +% 1u32], site.width, 0.5)
+                m = texData(texels[op.texNormal +% texels[op.texNormal +% 2u32 +% normalLevel] +% texIndex(normalSize, normalLevel, site.uv, jit)])
               }
               tint = tint + c * c * w
               rm = rm + q * w
@@ -2001,11 +2157,11 @@ fun wfPrimaryGbuf(@builtin(global_invocation_id) gid: UInt3, @binding(0) frame: 
       }
       n = sel3(dot(n, ray.d) > 0.0, n * -1.0, n)
       if ((mg.flags & 64u32) != 0u32) {
-        val op = optics[inst.materialId]
-        val xf = xforms[th.instance]
-        if (op.rib > 0.0) { n = ribNormal(xf, op.rib, surf.point, n) }
+        val surfaceParams = optics[inst.materialId]
+        val surfaceXf = xforms[th.instance]
+        if (surfaceParams.rib > 0.0) { n = ribNormal(surfaceXf, surfaceParams.rib, surf.point, n) }
         val pixel = th.t * 2.0 * frame.tanX / (F32(frame.width) * max(abs(dot(surf.geom, ray.d)), 0.18))
-        mat = surfaceOptics(mat, op, restPoint(xf, surf.point), restNormal(xf, surf.geom), pixel)
+        mat = surfaceOptics(mat, surfaceParams, restPoint(surfaceXf, surf.point), restNormal(surfaceXf, surf.geom), pixel)
       }
       val metal = selF(mat.ty == 1u32, 1.0, selF(mat.ty == 7u32 || mat.ty == 9u32, mat.metal, 0.0))
       val diffuse = mat.col * (1.0 - metal)
@@ -2013,16 +2169,16 @@ fun wfPrimaryGbuf(@builtin(global_invocation_id) gid: UInt3, @binding(0) frame: 
       val depth = dot(surf.point - Float3(frame.posX, frame.posY, frame.posZ), Float3(frame.fwdX, frame.fwdY, frame.fwdZ))
       var before = surf.point
       if ((frame.flags & 32u32) != 0u32) { // where this point of the object was a frame ago
-        val m = moved[th.instance]
-        before = m.x * before.x + m.y * before.y + m.z * before.z + m.t
+        val motion = moved[th.instance]
+        before = motion.x * before.x + motion.y * before.y + motion.z * before.z + motion.t
       }
       val mv = prevPixel(frame, before) - Float2(F32(gid.x) + 0.5, F32(gid.y) + 0.5)
       g = GBufferTexel(diffuse.x, diffuse.y, diffuse.z, spec.x, spec.y, spec.z, n.x, n.y, n.z, mat.rough, depth,
-                       mv.x, mv.y, 0.0, selF(mat.ty == 2u32, 1.0, 0.0), F32(inst.userID) + 1.0)
+                       mv.x, mv.y, F32(th.instance), selF(mat.ty == 2u32, 1.0, 0.0), F32(inst.userID) + 1.0)
     }
     if (th.hit == 0u32) { // the sky moves with the camera's turn
-      val mv = prevPixel(frame, Float3(frame.pPosX, frame.pPosY, frame.pPosZ) + ray.d) - Float2(F32(gid.x) + 0.5, F32(gid.y) + 0.5)
-      g = GBufferTexel(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, mv.x, mv.y, 0.0, 0.0, 0.0)
+      val skyMotion = prevPixel(frame, Float3(frame.pPosX, frame.pPosY, frame.pPosZ) + ray.d) - Float2(F32(gid.x) + 0.5, F32(gid.y) + 0.5)
+      g = GBufferTexel(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, skyMotion.x, skyMotion.y, 0.0, 0.0, 0.0)
     }
     gbuf[gid.y *% frame.width +% gid.x] = g
   }
