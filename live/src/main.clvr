@@ -27,6 +27,9 @@ fun request(a: &Session, s: &mut Scene, c: &mut Cache, d: &mut Device, h: &mut G
     val dir = if (assets == "") pathParent(file) ?: a.paths.cwd.share() else a.paths.abs(assets)
     val before = d.builds
     openScene(d, h, e, c, fs, a.paths, s, file, dir, a.jail)?
+    val held = d.hold
+    d.hold = fs.open(a.paths.fs(file) ?: Bytes(), 0u64)
+    if (held != 0) { fs.close(held) }
     d.history = 0
     if (op == "load") { describeLoad(j, s, c, d.builds - before)
       if (s.missingLip) { j.kStr("not_rendered", "lipsync from audio") } }

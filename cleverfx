@@ -833,6 +833,38 @@ scene_fingerprint() {
     -exec stat -f '%N|%z|%Fm' {} + 2>/dev/null | sort | shasum | cut -c1-40
 }
 
+# Exports take space. Of each scene the three newest stay, and all that were asked for in the last hour. An older one
+# goes only with proof that it is ours, whole and idle: a folder, not a link, named by us, whose marker lists exactly
+# what is in it, and whose scene no running renderer has open (cleverfx-live keeps it open while it is loaded).
+export_listing() { (cd -P -- "$1" && find . -mindepth 1 ! -path ./.cleverfx-export -exec stat -f '%N|%HT|%z|%Fm' {} + | sort); }
+prune_exports() { # FOLDER_OF_THE_SCENE NEWEST
+  local base mark old name list held kept=0 idle=() scenes=()
+  [[ ! -L "$1" ]] && base=$(cd -P -- "$1" && pwd -P) && command -v lsof >/dev/null || return 0
+  while IFS= read -r mark; do
+    old=${mark%/*}; name=${old##*/}
+    [[ "$name" == old.* ]] || (( ++kept > 3 )) || continue
+    [[ "$name" =~ ^(old\.)?[0-9a-f]{40}$ && ! -L "$old" && -O "$old" && -f "$mark" && ! -L "$mark" && -n "$(find "$mark" -mmin +60)" ]] || continue
+    list=$(export_listing "$old") || continue
+    [[ "$list" == *"./scene.cfx|Regular File|"* && "$list" == "$(cat "$mark")" ]] || continue
+    idle+=("$old"); scenes+=("$old/scene.cfx")
+  done < <(/bin/ls -1td "$base"/*/.cleverfx-export 2>/dev/null)
+  (( ${#idle[@]} )) || return 0
+  # The file that we hold open ourselves shows that lsof can tell.
+  mark="$base/$(basename "$2")/ready"; exec 9< "$mark"
+  held=$'\n'$(lsof -Fn -- "$mark" "${scenes[@]}" 2>/dev/null || true)$'\n'; exec 9<&-
+  [[ "$held" == *$'\n'"n$mark"$'\n'* ]] || return 0
+  for old in "${idle[@]}"; do
+    [[ "$held" != *$'\n'"n$old/scene.cfx"$'\n'* ]] || continue
+    if [[ "${old##*/}" != old.* ]]; then
+      name="$base/old.${old##*/}"; [[ ! -e "$name" && ! -L "$name" ]] && mv "$old" "$name" || continue
+      # Somebody asked for it just now: put it back.
+      [[ -n "$(find "$name/.cleverfx-export" -mmin +60)" ]] || { [[ -e "$old" ]] || mv "$name" "$old"; continue; }
+      old=$name
+    fi
+    rm -rf -- "$old"
+  done
+}
+
 # `export SCENE`: the prepared scene (scene.cfx, stream.jsonl, meshes) in a directory that stays the
 # same until a source changes, so a warm renderer finds everything it already knows.
 cmd_export() {
@@ -845,6 +877,7 @@ cmd_export() {
   key=$(printf '%s|%s' "$scene" "$sandbox" | shasum | cut -c1-12)
   base="$WORK_BASE/live/$key"
   dir="$base/$(scene_fingerprint "$scene")"
+  [[ ! -f "$dir/.cleverfx-export" ]] || touch -c "$dir/.cleverfx-export"
   if [[ ! -e "$dir/ready" ]]; then
     mkdir -p "$base"
     tmp=$(mktemp -d "$base/new.XXXXXX")
@@ -858,6 +891,8 @@ cmd_export() {
     mkdir "$dir" 2>/dev/null && mine=1
     run_cli prepare "$tmp/raw.cfx" "$dir" --asset-dir "$assets" ${flags[@]+"${flags[@]}"} >&2 && bake_sims "$dir" || { [[ "$mine" == 0 ]] || rm -rf -- "$dir"; exit 1; }
     : > "$dir/ready"
+    [[ "$mine" == 0 ]] || export_listing "$dir" > "$dir/.cleverfx-export"
+    prune_exports "$base" "$dir" || true
   fi
   printf '%s\n' "$dir"
 }

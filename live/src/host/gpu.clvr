@@ -79,7 +79,9 @@ data Device(val dev: U64, val name: String, val binary: Bytes, val reflection: B
   val ids: Array<U64, 47>, val capacity: Array<U64, 47>,
   val dirty: Bool, val builds: U64, val topBuilds: U64, val renders: U64,
   val history: U64, val gpuNs: U64, val limit: U64, val atlas: Bytes, val previous: Bytes, val camera: Bytes, val rgba: Bytes, val png: Bytes, val rows: Bytes, val compressed: Bytes, val tree: LightTree, val caustic: Bool,
-  val staged: Bool)
+  val staged: Bool,
+  // the scene file, open for as long as the scene is loaded: `cleverfx export` deletes no export that is in use
+  val hold: U64 = 0u64)
 
 fun smaller(a: U64, b: U64): U64 = if (a < b) a else b
 fun larger(a: U64, b: U64): U64 = if (a > b) a else b
