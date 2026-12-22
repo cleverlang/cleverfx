@@ -16,60 +16,6 @@ private fun escapeQuoted(s: &String): String {
   str(o)
 }
 
-private fun stripQuery(p: &String): String {
-  val q = p.find("?")
-  if (q == null) p.share() else strRange(p.utf8, 0u64, q)
-}
-
-private fun checkSandboxedPath(kind: &String, key: &String, rawPath: &String, assetDir: &String, geoDir: &String, sharedDir: &String): Result<Bool, String> {
-  val clean = stripQuery(rawPath)
-  if (clean.utf8.len == 0u64) { return Ok(true) }
-  if (kind == "take" && isProceduralGeometry(clean)) { return Ok(true) }
-  if (clean.startsWith("@cleverfx-obj/")) { return Ok(true) }
-  val abs = absFrom(assetDir, clean)
-  if (isWithinDir(assetDir, abs) || isWithinDir(geoDir, abs)) { return Ok(true) }
-  // the read-only assets CleverFX ships with (the launcher names them, never the scene)
-  if (sharedDir.utf8.len > 0u64 && isWithinDir(sharedDir, abs)) { return Ok(true) }
-  Err("sandbox: ${kind} ${key} path '${rawPath}' resolves to '${abs}', outside allowed asset root '${assetDir}'")
-}
-
-private fun validateSandboxIr(ir: &Bytes, assetDir: &String, geoDir: &String, sharedDir: &String): Result<Bool, String> {
-  val lines = splitLines(ir)
-  for (ln in 0u64 until lines.len) {
-    val line = lines[ln].trim()
-    if (line.utf8.len > 0u64 && !line.startsWith("#")) {
-      val toks = shlexSplit(line, true)
-      when (toks) {
-        is Err -> {}
-        is Ok -> {
-          val words = toks.value.share()
-          if (words.len >= 2u64) {
-            val kind = words[0u64].share()
-            var i = 1u64
-            while (i + 1u64 < words.len) decreases (words.len - i) {
-              val k = words[i].share()
-              val isPathKey =
-                (kind == "mesh" && k == "path") ||
-                (kind == "hdri" && k == "path") ||
-                (kind == "volume" && (k == "path" || k == "fallback")) ||
-                (kind == "dustpuffs" && k == "path") ||
-                (kind == "take" && (k == "path" || k == "geometry" || k == "fallback" || k == "fallbackgeometry")) ||
-                (kind == "material" && (k == "albedomap" || k == "normalmap" || k == "roughmap"))
-              if (isPathKey) {
-                checkSandboxedPath(kind, k, words[i + 1u64], assetDir, geoDir, sharedDir)?
-                i = i + 2u64
-              } else {
-                i = i + 1u64
-              }
-            }
-          }
-        }
-      }
-    }
-  }
-  Ok(true)
-}
-
 private fun rewriteObjRefs(ir: &Bytes, assets: &IrAssets, geoDir: &String): Bytes {
   if (assets.ids.len == 0u64) {
     var same = Bytes()
@@ -196,12 +142,15 @@ fun prepareMain(out: &mut Out, eout: &mut Out, fs: &mut Fs, paths: &Paths, rest:
   var rawPath = ""
   var workDir = ""
   var assetDir = ""
-  var sharedDir = ""
-  var sandbox = false
+  var sharedDir = pathJoin(paths.pkgRoot, "assets")
+  var sandbox = paths.sandbox
   var i = 0u64
   while (i < rest.len) decreases (rest.len - i) {
     val a = rest[i].share()
-    if (a == "--sandbox") {
+    if (a == "--no-sandbox") {
+      sandbox = false
+      i = i + 1u64
+    } else if (a == "--sandbox") {
       sandbox = true
       i = i + 1u64
     } else if (a == "--asset-dir" && i + 1u64 < rest.len) {

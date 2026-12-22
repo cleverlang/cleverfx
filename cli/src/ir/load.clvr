@@ -2,12 +2,6 @@ package cleverfx_cli
 import std.*
 import self.util.*
 
-// Reading a scene from disk (`read_scene` / `asset_directory` of tools/scene_input.py).
-// This binary reads scene IR (`.cfx`, or the IR a compiled scene program printed). Turning
-// a `.clvr` program into IR means running the CleverLang compiler and the program, and a
-// CleverLang process cannot start another one: the `cleverfx` launcher does that step and
-// passes the IR file with `--asset-dir`.
-
 data LoadedScene(
   val path: String, val assetRoot: String, val ir: Bytes, val assets: IrAssets,
   // the NDJSON stream embedded after the stream marker (empty when none)
@@ -35,6 +29,7 @@ fun loadScene(fs: &mut Fs, paths: &Paths, scene: &String, assetDir: &String): Re
   if (isBlank(parts.ir)) { return Err("no scene IR emitted by ${abs}") }
   val split = splitAssets(parts.ir)?
   val root = if (assetDir.utf8.len > 0u64) paths.abs(assetDir) else sceneAssetDir(fs, paths, paths.abs(scene))
+  if (paths.sandbox) { validateSandboxIr(split.ir, root, "", pathJoin(paths.pkgRoot, "assets"))? }
   Ok(LoadedScene(abs, root, split.ir.share(), IrAssets(split.assets.ids.share(), split.assets.texts.share()),
     parts.stream.share(), raw))
 }

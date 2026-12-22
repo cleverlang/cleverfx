@@ -1,0 +1,68 @@
+package cleverfx_cli
+import std.*
+import self.util.*
+
+private fun stripQuery(p: &String): String {
+  val q = p.find("?")
+  if (q == null) p.share() else strRange(p.utf8, 0u64, q)
+}
+
+private fun checkSandboxedPath(kind: &String, key: &String, rawPath: &String, assetDir: &String, geoDir: &String, sharedDir: &String): Result<Bool, String> {
+  val clean = stripQuery(rawPath)
+  if (clean.utf8.len == 0u64) { return Ok(true) }
+  if (kind == "take" && isProceduralGeometry(clean)) { return Ok(true) }
+  if (inlineAssetId(clean) != null) { return Ok(true) }
+  val abs = absFrom(assetDir, clean)
+  if (isWithinDir(assetDir, abs) || (geoDir != "" && isWithinDir(geoDir, abs))) { return Ok(true) }
+  // the read-only assets CleverFX ships with (the launcher names them, never the scene)
+  if (sharedDir.utf8.len > 0u64 && isWithinDir(sharedDir, abs)) { return Ok(true) }
+  Err("sandbox: ${kind} ${key} path '${rawPath}' resolves to '${abs}', outside allowed asset root '${assetDir}'")
+}
+
+fun validateSandboxIr(ir: &Bytes, assetDir: &String, geoDir: &String, sharedDir: &String): Result<Bool, String> {
+  val lines = splitLines(ir)
+  for (ln in 0u64 until lines.len) {
+    val line = lines[ln].trim()
+    if (line.utf8.len > 0u64 && !line.startsWith("#")) {
+      val toks = shlexSplit(line, true)
+      when (toks) {
+        is Err -> return Err("IR line ${ln + 1u64}: ${toks.error}")
+        is Ok -> {
+          val words = toks.value.share()
+          if (words.len >= 2u64) {
+            val kind = words[0u64].share()
+            var i = 1u64
+            while (i + 1u64 < words.len) decreases (words.len - i) {
+              val k = words[i].share()
+              val isPathKey =
+                (kind == "mesh" && (k == "path" || k == "tex" || k == "norm" || k == "rough")) ||
+                (kind == "hdri" && k == "path") ||
+                (kind == "volume" && (k == "path" || k == "fallback")) ||
+                (kind == "dustpuffs" && k == "path") ||
+                (kind == "take" && (k == "path" || k == "geometry" || k == "fallback" || k == "fallbackgeometry")) ||
+                (kind == "material" && (k == "albedomap" || k == "normalmap" || k == "roughmap"))
+              if (isPathKey) {
+                checkSandboxedPath(kind, k, words[i + 1u64], assetDir, geoDir, sharedDir)?
+                if (kind == "mesh" && k == "path") {
+                  val entries = words[i + 1u64].replace("?", "&").split("&")
+                  for (a in 1u64 until entries.size()) {
+                    val item = entries.at(a)
+                    val eq = item.find("=")
+                    if (eq != null && (item.startsWith("audio=") || item.startsWith("lipsync="))) {
+                      val asset = strRange(item.utf8, eq + 1u64, item.utf8.len)
+                      checkSandboxedPath(kind, "audio/lipsync", asset, assetDir, geoDir, sharedDir)?
+                    }
+                  }
+                }
+                i = i + 2u64
+              } else {
+                i = i + 1u64
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  Ok(true)
+}

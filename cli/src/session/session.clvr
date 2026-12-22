@@ -131,7 +131,8 @@ partial fun Session.resolve(&mut this, scene: &String, clock: &mut Clock, net: &
   val parts = splitStream(raw)
   if (isBlank(parts.ir)) { return Err("no scene IR emitted by ${key}") }
   val split = splitAssets(parts.ir)?
-  val work = "${paths.repo}/out/session/${hex64(fnv64(key.utf8))}"
+  if (paths.sandbox) { validateSandboxIr(split.ir, assetRoot, "", pathJoin(paths.pkgRoot, "assets"))? }
+  val work = "${paths.work}/session/${hex64(fnv64(key.utf8))}"
   val text = materialize(fs, paths, work, split.ir, split.assets)?
   val cfx = "${work}/scene.cfx"
   writeIfChanged(fs, paths, cfx, text)?
@@ -240,7 +241,7 @@ partial fun Session.render(&mut this, req: &JsonValue, dry: Bool, clock: &mut Cl
   }
   this.n[1u64] = this.n[1u64] + 1u64
   this.n[2u64] = this.n[2u64] + 1u64
-  var out = "${paths.repo}/out/session/frames/frame-${this.n[2u64]}.png"
+  var out = "${paths.work}/session/frames/frame-${this.n[2u64]}.png"
   val outArg = req.get("out")
   if (outArg != null) {
     val o = outArg.asStr() ?: ""
