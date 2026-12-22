@@ -4,7 +4,7 @@ import cleverfx_cli.util.*
 import cleverfx.hal.*
 import self.host.*
 
-data Session(val paths: Paths,val jail: Bool,val shaders: String)
+
 fun request(a: &Session,s: &mut Scene,c: &mut Cache,d: &mut Device,h: &mut GpuDevice,e: &mut GpuEncoder,fs: &mut Fs,clock: &mut Clock,
     r: &JsonValue,j: &mut Json): Result<Bool,String> {
   if (!jIsObj(r)) { return Err("invalid JSON request") }
@@ -28,6 +28,12 @@ fun request(a: &Session,s: &mut Scene,c: &mut Cache,d: &mut Device,h: &mut GpuDe
   if (s.objects.len == 0) { return Err("load a scene first") }
   if (op == "objects") { describeObjects(j,s,c); return Ok(true) }
   if (op == "set") { return edits(s,r,"edits") }
+  if (op == "animate" || op == "vary") {
+    s.stale = true
+    s.instances = Bytes()
+    if (op == "animate") { return animate(a,s,c,d,h,e,fs,clock,r,j) }
+    return vary(a,s,c,d,h,e,fs,clock,r,j)
+  }
   if (op == "render") {
     val out = jStr(r,"out") ?: ""
     val linear = jStr(r,"linear") ?: ""
@@ -37,6 +43,7 @@ fun request(a: &Session,s: &mut Scene,c: &mut Cache,d: &mut Device,h: &mut GpuDe
     edits(s,r,"edits")?
     val q = shot(s,c,r,1280,720)?
     val t = render(s,c,d,h,e,clock,q)?
+    if (jBool(r,"overlay") ?: true) { draw(s,d,h,e,fs,a.paths,a.shaders,a.jail,q,0.0f64,Buf<Layer>())? }
     val start = clock.now()
     deliver(fs,a.paths,d,h,q,out,linear)?
     timing(j,t); j.kNum("write_ms",(clock.now()-start).toF64()/1000000.0f64)
@@ -92,7 +99,7 @@ partial fun main(io: Io,h: &mut GpuDevice,e: &mut GpuEncoder): U8 {
   val limit = toUint(args.envString("CFXR_PATHS") ?: "") ?: 0u64
   if (limit >= 65536 && limit <= 4194304) { d.limit = limit/32*32 }
   var s = blank(); var c = cache()
-  val a = Session(paths,(args.envString("CFX_SANDBOX") ?: "0") == "1",dir)
+  val a = Session(paths,(args.envString("CFX_SANDBOX") ?: "1") == "1",dir)
   var status = 0u8
   if (serve) {
     var line = Bytes()
@@ -123,4 +130,5 @@ partial fun main(io: Io,h: &mut GpuDevice,e: &mut GpuEncoder): U8 {
   h.shutdown(dev)
   status
 }
+
 
