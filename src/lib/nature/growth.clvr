@@ -29,7 +29,8 @@ internal fun bloom(m:&mut TriMesh,p:Vec3,a:F32,w:F32,k:U32,hero:Bool) {
 }
 
 internal fun pigment(s:&mut Scene,c:Vec3):Mat =
-  s.foliage(Foliage(col=c,rough=0.43f32,ior=1.45f32,translucency=0.83f32,leafVar=0.74f32))
+  if(c.x>c.y){s.foliage(Foliage(col=c,rough=0.52f32,translucency=0.49f32,transTint=rgb(1.0f32,0.61f32,0.75f32),leafVar=0.26f32))}
+  else{s.foliage(Foliage(col=c,rough=0.43f32,ior=1.45f32,translucency=0.83f32,leafVar=0.74f32))}
 internal fun earth(s:&mut Scene,c:Vec3,bump:F32=0.16f32):Mat =
   s.clay(Clay(col=c,rough=0.84f32,bump=bump,sss=0.0f32))
 
