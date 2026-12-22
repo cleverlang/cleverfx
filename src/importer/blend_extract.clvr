@@ -33,6 +33,8 @@ impl Blend {
     out
   }
 
+  fun visibility(&this, o: Ref): U64 = this.number(o,"restrictflag",this.number(o,"visibility_flag"))
+
   fun scene(&this): Ref {
     var fallback = Ref()
     for (i in 0u64 until this.blocks.len) {
@@ -198,7 +200,16 @@ fun localPose(d: &Blend, o: Ref, frame: F32, all: &Buf<Channel>, prefix: &String
     m = quaternion(anim(d,all,path,0u64,frame,d.floatAt(q,0u64)),anim(d,all,path,1u64,frame,d.floatAt(q,1u64)),
       anim(d,all,path,2u64,frame,d.floatAt(q,2u64)),anim(d,all,path,3u64,frame,d.floatAt(q,3u64)))
   }
-  Basis(m.x.scale(s.x),m.y.scale(s.y),m.z.scale(s.z),p)
+  if (order > 6u64) {
+    val axis = d.vec(d.field(o,"rotAxis")).norm()
+    val angle = d.real(o,"rotAngle")*0.5f32
+    val v = axis.scale(angle.sin())
+    m = quaternion(angle.cos(),v.x,v.y,v.z)
+  }
+  val ds = d.field(o,"dscale")
+  val size = if (ds.p == 0u64) s else s.mul(d.vec(ds))
+  if (prefix == "" && order != 0u64) { m = rotation(d.vec(d.field(o,"drot")),order).times(m) }
+  Basis(m.x.scale(size.x),m.y.scale(size.y),m.z.scale(size.z),p)
 }
 
 fun world(d: &Blend, o: Ref, frame: F32): Basis {
@@ -238,7 +249,7 @@ private fun gather(d: &Blend, c: Ref, path: &Place, out: &mut Buf<Place>, seen: 
     if (o.p != 0u64 && !(seen.contains(o.p))) {
       seen.visit(o.p)
       val inst = d.ptr(o,"dup_group")
-      if (inst.p != 0u64 && (d.number(o,"restrictflag") & 4u64) == 0u64) {
+      if (inst.p != 0u64 && (d.number(o,"transflag") & 256u64) != 0u64 && (d.visibility(o) & 4u64) == 0u64) {
         var nested = path.share()
         nested.instances.push(o)
         nested.offsets.push(d.vec(d.field(inst,"dupli_ofs")))

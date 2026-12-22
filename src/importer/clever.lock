@@ -112,6 +112,7 @@ dep cleverfx
   def cleverfx::Keys data code=sha256:495b8e5b833ff1d4d9da54649e4d74e23764074ba7b99d3add698afd6cb7d2a2 spec=sha256:3486f459d94cd8da0aa6b95d716baeeaaeec06bef9f541ff2b3fdd32a3f6a893
   def cleverfx::Keys$at fun code=sha256:51d35bb9a4214adc8c7d8ab2522e349c123e80932818bf58b53369a609782120 spec=sha256:84a4586f705b253c53a0334c51814c2b2475bfaa415bb7d1f722338581d40f53 sig=(&cleverfx::Keys, F32): Buf<F32>
   def cleverfx::PI const code=sha256:8a896139f2dc8d3006862132c79d15c0ed5ca8d091510c1b3af327afc0bc3793 spec=sha256:b3286a98c283ffe5e8fc79b75c83599b324678821b2ebaf2ddb33d6975948703
+  def cleverfx::TAU const code=sha256:cd1beb53c3a7f8862fec7b59cc08c136feedca039aed9efbb9c079cd95c6e62d spec=sha256:b3286a98c283ffe5e8fc79b75c83599b324678821b2ebaf2ddb33d6975948703
   def cleverfx::Vec3 data code=sha256:134dd145b19dc51321af490e93f469170914c487b0b768da2332dc970b525c24 spec=sha256:e8b27054bd09944e8c1b0bed462aa03bc57aded1759878f90f687dcd2523a409
   def cleverfx::Vec3$cross fun code=sha256:9beab5417ed09b03b4994fdda3282ba632dcac4fe87e9d5cbc8015e494df50e9 spec=sha256:84a4586f705b253c53a0334c51814c2b2475bfaa415bb7d1f722338581d40f53 sig=(&cleverfx::Vec3, &cleverfx::Vec3): cleverfx::Vec3
   def cleverfx::Vec3$dot fun code=sha256:07344b4128a2d20c9c6f1d52c6bd8e21af0c69172031e373d40c312963fedba5 spec=sha256:84a4586f705b253c53a0334c51814c2b2475bfaa415bb7d1f722338581d40f53 sig=(&cleverfx::Vec3, &cleverfx::Vec3): F32
@@ -261,6 +262,8 @@ dep std
   def parseI64 fun code=sha256:98eae1ee80c97efa8ac442f919af0c6a4c331a8b5fa41a2a7beeb6094895e5f5 spec=sha256:84a4586f705b253c53a0334c51814c2b2475bfaa415bb7d1f722338581d40f53 sig=(&Bytes, U32): Result<I64, ParseError>
   def parseI64In fun code=sha256:f4fc19304b916e249fcdadd2c986289cb5f0c726d1e5dd3033872f222a5e8315 spec=sha256:ba2d689e7bbcf4f8900fc78f4ab032cf4b6104dee7e60cd6a13a70f452a33273 sig=(&Slice<U8>, U64, U64, U32): Result<I64, ParseError>
   def parseJsonBytes fun code=sha256:fcb14f3d79c68404899cac0aceb972eea99016ae0e5cb99013a4823b8e5fbf8d spec=sha256:266df03faa77bd8cb658904a5745f74b63491ff1598e5c510901deeb879301f8 sig=(&Slice<U8>): Result<JsonValue, JsonError>
+  def parseU64 fun code=sha256:2eb59a344606b72f3f4d9f588b97b3006d6a7f9628e3c9a3856efed11c731d7d spec=sha256:84a4586f705b253c53a0334c51814c2b2475bfaa415bb7d1f722338581d40f53 sig=(&Bytes, U32): Result<U64, ParseError>
+  def parseU64In fun code=sha256:509662811dba7dc3f805294dbfa78e4725061720b77cb78c48e93f6238c1a946 spec=sha256:ba2d689e7bbcf4f8900fc78f4ab032cf4b6104dee7e60cd6a13a70f452a33273 sig=(&Slice<U8>, U64, U64, U32): Result<U64, ParseError>
   def remPio2 fun code=sha256:7b96a59653beafe448fc0ac46be490612778a0724c0eb508b48fb2436b301ab0 spec=sha256:6e1c9dafe4e4f6e67b3587c7b369b1e0b1b8de84d1c4153da24254d521cfbefd sig=(F64): Reduced
   def std::/base64::base64::B64_DEC const code=sha256:b1beedd5d7d54f2bda80d7839b783b99c71ebf3b36ed2ae6f19837ef46f70aba spec=sha256:b3286a98c283ffe5e8fc79b75c83599b324678821b2ebaf2ddb33d6975948703
   def std::/base64::base64::B64_PAIRS const code=sha256:8006d5338eefc8a1d44d43c343f71dd26a6daee636440a9fec4a5c2288412515 spec=sha256:b3286a98c283ffe5e8fc79b75c83599b324678821b2ebaf2ddb33d6975948703
@@ -405,6 +408,7 @@ dep std
   intrinsic uabs
   law four_value_spec claimed law four_value_spec(d0: U8, d1: U8, d2: U8, d3: U8): d0 >= 10u8 || d1 >= 10u8 || d2 >= 10u8 || d3 >= 10u8 || fourValue(d0.toU64() | (d1.toU64() << 8) | (d2.toU64() << 16) | (d3.toU64() << 24)) == d0.toU64() *% 1000u64 +% d1.toU64() *% 100u64 +% d2.toU64() *% 10u64 +% d3.toU64()
   law json_leading_digits_spec tested law json_leading_digits_spec(x: U64): jsonLeadingDigits(x) == jsonLeadingDigitsSpec(x)
+  law radix_roundtrip tested law radix_roundtrip(x: U64, b: U8): parseU64(
   law radix_roundtrip_signed tested law radix_roundtrip_signed(x: I64, b: U8): parseI64(
   requires I64$toStringRadix#1 base >= 2u32
   requires I64$toStringRadix#2 base <= 36u32
@@ -422,6 +426,8 @@ dep std
   requires parseF64In#2 to <= b.len
   requires parseI64In#1 from <= to
   requires parseI64In#2 to <= b.len
+  requires parseU64In#1 from <= to
+  requires parseU64In#2 to <= b.len
   requires std::/math::floattext::ftFormat64Fast#1 be >= 1u64
   requires std::/math::floattext::ftFormat64Fast#2 be <= 2045u64
   requires std::/math::floattext::ftFormat64Fast#3 c < 9007199254740992u64

@@ -128,7 +128,7 @@ fun shader(d: &Blend, n: Ref, project: &mut Project, depth: U64): Surface decrea
   val r = if (roughMap == "") rough else 1.0f32
   val maps = "$albedo$normal$roughMap"
   if (glossy || scalar(d,n,"Metallic",0.0f32) > 0.5f32) {
-    val beck = if (glossy && d.number(n,"custom1") == 2u64) ", beckmann = true" else ""
+    val beck = if (glossy && d.number(n,"custom1") == 0u64) ", beckmann = true" else ""
     return Surface("metal",n,base,r,black,"$maps$beck")
   }
   val emission = color(d,n,"Emission Color",color(d,n,"Emission",black)).scale(scalar(d,n,"Emission Strength",1.0f32))
@@ -156,7 +156,10 @@ fun look(d: &Blend, mat: Ref, project: &mut Project): Surface {
       project.loss("Unsupported material node $kind on ${d.title(mat)}")
     }
   }
-  val n = source(d,nodeOf(d,tree,"ShaderNodeOutputMaterial"),"Surface")
+  val output = nodeOf(d,tree,"ShaderNodeOutputMaterial")
+  if (source(d,output,"Volume").p != 0u64) { project.loss("Material volume requires a voxel cache") }
+  if (source(d,output,"Displacement").p != 0u64) { project.loss("Material displacement omitted") }
+  val n = source(d,output,"Surface")
   if (n.p != 0u64) { return shader(d,n,project,8u64) }
   Surface(if (d.real(mat,"metallic") > 0.5f32) "metal" else "plastic",Ref(),rgbOf(d,mat,0.8f32),d.real(mat,"roughness",0.5f32),Vec3(),"")
 }

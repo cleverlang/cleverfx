@@ -27,7 +27,15 @@ impl Project {
   fun count(&mut this, i: U64) { this.counts[i] = this.counts[i]+1u64 }
 }
 
-fun num(x: F32): String = if (finite32(x)) "${x.toFixed(7u32)}f32" else "0.0f32"
+fun decimal(x: F32, precision: U32): String {
+  if (!finite32(x) || x == 0.0f32) { return "0.0" }
+  val s = x.toFixed(precision)
+  val b = s.utf8
+  var end = b.len
+  while (end > 1u64 && b[end-1u64] == 48u8 && b[end-2u64] != 46u8) decreases (end) { end = end-1u64 }
+  textOf(b,0u64,end)
+}
+fun num(x: F32): String = "${decimal(x,7u32)}f32"
 fun vec(v: Vec3): String = "v3(${num(v.x)}, ${num(v.y)}, ${num(v.z)})"
 fun identifier(name: &String, serial: U64): String {
   val b = name.toLowerAscii().utf8
@@ -60,8 +68,8 @@ fun track(project: &mut Project, name: &String, v: &Buf<F32>, film: Film): Bool 
     }
     if (keep) {
       if (k != 0u64) { project.tracks.add("\\n") }
-      project.tracks.add((k.toF32()/film.fps.toF32()).toFixed(9u32))
-      for (i in j until j+s) { project.tracks.add(" ${v[i].toFixed(7u32)}") }
+      project.tracks.add(decimal(k.toF32()/film.fps.toF32(),9u32))
+      for (i in j until j+s) { project.tracks.add(" ${decimal(v[i],7u32)}") }
     }
   }
   project.tracks.add("\", ${s+1u64}u32)\n")
@@ -107,7 +115,8 @@ fun cameraSource(d: &Blend, s: Ref, film: Film, project: &mut Project) {
     val f = m.z.norm().neg()
     var level = f.cross(v3(0.0f32,0.0f32,1.0f32))
     if (level.len() < 1.0e-5f32) { level = f.cross(v3(0.0f32,1.0f32,0.0f32)) }
-    val roll = (-m.x.dot(level.cross(f))).atan2(m.x.dot(level))
+    val turn = (-m.x.dot(level.cross(f))).atan2(m.x.dot(level))
+    val roll = if (i == 0u64) turn else unwrapAngle(turn,rows[(i-1u64)*10u64+7u64])
     val lens = anim(d,all,"lens",0u64,frame,d.real(c,"lens",50.0f32))*factor
     val dist = if (focus.p != 0u64) (world(d,focus,frame).p-m.p).dot(f) else
       anim(d,all,"dof.focus_distance",0u64,frame,d.real(dof,"focus_distance",10.0f32))
@@ -140,7 +149,9 @@ fun environment(d: &Blend, s: Ref, project: &mut Project) {
 }
 
 fun hidden(d: &Blend, o: Ref, all: &Buf<Channel>, frame: F32): Bool =
-  anim(d,all,"hide_render",0u64,frame,if ((d.number(o,"restrictflag") & 4u64) != 0u64) 1.0f32 else 0.0f32) > 0.5f32
+  anim(d,all,"hide_render",0u64,frame,if ((d.visibility(o) & 4u64) != 0u64) 1.0f32 else 0.0f32) > 0.5f32
+
+fun unwrapAngle(x: F32, previous: F32): F32 = x + TAU*((previous-x)/TAU+0.5f32).floor()
 
 fun motion(d: &Blend, place: &Place, name: &String, film: Film, project: &mut Project, lamp: Bool, sun: Bool) {
   if (film.count < 2u64) { return }
@@ -152,7 +163,11 @@ fun motion(d: &Blend, place: &Place, name: &String, film: Film, project: &mut Pr
     val m = placement(d,place,frame)
     val pose = if (lamp) m.times(initial.inverse()) else m
     pushVec(rows,if (sun) m.z.norm().scale(500.0f32) else m.p)
-    pushVec(rows,pose.euler())
+    val rot = pose.euler()
+    if (i == 0u64) { pushVec(rows,rot) } else {
+      val last = (i-1u64)*9u64+3u64
+      pushVec(rows,v3(unwrapAngle(rot.x,rows[last]),unwrapAngle(rot.y,rows[last+1u64]),unwrapAngle(rot.z,rows[last+2u64])))
+    }
     pushVec(rows,if (hidden(d,place.obj,all,frame)) Vec3() else pose.scales())
   }
   if (track(project,"${name}Keys",rows,film)) { project.play.add("      play($name, ${name}Keys, t)\n") }
@@ -169,7 +184,10 @@ fun lampSource(d: &Blend, place: &Place, film: Film, project: &mut Project, name
   val smooth = scalar(d,fall,"Smooth",0.0f32)
   val intensity = scalar(d,fall,"Strength",scalar(d,n,"Strength",1.0f32))
   val tint = color(d,n,"Color",gray(1.0f32)).scale(intensity)
+  if (fall.p != 0u64 && d.str(fall,"idname") != "ShaderNodeLightFalloff") { project.loss("Unsupported light strength node") }
   val mode = d.number(lamp,"mode")
+  if ((mode & 16777216u64) != 0u64) { project.loss("Light temperature tint omitted") }
+  if (kind == 4u64 && d.real(lamp,"area_spread",PI) < 3.1f32) { project.loss("Area light spread omitted") }
   val soft = if ((mode & 2097152u64) != 0u64) "true" else "false"
   val noShadow = if ((mode & 1u64) == 0u64) "true" else "false"
   val reach = d.number(d.cycles(lamp,"max_bounces"),"val",1024u64)
@@ -177,8 +195,8 @@ fun lampSource(d: &Blend, place: &Place, film: Film, project: &mut Project, name
   val sun = kind == 1u64
   val shape = d.number(lamp,"area_shape")
   val size = d.real(lamp,"area_size",1.0f32)
-  val sizeY = if (shape == 1u64 || shape == 6u64) d.real(lamp,"area_sizey",size) else size
-  val disk = if (shape == 4u64 || shape == 6u64) 0.88622693f32 else 1.0f32
+  val sizeY = if (shape == 1u64 || shape == 5u64) d.real(lamp,"area_sizey",size) else size
+  val disk = if (shape == 4u64 || shape == 5u64) 0.88622693f32 else 1.0f32
   val angle = maximum(0.002f32,d.real(lamp,"sun_angle",0.009f32))*0.5f32
   val half = angle.sin()/angle.cos()*0.88622693f32
   val width = if (sun) half*1000.0f32 else size*m.x.len()*disk
@@ -210,30 +228,35 @@ fun lampSource(d: &Blend, place: &Place, film: Film, project: &mut Project, name
   project.count(2u64)
 }
 
-fun materialMotion(d: &Blend, mat: Ref, s: &Surface, film: Film, project: &mut Project, name: &String) {
+fun materialMotion(d: &Blend, mat: Ref, s: &Surface, film: Film, project: &mut Project, name: &String): Surface {
   val direct = curves(d,mat)
   val nodes = curves(d,treeOf(d,mat))
-  if (direct.len == 0u64 && nodes.len == 0u64) { return }
+  if (direct.len == 0u64 && nodes.len == 0u64) { return s.share() }
   val inputs = d.list(s.node,"inputs")
   val nodeName = d.str(s.node,"name")
+  val emitNode = d.str(s.node,"idname") == "ShaderNodeEmission"
+  if (film.count == 1u64) { project.loss("Animated material sampled at the selected frame") }
   var rows = Buf<F32>()
   for (k in 0u64 until film.count) {
     val f = film.first + k.toF32()
     var col = animatedVec(d,direct,"diffuse_color",f,s.col)
     var rough = anim(d,direct,"roughness",0u64,f,s.rough)
-    var emission = color(d,s.node,if (s.kind == "emit") "Color" else "Emission Color",Vec3())
-    var strength = scalar(d,s.node,if (s.kind == "emit") "Strength" else "Emission Strength",1.0f32)
+    var emission = color(d,s.node,if (emitNode) "Color" else "Emission Color",Vec3())
+    var strength = scalar(d,s.node,if (emitNode) "Strength" else "Emission Strength",1.0f32)
     for (i in 0u64 until inputs.len) {
       val path = "nodes[\"$nodeName\"].inputs[$i].default_value"
       val key = d.str(inputs[i],"name")
-      if (key == "Base Color" || (key == "Color" && s.kind != "emit")) { col = animatedVec(d,nodes,path,f,col) }
+      if (key == "Base Color" || (key == "Color" && !emitNode)) { col = animatedVec(d,nodes,path,f,col) }
       if (key == "Roughness") { rough = anim(d,nodes,path,0u64,f,rough) }
-      if (key == "Emission Color" || (key == "Color" && s.kind == "emit")) { emission = animatedVec(d,nodes,path,f,emission) }
+      if (key == "Emission Color" || (key == "Color" && emitNode)) { emission = animatedVec(d,nodes,path,f,emission) }
       if (key == "Strength" || key == "Emission Strength") { strength = anim(d,nodes,path,0u64,f,strength) }
     }
     pushVec(rows,col); rows.push(rough); pushVec(rows,emission.scale(strength))
   }
   if (track(project,"${name}Surface",rows,film)) { project.play.add("      playMaterial($name, ${name}Surface, t)\n") }
+  val col = v3(rows[0u64],rows[1u64],rows[2u64])
+  val glow = v3(rows[4u64],rows[5u64],rows[6u64])
+  Surface(s.kind.share(),s.node,col,rows[3u64],glow,s.extra.share(),s.flip)
 }
 
 fun cleanText(text: &String): String {
@@ -286,15 +309,16 @@ fun meshSource(d: &Blend, place: &Place, film: Film, project: &mut Project, name
   }
   val m = placement(d,place,film.first)
   val transform = "pos = ${vec(m.p)}, rot = ${vec(m.euler())}, scale = ${vec(m.scales())}"
-  val flags = d.number(o,"visibility_flag",d.number(o,"visibility",d.number(o,"visibility_flags")))
-  val noCam = if ((flags & 1u64) != 0u64) ", nocam = true" else ""
-  val noShadow = if ((flags & 32u64) != 0u64) ", noshadow = true" else ""
+  val flags = d.visibility(o)
+  val noCam = if ((flags & 8u64) != 0u64) ", nocam = true" else ""
+  val noShadow = if ((flags & 256u64) != 0u64) ", noshadow = true" else ""
   val points = if (bends) deformed(d,o,g,film.first) else g.points.share()
   for (j in 0u64 until g.slots.len) {
     val slot = g.slots[j]
     val id = if (j == 0u64) name.share() else "${name}Part$j"
     val mat = materialRef(d,o,slot)
-    val s = look(d,mat,project)
+    val surface = look(d,mat,project)
+    val s = materialMotion(d,mat,surface,film,project,id)
     val deform = bends && film.count > 1u64
     val ext = if (deform) "cfxdeform" else "glb"
     val query = if (deform) "?deform=1&loop=0" else ""
@@ -311,7 +335,6 @@ fun meshSource(d: &Blend, place: &Place, film: Film, project: &mut Project, name
     project.line("val ${id}Mat = ${materialSource(s)}")
     project.line("val $id = mesh(Mesh(path = \"$path$query\", $transform, mat = ${id}Mat$noCam$noShadow))")
     motion(d,place,id,film,project,false,false)
-    materialMotion(d,mat,s,film,project,id)
     project.count(0u64); project.count(3u64)
   }
   val systems = d.list(o,"particlesystem")
@@ -360,12 +383,13 @@ fun finish(project: &Project, film: Film, grade: &String): Output {
   Output(src.build(),project.assets.share(),report)
 }
 
-fun convert(d: &Blend, animate: Bool, at: F32?): Result<Output,String> {
+fun convert(d: &Blend, animate: Bool, at: F32?, bake: Bool = false): Result<Output,String> {
   val s = d.scene()
   if (s.p == 0u64) { return Err("missing Scene") }
   val film = filmOf(d,s,animate,at)
   if (film.count > 100000u64) { return Err("animation exceeds 100000 frames") }
   var project = newProject()
+  if (bake) { project.loss("Texture baking is unavailable. Packed images retain their original resolution") }
   cameraSource(d,s,film,project)
   environment(d,s,project)
   val objects = places(d,s)
@@ -375,7 +399,9 @@ fun convert(d: &Blend, animate: Bool, at: F32?): Result<Output,String> {
     val kind = d.kind(dataRef)
     val all = curves(d,o)
     if (all.len != 0u64 && !animate) { project.loss("Single frame selected. Use --animate for motion") }
-    if (!hidden(d,o,all,film.first) || (animate && all.len != 0u64)) {
+    var blink = false
+    for (j in 0u64 until all.len) { if (all[j].path == "hide_render") { blink = true } }
+    if ((d.visibility(o) & 512u64) == 0u64 && (!hidden(d,o,all,film.first) || (animate && blink))) {
       val name = identifier(d.title(o),i)
       if (kind == "Mesh") {
         val added = meshSource(d,objects[i],film,project,name)?
