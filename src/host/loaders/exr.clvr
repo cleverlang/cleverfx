@@ -146,31 +146,28 @@ private fun exrNeeds(c: &ExrChannel, pixels: U64): U64 = c.offset + (pixels - 1u
 // OpenEXR's ZIP preprocessing of one chunk: bytes at even offsets, then bytes at odd offsets,
 // each stored as the difference from its predecessor (biased by 128)
 private fun exrZipPack(raw: &Bytes, tmp: &mut Buf<U8>) {
-  tmp.clear()
-  var i = 0u64
-  while (i < raw.len) decreases (raw.len - i) {
-    tmp.push(raw[i])
-    i = i + 2u64
-  }
-  i = 1u64
-  while (i < raw.len) decreases (raw.len - i) {
-    tmp.push(raw[i])
-    i = i + 2u64
-  }
-  var prev = if (tmp.len > 0u64) tmp[0u64] else 0u8
-  for (k in 1u64 until tmp.len) {
-    val cur = tmp[k]
-    tmp[k] = cur -% prev +% 128u8
-    prev = cur
-  }
+  val n = raw.len
+  val half = (n + 1u64) / 2u64
+  if (tmp.len != n) { tmp.clear(); tmp.resize(n, 0u8) }
+  if (n == 0u64) { return }
+  tmp[0u64] = raw[0u64]
+  for (k in 1u64 until half) { tmp[k] = raw[2u64 * k] -% raw[2u64 * k - 2u64] +% 128u8 }
+  if (n > 1u64) { tmp[half] = raw[1u64] -% raw[2u64 * half - 2u64] +% 128u8 }
+  for (k in 1u64 until n / 2u64) { tmp[half + k] = raw[2u64 * k + 1u64] -% raw[2u64 * k - 1u64] +% 128u8 }
 }
 
 private fun exrZipUnpack(tmp: &mut Buf<U8>, raw: &mut Buf<U8>) {
-  for (k in 1u64 until tmp.len) { tmp[k] = tmp[k - 1u64] +% tmp[k] -% 128u8 }
-  val half = (tmp.len + 1u64) / 2u64
-  for (i in 0u64 until tmp.len) {
-    raw.push(if (i % 2u64 == 0u64) tmp[i / 2u64] else tmp[half + i / 2u64])
+  val n = tmp.len
+  var prev = if (n > 0u64) tmp[0u64] else 0u8
+  for (k in 1u64 until n) { prev = prev +% tmp[k] -% 128u8; tmp[k] = prev }
+  val half = (n + 1u64) / 2u64
+  val at = raw.len
+  raw.resize(at + n, 0u8)
+  for (k in 0u64 until n / 2u64) {
+    raw[at + 2u64 * k] = tmp[k]
+    raw[at + 2u64 * k + 1u64] = tmp[half + k]
   }
+  if (n % 2u64 == 1u64) { raw[at + n - 1u64] = tmp[half - 1u64] }
 }
 
 // The writer proper. Sources 0..5 are float buffers, source 6 the U32 buffer.

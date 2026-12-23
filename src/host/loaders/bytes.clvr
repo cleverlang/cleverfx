@@ -7,11 +7,9 @@ import std.*
 
 fun leU16(b: &Bytes, at: U64): U32 = b[at].toU32() | (b[at + 1u64].toU32() << 8u32)
 
-fun leU32(b: &Bytes, at: U64): U32 =
-  b[at].toU32() | (b[at + 1u64].toU32() << 8u32) | (b[at + 2u64].toU32() << 16u32) |
-    (b[at + 3u64].toU32() << 24u32)
+fun leU32(b: &Bytes, at: U64): U32 = b.loadLe32(at)
 
-fun leU64(b: &Bytes, at: U64): U64 = leU32(b, at).toU64() | (leU32(b, at + 4u64).toU64() << 32u64)
+fun leU64(b: &Bytes, at: U64): U64 = b.loadLe64(at)
 
 fun leF32(b: &Bytes, at: U64): F32 = F32.fromBits(leU32(b, at))
 
@@ -51,17 +49,9 @@ fun putBeU32(out: &mut Buf<U8>, v: U32) {
   out.push((v & 255u32).truncU8())
 }
 
-fun setU32(out: &mut Buf<U8>, at: U64, v: U32) {
-  out[at] = (v & 255u32).truncU8()
-  out[at + 1u64] = ((v >> 8u32) & 255u32).truncU8()
-  out[at + 2u64] = ((v >> 16u32) & 255u32).truncU8()
-  out[at + 3u64] = (v >> 24u32).truncU8()
-}
+fun setU32(out: &mut Buf<U8>, at: U64, v: U32) { out.storeLe32(at, v) }
 
-fun setU64(out: &mut Buf<U8>, at: U64, v: U64) {
-  setU32(out, at, (v & 0xffffffffu64).truncU32())
-  setU32(out, at + 4u64, (v >> 32u64).truncU32())
-}
+fun setU64(out: &mut Buf<U8>, at: U64, v: U64) { out.storeLe64(at, v) }
 
 fun putZeros(out: &mut Buf<U8>, n: U64) {
   for (i in 0u64 until n) { out.push(0u8) }
