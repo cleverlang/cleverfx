@@ -698,12 +698,31 @@ fun pngEncodeDisplay(out: &mut Buf<U8>, raw: &mut Buf<U8>, z: &mut Buf<U8>, rgba
 // Adler-32 of the rows and the CRC-32 of the block.
 private fun pngStrip(raw: &mut Bytes, z: &mut Bytes, rgba: &Bytes, w: U64, table: &Buf<U32>, codes: &Buf<U32>, last: Bool) {
   val row = w * 3 + 1
+  val rgbOnly = Vec<U8, 16>(0u8, 1u8, 2u8, 4u8, 5u8, 6u8, 8u8, 9u8, 10u8, 12u8, 13u8, 14u8, 255u8, 255u8, 255u8, 255u8)
   for (y in 0u64 until raw.len / row) {
     raw[y * row] = 1u8
     var r = 0u8
     var g = 0u8
     var b = 0u8
-    for (x in 0u64 until w) {
+    // the first pixel, then four at a time while a whole vector fits in the row, then the rest
+    var done = 0u64
+    if (w > 6) {
+      raw[y * row + 1] = rgba[y * w * 4]
+      raw[y * row + 2] = rgba[y * w * 4 + 1]
+      raw[y * row + 3] = rgba[y * w * 4 + 2]
+      done = 1
+      while (w - done >= 6) decreases (w - done) {
+        val i = (y * w + done) * 4
+        val d = Vec<U8, 16>.loadLe(rgba, i) -% Vec<U8, 16>.loadLe(rgba, i - 4)
+        lookup16(d, rgbOnly).storeLe(raw, y * row + 1 + done * 3)
+        done = done + 4
+      }
+      val i = (y * w + done) * 4 - 4
+      r = rgba[i]
+      g = rgba[i + 1]
+      b = rgba[i + 2]
+    }
+    for (x in done until w) {
       val i = (y * w + x) * 4
       val dst = y * row + 1 + x * 3
       raw[dst] = rgba[i] -% r

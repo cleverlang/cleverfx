@@ -780,6 +780,15 @@ private inline fun runLength(src: &Bytes, i: U64): U64 {
   n
 }
 
+// For the byte before a position and the seven from it on: whether no run starts at it or at the next three.
+private inline fun runFree(w: U64): Bool {
+  // the high bit of each byte that is the same as the one after it
+  val d = w ^ (w >> 8u64)
+  val low = 0x7f7f7f7f7f7f7f7fu64
+  val same = ~(((d & low) + low) | d | low) & 0x00ffffffffffffffu64
+  (same & (same >> 8u64) & (same >> 16u64) & (same >> 24u64)) == 0u64
+}
+
 // `src` as one DEFLATE block written at out[at..]: where it ends. The block has its own Huffman code, and
 // its only matches are runs of one byte, which is what filtered renders repeat. Unless it is the `last`, it
 // ends with a sync flush, so that blocks made apart join into one stream. `out` needs src.len / 4 + 1024 bytes
@@ -789,10 +798,18 @@ fun deflateRuns(out: &mut Bytes, at: U64, src: &Bytes, t: &Buf<U32>, last: Bool)
   count[256] = 1u32
   var i = 0u64
   while (i < src.len) decreases (src.len - i) {
-    val run = runLength(src, i)
-    val s = if (run == 0u64) src[i].toU64() else (t[288u64 + run] & 0xffffu32).toU64()
-    count[s] = count[s] + 1u32
-    i = i + (if (run == 0u64) 1u64 else run)
+    if (i > 0u64 && src.len - i >= 7u64 && runFree(src.loadLe64(i - 1u64))) {
+      for (k in 0u64 until 4u64) {
+        val s = src[i + k].toU64()
+        count[s] = count[s] + 1u32
+      }
+      i = i + 4u64
+    } else {
+      val run = runLength(src, i)
+      val s = if (run == 0u64) src[i].toU64() else (t[288u64 + run] & 0xffffu32).toU64()
+      count[s] = count[s] + 1u32
+      i = i + (if (run == 0u64) 1u64 else run)
+    }
   }
   val lengths = huffLengths(count)
   var next = [0u32; 17]
@@ -822,23 +839,40 @@ fun deflateRuns(out: &mut Bytes, at: U64, src: &Bytes, t: &Buf<U32>, last: Bool)
   }
   i = 0u64
   while (i < src.len) decreases (src.len - i) {
-    val run = runLength(src, i)
-    if (run == 0u64) {
-      val c = codes[src[i].toU64()]
-      acc = acc | ((c & 0xffffu64) << cnt)
-      cnt = cnt + (c >> 16u64)
-      i = i + 1u64
+    // whole bytes out: at most 7 bits stay, and three codes add at most 45
+    out.storeLe64(p, acc)
+    p = p + (cnt >> 3u64)
+    acc = acc >> (cnt & 56u64)
+    cnt = cnt & 7u64
+    if (i > 0u64 && src.len - i >= 7u64 && runFree(src.loadLe64(i - 1u64))) {
+      for (k in 0u64 until 3u64) {
+        val c = codes[src[i + k].toU64()]
+        acc = acc | ((c & 0xffffu64) << cnt)
+        cnt = cnt + (c >> 16u64)
+      }
+      i = i + 3u64
     } else {
-      val e = t[288u64 + run]
-      val c = codes[(e & 0xffffu32).toU64()]
-      acc = acc | ((c & 0xffffu64) << cnt)
-      cnt = cnt + (c >> 16u64)
-      acc = acc | ((e >> 24u32).toU64() << cnt)
-      cnt = cnt + ((e >> 16u32) & 255u32).toU64() + 1u64 // and distance 1, a single zero bit
-      i = i + run
+      val run = runLength(src, i)
+      if (run == 0u64) {
+        val c = codes[src[i].toU64()]
+        acc = acc | ((c & 0xffffu64) << cnt)
+        cnt = cnt + (c >> 16u64)
+        i = i + 1u64
+      } else {
+        val e = t[288u64 + run]
+        val c = codes[(e & 0xffffu32).toU64()]
+        acc = acc | ((c & 0xffffu64) << cnt)
+        cnt = cnt + (c >> 16u64)
+        acc = acc | ((e >> 24u32).toU64() << cnt)
+        cnt = cnt + ((e >> 16u32) & 255u32).toU64() + 1u64 // and distance 1, a single zero bit
+        i = i + run
+      }
     }
-    if (cnt >= 32u64) { out.storeLe32(p, acc.truncU32()); p = p + 4u64; acc = acc >> 32u64; cnt = cnt - 32u64 }
   }
+  out.storeLe64(p, acc)
+  p = p + (cnt >> 3u64)
+  acc = acc >> (cnt & 56u64)
+  cnt = cnt & 7u64
   acc = acc | ((codes[256] & 0xffffu64) << cnt)
   cnt = cnt + (codes[256] >> 16u64)
   if (!last) { cnt = cnt + 3u64 } // an empty stored block
