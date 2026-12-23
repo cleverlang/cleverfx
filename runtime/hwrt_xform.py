@@ -114,6 +114,25 @@ def replace_fn_body(code, fn_name, new_body):
         i += 1
     raise RuntimeError(f"Unclosed brace in {fn_name}")
 
+# The bodies below are written for word pointers and a result behind l0. CleverLang 0.4.2 passes a
+# vector that is only copied as `thread uchar*`, and returns a pair of words in registers.
+def fn_def(code, fn_name):
+    m = re.search(rf"static\s+(\w+)\s+{re.escape(fn_name)}\s*\(([^)]*)\)\s*\{{", code)
+    assert m, f"Definition of {fn_name} not found"
+    return m[1], [tuple(a.strip().rsplit(" ", 1)) for a in m[2].split(",")]
+
+def adapt_body(code, fn_name, body):
+    ret, params = fn_def(code, fn_name)
+    for ty, name in params:
+        if ty == "thread uchar*":
+            assert not re.search(rf"\b{name}\[\d+\] = ", body), f"{fn_name} writes its result as bytes"
+            body = re.sub(rf"\b{name}\[(\d+)\]", lambda m: f"clv_ld32({name} + {4 * int(m[1])}ul)", body)
+    if ret != "void":
+        assert ret == "clv_r_u32_u32" and "l0" not in [n for _, n in params], f"{fn_name} returns {ret}"
+        assert not re.search(r"\breturn\b", body)
+        body = "  uint l0[2];\n" + body + "\n  return {l0[0], l0[1]};"
+    return body
+
 isect_body = """  // Apple Silicon Fixed-Function Hardware Ray Tracing (triangle_data + instancing)
   ray r;
   r.origin = float3(as_type<float>(l2[0]), as_type<float>(l2[1]), as_type<float>(l2[2]));
@@ -202,9 +221,9 @@ if mesh:
         gcol *= mesh_surface(clv_hw, gh.instance_id, gh.primitive_id, gh.triangle_barycentric_coord).color;
       tr *= gcol * 0.92f;""")
 
-s = replace_fn_body(s, fn_isect, isect_body)
+s = replace_fn_body(s, fn_isect, adapt_body(s, fn_isect, isect_body))
 if fn_shadow:
-    s = replace_fn_body(s, fn_shadow, shadow_body)
+    s = replace_fn_body(s, fn_shadow, adapt_body(s, fn_shadow, shadow_body))
 
 # The scene's appended material copies are above the original 64K-word address space.
 # All base indices in the original scene (including blue noise) are already in range.
@@ -286,7 +305,12 @@ if mode == "rt" and not uses_scene_word(camera, 59):
       {aperture[1]} = as_type<uint>(as_type<float>({aperture[1]}) * hwrt_aspect);""" + camera[aperture.end():]
 if mode == "gbuf":
     first_hit = re.search(rf"{fn_isect}\((l\d+), {cam_scene}, [^\n]*\);", camera)
-    assert first_hit
+    if first_hit:
+        hit_prim = f"{first_hit[1]}[1]"
+    else:
+        first_hit = re.search(rf"clv_rv = {fn_isect}\({cam_scene}, [^\n]*; (l\d+) = clv_rv\.r1; \}}", camera)
+        assert first_hit
+        hit_prim = first_hit[1]
     # The primary G-buffer writes depth and then copies the outer-hit point
     # immediately before setting hitFlag = 1. Transform that copy for reprojection.
     # Supports both legacy stack-array copies and CopySplit-scalarized 3-register copies.
@@ -297,7 +321,7 @@ if mode == "gbuf":
     )
     if hit_point:
         insert = first_hit.end() + hit_point.start() + hit_point[0].index("\n")
-        camera = (camera[:insert] + f"\n{hit_point[1]}hwrt_prev_hit({hit_point[2]}, {first_hit[1]}[1], clv_hw);"
+        camera = (camera[:insert] + f"\n{hit_point[1]}hwrt_prev_hit({hit_point[2]}, {hit_prim}, clv_hw);"
                   + camera[insert:])
     else:
         scalar_hit = re.search(
@@ -312,7 +336,7 @@ if mode == "gbuf":
         lines = scalar_hit[0].splitlines(keepends=True)
         insert = first_hit.end() + scalar_hit.start() + sum(len(x) for x in lines[:3])
         patch = (f"{ind}{{ uint hwrt_p[3] = {{ {px}, {py}, {pz} }}; "
-                 f"hwrt_prev_hit(hwrt_p, {first_hit[1]}[1], clv_hw); "
+                 f"hwrt_prev_hit(hwrt_p, {hit_prim}, clv_hw); "
                  f"{px} = hwrt_p[0]; {py} = hwrt_p[1]; {pz} = hwrt_p[2]; }}\n")
         camera = camera[:insert] + patch + camera[insert:]
 s = s[:cam_start] + camera + s[cam_end:]
@@ -426,7 +450,10 @@ if mode == "rt" and wavefront_header:
         "math": ("norm", "cosSin2Pi"),
         "sampler": ("hash32", "hash2", "owenIdx", "u01"),
     }
-    aliases = []
+    aliases, shims = [], []
+    # CleverLang 0.4.2 passes only the fields a function reads: (parameters with whole vectors,
+    # position of the vector, words read). world reads d.z, waterNormal reads p.x and p.y.
+    read_words = {"world": (3, 2, (2,)), "waterNormal": (7, 3, (0, 1))}
     for module, helpers in wavefront_helpers.items():
         for helper in helpers:
             fn = find_fn(f"cleverfx_rt___{module}__{helper}")
@@ -435,8 +462,28 @@ if mode == "rt" and wavefront_header:
                 aliases.append(f"#define clv_{helper}_rest {fn}")
                 fn += "_instance"
             aliases.append(f"#define clv_{helper} {fn}")
+            # wavefront.metal passes words and takes a hit behind a pointer, whatever the compiler chose.
+            ret, params = fn_def(s, fn)
+            hit = helper == "intersect" and ret != "void"
+            if helper in read_words and params[read_words[helper][1]][0] == "uint":
+                _, at, words = read_words[helper]
+                assert [ty for ty, _ in params[at:at + len(words)]] == ["uint"] * len(words), f"{helper}: {params}"
+                takes = [f"{ty.replace('uchar*', 'uint*')} {name}" for ty, name in params]
+                gives = [f"(thread uchar*){name}" if ty == "thread uchar*" else name for ty, name in params]
+                takes[at:at + len(words)] = ["thread uint* v"]
+                gives[at:at + len(words)] = [f"v[{w}]" for w in words]
+                assert ret == "void" and len(takes) == read_words[helper][0], f"{helper}: {params}"
+                shims.append(f"static void {fn}({', '.join(takes)}) {{ {fn}({', '.join(gives)}); }}")
+                continue
+            if hit or any(ty == "thread uchar*" for ty, _ in params):
+                takes = ["thread uint* l0"] * hit + [f"{ty.replace('uchar*', 'uint*')} {name}" for ty, name in params]
+                gives = [f"(thread uchar*){name}" if ty == "thread uchar*" else name for ty, name in params]
+                call = f"{fn}({', '.join(gives)})"
+                body = (f"{ret} h = {call}; l0[0] = h.r0; l0[1] = h.r1;" if hit
+                        else f"{call};" if ret == "void" else f"return {call};")
+                shims.append(f"static {'void' if hit else ret} {fn}({', '.join(takes)}) {{ {body} }}")
     # Elide the exported megakernel. The Metal compiler discards any unused
     # static functions and their dependencies when building the wavefront library.
     entry = s.index(f"kernel void {kernel_name}(")
     with open(wavefront_header[0], "w") as header:
-        header.write(s[:entry] + "\n".join(aliases) + "\n")
+        header.write(s[:entry] + "\n".join(shims + aliases) + "\n")
