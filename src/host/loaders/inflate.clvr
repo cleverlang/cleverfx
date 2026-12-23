@@ -588,16 +588,6 @@ fun zlibInflate(b: &Bytes, from: U64, end: U64, out: &mut Buf<U8>, maxOut: U64):
 
 // ---- deflate --------------------------------------------------------------------------------
 
-private fun deflPut(out: &mut Buf<U8>, acc: &mut U64, cnt: &mut U64, value: U64, bits: U64) {
-  acc = acc | (value << cnt)
-  cnt = cnt + bits
-  while (cnt >= 8u64) decreases (cnt) {
-    out.push((acc & 255u64).truncU8())
-    acc = acc >> 8u64
-    cnt = cnt - 8u64
-  }
-}
-
 private fun deflReverse(code: U32, bits: U32): U32 {
   var r = 0u32
   var c = code
@@ -646,10 +636,12 @@ fun deflTables(): Buf<U32> {
   t
 }
 
-private fun deflHash(b: &Bytes, i: U64): U64 {
-  val v = b[i].toU32() | (b[i + 1u64].toU32() << 8u32) | (b[i + 2u64].toU32() << 16u32)
-  ((v *% 0x9e3779b1u32) >> 17u32).toU64()
-}
+private inline fun deflHash(v: U32): U64 = ((v *% 0x9e3779b1u32) >> 17u32).toU64()
+
+// the three bytes at `i`, of a source that ends at `to`
+private inline fun deflThree(b: &Bytes, i: U64, to: U64): U32 =
+  if (to - i >= 4u64) b.loadLe32(i) & 0xffffffu32
+  else b[i].toU32() | (b[i + 1u64].toU32() << 8u32) | (b[i + 2u64].toU32() << 16u32)
 
 // Bytes [from, to) of `src` as one final fixed-Huffman DEFLATE block appended to `out`.
 fun deflateFixed(out: &mut Buf<U8>, src: &Bytes, from: U64, to: U64) {
@@ -659,15 +651,20 @@ fun deflateFixed(out: &mut Buf<U8>, src: &Bytes, from: U64, to: U64) {
 
 private fun deflateBlock(out: &mut Buf<U8>, src: &Bytes, from: U64, to: U64,
     t: &Buf<U32>, head: &mut Buf<U32>) {
-  var acc = 0u64
-  var cnt = 0u64
-  deflPut(out, acc, cnt, 3u64, 3u64) // BFINAL = 1, BTYPE = 01
+  // the distance codes are all five bits, sent from the top
+  var dists = [0u64; 30]
+  for (d in 0u32 until 30u32) { dists[d.toU64()] = deflReverse(d, 5u32).toU64() }
+  var p = out.len
+  var acc = 3u64 // BFINAL = 1, BTYPE = 01
+  var cnt = 3u64
   var i = from
   while (i < to) decreases (to - i) {
+    // a step writes at most two words
+    if (out.len < p + 16u64) { out.resize(p + 65536u64, 0u8) }
     var len = 0u64
     var dist = 0u64
     if (i + 3u64 <= to) {
-      val h = deflHash(src, i)
+      val h = deflHash(deflThree(src, i, to))
       val cand = head[h].toU64()
       head[h] = (i - from + 1u64).truncU32()
       if (cand != 0u64) {
@@ -677,10 +674,15 @@ private fun deflateBlock(out: &mut Buf<U8>, src: &Bytes, from: U64, to: U64,
           var max = to - i
           if (max > 258u64) { max = 258u64 }
           var l = 0u64
-          while (l + 8u64 <= max && src.loadLe64(c + l) == src.loadLe64(i + l)) decreases (max - l) {
-            l = l + 8u64
+          var same = true
+          while (same && l + 8u64 <= max) decreases (max - l + (if (same) 1u64 else 0u64)) {
+            val x = src.loadLe64(c + l) ^ src.loadLe64(i + l)
+            if (x == 0u64) { l = l + 8u64 } else {
+              l = l + (ctz(x).toU64() >> 3u64)
+              same = false
+            }
           }
-          while (l < max && src[c + l] == src[i + l]) decreases (max - l) { l = l + 1u64 }
+          while (same && l < max && src[c + l] == src[i + l]) decreases (max - l) { l = l + 1u64 }
           if (l >= 4u64 || (l == 3u64 && d < 4096u64)) {
             len = l
             dist = d
@@ -690,32 +692,38 @@ private fun deflateBlock(out: &mut Buf<U8>, src: &Bytes, from: U64, to: U64,
     }
     if (len == 0u64) {
       val e = t[src[i].toU64()]
-      deflPut(out, acc, cnt, (e & 0xffffu32).toU64(), (e >> 16u32).toU64())
+      acc = acc | ((e & 0xffffu32).toU64() << cnt)
+      cnt = cnt + (e >> 16u32).toU64()
       i = i + 1u64
     } else {
       val le = t[288u64 + len]
       val sym = t[(le & 0xffffu32).toU64()]
-      deflPut(out, acc, cnt, (sym & 0xffffu32).toU64(), (sym >> 16u32).toU64())
-      val lx = ((le >> 16u32) & 255u32).toU64()
-      if (lx != 0u64) { deflPut(out, acc, cnt, (le >> 24u32).toU64(), lx) }
+      acc = acc | ((sym & 0xffffu32).toU64() << cnt)
+      cnt = cnt + (sym >> 16u32).toU64()
+      acc = acc | ((le >> 24u32).toU64() << cnt)
+      cnt = cnt + ((le >> 16u32) & 255u32).toU64()
       val d1 = dist - 1u64
-      val dc = t[547u64 + (if (d1 < 256u64) d1 else 256u64 + (d1 >> 7u64))]
-      deflPut(out, acc, cnt, deflReverse(dc, 5u32).toU64(), 5u64)
-      val dx = INFL_DIST_EXTRA[dc.toU64()].toU64()
-      if (dx != 0u64) { deflPut(out, acc, cnt, dist - INFL_DIST_BASE[dc.toU64()].toU64(), dx) }
+      val dc = t[547u64 + (if (d1 < 256u64) d1 else 256u64 + (d1 >> 7u64))].toU64()
+      if (cnt >= 32u64) { out.storeLe32(p, acc.truncU32()); p = p + 4u64; acc = acc >> 32u64; cnt = cnt - 32u64 }
+      acc = acc | ((dists[dc] | ((dist - INFL_DIST_BASE[dc].toU64()) << 5u64)) << cnt)
+      cnt = cnt + 5u64 + INFL_DIST_EXTRA[dc].toU64()
       // index a few positions inside the match so later matches can start there
       var k = i + 1u64
       val stop = if (len > 8u64) i + 8u64 else i + len
       while (k < stop && k + 3u64 <= to) decreases (stop - k) {
-        head[deflHash(src, k)] = (k - from + 1u64).truncU32()
+        head[deflHash(deflThree(src, k, to))] = (k - from + 1u64).truncU32()
         k = k + 1u64
       }
       i = i + len
     }
+    if (cnt >= 32u64) { out.storeLe32(p, acc.truncU32()); p = p + 4u64; acc = acc >> 32u64; cnt = cnt - 32u64 }
   }
+  if (out.len < p + 16u64) { out.resize(p + 16u64, 0u8) }
   val eob = t[256u64]
-  deflPut(out, acc, cnt, (eob & 0xffffu32).toU64(), (eob >> 16u32).toU64())
-  if (cnt > 0u64) { deflPut(out, acc, cnt, 0u64, 8u64 - cnt) }
+  acc = acc | ((eob & 0xffffu32).toU64() << cnt)
+  cnt = cnt + (eob >> 16u32).toU64()
+  out.storeLe64(p, acc)
+  out.truncate(p + ((cnt + 7u64) >> 3u64))
 }
 
 // Code lengths, at most 15 bits, for the symbols of `count` that occur; at least two must.
