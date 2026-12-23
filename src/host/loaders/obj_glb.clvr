@@ -139,19 +139,49 @@ private fun objCorner(b: &Bytes, from: U64, to: U64, np: U64, nt: U64, nn: U64):
   ObjCorner(pi.index, t, n)
 }
 
+// How many positions, UVs, normals and triangles a file seems to have, from the starts of its lines.
+private fun objCount(b: &Bytes): Array<U64, 4> {
+  var n = [0u64; 4]
+  var faces = 0u64
+  var corners = 0u64 // of the first face
+  var at = 0u64
+  while (at + 2u64 < b.len) decreases (b.len - at) {
+    val c = b[at]
+    val d = b[at + 1u64]
+    val end = b.findByte(10u8, at)
+    if (c == 118u8) {
+      if (d == 116u8) { n[1] = n[1] + 1u64 } else if (d == 110u8) { n[2] = n[2] + 1u64 } else { n[0] = n[0] + 1u64 }
+    } else if (c == 102u8) {
+      if (faces == 0u64) {
+        for (i in at until end) { if (b[i] == 32u8 && i + 1u64 < end && b[i + 1u64] > 32u8) { corners = corners + 1u64 } }
+      }
+      faces = faces + 1u64
+    }
+    at = end + 1u64
+  }
+  n[3] = faces * (if (corners > 3u64 && corners < 16u64) corners - 2u64 else 1u64)
+  n
+}
+
 fun objLoad(b: &Bytes): Result<HostMesh, String> {
-  var px = Buf<F32>()            // file positions, 3 each
-  var uvs = Buf<F32>()           // file uvs, 2 each, v already flipped
-  var normals = Buf<F32>()       // file normals, 3 each, normalized
-  var posFirst = Buf<U32>()      // per position: 1 + its first vertex, 0 for none
-  var vertP = Buf<U32>()         // per output vertex: its position, uv, normal and next variant
-  var vertT = Buf<U32>()
-  var vertN = Buf<U32>()
-  var vertNext = Buf<U32>()
-  var pos = Buf<F32>()
-  var nrm = Buf<F32>()
-  var uv = Buf<F32>()
-  var idx = Buf<U32>()
+  // Sizes to start with, so that the buffers of a large file are not copied as they grow. They are
+  // guesses: a vertex for each position, UV or normal, and every face like the first.
+  val guess = objCount(b)
+  val np = guess[0]
+  val nvGuess = if (np > guess[1] && np > guess[2]) np else if (guess[1] > guess[2]) guess[1] else guess[2]
+  var px = Buf<F32>.withCapacity(np * 3u64)              // file positions, 3 each
+  var uvs = Buf<F32>.withCapacity(guess[1] * 2u64)       // file uvs, 2 each, v already flipped
+  var normals = Buf<F32>.withCapacity(guess[2] * 3u64)   // file normals, 3 each, normalized
+  var posFirst = Buf<U32>.withCapacity(np)               // per position: 1 + its first vertex, 0 for none
+  var vertP = Buf<U32>.withCapacity(nvGuess)             // per output vertex: its position, uv, normal and next variant
+  var vertT = Buf<U32>.withCapacity(nvGuess)
+  var vertN = Buf<U32>.withCapacity(nvGuess)
+  var vertNext = Buf<U32>.withCapacity(nvGuess)
+  var pos = Buf<F32>.withCapacity(nvGuess * 3u64)
+  var nrm = Buf<F32>.withCapacity(nvGuess * 3u64)
+  var uv = Buf<F32>.withCapacity(nvGuess * 2u64)
+  var idx = Buf<U32>.withCapacity(guess[3] * 3u64)
+  var bare = false                                       // a corner without a normal
   var lineNo = 0u64
   var at = 0u64
   while (at < b.len) decreases (b.len - at) {
@@ -228,6 +258,7 @@ fun objLoad(b: &Bytes): Result<HostMesh, String> {
           pos.push(px[pp + 1u64])
           pos.push(px[pp + 2u64])
           if (key.n == GLB_NO_MATERIAL) {
+            bare = true
             nrm.push(0.0f32)
             nrm.push(0.0f32)
             nrm.push(0.0f32)
@@ -266,29 +297,29 @@ fun objLoad(b: &Bytes): Result<HostMesh, String> {
   if (idx.len == 0u64) { return Err("OBJ has no faces") }
   if (idx.len / 3u64 > 0xffffffffu64) { return Err("OBJ has too many triangles") }
 
-  // Accumulate by position so missing normals stay continuous across UV seams.
-  var sums = Buf<F64>()
-  for (i in 0u64 until px.len) { sums.push(0.0f64) }
-  for (t in 0u64 until idx.len / 3u64) {
-    val n = meshFaceNormal(pos, idx[t * 3u64], idx[t * 3u64 + 1u64], idx[t * 3u64 + 2u64])
-    for (j in 0u64 until 3u64) {
-      val pp = vertP[idx[t * 3u64 + j].toU64()].toU64() * 3u64
-      sums[pp] = sums[pp] + n[0]
-      sums[pp + 1u64] = sums[pp + 1u64] + n[1]
-      sums[pp + 2u64] = sums[pp + 2u64] + n[2]
+  if (bare) {
+    // Accumulate by position so missing normals stay continuous across UV seams.
+    var sums = Buf<F64>.zeros(px.len)
+    for (t in 0u64 until idx.len / 3u64) {
+      val n = meshFaceNormal(pos, idx[t * 3u64], idx[t * 3u64 + 1u64], idx[t * 3u64 + 2u64])
+      for (j in 0u64 until 3u64) {
+        val pp = vertP[idx[t * 3u64 + j].toU64()].toU64() * 3u64
+        sums[pp] = sums[pp] + n[0]
+        sums[pp + 1u64] = sums[pp + 1u64] + n[1]
+        sums[pp + 2u64] = sums[pp + 2u64] + n[2]
+      }
+    }
+    for (i in 0u64 until vertP.len) {
+      if (vertN[i] == GLB_NO_MATERIAL) {
+        val pp = vertP[i].toU64() * 3u64
+        val n = glbUnit(sums[pp], sums[pp + 1u64], sums[pp + 2u64])
+        nrm[i * 3u64] = n.x
+        nrm[i * 3u64 + 1u64] = n.y
+        nrm[i * 3u64 + 2u64] = n.z
+      }
     }
   }
-  for (i in 0u64 until vertP.len) {
-    if (vertN[i] == GLB_NO_MATERIAL) {
-      val pp = vertP[i].toU64() * 3u64
-      val n = glbUnit(sums[pp], sums[pp + 1u64], sums[pp + 2u64])
-      nrm[i * 3u64] = n.x
-      nrm[i * 3u64 + 1u64] = n.y
-      nrm[i * 3u64 + 2u64] = n.z
-    }
-  }
-  var tan = Buf<F32>()
-  for (i in 0u64 until vertP.len * 4u64) { tan.push(0.0f32) }
+  var tan = Buf<F32>.zeros(vertP.len * 4u64)
   meshTangents(pos, nrm, uv, idx, tan)
   val keys = meshComponentKeys(vertP.len, idx)
   Ok(HostMesh(pos, nrm, uv, tan, idx, Buf<U32>(), keys, Buf<GlbPrim>(), false))
@@ -315,8 +346,7 @@ fun meshFaceNormal(pos: &Buf<F32>, a: U32, b: U32, c: U32): Array<F64, 3> {
 // gradients of their triangles. A vertex with no usable tangent is left as it was.
 fun meshTangents(pos: &Buf<F32>, nrm: &Buf<F32>, uv: &Buf<F32>, idx: &Buf<U32>, tan: &mut Buf<F32>) {
   val nv = pos.len / 3u64
-  var sums = Buf<F32>()          // 6 per vertex: tangent sum, bitangent sum
-  for (i in 0u64 until nv * 6u64) { sums.push(0.0f32) }
+  var sums = Buf<F32>.zeros(nv * 6u64)   // 6 per vertex: tangent sum, bitangent sum
   for (i in 0u64 until idx.len / 3u64) {
     val j0 = idx[i * 3u64].toU64()
     val j1 = idx[i * 3u64 + 1u64].toU64()
@@ -400,7 +430,7 @@ private fun meshFind(parent: &mut Buf<U32>, x: U32): U32 {
 // A 16-bit key per triangle, constant over each connected component (triangles sharing
 // vertices) and hashed from the component's smallest vertex (mesh_component_keys).
 fun meshComponentKeys(vertexCount: U64, idx: &Buf<U32>): Buf<U32> {
-  var parent = Buf<U32>()
+  var parent = Buf<U32>.withCapacity(vertexCount)
   for (v in 0u64 until vertexCount) { parent.push(v.truncU32()) }
   for (i in 0u64 until idx.len / 3u64) {
     var a = meshFind(parent, idx[i * 3u64])
@@ -414,7 +444,7 @@ fun meshComponentKeys(vertexCount: U64, idx: &Buf<U32>): Buf<U32> {
       }
     }
   }
-  var keys = Buf<U32>()
+  var keys = Buf<U32>.withCapacity(idx.len / 3u64)
   for (i in 0u64 until idx.len / 3u64) {
     var h = meshFind(parent, idx[i * 3u64]) *% 0x9E3779B1u32
     h = h ^ (h >> 15u32)
