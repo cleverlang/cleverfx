@@ -706,10 +706,12 @@ fun wfShade(@builtin(global_invocation_id) gid: UInt3, @binding(0) frame: &Frame
 }
 
 // One event at a dielectric interface: water waves, absorption since the last one, hero-wavelength
-// dispersion, Airy film, rough or smooth facets. Camera paths and photons share it.
+// dispersion, Airy film, rough or smooth facets. Camera paths and photons share it. The weight of the
+// wavelength itself is not in it: its colours are partly negative, so a clamp that saw them would cut
+// only the positive ones. Callers multiply by specWeight once, after clamping.
 @gpu data GlassEvent(val dir: Float3, val weight: Float3, val lambda: F32, val reflected: U32, val bent: U32, val ok: U32)
 @gpu fun glassScatter(feats: U32, mg: MaterialGpu, mat: Mat, d: Float3, t: F32, p: Float3, shadeN: Float3, geom: Float3,
-    orientedGeom: Float3, entering: Bool, lambda0: F32, committed: Bool, time: F32, u: Float2, coin0: F32, uSpec: F32): GlassEvent {
+    orientedGeom: Float3, entering: Bool, lambda0: F32, time: F32, u: Float2, coin0: F32, uSpec: F32): GlassEvent {
   var lambda = lambda0
   var weight = Float3(1.0)
   if (!entering) { weight = glassAttenuation(mat.aux, t) }
@@ -768,8 +770,6 @@ fun wfShade(@builtin(global_invocation_id) gid: UInt3, @binding(0) frame: &Frame
   }
   if (!reflected) {
     weight = weight * mat.col
-    // The first dispersive transmission commits the path to its hero wavelength.
-    if ((feats & 32u32) != 0u32 && lambda > 0.0 && !committed) { weight = weight * specWeight(lambda) }
   }
   GlassEvent(dir, weight, lambda, bitU(reflected), bitU(bent), bitU(ok))
 }
@@ -1144,13 +1144,14 @@ fun wfBounce(@builtin(global_invocation_id) gid: UInt3, @builtin(local_invocatio
         var wavelength = 0.0
         if ((feats & 32u32) != 0u32 && mg.abbe > 0.0 && lambda <= 0.0) { wavelength = rand1(blueNoise, rng, 223u32) }
         val gs = glassScatter(feats, mg, mat, d, h.t, surf.point, shadeN, surf.geom, orientedGeom, entering, lambda,
-                              (flags & fSpectral()) != 0u32, frame.animTime, facet,
+                              frame.animTime, facet,
                               rand1(blueNoise, rng, dim +% 3u32), wavelength)
         val reflected = gs.reflected != 0u32
         lambda = gs.lambda
         if (gs.bent != 0u32) { flags = flags & (0xffffffffu32 ^ fStraight()) }
         if (gs.ok != 0u32) {
           thr = thr * gs.weight
+          // The first dispersive transmission commits the path to its hero wavelength.
           if ((feats & 32u32) != 0u32 && lambda > 0.0 && !reflected) { flags = flags | fSpectral() }
           if ((flags & fRough()) != 0u32) { flags = flags | fGlassAfterRough() }
           flags = (flags | fSpecular()) +% selU(reflected, fGlossy(), fTransmit())
@@ -1683,6 +1684,10 @@ fun wfBounce(@builtin(global_invocation_id) gid: UInt3, @builtin(local_invocatio
       }
     }
     rad = rad + add
+    if ((feats & 32u32) != 0u32 && (ps.flags & fSpectral()) != 0u32) {
+      // One wavelength: what this bounce found, already clamped, takes its colour now.
+      rad = pathL(ps) + (rad - pathL(ps)) * specWeight(ps.lambda)
+    }
     if (alive) {
       paths[pathIndex] = PathState(no.x, no.y, no.z, ps.time, nd.x, nd.y, nd.z, lambda, thr.x, thr.y, thr.z, prevPdf,
                                    rad.x, rad.y, rad.z, lightSum, pp.x, pp.y, pp.z, pn.x, pn.y, pn.z,
@@ -1851,7 +1856,7 @@ fun wfPhoton(@builtin(global_invocation_id) gid: UInt3, @specialize(0) feats: U3
   if (k < frame.tilesPerWave) {
     val index = frame.firstTile +% k
     // Blocks of 65536 photons, each stratified over position, direction and choice together.
-    val rng = PathRng(index >> 16u32, 0x7a5cu32, hash32(frame.seed +% 0x7f4a7c15u32), index & 65535u32)
+    val rng = PathRng(index >> 16u32, 0x7a5cu32, hash32((frame.seed +% 0x7f4a7c15u32) ^ (frame.first *% 0x9e3779b9u32)), index & 65535u32)
     val head = photons[0u32]
     val pickU = sample2(blueNoise, rng, 160u32)
     var li = 0u32
@@ -1931,7 +1936,7 @@ fun wfPhoton(@builtin(global_invocation_id) gid: UInt3, @specialize(0) feats: U3
             }
           }
           val dim = 10u32 +% step *% 4u32
-          val e = glassScatter(feats, mg, mat, d, th.t, surf.point, shadeN, surf.geom, orientedGeom, entering, lambda, committed,
+          val e = glassScatter(feats, mg, mat, d, th.t, surf.point, shadeN, surf.geom, orientedGeom, entering, lambda,
                                frame.animTime, sample2(blueNoise, rng, dim +% 2u32), rand1(blueNoise, rng, dim +% 3u32), rand1(blueNoise, rng, 223u32))
           val reflected = e.reflected != 0u32
           beta = beta * e.weight
@@ -1964,9 +1969,10 @@ fun wfPhoton(@builtin(global_invocation_id) gid: UInt3, @specialize(0) feats: U3
               val x = ((dot(dc, right) / frame.tanX - frame.shiftX) + 1.0) * 0.5 * F32(frame.width)
               val y = (1.0 - (dot(dc, up) / frame.tanY - frame.shiftY)) * 0.5 * F32(frame.height)
               if (x >= 0.0 && y >= 0.0 && x < F32(frame.width) && y < F32(frame.height)) {
-                // A photon per pixel and sample: the sum over all of them is the pixel's sum of samples.
+                // frame.samples photons per pixel and sample: their sum is the pixel's sum of samples.
                 val cosT = along / dist
-                val w = beta * (1.0 / (4.0 * frame.tanX * frame.tanY * dist * dist * cosT * cosT * cosT))
+                if ((feats & 32u32) != 0u32 && committed) { beta = beta * specWeight(lambda) }
+                val w = beta * (1.0 / (F32(frame.samples) * 4.0 * frame.tanX * frame.tanY * dist * dist * cosT * cosT * cosT))
                 val look = v * (1.0 / dist)
                 paths[k] = PathState(eye.x, eye.y, eye.z, 1.0, look.x, look.y, look.z, 0.0, w.x, w.y, w.z, 0.0, 0.0, 0.0, 0.0, 0.0,
                                      -d.x, -d.y, -d.z, dist, 0.0, 0.0, fStraight() | fSpecular() | counts,
@@ -2025,7 +2031,7 @@ fun wfDeposit(@builtin(global_invocation_id) gid: UInt3, @binding(0) frame: &Fra
 
 // Previous-camera pixel of a world point, for motion vectors (pinhole, lens shift).
 // An instance's motion: this frame's world position to the last frame's.
-@gpu data Moved(val x: Float3, val y: Float3, val z: Float3, val t: Float3) // 48 B
+@gpu data Moved(val x: Float3, val y: Float3, val z: Float3, val t: Float3) // 64 B
 @gpu fun prevPixel(f: FrameUniforms, p: Float3): Float2 {
   val v = p - Float3(f.pPosX, f.pPosY, f.pPosZ)
   val z = max(dot(v, Float3(f.pFwdX, f.pFwdY, f.pFwdZ)), 0.000001)

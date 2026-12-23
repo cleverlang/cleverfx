@@ -113,7 +113,7 @@ fun meshSetting(key: &String, deform: Bool): Bool {
 
 // the keys a statement kind allows, or null for an unknown kind
 fun allowedKeys(kind: &String): String? {
-  if (kind == "camera") { return "pos target lens fstop focus shift bokeh roll shutter" }
+  if (kind == "camera") { return "pos target lens fstop focus shift bokeh roll shutter clipstart clipend" }
   if (kind == "animate") { return "pos target lens focus roll shutter" }
   if (kind == "sky") { return "zenith nadir" }
   if (kind == "sunsky") { return "sundir suncolor sunradius turbidity clouds exposure" }
@@ -160,7 +160,7 @@ private fun inWords(words: &String, key: &String): Bool {
 }
 
 fun keys3(): String = "pos target focus zenith nadir col emit absorb sss_col transtint c lo hi half a b u v loc aim rad scale sundir suncolor color patcol2 anisoaxis sheencol sssradius albedo"
-fun keys1(): String = "lens fstop bokeh roll diffuse glossy transmission total clamp direct reach smooth rr rough ior coat coatrough coatfacing waveamp wavescale flowspeed sss bump bumpscale r rib major minor power mat axis shutter path tex norm strength sunradius turbidity clouds exposure density heightfalloff sunscatter pattern patscale wetness filmnm abbe filmior filmvar trans leafvar clear edge radial tilt vary cone blend albedomap normalmap roughmap texscale triplanar aniso anisorot anisomode sheen sheenrough subsurface sssscale sssaniso up fallback start speed g ms res freq time radius rise growth life"
+fun keys1(): String = "lens fstop bokeh roll clipstart clipend diffuse glossy transmission total clamp direct reach smooth rr rough ior coat coatrough coatfacing waveamp wavescale flowspeed sss bump bumpscale r rib major minor power mat axis shutter path tex norm strength sunradius turbidity clouds exposure density heightfalloff sunscatter pattern patscale wetness filmnm abbe filmior filmvar trans leafvar clear edge radial tilt vary cone blend albedomap normalmap roughmap texscale triplanar aniso anisorot anisomode sheen sheenrough subsurface sssscale sssaniso up fallback start speed g ms res freq time radius rise growth life"
 fun keys0(): String = "light flip norefl noshadow caustics nocam oneside nosmooth soft unshadowed beckmann"
 
 // how many values follow a key (OPTIONS in tools/lint.py): null for a key with no entry
@@ -189,6 +189,7 @@ fun irFields(kind: &String, tokens: &Buf<String>, from: U64): Result<Fields, Fai
     val key = tokens[index].share()
     val ok = inWords(allowed, key) || (geometric &&
       (key == "mat" || key == "rib" || key == "norefl" || key == "noshadow" || key == "caustics"))
+    if (kind == "camera" && key == "ortho") { return Err(bad("orthographic cameras are not rendered yet; use a long lens from far away")) }
     if (!ok) { return Err(bad("unknown ${kind} key '${key}'")) }
     var count = 0u64
     if (key == "size") {
@@ -264,13 +265,11 @@ data SplitIr(val ir: Bytes, val assets: IrAssets)
 
 // Ordinary scene IR and the embedded OBJ texts by asset id (`split_assets`). Line numbers of
 // the returned IR count only the lines outside asset blocks, as in the Python tools.
-fun splitAssets(ir: &Bytes): Result<SplitIr, String> {
+fun splitAssets(ir: &Buf<U8>): Result<SplitIr, String> {
   val header = b"#@cleverfx-obj "
   val endMark = b"#@cleverfx-end"
   if (bytesFind(ir, header, 0u64) == null) {
-    var copy = Bytes()
-    copy.append(ir)
-    return Ok(SplitIr(copy, IrAssets(Buf<String>(), Buf<Bytes>())))
+    return Ok(SplitIr(ir.share(), IrAssets(Buf<String>(), Buf<Bytes>())))
   }
   var scene = Bytes()
   var ids = Buf<String>()
@@ -281,8 +280,7 @@ fun splitAssets(ir: &Bytes): Result<SplitIr, String> {
   var start = 0u64
   while (start < ir.len) decreases (ir.len - start) {
     // one line with its line break
-    var end = start
-    while (end < ir.len && ir[end] != 10u8) decreases (ir.len - end) { end = end + 1u64 }
+    val end = ir.findByte(10u8, start)
     val next = if (end < ir.len) end + 1u64 else end
     // content without \n and \r
     var stop = end
@@ -328,13 +326,13 @@ fun inlineAssetId(path: &String): String? {
 // A scene file's text split at the stream marker: the IR and the embedded NDJSON stream.
 data SceneText(val ir: Bytes, val stream: Bytes)
 
-fun splitStream(raw: &Bytes): SceneText {
+fun splitStream(raw: &Buf<U8>): SceneText {
   val marker = streamMarker()
   val at = bytesFind(raw, marker, 0u64)
   var ir = Bytes()
   var stream = Bytes()
   if (at == null) {
-    ir.append(raw)
+    ir = raw.share()
   } else {
     ir.append(raw.sub(0u64, at))
     val from = at + marker.len

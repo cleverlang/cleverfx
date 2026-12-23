@@ -7,6 +7,7 @@
 set -euo pipefail
 
 VERSION="${CFX_VERSION:-0.1.0-preview}"
+[[ "$VERSION" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || { echo "package_preview: CFX_VERSION must be a plain name" >&2; exit 1; }
 ARCH="$(uname -m)"
 OS="$(uname -s | tr '[:upper:]' '[:lower:]')"
 [[ "$OS" == "darwin" ]] && OS="macos"
@@ -32,7 +33,7 @@ fi
 [[ -n "$TC_ROOT" && -d "$TC_ROOT/lib/std" ]] || die "CleverLang stdlib not found (set CLEVER_TOOLCHAIN to dir containing lib/std)"
 
 # Ensure runtime binaries and metallibs are built and up-to-date
-[[ -x out/cleverfx_core && -x out/cleverfx-rt && -x out/cleverfx-cli && -x out/cleverfx-live ]] || die "missing out/ binaries; run CLEVER_BIN=... ./cleverfx build first"
+[[ -x out/cleverfx_core && -x out/cleverfx-rt && -x out/cleverfx-cli && -x out/cleverfx-live && -x out/cleverfx-import ]] || die "missing out/ binaries; run CLEVER_BIN=... ./cleverfx build first"
 mcount=$(find out/build -maxdepth 1 -name '*.metallib' | wc -l | tr -d ' ')
 (( mcount >= 17 )) || die "expected 17 metallibs in out/build, found $mcount"
 
@@ -47,7 +48,7 @@ clang -O2 -fobjc-arc -Wall -Wno-deprecated-declarations -Iruntime runtime/clever
 # Rebuild release cleverfx-cli
 echo "[2/5] Building release cleverfx-cli..."
 mkdir -p out/build/cli
-"$CLEVER" build cli --target exe --release --no-lock -o out/build/cli >/dev/null
+CLEVER_TV=off "$CLEVER" build cli --target exe --release --no-lock -o out/build/cli >/dev/null
 cp out/build/cli/cleverfx_cli out/cleverfx-cli
 
 # Locate OIDN Metal dylibs
@@ -76,7 +77,10 @@ fi
 
 STAGE_NAME="cleverfx-${VERSION}-${OS}-${ARCH}"
 STAGE="$ROOT/dist/$STAGE_NAME"
-rm -rf "$STAGE"
+if [[ -e "$STAGE" || -L "$STAGE" ]]; then
+  old=$(mktemp -d "$ROOT/dist/old.XXXXXX"); mv "$STAGE" "$old/"
+  echo "package_preview: moved the earlier bundle to $old"
+fi
 mkdir -p \
   "$STAGE/bin" \
   "$STAGE/lib" \
@@ -91,6 +95,7 @@ chmod +x "$STAGE/bin/cleverfx"
 cp "$ROOT/out/cleverfx-cli" "$STAGE/bin/cleverfx-cli"
 cp "$ROOT/out/cleverfx-rt" "$STAGE/bin/cleverfx-rt"
 cp "$ROOT/out/cleverfx-live" "$STAGE/bin/cleverfx-live"
+cp "$ROOT/out/cleverfx-import" "$STAGE/bin/cleverfx-import"
 cp "$ROOT/out/cleverfx_core" "$STAGE/bin/cleverfx_core"
 cp "$CLEVER" "$STAGE/bin/clever"
 chmod +x "$STAGE/bin/cleverfx-cli" "$STAGE/bin/cleverfx-rt" "$STAGE/bin/cleverfx_core" "$STAGE/bin/clever"
@@ -130,8 +135,6 @@ for ex in poly_workshop fur_creature; do
   cp "$ROOT/examples/$ex/clever.toml" "$STAGE/share/cleverfx/examples/$ex/"
   cp "$ROOT/examples/$ex/src/main.clvr" "$STAGE/share/cleverfx/examples/$ex/src/"
 done
-mkdir -p "$STAGE/share/cleverfx/tools"
-cp "$ROOT/tools/blend_import.py" "$STAGE/share/cleverfx/tools/"
 cp "$ROOT/SPEC.md" "$STAGE/share/cleverfx/SPEC.md"
 cp "$ROOT/SKILL.md" "$STAGE/share/cleverfx/SKILL.md"
 cp "$ROOT/viewport/index.html" "$STAGE/share/cleverfx/viewport/index.html"
@@ -145,12 +148,37 @@ set -euo pipefail
 SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PREFIX="${1:-${CLEVERFX_PREFIX:-$HOME/.local/cleverfx}}"
 BIN_LINK_DIR="${CLEVERFX_BIN_DIR:-$HOME/.local/bin}"
+ITEMS=(bin lib share toolchain.toml README-PREVIEW.md THIRD_PARTY_NOTICES.md)
+die() { echo "install.sh: $*" >&2; exit 1; }
+
+# Only what an earlier CleverFX put there may be replaced: a folder of its own, with nobody else's programs in it.
+ours() {
+  [[ ! -L "$1" && -x "$1/bin/cleverfx" && -x "$1/bin/cleverfx-cli" && -d "$1/share/cleverfx" && -f "$1/toolchain.toml" ]] &&
+    [[ "$(ls -A "$1/share")" == cleverfx && -z "$(ls -A "$1/bin" | grep -vxE 'clever|cleverfx([-_].*)?')" ]]
+}
+[[ "$PREFIX" == /* ]] || PREFIX="$PWD/$PREFIX"
+while [[ "$PREFIX" == ?*/ ]]; do PREFIX=${PREFIX%/}; done
+if [[ -e "$PREFIX" || -L "$PREFIX" ]]; then
+  ours "$PREFIX" || die "$PREFIX exists and is not a CleverFX install. Nothing was changed. Choose another folder: install.sh DIR"
+fi
+[[ -L "$BIN_LINK_DIR/cleverfx" || ! -e "$BIN_LINK_DIR/cleverfx" ]] || die "$BIN_LINK_DIR/cleverfx exists and is not a link. Nothing was changed."
 
 echo "Installing CleverFX into $PREFIX ..."
-rm -rf "$PREFIX"
-mkdir -p "$PREFIX" "$BIN_LINK_DIR"
-cp -R "$SRC/bin" "$SRC/lib" "$SRC/share" "$SRC/toolchain.toml" "$SRC/README-PREVIEW.md" "$SRC/THIRD_PARTY_NOTICES.md" "$PREFIX/"
-ln -sf "$PREFIX/bin/cleverfx" "$BIN_LINK_DIR/cleverfx"
+mkdir -p "$(dirname "$PREFIX")" "$BIN_LINK_DIR"
+# The new version is complete beside the old one before anything moves. Whatever else is in the folder stays.
+WORK=$(mktemp -d "$(dirname "$PREFIX")/.cleverfx-XXXXXX")
+moving=0
+trap '[[ $moving == 0 ]] && rm -rf -- "$WORK" || echo "install.sh: stopped half way. The earlier version is in $WORK/old" >&2' EXIT
+mkdir "$WORK/new" "$WORK/old"
+for i in "${ITEMS[@]}"; do cp -R "$SRC/$i" "$WORK/new/"; done
+moving=1
+mkdir "$PREFIX" 2>/dev/null || ours "$PREFIX" || { moving=0; die "$PREFIX was made by something else meanwhile. Nothing was changed."; }
+for i in "${ITEMS[@]}"; do
+  [[ ! -e "$PREFIX/$i" ]] || mv "$PREFIX/$i" "$WORK/old/"
+  mv "$WORK/new/$i" "$PREFIX/"
+done
+moving=0
+ln -sfn "$PREFIX/bin/cleverfx" "$BIN_LINK_DIR/cleverfx"
 
 echo ""
 "$PREFIX/bin/cleverfx" doctor
@@ -162,6 +190,12 @@ case ":$PATH:" in
 esac
 echo "Install agent skill:  cleverfx install-skill"
 echo "Create your first shot:  cleverfx init my-shot && cleverfx preview my-shot --strict --out my-shot/preview.png"
+# Optional, and last: CleverFX is installed whatever happens here, Ctrl-C included.
+if [[ -z "${CLEVERFX_NO_WARM:-}" ]]; then
+  trap : INT
+  "$PREFIX/bin/cleverfx" warm || echo "Kernels were not compiled ahead, so each kind of scene starts slower the first time. Try again with: cleverfx warm"
+fi
+exit 0
 EOF
 chmod +x "$STAGE/install.sh"
 

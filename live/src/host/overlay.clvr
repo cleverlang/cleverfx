@@ -55,7 +55,7 @@ fun overlay(canvas: &mut Canvas2D, t: &Buf<String>, q: Shot, time: F64, length: 
     if (speed > local) { text = strRange(
       text.utf8,
       0,
-      (local / speed * text.utf8.len.toF64()).ceil().truncU64()
+      whole((local / speed * text.utf8.len.toF64()).ceil())
     ) }
     val weight = arg(t, "weight")
     val face =
@@ -92,7 +92,7 @@ fun overlay(canvas: &mut Canvas2D, t: &Buf<String>, q: Shot, time: F64, length: 
 }
 data Picture(val at: U64, val w: U64, val h: U64)
 fun addPicture(ink: &mut Buf<U8>, base: U64, b: &Bytes): Result<Picture, String> {
-  val img = decodePicture(b)?
+  val img = decodePicture(b, 16777216)?
   val p = Picture(base + ink.len / 4, img.w.toU64(), img.h.toU64())
   if (p.at + p.w * p.h > 16777216) { return Err("canvas atlas too large") }
   for (i in 0u64 until p.w * p.h) {
@@ -121,8 +121,10 @@ fun canvasWords(items: &mut Buf<U8>, pics: &mut Buf<Picture>, hex: &Bytes): Resu
   }
   for (i in 0u64 until hex.len / 128) {
     val k = first + i * 16
-    if (word(items, k) == 6 && real(items, k + 11) < 1.0f64) {
-      val id = real(items, k + 10).truncU64()
+    // The place and size of a picture among the texels are given here only: the kernel reads there unchecked.
+    if (word(items, k) == 6) {
+      if (!(real(items, k + 11) < 1.0f64)) { return Err("invalid canvas picture") }
+      val id = whole(real(items, k + 10))
       if (id >= pics.len) { return Err("missing canvas picture") }
       val p = pics[id]
       if (real(items, k + 8) <= 0.0f64) {
@@ -177,7 +179,7 @@ fun draw(s: &Scene, d: &mut Device, h: &mut GpuDevice, e: &mut GpuEncoder, fs: &
     d.atlas.sub(16, base * 4)
   )) ||
       (ink.len > 0 && !h.bufferWrite(d.ids[R_ATLAS], base * 4, ink)) ||
-      !upload(d, h, R_HEAD, head) || !upload(d, h, R_ITEMS, all) ||
+      !upload(d, h, e, R_HEAD, head) || !upload(d, h, e, R_ITEMS, all) ||
       !bindAt(d, h, CANVAS, b"head", R_HEAD, 0) || !bindAt(d, h, CANVAS, b"items", R_ITEMS, 0) ||
       !bindAt(d, h, CANVAS, b"atlas", R_ATLAS, 0) ||
       !bindAt(d, h, CANVAS, b"out", R_OUT, 0)) { return Err(failure(h)) }

@@ -70,7 +70,7 @@ private fun glyphMesh(outline: &Bytes, size: F32, depth: F32, bevel: F32,
       ends.push(points.len.truncU32())
     } else if (c == 124u8) {
       ends.push(points.len.truncU32())
-      var part = extrudeContours(points, ends, depth, bevel)
+      var part = extrudeFacets(points, ends, depth, bevel)
       part.translate(offset)
       mesh.merge(part)
       points = Buf<Vec2>(); ends = Buf<U32>()
@@ -82,81 +82,137 @@ private fun glyphMesh(outline: &Bytes, size: F32, depth: F32, bevel: F32,
     }
   }
   ends.push(points.len.truncU32())
-  var part = extrudeContours(points, ends, depth, bevel)
+  var part = extrudeFacets(points, ends, depth, bevel)
   part.translate(offset)
   mesh.merge(part)
   width
 }
 
-private fun t3Area(g: &TtfGlyph, first: U64, end: U64): F32 {
+// A polyline with the outline's own directions: at each point the unit normals, away from the fill,
+// of the outline as it arrives (into) and as it leaves (away). They differ at corners only.
+private data TtfRim(val points: Buf<Vec2>, val into: Buf<Vec2>, val away: Buf<Vec2>)
+
+private fun outwards(dx: F32, dy: F32): Vec2 {
+  val l = (dx * dx + dy * dy).sqrt()
+  if (l > 0.0f32) { Vec2(dy / l, -dx / l) } else { Vec2(0.0f32, 0.0f32) }
+}
+
+// How far along its sides a bevel of width `bevel` eats into the corner between two directions; the
+// fill is on the left, so only a left turn is a convex corner.
+private fun cornerReach(into: Vec2, away: Vec2, bevel: F32): F32 {
+  val turn = into.x * away.y - into.y * away.x
+  if (turn <= 0.0f32) { return 0.0f32 }
+  val half = turn / geoMax(1.0f32 + into.x * away.x + into.y * away.y, 0.05f32)
+  1.3f32 * bevel * geoMin(half, 4.0f32)
+}
+
+// Contour k of an outline, scaled by `cell`, within `tol` glyph units and turning by at most 0.1 radians
+// a piece. No point lies closer to a corner than its bevel reaches (in glyph units), or the bevel
+// would have to shrink.
+private fun rimOf(g: &TtfCurves, k: U64, cell: F32, tol: F32, bevel: F32): TtfRim {
+  val start = if (k == 0u64) { 0u64 } else { g.ends[k - 1u64].toU64() }
+  val end = g.ends[k].toU64()
+  var rim = TtfRim(Buf<Vec2>(), Buf<Vec2>(), Buf<Vec2>())
+  var nodeInto = Buf<Vec2>()
+  var nodeAway = Buf<Vec2>()
+  for (i in start until end) {
+    val j = if (i + 1u64 < end) { i + 1u64 } else { start }
+    val h = if (i > start) { i - 1u64 } else { end - 1u64 }
+    val bent = g.quad[i] == 1u8 && (g.cx[i] != g.xs[i] || g.cy[i] != g.ys[i])
+    val arc = g.quad[h] == 1u8 && (g.cx[h] != g.xs[i] || g.cy[h] != g.ys[i])
+    var into = if (arc) { outwards(g.xs[i] - g.cx[h], g.ys[i] - g.cy[h]) } else { outwards(g.xs[i] - g.xs[h], g.ys[i] - g.ys[h]) }
+    var away = if (bent) { outwards(g.cx[i] - g.xs[i], g.cy[i] - g.ys[i]) } else { outwards(g.xs[j] - g.xs[i], g.ys[j] - g.ys[i]) }
+    if (g.sharp[i] == 0u8) {
+      val mean = outwards(-(into.y + away.y), into.x + away.x)
+      into = mean
+      away = mean
+    }
+    nodeInto.push(into); nodeAway.push(away)
+  }
+  for (i in start until end) {
+    val j = if (i + 1u64 < end) { i + 1u64 } else { start }
+    val into = nodeInto[i - start]
+    val away = nodeAway[i - start]
+    rim.points.push(Vec2(g.xs[i] * cell, g.ys[i] * cell)); rim.into.push(into); rim.away.push(away)
+    if (g.quad[i] == 1u8) {
+      val near = cornerReach(into, away, bevel)
+      val far = cornerReach(nodeInto[j - start], nodeAway[j - start], bevel)
+      val pieces = curvePieces(g.xs[i], g.ys[i], g.cx[i], g.cy[i], g.xs[j], g.ys[j], tol, 0.1f32, 64u32)
+      for (q in 1u32 until pieces) {
+        val t = q.toF32() / pieces.toF32()
+        val u = 1.0f32 - t
+        val n = outwards(u * (g.cx[i] - g.xs[i]) + t * (g.xs[j] - g.cx[i]), u * (g.cy[i] - g.ys[i]) + t * (g.ys[j] - g.cy[i]))
+        val x = u * u * g.xs[i] + 2.0f32 * u * t * g.cx[i] + t * t * g.xs[j]
+        val y = u * u * g.ys[i] + 2.0f32 * u * t * g.cy[i] + t * t * g.ys[j]
+        val ax = x - g.xs[i]
+        val ay = y - g.ys[i]
+        val bx = x - g.xs[j]
+        val by = y - g.ys[j]
+        if (ax * ax + ay * ay >= near * near && bx * bx + by * by >= far * far) {
+          rim.points.push(Vec2(x * cell, y * cell)); rim.into.push(n); rim.away.push(n)
+        }
+      }
+    }
+  }
+  rim
+}
+
+private fun t3Area(p: &Buf<Vec2>): F32 {
   var twice = 0.0f32
-  for (i in first until end) {
-    val j = if (i + 1u64 < end) { i + 1u64 } else { first }
-    twice += g.xs[i] * g.ys[j] - g.xs[j] * g.ys[i]
+  for (i in 0u64 until p.len) {
+    val j = if (i + 1u64 < p.len) { i + 1u64 } else { 0u64 }
+    twice += p[i].x * p[j].y - p[j].x * p[i].y
   }
   twice * 0.5f32
 }
 
-private fun t3Inside(g: &TtfGlyph, first: U64, end: U64, px: F32, py: F32): Bool {
+private fun t3Inside(p: &Buf<Vec2>, x: F32, y: F32): Bool {
   var inside = false
-  for (i in first until end) {
-    val j = if (i > first) { i - 1u64 } else { end - 1u64 }
-    val xi = g.xs[i]
-    val yi = g.ys[i]
-    val xj = g.xs[j]
-    val yj = g.ys[j]
-    if ((yi > py) != (yj > py) && px < (xj - xi) * (py - yi) / (yj - yi) + xi) { inside = !inside }
+  for (i in 0u64 until p.len) {
+    val a = p[i]
+    val b = p[if (i > 0u64) { i - 1u64 } else { p.len - 1u64 }]
+    if ((a.y > y) != (b.y > y) && x < (b.x - a.x) * (y - a.y) / (b.y - a.y) + a.x) { inside = !inside }
   }
   inside
 }
 
-// Extrude a baked glyph: contours wound like the largest one are solids, the others are holes
-// of the smallest solid around them. Overlapping solids are extruded separately; a path tracer
-// renders their union.
-private fun faceGlyphMesh(g: &TtfGlyph, cell: F32, depth: F32, bevel: F32, offset: Vec3, mesh: &mut TriMesh) {
-  val n = g.ends.len
-  if (n == 0u64) { return }
-  var firsts = Buf<U64>()
+// Extrude a baked glyph. Its outlines no longer overlap: anticlockwise ones are solids, the others
+// are holes of the smallest solid around them.
+private fun faceGlyphMesh(g: &TtfCurves, cell: F32, depth: F32, bevel: F32, tol: F32, offset: Vec3, mesh: &mut TriMesh) {
+  var rims = Buf<TtfRim>()
   var areas = Buf<F32>()
-  var biggest = 0u64
-  var prev = 0u64
-  for (k in 0u64 until n) {
-    val end = g.ends[k].toU64()
-    firsts.push(prev)
-    areas.push(t3Area(g, prev, end))
-    if (areas[k].abs() > areas[biggest].abs()) { biggest = k }
-    prev = end
+  for (k in 0u64 until g.ends.len) {
+    val rim = rimOf(g, k, cell, tol, bevel / cell)
+    areas.push(t3Area(rim.points))
+    rims.push(rim)
   }
-  val solidSign = areas[biggest] > 0.0f32
   var owner = Buf<U64>()
-  for (k in 0u64 until n) {
-    var best = n
-    if ((areas[k] > 0.0f32) != solidSign) {
-      val end = g.ends[k].toU64()
-      val mx = (g.xs[firsts[k]] + g.xs[firsts[k] + 1u64]) * 0.5f32
-      val my = (g.ys[firsts[k]] + g.ys[firsts[k] + 1u64]) * 0.5f32
-      for (o in 0u64 until n) {
-        if ((areas[o] > 0.0f32) == solidSign && t3Inside(g, firsts[o], g.ends[o].toU64(), mx, my)) {
-          if (best == n || areas[o].abs() < areas[best].abs()) { best = o }
+  for (k in 0u64 until rims.len) {
+    var best = rims.len
+    if (areas[k] < 0.0f32) {
+      val a = rims[k].points[0u64]
+      val b = rims[k].points[1u64]
+      val m = Vec2((a.x + b.x) * 0.5f32, (a.y + b.y) * 0.5f32)
+      for (o in 0u64 until rims.len) {
+        if (areas[o] > 0.0f32 && t3Inside(rims[o].points, m.x, m.y)) {
+          if (best == rims.len || areas[o] < areas[best]) { best = o }
         }
       }
-      if (end == 0u64) { best = n }
     }
     owner.push(best)
   }
-  for (k in 0u64 until n) {
-    if ((areas[k] > 0.0f32) == solidSign) {
-      var points = Buf<Vec2>()
+  for (k in 0u64 until rims.len) {
+    if (areas[k] > 0.0f32) {
+      var rim = rims[k].share()
       var ends = Buf<U32>()
-      for (i in firsts[k] until g.ends[k].toU64()) { points.push(Vec2(g.xs[i] * cell, g.ys[i] * cell)) }
-      ends.push(points.len.truncU32())
-      for (h in 0u64 until n) {
+      ends.push(rim.points.len.truncU32())
+      for (h in 0u64 until rims.len) {
         if (owner[h] == k) {
-          for (i in firsts[h] until g.ends[h].toU64()) { points.push(Vec2(g.xs[i] * cell, g.ys[i] * cell)) }
-          ends.push(points.len.truncU32())
+          rim.points.append(rims[h].points); rim.into.append(rims[h].into); rim.away.append(rims[h].away)
+          ends.push(rim.points.len.truncU32())
         }
       }
-      var part = extrudeContours(points, ends, depth, bevel)
+      var part = extrudeOutline(rim.points, ends, rim.into, rim.away, depth, bevel)
       part.translate(offset)
       mesh.merge(part)
     }
@@ -165,15 +221,17 @@ private fun faceGlyphMesh(g: &TtfGlyph, cell: F32, depth: F32, bevel: F32, offse
 
 // Extruded text, cap height `size`, front face at z = depth, baseline at y = 0.
 // `font` is a FACE_* constant: FACE_SANS (Sora SemiBold) unless given; FACE_GEO is the original
-// geometric capitals.
+// geometric capitals. `detail` sets how finely curves are cut: at 1 they stay within 1/4700 of the
+// cap height; 0.1 makes a tenth of that precision do, for long texts seen from afar.
 fun text3d(text: String, size: F32 = 1.0f32, depth: F32 = 0.2f32, bevel: F32 = 0.03f32,
-    font: U8 = 1u8): TriMesh {
+    font: U8 = 1u8, detail: F32 = 1.0f32): TriMesh {
   val blob = faceData(font)
   if (font != FACE_GEO && blob.len > 0u64) {
     var mesh = TriMesh()
     if (size <= 0.0f32 || depth <= 0.0f32 || bevel < 0.0f32 ||
         !geoFinite(size) || !geoFinite(depth) || !geoFinite(bevel)) { return mesh }
     val cell = size / 14.0f32
+    val tol = 0.003f32 / (if (detail > 0.01f32) { detail } else { 0.01f32 })
     val source = text.utf8
     var x = 0.0f32
     var y = 0.0f32
@@ -183,8 +241,8 @@ fun text3d(text: String, size: F32 = 1.0f32, depth: F32 = 0.2f32, bevel: F32 = 0
         x = 0.0f32
         y -= size * 1.35f32
       } else if (c >= 32u8 && c <= 126u8) {
-        val g = faceGlyphIn(blob, c)
-        faceGlyphMesh(g, cell, depth, bevel, Vec3(x, y, 0.0f32), mesh)
+        val g = faceCurvesIn(blob, c)
+        faceGlyphMesh(g, cell, depth, bevel, tol, Vec3(x, y, 0.0f32), mesh)
         x += g.advance * cell
         if (i + 1u64 < source.len) { x += faceKernIn(blob, c, source[i + 1u64]) * cell }
       }

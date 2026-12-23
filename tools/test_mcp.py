@@ -63,13 +63,13 @@ def check_tools(client):
 
     listing = client.request("tools/list")
     assert [tool["name"] for tool in listing["tools"]] == [
-        "spec", "inspect", "preview", "render", "render_view", "pick", "ask", "live"]
-    # Each byte-level BPE token consumes at least one byte. This upper bound
-    # requires no tokenizer package and guarantees fewer than 2250 tokens
-    # (v1 had four tools under 900; v2 adds render_view, pick and ask; v3 adds live).
+        "load", "edit", "render", "vary", "see", "ask", "inspect", "lint", "animate", "import", "spec",
+        "preview", "render_view", "pick", "live"]
+    # An agent pays for this list in every conversation: the budget is 2250 tokens. 864 bytes of it once
+    # measured 212 tokens (BENCH_P3_AGENT.md), so 5600 bytes are about 1400.
     size = len(json.dumps(listing, separators=(",", ":")).encode("utf-8"))
-    assert size < 2250, f"tool schema exceeds the byte-level token bound: {size}"
-    print(f"tools/list PASS ({size} bytes, <2250 tokens)")
+    assert size < 5600, f"tool schema is over its budget: {size}"
+    print(f"tools/list PASS ({size} bytes, <5600)")
 
     spec = client.call("spec")
     assert not spec["isError"] and spec["content"][0]["text"] == (ROOT / "SPEC.md").read_text(), spec
@@ -95,12 +95,28 @@ def check_tools(client):
     path = Path(shot["path"])
     try:
         assert path.stat().st_size > 0 and shot["ms"] > 0, shot
-        assert shot["oracle"]["ok"] and shot["oracle"]["issues"] == [], shot
-        assert shot["oracle"]["edge"] > 0 and shot["oracle"]["p05"] < shot["oracle"]["p95"], shot
     finally:
         path.unlink(missing_ok=True)
-        path.parent.rmdir()
-    print(f"preview PASS ({shot['ms']} ms, oracle {json.dumps(shot['oracle'], separators=(',', ':'))})")
+    oracle = shot.get("oracle")  # judged last, so that it hides nothing
+    print(f"preview PASS ({shot['ms']} ms)")
+
+    # Strict, the default of `preview`, refuses what is beyond doubt. Dark is not black: one bright dot, or dusk, passes.
+    scene = "camera pos 0 -4 1 target {to} lens 50\nsky zenith {sky} nadir {sky}\nmaterial m plastic col 0.5 0.3 0.2\nmaterial e emit emit 5 5 5\nsphere c 0 0 0 r {r} mat {m}\n"
+    dark, inside = dict(sky="0 0 0", to="0 0 0", r=1, m="m"), dict(w=640, h=360, spp=4)
+    with tempfile.TemporaryDirectory(prefix="cfx-mcp-test-") as work:
+        work = Path(work).resolve()
+        for name, change, args, fault in (("unlit", {}, {}, "is black"), ("night", {"sky": ".002 .002 .002"}, {}, "is black"),
+                                          ("dusk", {"sky": ".02 .02 .03"}, {}, None), ("one bright dot", {"m": "e", "r": .02}, {}, None),
+                                          ("nothing in view", {"sky": ".3 .3 .3", "to": "0 -9 1"}, {}, "is empty"),
+                                          ("overexposed", {"m": "e"}, {"exposure": 4}, "is overexposed"),
+                                          ("unlit, not strict", {}, {"strict": False}, None), ("unlit film", {}, {"out": str(work / "f.mp4"), "frames": 3}, "is black")):
+            (work / "s.cfx").write_text(scene.format(**{**dark, **change}))
+            got = client.call("preview", {"path": str(work / "s.cfx"), "out": str(work / "o.png"), **inside, **args})
+            said = got["structuredContent"].get("error", "")
+            assert got["isError"] == bool(fault) and (fault or "") in said and ('"strict": false' in said) == bool(fault), (name, got)
+            assert set(got["structuredContent"]["oracle"]) >= {"ok", "issues", "luma", "edge"}, (name, got)
+        assert not list((ROOT / "out/mcp").glob("*-middle.png"))
+    print("strict PASS (black, empty and overexposed refused; dusk and one bright dot pass)")
 
     # v2: warm session tools
     first = client.call("render_view", {**VAULT, "profile": "fast"})
@@ -145,6 +161,8 @@ def check_tools(client):
     for r in (before, hidden, after):
         Path(r["out"]).unlink()
     print(f"live PASS (edited frame {hidden['ms']:.0f} ms)")
+    assert oracle and oracle["ok"] and oracle["issues"] == [] and oracle["edge"] > 0 and oracle["p05"] < oracle["p95"], \
+        f"preview returns no oracle verdict (strict sees clipping only, not a black picture): {oracle}"
 
 
 def main():

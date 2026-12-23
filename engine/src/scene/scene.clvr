@@ -623,7 +623,10 @@ fun assemble(pIn: &Buf<F32>, l: &Buf<F32>, m: &Buf<F32>, cam: Cam, w: U32, h: U3
 
 // ------------------------------------------------------------------ the kernel's form
 
-fun asBits(s: &mut Buf<F32>, k: U64) { s[k] = F32.fromBits(s[k].truncU32()) }
+// a number from a scene file may be negative, too large or none at all
+fun asBits(s: &mut Buf<F32>, k: U64) {
+  s[k] = F32.fromBits(if (s[k] >= 4294967040.0f32) 4294967040u32 else if (s[k] > 0.0f32) s[k].truncU32() else 0u32)
+}
 fun encodeInts(s: &mut Buf<F32>) {
   val nP = s[0u64].truncU64()
   val nL = s[1u64].truncU64()

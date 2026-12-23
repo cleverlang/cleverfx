@@ -106,6 +106,21 @@ fun readFile(fs: &mut Fs, p: &Paths, abs: &String): Result<Bytes, String> {
   Ok(buf)
 }
 
+// size of a regular file and its first `n` bytes (fewer if it is shorter)
+data FileHead(val size: U64, val bytes: Bytes)
+fun readHead(fs: &mut Fs, p: &Paths, abs: &String, n: U64): FileHead? {
+  val f = p.fs(abs) ?: return null
+  val sz = fs.fileSize(f)
+  val size = when (sz) { is FileSize.Found -> sz.bytes; else -> return null }
+  val h = fs.open(f, 0u64)
+  if (h == 0u64) { return null }
+  var buf = Bytes.zeros(if (size < n) size else n)
+  val got = if (buf.len > 0u64) fs.read(h, buf) else 0u64
+  fs.close(h)
+  if (got != buf.len) { return null }
+  FileHead(size, buf)
+}
+
 // create the directories of `abs` (a directory path) that are missing
 fun makeDirs(fs: &mut Fs, p: &Paths, abs: &String) {
   val comps = pathComponents(abs)
@@ -128,21 +143,67 @@ fun Paths.checkOutput(&this, file: &String): Result<Bool,String> {
   Ok(true)
 }
 
-fun writeFile(fs: &mut Fs, p: &Paths, abs: &String, buf: &Bytes): Result<U64, String> {
-  val f = p.fs(abs) ?: return Err(outsideRoot(p, abs))
+// Whether an output may take the name `abs`: nothing is there yet, or an ordinary file that its owner may write.
+fun checkTarget(fs: &mut Fs, p: &Paths, abs: &String): Result<Bool,String> {
   p.checkOutput(abs)?
-  val parent = pathParent(abs)
-  if (parent != null) { makeDirs(fs, p, parent) }
-  val h = fs.open(f, 1u64)
-  if (h == 0u64) { return Err("cannot write ${abs}") }
+  val st = fs.stat(p.fs(abs) ?: return Err(outsideRoot(p, abs)))
+  if (st == null) { return Ok(true) }
+  if (st.kind == fsKindDir) { return Err("cannot write ${abs}: it is a directory") }
+  if (st.kind == fsKindLink) { return Err("cannot write ${abs}: it is a symbolic link") }
+  if (st.kind != fsKindFile) { return Err("cannot write ${abs}: it is not an ordinary file") }
+  if (st.mode & 128u32 == 0u32) { return Err("cannot write ${abs}: it is write-protected") }
+  Ok(true)
+}
+
+// An output under way. It is written under its final name in a directory made for it alone, beside the target, and
+// takes the target's place once it is whole. Whatever happens in between, nothing here can remove what we did not
+// make: `mkdir` fails on a name in use, `rename` replaces only a file, `remove` takes only a file or an empty
+// directory. Code that clears the way for itself, as the video writer does, gets `file`, where nothing is.
+data Draft(val file: String, val target: String, val dir: Bytes, val from: Bytes, val to: Bytes)
+
+fun draft(fs: &mut Fs, p: &Paths, abs: &String): Result<Draft,String> {
+  checkTarget(fs, p, abs)?
+  val parent = pathParent(abs) ?: return Err("cannot write ${abs}")
+  // A name in use belongs to another writer, or to one that was killed.
+  for (k in 0u64 until 1000u64) {
+    val dir = pathJoin(parent, ".cleverfx-${k}.tmp")
+    val file = pathJoin(dir, pathFileName(abs) ?: "out")
+    val own = p.fs(dir) ?: return Err(outsideRoot(p, abs))
+    if (fs.mkdir(own) == 0u64) {
+      val from = p.fs(file) ?: Bytes()
+      return Ok(Draft(file, abs.share(), own, from, p.fs(abs) ?: Bytes()))
+    }
+    if (k == 0u64) { makeDirs(fs, p, parent) }
+  }
+  Err("cannot write ${abs}: its directory is missing, is not writable, or its path crosses a symbolic link")
+}
+
+fun Draft.drop(&this, fs: &mut Fs) {
+  fs.remove(this.from)
+  fs.remove(this.dir)
+}
+
+fun Draft.done(&this, fs: &mut Fs): Result<Bool,String> {
+  if (fs.rename(this.from, this.to) == 0u64) {
+    fs.remove(this.dir)
+    return Ok(true)
+  }
+  this.drop(fs)
+  Err("cannot write ${this.target}: something else took its place, or the output is missing")
+}
+
+fun writeFile(fs: &mut Fs, p: &Paths, abs: &String, buf: &Bytes): Result<U64, String> {
+  val d = draft(fs, p, abs)?
+  val h = fs.open(d.from, 1u64)
+  if (h == 0u64) { d.drop(fs); return Err("cannot write ${abs}") }
   var put = 0u64
   var go = true
   while (go && put < buf.len) decreases (buf.len - put) {
     val n = fs.write(h, buf.sub(put, buf.len - put))
     if (n == 0u64 || n > buf.len - put) { go = false } else { put = put + n }
   }
-  fs.close(h)
-  if (put != buf.len) { return Err("short write of ${abs}") }
+  if (fs.close(h) != 0u64 || put != buf.len) { d.drop(fs); return Err("short write of ${abs}: is the disk full?") }
+  d.done(fs)?
   Ok(put)
 }
 

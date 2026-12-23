@@ -102,6 +102,7 @@ fun ramp(x: F64): F64 {
   t * t * (3.0f64 - 2.0f64 * t)
 }
 fun noise(p: V3): F64 {
+  if (!(p.x.abs() < 1.0e15f64 && p.y.abs() < 1.0e15f64 && p.z.abs() < 1.0e15f64)) { return 0.0f64 }
   val x = p.x.floor(); val y = p.y.floor(); val z = p.z.floor()
   val a = ramp(p.x - x); val b = ramp(p.y - y); val c = ramp(p.z - z)
   var total = 0.0f64
@@ -195,9 +196,21 @@ fun dust(s: &Scene, t: &Buf<String>): Result<Grid, String> {
     hi = vset(hi, i.truncU32(), vget(lo, i.truncU32()) + dims[i].toF64() * step)
   }
   var values = Buf<F32>.zeros(dims[0] * dims[1] * dims[2])
+  var cells = 0u64
   for (j in 0u64 until puffs.len) {
     val p = puffs[j]
-    for (i in 0u64 until values.len) {
+    // the cells that the puff can reach
+    var from = [0u64; 3]; var to = [0u64; 3]
+    for (i in 0u64 until 3u64) {
+      val a = i.truncU32(); val mid = (vget(p.center, a) - vget(lo, a)) / step; val reach = 1.6f64 * p.radius / step + 2.0f64
+      from[i] = fclamp(mid - reach, 0.0f64, dims[i].toF64()).truncU64(); to[i] = fclamp(mid + reach, 0.0f64, dims[i].toF64()).truncU64()
+    }
+    val wide = to[0] - from[0]; val deep = to[1] - from[1]
+    val count = wide * deep * (to[2] - from[2])
+    cells = cells + count
+    if (cells > 268435456) { return Err("dustpuffs overlap too much: use fewer or smaller puffs, or a lower res") }
+    for (n in 0u64 until count) {
+      val i = from[0] + n % wide + dims[0] * (from[1] + n / wide % deep + dims[1] * (from[2] + n / wide / deep))
       val cell =
         V3((i % dims[0]).toF64(), (i / dims[0] % dims[1]).toF64(), (i / dims[0] / dims[1]).toF64())
       val w = vadd(lo, vmul(vadd(cell, vmul(vone(), 0.5f64)), step))
@@ -255,7 +268,7 @@ fun bake(
   u(vol, at + 21, t.shade.len / 32); u(vol, at + 22, n)
   if (peak > 0.0f64) {
     for (i in 0u64 until g.values.len) {
-      val q = (g.values[i].toF64() * 65535.0f64 / peak + 0.5f64).truncU64()
+      val q = smaller(whole(g.values[i].toF64() * 65535.0f64 / peak + 0.5f64), 65535)
       if (q > 0) {
         heap.storeLe16(start * 4 + i * 2, q.truncU16())
         val x = i % g.dims[0]; val y = i / g.dims[0] % g.dims[1]; val z = i / g.dims[0] / g.dims[1]
@@ -286,7 +299,8 @@ fun bake(
   ); f(t.xf, xf + 28 + i * 5, 1.0f64) }
   t.bits = t.bits | 524288
 }
-fun volumes(t: &mut Tables, s: &Scene, d: &mut Device, h: &mut GpuDevice): Result<Bool, String> {
+fun volumes(t: &mut Tables, s: &Scene, d: &mut Device, h: &mut GpuDevice,
+  e: &mut GpuEncoder): Result<Bool, String> {
   var vol = Bytes.zeros(384); var heap = Bytes()
   var index = 0u64
   var settings = Buf<String>()
@@ -304,6 +318,6 @@ fun volumes(t: &mut Tables, s: &Scene, d: &mut Device, h: &mut GpuDevice): Resul
     }
   }
   if (index < n) { val g = dust(s, settings)?; bake(t, vol, heap, index, n, g, settings) }
-  if (!upload(d, h, R_VOLUMES, vol) || !upload(d, h, R_VOXELS, heap)) { return Err(failure(h)) }
+  if (!upload(d, h, e, R_VOLUMES, vol) || !upload(d, h, e, R_VOXELS, heap)) { return Err(failure(h)) }
   Ok(true)
 }

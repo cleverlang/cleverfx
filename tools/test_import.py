@@ -213,7 +213,7 @@ with tempfile.TemporaryDirectory() as work:
     if run.returncode:
         sys.exit(run.stdout + run.stderr)
     text = (work / "film/src/main.clvr").read_text()
-    for what, pattern in (("an object's keyframes", r"play\(mover\w*, moverKeys"), ("the camera's path", r"lens = eye\[7u64\]"), ("a mesh that bends", r"cfxdeform\?deform=1"), ("particle hair", r"furryFur|FurryFur|furry\w*Fur|furry\w*Part")):
+    for what, pattern in (("an object's keyframes", r"play\((mover\w*), \1Keys, t\)"), ("the camera's path", r"lens = eye\[7u64\]"), ("a mesh that bends", r"cfxdeform\?deform=1"), ("particle hair", r"furryFur|FurryFur|furry\w*Fur|furry\w*Part")):
         check(re.search(pattern, text) is not None, what)
     lint = fx("lint", work / "film")
     check(lint.returncode == 0, "the film's source lints" + ("" if lint.returncode == 0 else ": " + (lint.stdout + lint.stderr)[-600:]))

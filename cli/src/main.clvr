@@ -13,6 +13,7 @@ import self.init.*
 import self.plugin_cmd.*
 import self.viewport.*
 import self.host.*
+import self.slice.*
 
 fun usage(o: &mut Out) {
   o.write(b"cleverfx-cli: CleverFX host tools in CleverLang\n\n")
@@ -22,6 +23,7 @@ fun usage(o: &mut Out) {
   o.write(b"  spec [SCENE] [--json]\n")
   o.write(b"  plugin list|validate|init|fetch|fetch-plan|verify-pin ...\n")
   o.write(b"  prepare RAW_IR WORK_DIR --asset-dir DIR [--shared-assets DIR] [--sandbox]\n")
+  o.write(b"  slice PACKAGE OUT_DIR\n")
   o.write(b"  oracle FILE|- [--strict]\n")
   o.write(b"  lint|inspect SCENE [--stream NDJSON|-] [--frames N] [--json] [--strict]\n")
   o.write(b"  preview | render SCENE [--engine live|auto|classic] [--out FILE] [--strict] [--no-sandbox]\n")
@@ -73,11 +75,12 @@ partial fun main(io: Io): U8 {
   if (cmd == "probe") { return probeMain(out, eout, fs, paths, rest) }
   if (cmd == "gen") { return genMain(out, eout, fs, paths, rest) }
   if (cmd == "oracle") { return oracleMain(out, eout, inp, fs, paths, rest) }
+  if (cmd == "slice") { return sliceMain(out, eout, fs, paths, rest) }
   if (cmd == "prepare") { return prepareMain(out, eout, fs, paths, rest) }
   if (cmd == "init") { return initMain(out, eout, fs, paths, rest) }
   if (cmd == "spec") { return specMain(out, eout, fs, paths, args, rest) }
   if (cmd == "plugin") { return pluginMain(out, eout, fs, paths, args, rest) }
-  if (cmd == "viewport") { return viewportMain(eout, clock, net, fs, paths, args, rest) }
+  if (cmd == "viewport") { return viewportMain(out, eout, clock, net, fs, paths, args, rest) }
   if (cmd == "render" || cmd == "preview") {
     val result = renderMain(out,eout,inp,fs,paths,clock,net,args,rest,cmd == "preview")
     when (result) {
@@ -93,6 +96,18 @@ partial fun main(io: Io): U8 {
       is Ok -> { puts(out,result.value.dir); return 0u8 }
       is Err -> { puts(eout,result.error); return 1u8 }
     }
+  }
+  // The launcher's last step for an output: FROM, a file it made beside TO, takes TO's name.
+  if (cmd == "place") {
+    if (rest.len != 2u64) { puts(eout,"usage: cleverfx-cli place FROM TO"); return 2u8 }
+    val to = paths.abs(rest[1u64])
+    val free = checkTarget(fs,paths,to)
+    when (free) { is Err -> { puts(eout,"cleverfx: ${free.error}"); return 1u8 }; is Ok -> {} }
+    val a = paths.fs(paths.abs(rest[0u64])) ?: Bytes()
+    val b = paths.fs(to) ?: Bytes()
+    if (fs.rename(a,b) == 0u64) { return 0u8 }
+    puts(eout,"cleverfx: cannot write ${to}: something else took its place, or the output is missing")
+    return 1u8
   }
   if (cmd == "now-ms") {
     val ms = clock.now() / 1000000u64

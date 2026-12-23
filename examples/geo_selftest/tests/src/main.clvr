@@ -1,6 +1,7 @@
 package geo_unit
 import std.*
 import cleverfx.*
+import cleverfx.geo.detail.*
 
 private fun expect(out: &mut Out, ok: Bool, name: &Bytes): U64 {
   if (ok) { return 0u64 }
@@ -131,6 +132,20 @@ private fun surfaceTests(out: &mut Out): U64 {
   failed
 }
 
+// The least cosine between an upright triangle's plane and its corners' normals.
+private fun worstSideNormal(m: &TriMesh): F32 {
+  var worst = 1.0f32
+  for (i in 0u64 until m.triangleCount()) {
+    val ids = [m.ia[i].toU64(), m.ib[i].toU64(), m.ic[i].toU64()]
+    val g = geoArea(m.position(ids[0u64]), m.position(ids[1u64]), m.position(ids[2u64]))
+    val n = geoWideUnit(g.x, g.y, g.z)
+    if (n.z.abs() < 0.01f32) {
+      for (q in 0u64 until 3u64) { worst = geoMin(worst, n.dot(m.normal(ids[q]))) }
+    }
+  }
+  worst
+}
+
 private fun solidTests(out: &mut Out): U64 {
   var poly = Buf<Vec2>()
   poly.push(v2(0.0f32, 0.0f32)); poly.push(v2(0.0f32, 3.0f32)); poly.push(v2(1.0f32, 3.0f32))
@@ -154,14 +169,31 @@ private fun solidTests(out: &mut Out): U64 {
   failed += expect(out, border.validate().boundaryEdges == 6u64 &&
     near3(border.position(0u64), v3(0.125f32, 0.125f32, 0.0f32)) &&
     near3(border.position(3u64), v3(0.5f32, 0.0f32, 0.0f32)), b"Loop boundary weights")
+  // Edges are creased, so vertices double up there: closed means closed once those are welded.
   val alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-.!/"
   for (i in 0u64 until alphabet.len) {
     val letter = alphabet.sub(i, 1u64).toBuf()
-    val glyph = text3d(String.fromUtf8(letter.share()) ?: "")
-    failed += expect(out, glyph.validate().watertight && glyph.vertexCount() > 0u64, letter)
+    val glyph = text3d(String.fromUtf8(letter.share()) ?: "", font = FACE_GEO)
+    failed += expect(out, glyph.validate(weldPositions = true).watertight && worstSideNormal(glyph) > 0.9999f32, letter)
   }
   val multiline = text3d("A!\nb")
-  failed += expect(out, multiline.validate().watertight && multiline.bounds().min.y < -1.0f32, b"text spacing, lowercase and newline")
+  failed += expect(out, multiline.validate(weldPositions = true).watertight && multiline.bounds().min.y < -1.0f32, b"text spacing, lowercase and newline")
+  // Every printable character of every baked face: a closed solid whose side normals are those of
+  // the outline, with a bevel and without.
+  for (face in 1u32 until FACE_COUNT) {
+    for (code in 33u32 until 127u32) {
+      var letter = Bytes()
+      letter.push(code.truncU8())
+      val name = "face $face character $code"
+      val beveled = text3d(String.fromUtf8(letter.share()) ?: "", 14.0f32, 4.0f32, 0.28f32, face.truncU8())
+      val plain = text3d(String.fromUtf8(letter.share()) ?: "", 14.0f32, 4.0f32, 0.0f32, face.truncU8(), detail = 0.1f32)
+      failed += expect(out, beveled.validate(weldPositions = true).watertight && plain.validate(weldPositions = true).watertight &&
+        near(beveled.bounds().size().z, 4.0f32) && worstSideNormal(beveled) > 0.97f32, name.utf8)
+    }
+  }
+  // Two strokes of one glyph that cross in the font file are one solid: a plus sign has twelve corners,
+  // which is 12 sides of 2 triangles and two caps of 10.
+  failed += expect(out, text3d("+", bevel = 0.0f32, font = FACE_SANS_BOLD).triangleCount() == 44u64, b"crossing strokes are one solid")
   var liquid = Buf<Metaball>()
   liquid.push(Metaball(v3(-0.43f32, 0.0f32, 0.0f32), 0.9f32))
   liquid.push(Metaball(v3(0.46f32, 0.0f32, 0.0f32), 0.9f32))

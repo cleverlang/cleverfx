@@ -14,9 +14,10 @@
 #   cleverfx live                                         warm renderer: load, edit, render, vary, animate (JSON lines)
 #   cleverfx export <scene>                               compile and prepare a scene once; prints its directory
 #   cleverfx session                                      warm GPU daemon: JSON lines on stdin
-#   cleverfx mcp                                          serve eight agent tools over stdio (JSON-RPC 2.0)
+#   cleverfx mcp                                          serve the agent tools over stdio (JSON-RPC 2.0)
 #   cleverfx viewport <scene> [--port N]                  live viewport at http://127.0.0.1:8765
 #   cleverfx plugin init|list|validate|fetch ...          create, inspect and verify CleverFX plugins
+#   cleverfx warm [--engines N]                           compile common kernels ahead (after install or a driver update)
 #   cleverfx version                                      print version
 #
 # Sandboxing is ON by default: scenes compile with CleverLang's kernel Seatbelt sandbox (`--sandbox`),
@@ -99,6 +100,33 @@ fi
 
 die() { echo "cleverfx: $*" >&2; exit 1; }
 
+# Outputs under way. Each is written in a directory that this run makes for it, beside its target, and takes the
+# target's name once it is whole. A failure leaves the old file. The programs we start, some of which clear or
+# overwrite the name they are given, never learn the target's own; `place` replaces nothing but an ordinary file.
+made=(); draft_from=(); draft_to=(); drafted=""
+cleanup() { local d; for d in ${made[@]+"${made[@]}"}; do rm -rf -- "$d"; done; }
+draft() { # TARGET; sets $drafted, the name to write
+  local to=$1 dir
+  if [[ -L "$to" ]]; then die "cannot write $to: it is a symbolic link"
+  elif [[ -d "$to" ]]; then die "cannot write $to: it is a directory"
+  elif [[ -e "$to" && ! -f "$to" ]]; then die "cannot write $to: it is not an ordinary file"
+  elif [[ -e "$to" && ! -w "$to" ]]; then die "cannot write $to: it is write-protected"; fi
+  mkdir -p "$(dirname "$to")" && dir=$(cd -P "$(dirname "$to")" && pwd -P) || die "cannot write $to"
+  drafted=$(mktemp -d "${dir%/}/.cleverfx-XXXXXX") || die "cannot write $to"
+  made+=("$drafted"); trap cleanup EXIT
+  to="${dir%/}/$(basename "$to")"; drafted="$drafted/$(basename "$to")"
+  draft_from+=("$drafted"); draft_to+=("$to")
+}
+place_drafts() { # every one that can be, and status 1 if any cannot
+  local i bad=0
+  for ((i = 0; i < ${#draft_to[@]}; i++)); do
+    if [[ ! -f "${draft_from[$i]}" ]]; then echo "cleverfx: nothing was written for ${draft_to[$i]}" >&2; bad=1
+    else run_cli place --no-sandbox "${draft_from[$i]}" "${draft_to[$i]}" || bad=1; fi
+  done
+  draft_from=(); draft_to=()
+  return $bad
+}
+
 usage() {
   sed -n '2,/^set -/ { /^#/ { s/^# *//; p; }; }' "${BASH_SOURCE[0]}"
 }
@@ -111,7 +139,7 @@ bake_sims() {
   grep -q '^#@cleverfx-sim[[:blank:]]' "$dir/scene.cfx" || return 0
   field() { sed -nE "s/^$1[[:space:]]*=[[:space:]]*\"([^\"]*)\".*/\1/p" "$toml" | head -1; }
   while read -r _ plugin id spec; do
-    [[ "$id" =~ ^[A-Za-z0-9_-]+$ ]] || { echo "cleverfx: bad simulation name: $id" >&2; return 1; }
+    [[ "$id" =~ ^[A-Za-z0-9_-]+$ && "$plugin" =~ ^[A-Za-z0-9_-]+$ ]] || { echo "cleverfx: bad simulation name: $plugin $id" >&2; return 1; }
     toml=$(grep -lE "^id[[:space:]]*=[[:space:]]*\"$plugin\"" "$ROOT"/plugins/*/cleverfx-plugin.toml 2>/dev/null | head -1)
     [[ -n "$toml" ]] || { echo "cleverfx: simulation $id needs the $plugin plugin (plugins/*/cleverfx-plugin.toml)" >&2; return 1; }
     home=$(dirname "$toml"); baker="$home/$(field baker)"; build=$(field build)
@@ -190,7 +218,7 @@ need_cli() {
   if [[ "$LAYOUT" == "repo" && -n "$CLEVER" && -x "$CLEVER" ]]; then
     echo "cleverfx: building out/cleverfx-cli" >&2
     mkdir -p "$ROOT/out/build/cli"
-    "$CLEVER" build "$ROOT/cli" --target exe --release --no-lock -o "$ROOT/out/build/cli" >&2 || die "could not build cli/"
+    CLEVER_TV=off "$CLEVER" build "$ROOT/cli" --target exe --release --no-lock -o "$ROOT/out/build/cli" >&2 || die "could not build cli/"
     cp "$ROOT/out/build/cli/cleverfx_cli" "$CLI"
     return 0
   fi
@@ -205,12 +233,51 @@ need_scene_work() {
   if [[ -z "$scene_work" ]]; then
     mkdir -p "$WORK_BASE"
     scene_work=$(mktemp -d "$WORK_BASE/scene.XXXXXX")
-    trap 'rm -rf -- "$scene_work"' EXIT
+    made+=("$scene_work"); trap cleanup EXIT
   fi
 }
 
 run_cli() {
   CLEVER_ROOT=/ CFX_CWD="$(pwd -P)" CFX_ROOT="$(cd -P "$ROOT" && pwd -P)" CFX_PKG_ROOT="$(cd -P "$PKG_ROOT" && pwd -P)" "$CLI" "$@"
+}
+
+# Whether a compiled scene confines itself: it must call `_sandbox_init` with a profile that denies by
+# default and allows neither files nor network. No pipe into `grep -q`: it closes the pipe at its first
+# match, and under pipefail the writer's SIGPIPE then hides the match.
+sandbox_check() {
+  local exe=$1 syms prof
+  syms=$(nm "$exe" 2>/dev/null || true)
+  prof=$(strings "$exe" 2>/dev/null | grep -E '^\(version 1\)\(deny default\)|^\(allow (file-|network)' || true)
+  if [[ "$syms" != *_sandbox_init* || "$prof" != *'(version 1)(deny default)'* ]]; then
+    echo "cleverfx: sandbox: compiled scene binary is missing kernel Seatbelt profile (_sandbox_init)" >&2
+    return 1
+  fi
+  if [[ "$prof" == *'(allow file-'* || "$prof" == *'(allow network'* ]]; then
+    echo "cleverfx: sandbox: scene requested forbidden capability (Fs or Net); pure scenes may only emit IR via Out (pass --no-sandbox to override)" >&2
+    return 1
+  fi
+}
+
+# `clever build` for a scene. The compiler reads the whole program for every build, so it gets a copy of the
+# packages in which the library holds only what the scene can reach (`cleverfx-cli slice`). An error in
+# what was left out would go unseen: the copy is used only once these library files have compiled whole.
+# Whenever the copy does not build, the scene itself is built, and its messages are the ones shown.
+build_scene() { # PACKAGE SCENE WORK FLAGS..
+  local pkg=$1 cut work=$3 libs="" ok l done=1
+  ok="$WORK_BASE/cut/compiled-$(stat -L -f '%N|%z|%Fm' "$CLEVER" | shasum | cut -c1-16)"
+  cut="$WORK_BASE/cut/$(printf '%s' "$2" | shasum | cut -c1-16)"; shift 3
+  mkdir -p "$WORK_BASE/cut"
+  if [[ "${CFX_CUT:-1}" == 1 ]] && { mkdir "$cut.lock" || { [[ -n $(find "$cut.lock" -mmin +15) ]] && touch "$cut.lock"; }; } 2>/dev/null; then
+    if libs=$(run_cli slice "$pkg" "$cut" 2>/dev/null); then
+      while IFS= read -r l; do grep -qxF -- "$l" "$ok" 2>/dev/null || done=0; done <<< "$libs"
+      [[ $done == 0 ]] || "$CLEVER" build "$cut/scene" "$@" -o "$work/bin" >/dev/null 2>&1 || done=0
+    else rm -rf -- "$cut"; done=0; fi
+    rmdir "$cut.lock" 2>/dev/null
+    [[ $done == 1 ]] && return 0
+    rm -rf -- "$work/bin"
+  fi
+  "$CLEVER" build "$pkg" "$@" -o "$work/bin" >/dev/null || return 1
+  [[ -z "$libs" ]] || printf '%s\n' "$libs" >> "$ok"
 }
 
 # Compile a .clvr scene package or standalone .clvr file and emit its raw IR into `$2`.
@@ -237,7 +304,7 @@ scene_ir() {
   local sbx_flag=()
   [[ "$sandbox" == 1 ]] && sbx_flag=(--sandbox)
   if [[ -n "$pkg" ]]; then
-    "$CLEVER" build "$pkg" --target exe --dev --no-lock ${sbx_flag[@]+"${sbx_flag[@]}"} -o "$work/bin" >/dev/null || { rm -rf -- "$work"; return 1; }
+    build_scene "$pkg" "$scene" "$work" --target exe --dev --no-lock ${sbx_flag[@]+"${sbx_flag[@]}"} || { rm -rf -- "$work"; return 1; }
     exe=$(find "$work/bin" -maxdepth 1 -type f -perm +111 | head -1)
   else
     "$CLEVER" c "$scene" --exe ${sbx_flag[@]+"${sbx_flag[@]}"} -o "$work/scene" >/dev/null || { rm -rf -- "$work"; return 1; }
@@ -245,17 +312,7 @@ scene_ir() {
   fi
   [[ -n "$exe" && -x "$exe" ]] || { echo "expected one executable from $scene" >&2; rm -rf -- "$work"; return 1; }
   if [[ "$sandbox" == 1 ]]; then
-    local syms prof
-    syms=$(nm "$exe" 2>/dev/null || true)
-    prof=$(strings "$exe" 2>/dev/null | grep -E '^\(version 1\)\(deny default\)|^\(allow (file-|network)' || true)
-    if ! printf '%s\n' "$syms" | grep -q '_sandbox_init' || ! printf '%s\n' "$prof" | grep -q '(version 1)(deny default)'; then
-      echo "cleverfx: sandbox: compiled scene binary is missing kernel Seatbelt profile (_sandbox_init)" >&2
-      rm -rf -- "$work"; return 1
-    fi
-    if printf '%s\n' "$prof" | grep -Eq '\(allow (file-|network)'; then
-      echo "cleverfx: sandbox: scene requested forbidden capability (Fs or Net); pure scenes may only emit IR via Out (pass --no-sandbox to override)" >&2
-      rm -rf -- "$work"; return 1
-    fi
+    sandbox_check "$exe" || { rm -rf -- "$work"; return 1; }
   fi
   "$exe" > "$out" || { rm -rf -- "$work"; return 1; }
   rm -rf -- "$work"
@@ -276,8 +333,9 @@ mux_audio() {
     local labels="" i; for ((i = 1; i <= n; i++)); do labels+="[$i:a]"; done
     mix=(-filter_complex "${labels}amix=inputs=$n:normalize=0:duration=longest,apad[a]" -map "[a]")
   fi
-  local tmp="${video%.mp4}.audio.tmp.mp4"
-  "$ffmpeg" -hide_banner -loglevel error -y -i "$video" "${inputs[@]}" -map 0:v "${mix[@]}" -c:v copy -c:a aac -b:a 192k \
+  local tmp; tmp=$(mktemp -d "$(dirname "$video")/.cleverfx-XXXXXX") || return 1
+  made+=("$tmp"); tmp="$tmp/sound.mp4"
+  "$ffmpeg" -nostdin -hide_banner -loglevel error -y -i "$video" "${inputs[@]}" -map 0:v "${mix[@]}" -c:v copy -c:a aac -b:a 192k \
     -shortest -movflags +faststart "$tmp" && mv -f "$tmp" "$video" && echo "cleverfx: muxed audio into $video" >&2
 }
 
@@ -338,7 +396,37 @@ cmd_doctor() {
   [[ "$ok" == 1 ]] || return 1
 }
 
+# Compiles the kernels of common scenes once, so that later first pictures find them in the driver's cache.
+# On NVIDIA a running engine holds one cache file until it exits, and the next engine uses another file, so
+# --engines N fills one for each of N engines that will run at the same time. Metal shares one cache.
+# Exit codes: 0 done, 1 not possible here (the reason is on stderr), 130 interrupted. Nothing needs undoing
+# after a failure, but NVIDIA's driver keeps nothing of an interrupted run.
+cmd_warm() {
+  need_live
+  local n=1 i status=0 pids=()
+  [[ "$(uname -s)" == "Darwin" ]] || n=2
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --engines) [[ $# -ge 2 && "$2" =~ ^[1-9][0-9]?$ ]] || die "--engines takes 1 to 99"; n=$2; shift 2 ;;
+      *) die "usage: cleverfx warm [--engines N]" ;;
+    esac
+  done
+  echo "cleverfx: compiling kernels for the GPU driver's cache, once. This can take two minutes..." >&2
+  trap 'kill "${pids[@]}" 2>/dev/null; exit 130' INT TERM
+  for ((i = 0; i < n; i++)); do CLEVER_ROOT=/ "$LIVE" --warm & pids+=($!); done
+  for i in "${pids[@]}"; do wait "$i" || status=1; done
+  return $status
+}
+
+skill_into() {
+  draft "$1/SKILL.md"; cp "$SKILL_FILE" "$drafted"
+  if [[ -f "$SPEC_FILE" ]]; then draft "$1/SPEC.md"; cp "$SPEC_FILE" "$drafted"; fi
+  place_drafts || exit 1
+  echo "installed CleverFX skill -> $1/SKILL.md"
+}
+
 cmd_install_skill() {
+  need_cli
   [[ -f "$SKILL_FILE" ]] || die "SKILL.md not found at $SKILL_FILE"
   local target_dir=""
   while [[ $# -gt 0 ]]; do
@@ -348,19 +436,13 @@ cmd_install_skill() {
     esac
   done
   if [[ -n "$target_dir" ]]; then
-    mkdir -p "$target_dir"
-    cp "$SKILL_FILE" "$target_dir/SKILL.md"
-    [[ -f "$SPEC_FILE" ]] && cp "$SPEC_FILE" "$target_dir/SPEC.md"
-    echo "installed CleverFX skill -> $target_dir/SKILL.md"
+    skill_into "$target_dir"
     return 0
   fi
   local dirs=("$HOME/.agents/skills/cleverfx" "$HOME/.claude/skills/cleverfx")
   local d
   for d in "${dirs[@]}"; do
-    mkdir -p "$d"
-    cp "$SKILL_FILE" "$d/SKILL.md"
-    [[ -f "$SPEC_FILE" ]] && cp "$SPEC_FILE" "$d/SPEC.md"
-    echo "installed CleverFX skill -> $d/SKILL.md"
+    skill_into "$d"
   done
 }
 
@@ -393,18 +475,18 @@ live_request() {
       --no-overlay) extra+=',"overlay":false'; continue ;;
       --motion-blur) extra+=',"shutter":0.5'; continue ;;
       --no-fx) extra+=',"denoise":false'; continue ;;
-      --w|--h|--spp|--fps|--frames|--exposure|--temporal|--bitrate|--adaptive|--oidn-q|--denoiser|--grade|--codec|--dump-frame|--dump-linear) ;;
+      --w|--h|--spp|--fps|--frames|--exposure|--temporal|--bitrate|--photons|--adaptive|--oidn-q|--denoiser|--grade|--codec|--dump-frame|--dump-linear) ;;
       *) echo "$a"; return 1 ;;
     esac
     [[ $# -ge 1 ]] || { echo "$a without a value"; return 1; }
     case "$a" in
       --denoiser|--grade|--codec|--oidn-q) ;;
-      --w|--h|--spp|--fps|--frames|--bitrate|--dump-frame|--dump-linear) [[ "$1" =~ ^[0-9]+$ ]] || { echo "$a $1"; return 1; } ;;
+      --w|--h|--spp|--fps|--frames|--bitrate|--photons|--dump-frame|--dump-linear) [[ "$1" =~ ^[0-9]+$ ]] || { echo "$a $1"; return 1; } ;;
       *) [[ "$1" =~ ^[0-9]*\.?[0-9]+$ ]] || { echo "$a $1"; return 1; } ;;
     esac
     case "$a" in
       --w) w=$1 ;; --h) h=$1 ;; --spp) spp=$1 ;; --fps) fps=$1 ;; --frames) frames=$1 ;;
-      --exposure|--temporal|--bitrate) extra+=",\"${a#--}\":$(awk -v x="$1" 'BEGIN { printf "%g", x }')" ;;
+      --exposure|--temporal|--bitrate|--photons) extra+=",\"${a#--}\":$(awk -v x="$1" 'BEGIN { printf "%g", x }')" ;;
       --adaptive|--oidn-q) ;; # every pixel gets all of its samples, at the best denoiser quality
       --denoiser) case "$1" in oidn) ;; none) extra+=',"denoise":false' ;; *) echo "--denoiser $1"; return 1 ;; esac ;;
       --grade) case "$1" in none|agx|film|film-agx) grade=$1 ;; *) echo "--grade $1"; return 1 ;; esac ;;
@@ -428,26 +510,32 @@ live_request() {
 json_string() { local s=${1//\\/\\\\}; printf '"%s"' "${s//\"/\\\"}"; }
 
 # Renders with cleverfx-live. Status 1: it cannot (live_why says what), and nothing was written.
+# live_broke=1 when it gave no reason: it crashed or answered nonsense, which another renderer must not hide.
 render_live() {
-  local cfx=$1 asset=$2 stream=$3 frames=$4 request=$5 line work ok=0 pid
+  local cfx=$1 asset=$2 stream=$3 frames=$4 request=$5 line work ok=0 pid status=0
   work=$(mktemp -d "$scene_work/live.XXXXXX"); mkfifo "$work/in" "$work/out"
   CLEVER_ROOT=/ CFX_CWD="$PWD" CFX_SANDBOX=$sandbox CFX_SANDBOX_WORK=$(physical "$scene_work") "$LIVE" --serve < "$work/in" > "$work/out" 2> "$work/err" & pid=$!
   exec 7> "$work/in" 8< "$work/out"
-  printf '{"op":"load","scene":%s,"asset_dir":%s}\n' "$(json_string "$cfx")" "$(json_string "$asset")" >&7
+  trap '' PIPE  # a renderer that has already died is reported below; writing to it must not end the launcher
+  printf '{"op":"load","scene":%s,"asset_dir":%s}\n' "$(json_string "$cfx")" "$(json_string "$asset")" >&7 2>/dev/null || true
   line=""; IFS= read -r line <&8 || true
-  if [[ "$line" != *'"ok":true'* ]]; then live_why=$(sed -n 's/.*"error":"\(.*\)","ms".*/\1/p' <<< "$line"); live_why=${live_why:-it stopped}
+  if [[ "$line" != *'"ok":true'* ]]; then live_why=$(sed -n 's/.*"error":"\(.*\)","ms".*/\1/p' <<< "$line"); [[ -n "$live_why" ]] || { live_broke=1; live_why="it stopped while loading the scene"; }
   elif [[ "$line" == *'"not_rendered"'* ]]; then live_why=$(sed -n 's/.*"not_rendered":"\([^"]*\)".*/\1/p' <<< "$line")
   else
     if [[ -n "$stream" ]]; then
       request="${request%\}},\"stream\":$(json_string "$stream")}"
       [[ -n "$frames" ]] || request=$(sed 's/"to":-1/"to":4000000000/' <<< "$request")
     elif [[ -z "$frames" ]]; then request=$(sed 's/"to":-1/"to":71/' <<< "$request"); fi
-    printf '%s\n' "$request" >&7
+    printf '%s\n' "$request" >&7 2>/dev/null || true
     line=""; IFS= read -r line <&8 || true
     if [[ "$line" == *'"ok":true'* && "$line" != *'"not_rendered"'* ]]; then ok=1; echo "cleverfx-live: $line" >&2
-    else live_why=$(sed -n 's/.*"\(error\|not_rendered\)":"\(.*\)".*/\2/p' <<< "$line"); [[ -n "$live_why" ]] || live_why="it stopped: $(tail -c 300 "$work/err")"; fi
+    else live_why=$(sed -nE 's/.*"(error|not_rendered)":"(([^"\\]|\\.)*)".*/\2/p' <<< "$line"); [[ -n "$live_why" ]] || { live_broke=1; live_why="it stopped while rendering"; }; fi
   fi
-  exec 7>&- 8<&-; wait "$pid" 2>/dev/null || true
+  exec 7>&- 8<&-; trap - PIPE; wait "$pid" 2>/dev/null || status=$?
+  if [[ "$live_broke" == 1 ]]; then
+    live_why+=" (exit status $status; it answered: ${line:-nothing})"
+    [[ ! -s "$work/err" ]] || live_why+=$'\n'"$(tail -c 600 "$work/err")"
+  fi
   [[ "$ok" == 1 ]]
 }
 
@@ -460,7 +548,7 @@ cmd_render() {
 
   # Pre-scan flags so we know sandbox / strict / output / frames before preparing IR.
   local args=() convert_to=() convert_from=() a frames_limit="" strict=0 show_help=0 conversions=0
-  local sandbox=1 output="" explicit_asset="" engine=${CLEVERFX_ENGINE:-auto} live_why=""
+  local sandbox=1 output="" explicit_asset="" engine=${CLEVERFX_ENGINE:-auto} live_why="" live_broke=0
   local raw_args=("$@")
   while [[ $# -gt 0 ]]; do
     a=$1; shift
@@ -486,7 +574,7 @@ cmd_render() {
         shift ;;
       --dump-frame)
         [[ $# -ge 2 ]] || die "--dump-frame needs a frame index and a path"
-        local dump; dump=$(abspath "$2")
+        local dump; dump=$(abspath "$2"); draft "$dump"; dump=$drafted
         if [[ "$dump" == *.ppm ]]; then
           args+=("$a" "$1" "$dump")
         else
@@ -496,6 +584,10 @@ cmd_render() {
           conversions=$((conversions + 1))
         fi
         shift 2 ;;
+      --dump-linear)
+        [[ $# -ge 2 ]] || die "--dump-linear needs a frame index and a path"
+        local linear; linear=$(abspath "$2"); draft "$linear"
+        args+=("$a" "$1" "$drafted"); shift 2 ;;
       *) args+=("$a") ;;
     esac
   done
@@ -525,6 +617,8 @@ cmd_render() {
   if [[ -z "$output" ]]; then
     if [[ "$LAYOUT" == "bundle" ]]; then output=$(abspath "cleverfx.mp4"); else output="$ROOT/out/cleverfx.mp4"; fi
   fi
+
+  local final=$output; draft "$output"; output=$drafted
 
   # Support still-image --out (.png/.jpg/.jpeg/.ppm) directly!
   local low_out rt_out="$output" still_out=0
@@ -588,7 +682,6 @@ cmd_render() {
     fi
   done
 
-  mkdir -p "$(dirname "$rt_out")" "$(dirname "$output")"
   local cmd=("$RT" --scene "$cfx" --asset-dir "$asset_dir")
   if [[ "$sandbox" == 1 ]]; then
     cmd+=(--sandbox)
@@ -603,13 +696,15 @@ cmd_render() {
     cmd+=(--stream "$ndj")
   fi
 
-  local rendered=0 request=""
+  local rendered=0 request="" audio=1
   if [[ "$engine" != classic ]]; then
     if [[ ! -x "$LIVE" || ! -f "$CFXR_SHADERS/wavefront.metallib" ]]; then live_why="it is not built"
     elif [[ "$ndj" == "-" ]]; then live_why="frames from standard input"
     elif ! request=$(live_request "$rt_out" "$still_out" ${final_args[@]+"${final_args[@]}"}); then live_why=$request
     elif render_live "$(physical "$cfx")" "$asset_dir" "$ndj" "$frames_limit" "$request"; then rendered=1; fi
     if [[ "$rendered" == 0 ]]; then
+      [[ "$live_broke" == 0 ]] || die "the live renderer failed: $live_why
+  This is a fault in CleverFX, not in your scene. --engine classic renders it with the older renderer meanwhile."
       [[ "$engine" == auto ]] || die "the live renderer cannot do this: $live_why"
       echo "cleverfx: using the classic renderer (the live one does not take: $live_why)" >&2
     fi
@@ -617,21 +712,23 @@ cmd_render() {
   [[ "$rendered" == 1 ]] || "${cmd[@]}" ${final_args[@]+"${final_args[@]}"}
 
   if [[ "$still_out" == 0 && -n "$scene_work" && -s "$scene_work/audio.list" && "$output" == *.mp4 && -s "$output" ]]; then
-    mux_audio "$output" "$scene_work/audio.list"
+    mux_audio "$output" "$scene_work/audio.list" || audio=0
   fi
 
   local index fmt source target
   for ((index=0; index<conversions; index++)); do
     source=${convert_from[$index]}; target=${convert_to[$index]}
-    [[ -f "$source" ]] || die "renderer did not write the requested frame for $target"
+    [[ -f "$source" ]] || continue
     fmt=$(printf '%s' "${target##*.}" | tr '[:upper:]' '[:lower:]')
     [[ "$fmt" == jpg ]] && fmt=jpeg
     sips -s format "$fmt" "$source" --out "$target" >/dev/null
-    echo "cleverfx: wrote $target" >&2
   done
+  place_drafts || exit 1
+  [[ "$audio" == 1 ]] || die "ffmpeg could not add the sound: $final is silent"
+  echo "cleverfx: wrote $final" >&2
 
   if [[ "$strict" == 1 ]]; then
-    run_oracle "$output" "$oracle_ppm"
+    run_oracle "$final" "$oracle_ppm"
   fi
 }
 
@@ -639,11 +736,13 @@ cmd_host() {
   local sub=$1; shift
   need_cli
   local args=() a scene="" skip=0 sandbox=1
+  for a in "$@"; do # wherever it stands, it holds for the scene's program and for its assets
+    case "$a" in --sandbox) sandbox=1 ;; --no-sandbox) sandbox=0 ;; esac
+  done
   for a in "$@"; do
     if [[ $skip == 1 ]]; then skip=0; args+=("$a"); continue; fi
     case "$a" in
-      --sandbox) sandbox=1 ;;
-      --no-sandbox) sandbox=0 ;;
+      --sandbox|--no-sandbox) ;;
       --stream|--frames|--batch|--view|--w|--h|--asset-dir) skip=1; args+=("$a") ;;
       --*) args+=("$a") ;;
       *)
@@ -668,6 +767,7 @@ cmd_host() {
         fi ;;
     esac
   done
+  [[ "$sandbox" == 1 ]] || args+=(--no-sandbox)
   run_cli "$sub" ${args[@]+"${args[@]}"}
 }
 
@@ -697,6 +797,39 @@ cmd_spec() {
   run_cli spec ${args[@]+"${args[@]}"}
 }
 
+# Downloads what the plan of the CLI names: seven values for each asset, each ended by a zero byte. The manifest behind it
+# may be a stranger's, so every target is checked again here.
+fetch_assets() {
+  local a target="" force=0 roots plan action pname dir relpath url sha size dest most
+  for a in "$@"; do
+    if [[ "$a" == --force ]]; then force=1; elif [[ -z "$target" ]]; then target=$a; fi
+  done
+  [[ "$target" != */src/*.clvr ]] || target=$(dirname "$(dirname "$target")")
+  roots=$'\n'$(package_closure "$target")$'\n'
+  plan=$(mktemp -d "${TMPDIR:-/tmp}/cleverfx-fetch.XXXXXX") || exit 1
+  made+=("$plan"); trap cleanup EXIT; plan="$plan/plan"
+  run_cli plugin fetch-plan "$@" > "$plan" || exit $?
+  while IFS= read -r -d '' action && IFS= read -r -d '' pname && IFS= read -r -d '' dir && IFS= read -r -d '' relpath &&
+        IFS= read -r -d '' url && IFS= read -r -d '' sha && IFS= read -r -d '' size; do
+    [[ "$pname$relpath$url$sha$size$dir" != *[[:cntrl:]]* ]] || die "the asset list of a plugin holds control characters"
+    if [[ "$action" == verified ]]; then echo "${pname}: ${relpath} verified"; continue; fi
+    dir=$(cd -P -- "$dir" 2>/dev/null && pwd -P) && [[ "$roots" == *$'\n'"$dir"$'\n'* ]] || die "${pname}: not a plugin of $target"
+    case "/$relpath/" in *//*|*/./*|*/../*) die "${pname}: ${relpath} is not a path inside the plugin" ;; esac
+    [[ "$url" == https://* || "$url" == http://* ]] || die "${relpath}: cannot download from $url"
+    dest="$dir/$relpath"
+    # A link inside the plugin would lead out of it.
+    [[ "$(physical "$(dirname "$dest")")" == "$(dirname "$dest")" ]] || die "${relpath}: its path crosses a symbolic link"
+    [[ $force == 1 || ! -e "$dest" ]] || die "${relpath}: there is another file with this name; --force replaces it"
+    draft "$dest"
+    most=(); [[ ! "$size" =~ ^[1-9][0-9]*$ ]] || most=(--max-filesize "$size")
+    curl -fLsS --proto =https,http --proto-redir =https,http ${most[@]+"${most[@]}"} --max-time 60 -A "cleverfx-plugin-fetch" \
+      -o "$drafted" --url "$url" || die "${relpath}: download failed from $url"
+    run_cli plugin verify-pin "$drafted" "$sha" "$size" || exit 2
+    place_drafts || exit 1
+    echo "${pname}: ${relpath} fetched"
+  done < "$plan"
+}
+
 cmd_plugin() {
   need_cli
   local sub=${1:-}; [[ -n "$sub" ]] && shift || true
@@ -717,25 +850,7 @@ cmd_plugin() {
     esac
   done
   if [[ "$sub" == "fetch" ]]; then
-    local plan
-    plan=$(run_cli plugin fetch-plan ${args[@]+"${args[@]}"}) || exit $?
-    local action pname relpath dest url sha size part
-    while IFS=$'\t' read -r action pname relpath dest url sha size; do
-      [[ -n "$action" ]] || continue
-      if [[ "$action" == "verified" ]]; then
-        echo "${pname}: ${relpath} verified"
-      else
-        mkdir -p "$(dirname "$dest")"
-        part="${dest}.part"
-        rm -f "$part"
-        curl -fLsS --max-time 60 -A "cleverfx-plugin-fetch" "$url" -o "$part" || { rm -f "$part"; die "${relpath}: download failed from $url"; }
-        if ! run_cli plugin verify-pin "$(physical "$part")" "$sha" "$size"; then
-          rm -f "$part"; exit 2
-        fi
-        mv -f "$part" "$dest"
-        echo "${pname}: ${relpath} fetched"
-      fi
-    done <<< "$plan"
+    fetch_assets ${args[@]+"${args[@]}"}
     return 0
   fi
   if [[ "$sub" == "list" && " ${args[*]-} " != *" --no-budget "* && -n "$CLEVER" ]]; then
@@ -752,19 +867,71 @@ cmd_plugin() {
 
 # ---- loopback helper for session / mcp / viewport (100% pure CleverLang + bash, zero Python/Perl) ----
 
+# These packages and all that they name by path, and those by theirs, each once.
+package_closure() {
+  local todo=("$@") seen=$'\n' at line path="^[^#]*path[[:space:]]*=[[:space:]]*[\"']([^\"']*)[\"']"
+  while (( ${#todo[@]} )); do
+    at=$(cd -P -- "${todo[0]}" 2>/dev/null && pwd -P) || at=""
+    todo=(${todo[@]+"${todo[@]:1}"})
+    [[ -n "$at" && "$seen" != *$'\n'"$at"$'\n'* ]] || continue
+    seen+="$at"$'\n'; printf '%s\n' "$at"
+    [[ -f "$at/clever.toml" ]] || continue
+    while IFS= read -r line || [[ -n "$line" ]]; do
+      [[ "$line" =~ $path ]] || continue
+      line=${BASH_REMATCH[1]}; [[ "$line" == /* ]] || line="$at/$line"
+      todo+=("$line")
+    done < "$at/clever.toml"
+  done
+}
+
 # Changes whenever a source file, mesh or compiler that can alter the scene's IR does.
 scene_fingerprint() {
-  local pkg=$1
+  local pkg=$1 at sources=()
   [[ $(basename "$(dirname "$1")") == src ]] && pkg=$(dirname "$(dirname "$1")")
-  find "$pkg" "$PKG_ROOT/src" ${CLEVER:+"$CLEVER"} "$CLI" -type f \( -name '*.clvr' -o -name '*.toml' -o -name '*.obj' -o -name '*.glb' -o -name '*.cfx' -o -perm +111 \) \
-    -exec stat -f '%N|%z|%Fm' {} + 2>/dev/null | sort | shasum | cut -c1-40
+  while IFS= read -r at; do sources+=("$at/src" "$at/clever.toml"); done < <(package_closure "$pkg" "$PKG_ROOT")
+  { find "$pkg" ${CLEVER:+"$CLEVER"} "$CLI" -type f \( -name '*.clvr' -o -name '*.toml' -o -name '*.obj' -o -name '*.glb' -o -name '*.cfx' -o -perm +111 \) \
+      -exec stat -f '%N|%z|%Fm' {} + 2>/dev/null || true
+    find -L "${sources[@]}" ${CLEVER_HOME:+"$CLEVER_HOME/lib"} -type f \( -name '*.clvr' -o -name '*.toml' \) -exec stat -L -f '%N|%z|%Fm' {} + 2>/dev/null || true
+  } | sort -u | shasum | cut -c1-40
+}
+
+# Exports take space. Of each scene the three newest stay, and all that were asked for in the last hour. An older one
+# goes only with proof that it is ours, whole and idle: a folder, not a link, named by us, whose marker lists exactly
+# what is in it, and whose scene no running renderer has open (cleverfx-live keeps it open while it is loaded).
+export_listing() { (cd -P -- "$1" && find . -mindepth 1 ! -path ./.cleverfx-export -exec stat -f '%N|%HT|%z|%Fm' {} + | sort); }
+prune_exports() { # FOLDER_OF_THE_SCENE NEWEST
+  local base mark old name list held kept=0 idle=() scenes=()
+  [[ ! -L "$1" ]] && base=$(cd -P -- "$1" && pwd -P) && command -v lsof >/dev/null || return 0
+  while IFS= read -r mark; do
+    old=${mark%/*}; name=${old##*/}
+    [[ "$name" == old.* ]] || (( ++kept > 3 )) || continue
+    [[ "$name" =~ ^(old\.)?[0-9a-f]{40}$ && ! -L "$old" && -O "$old" && -f "$mark" && ! -L "$mark" && -n "$(find "$mark" -mmin +60)" ]] || continue
+    list=$(export_listing "$old") || continue
+    [[ "$list" == *"./scene.cfx|Regular File|"* && "$list" == "$(cat "$mark")" ]] || continue
+    idle+=("$old"); scenes+=("$old/scene.cfx")
+  done < <(/bin/ls -1td "$base"/*/.cleverfx-export 2>/dev/null)
+  (( ${#idle[@]} )) || return 0
+  # The file that we hold open ourselves shows that lsof can tell.
+  mark="$base/$(basename "$2")/ready"; exec 9< "$mark"
+  held=$'\n'$(lsof -Fn -- "$mark" "${scenes[@]}" 2>/dev/null || true)$'\n'; exec 9<&-
+  [[ "$held" == *$'\n'"n$mark"$'\n'* ]] || return 0
+  for old in "${idle[@]}"; do
+    [[ "$held" != *$'\n'"n$old/scene.cfx"$'\n'* ]] || continue
+    if [[ "${old##*/}" != old.* ]]; then
+      name="$base/old.${old##*/}"; [[ ! -e "$name" && ! -L "$name" ]] && mv "$old" "$name" || continue
+      # Somebody asked for it just now: put it back.
+      [[ -n "$(find "$name/.cleverfx-export" -mmin +60)" ]] || { [[ -e "$old" ]] || mv "$name" "$old"; continue; }
+      old=$name
+    fi
+    rm -rf -- "$old"
+  done
 }
 
 # `export SCENE`: the prepared scene (scene.cfx, stream.jsonl, meshes) in a directory that stays the
 # same until a source changes, so a warm renderer finds everything it already knows.
 cmd_export() {
   [[ $# == 1 ]] || die "usage: cleverfx export <scene-dir | scene.clvr>"
-  local scene key base dir tmp assets sandbox="${CFX_SANDBOX:-1}" flags=() old
+  local scene key base dir tmp assets sandbox="${CFX_SANDBOX:-1}" flags=() mine=0
   scene=$(physical "$1")
   [[ -d "$scene" ]] && scene="$scene/src/main.clvr"
   [[ -f "$scene" ]] || die "scene file does not exist: $scene"
@@ -772,20 +939,22 @@ cmd_export() {
   key=$(printf '%s|%s' "$scene" "$sandbox" | shasum | cut -c1-12)
   base="$WORK_BASE/live/$key"
   dir="$base/$(scene_fingerprint "$scene")"
+  [[ ! -f "$dir/.cleverfx-export" ]] || touch -c "$dir/.cleverfx-export"
   if [[ ! -e "$dir/ready" ]]; then
     mkdir -p "$base"
     tmp=$(mktemp -d "$base/new.XXXXXX")
-    trap "rm -rf -- $(printf '%q' "$tmp")" EXIT
+    made+=("$tmp"); trap cleanup EXIT
     scene_ir "$scene" "$tmp/raw.cfx" "$sandbox" || die "could not evaluate $scene"
     assets=$(dirname "$scene")
     [[ $(basename "$assets") == src ]] && assets=$(dirname "$assets")
     [[ "$sandbox" == 1 ]] && flags=(--sandbox ${SHARED_ASSETS:+--shared-assets "$SHARED_ASSETS"})
     # Paths inside scene.cfx are absolute, so it is prepared where it will stay.
-    mkdir -p "$dir"
-    run_cli prepare "$tmp/raw.cfx" "$dir" --asset-dir "$assets" ${flags[@]+"${flags[@]}"} >&2 && bake_sims "$dir" || { rm -rf -- "$dir"; exit 1; }
+    # It is removed on failure only when this run made it: another export may be at work in it.
+    mkdir "$dir" 2>/dev/null && mine=1
+    run_cli prepare "$tmp/raw.cfx" "$dir" --asset-dir "$assets" ${flags[@]+"${flags[@]}"} >&2 && bake_sims "$dir" || { [[ "$mine" == 0 ]] || rm -rf -- "$dir"; exit 1; }
     : > "$dir/ready"
-    # Keep the three newest exports of this scene.
-    /bin/ls -1td "$base"/*/ 2>/dev/null | grep -v '/new\.' | tail -n +4 | while IFS= read -r old; do rm -rf -- "$old"; done
+    [[ "$mine" == 0 ]] || export_listing "$dir" > "$dir/.cleverfx-export"
+    prune_exports "$base" "$dir" || true
   fi
   printf '%s\n' "$dir"
 }
@@ -848,7 +1017,9 @@ helper_gpu_died() {
 
 # The live renderer (`cleverfx live`) as a child: one JSON request, one reply line.
 helper_live() {
-  local line
+  local line work="$WORK_BASE"  # as `work` in cli/src/util/files.clvr; the renderer narrows it to the loaded scene's own folder
+  [[ "$LAYOUT" == bundle ]] || work="$(cd -P "$ROOT" && pwd -P)/out"
+  work=${CFX_WORK:-$work}
   if [[ -z "$live_dir" ]]; then
     if [[ ! -x "$LIVE" || ! -f "$CFXR_SHADERS/wavefront.metallib" ]]; then
       printf '{"ok":false,"error":"live renderer not built (run cleverfx build)"}\n'
@@ -856,7 +1027,7 @@ helper_live() {
     fi
     live_dir=$(mktemp -d "$helper_dir/live.XXXXXX")
     mkfifo "$live_dir/in" "$live_dir/out"
-    (exec env CLEVER_ROOT=/ CFX_CWD="$PWD" "$LIVE" --serve < "$live_dir/in" > "$live_dir/out" 2> "$live_dir/stderr.txt") &
+    (exec env CLEVER_ROOT=/ CFX_CWD="$PWD" CFX_SANDBOX_WORK="$work" "$LIVE" --serve < "$live_dir/in" > "$live_dir/out" 2> "$live_dir/stderr.txt") &
     live_pid=$!
     exec 5> "$live_dir/in" 6< "$live_dir/out"
   fi
@@ -968,6 +1139,7 @@ case "$sub" in
   init)    cmd_init "$@" ;;
   import)  cmd_import "$@" ;;
   install-skill) cmd_install_skill "$@" ;;
+  warm)    cmd_warm "$@" ;;
   build)   [[ "$LAYOUT" == "repo" ]] || die "build is only available in a source checkout"; exec "$ROOT/tools/build.sh" "$@" ;;
   check)   [[ "$LAYOUT" == "repo" ]] || die "check is only available in a source checkout"; cmd_check ;;
   spec)    cmd_spec "$@" ;;

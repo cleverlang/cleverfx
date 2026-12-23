@@ -187,7 +187,7 @@ partial fun Session.render(&mut this, req: &JsonValue, dry: Bool, clock: &mut Cl
     }
     val path = jStr(req,"out") ?: "${paths.work}/session/frame-${this.n[1u64]}.png"
     val output = paths.abs(path)
-    paths.checkOutput(output)?
+    checkTarget(fs,paths,output)?
     val parent = pathParent(output) ?: paths.cwd.share()
     makeDirs(fs,paths,parent)
     request = request.with("out",jsonStr(output.share()))
@@ -211,9 +211,7 @@ partial fun Session.render(&mut this, req: &JsonValue, dry: Bool, clock: &mut Cl
     val o = outArg.asStr() ?: ""
     if (o.utf8.len > 0u64) { out = absFrom(paths.repo, o) }
   }
-  paths.checkOutput(out)?
-  val parent = pathParent(out)
-  if (parent != null) { makeDirs(fs, paths, parent) }
+  val picture = draft(fs, paths, out)?
   var g = jsonWriter()
   g.beginObj()
   for (i in 0u64 until req.size()) {
@@ -230,15 +228,20 @@ partial fun Session.render(&mut this, req: &JsonValue, dry: Bool, clock: &mut Cl
     val given = if (ad == null) "" else (ad.asStr() ?: "")
     g.kStr("asset_dir", if (given.utf8.len > 0u64) absFrom(paths.repo, given) else this.assetDirs[index].share())
   }
-  g.kStr("out", out)
+  g.kStr("out", picture.file)
   g.endObj()
-  val reply = this.gpuCall(net, g.text())?
+  val called = this.gpuCall(net, g.text())
+  val reply = when (called) {
+    is Ok -> called.value.share()
+    is Err -> { picture.drop(fs); return Err(called.error.share()) }
+  }
   val parsed = parseJson(reply)
   val gpu = when (parsed) {
     is Ok -> parsed.value.share()
-    is Err -> return Err("the GPU daemon sent an invalid reply: ${reply}")
+    is Err -> { picture.drop(fs); return Err("the GPU daemon sent an invalid reply: ${reply}") }
   }
   val ok = jBool(gpu, "ok") ?: false
+  if (ok) { picture.done(fs)? } else { picture.drop(fs) }
   if (jBool(gpu, "daemon_restarted") ?: false) {
     // a new daemon has no acceleration structures: the next render plans from nothing
     this.tiers.reset()
@@ -250,7 +253,8 @@ partial fun Session.render(&mut this, req: &JsonValue, dry: Bool, clock: &mut Cl
   for (i in 0u64 until gpu.size()) {
     val k = gpu.keyAt(i) ?: ""
     val v = gpu.at(i)
-    if (v != null) {
+    if (v != null && k == "out") { j.kStr(k, out) }
+    else if (v != null) {
       j.key(k)
       j.value(v)
     }

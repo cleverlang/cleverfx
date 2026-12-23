@@ -37,6 +37,8 @@ fun fmax(a: F64, b: F64): F64 = if (b > a) b else a
 fun fclamp(x: F64, lo: F64, hi: F64): F64 = fmax(lo, fmin(hi, x))
 fun hypot2(a: F64, b: F64): F64 = (a * a + b * b).sqrt()
 fun hypot3(a: F64, b: F64, c: F64): F64 = (a * a + b * b + c * c).sqrt()
+// The whole number below x, for a number from a file: 0 for a negative one or none at all, and at most 2^32 - 1.
+fun whole(x: F64): U64 = if (x >= 4294967295.0f64) 4294967295u64 else if (x > 0.0f64) x.truncU64() else 0u64
 fun finite(x: F64): Bool = (x.toBits() & 0x7ff0000000000000u64) != 0x7ff0000000000000u64
 
 // Three column vectors of a rotation matrix.

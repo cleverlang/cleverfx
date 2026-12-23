@@ -39,7 +39,7 @@ ASSET_ARGS = {"path", "tex", "norm", "albedomap", "normalmap", "roughmap"}
 OPTIONS = {
     **dict.fromkeys("pos target focus zenith nadir col emit absorb sss_col transtint c lo hi half a b u v loc aim rad "
                     "scale sundir suncolor color patcol2 anisoaxis sheencol sssradius".split(), 3),
-    **dict.fromkeys("lens fstop bokeh roll diffuse glossy transmission total clamp direct reach smooth rr rough ior coat coatrough coatfacing "
+    **dict.fromkeys("lens fstop bokeh roll clipstart clipend diffuse glossy transmission total clamp direct reach smooth rr rough ior coat coatrough coatfacing "
                     "waveamp wavescale flowspeed sss bump bumpscale r rib major minor power mat axis "
                     "shutter path tex norm strength sunradius turbidity clouds exposure density heightfalloff "
                     "sunscatter pattern patscale wetness filmnm abbe filmior filmvar trans leafvar clear edge radial tilt vary cone blend "
@@ -48,7 +48,7 @@ OPTIONS = {
     **dict.fromkeys("light flip norefl noshadow caustics nocam oneside nosmooth soft unshadowed beckmann".split(), 0),
 }
 ALLOWED = {
-    "camera": "pos target lens fstop focus shift bokeh roll shutter",
+    "camera": "pos target lens fstop focus shift bokeh roll shutter clipstart clipend",
     "animate": "pos target lens focus roll shutter",
     "sky": "zenith nadir",
     "sunsky": "sundir suncolor sunradius turbidity clouds exposure",
@@ -98,6 +98,8 @@ def fields(kind, tokens):
     index = 0
     while index < len(tokens):
         key = tokens[index]
+        if kind == "camera" and key == "ortho":
+            raise ValueError("orthographic cameras are not rendered yet; use a long lens from far away")
         if key not in allowed:
             raise ValueError(f"unknown {kind} key '{key}'")
         if key == "size":
@@ -353,7 +355,7 @@ def parse_scene(ir, assets, asset_root):
                             deform = path.lower().endswith(".cfxdeform")  # a baked simulation (deform cache)
                             if not deform and not path.lower().endswith((".glb", ".gltf")):
                                 raise ValueError(f"a rigged character must be glTF (.glb): {path!r}")
-                            allowed = ("deform", "t", "rebuild") if deform else (
+                            allowed = ("deform", "t", "loop", "rebuild") if deform else (
                                 "rig", "clip", "audio", "lipsync", "t", "speed", "loop", "rebuild")
                             for kv in query.split("&"):
                                 key, _, value = kv.partition("=")
@@ -713,7 +715,7 @@ def main():
     else:
         print(f"{result['primitives']} primitives, {result['materials']} materials, {result['lights']} sampled lights, "
               f"{result['gpu_words_est']} GPU words est. ({result['headroom']} free), {result['frames']} frames, "
-              f"{result['camera_unsafe']} unsafe camera frames, {result['contacts']} contacts, {result['overlaps']} overlaps")
+              f"{result['camera_unsafe']} camera frames at risk, {result['contacts']} contacts, {result['overlaps']} overlaps")
         for item in result["issues"]:
             print(f"{item['code']} ({item['count']}): {item['fix']}")
         for item in result.get("notes", []):

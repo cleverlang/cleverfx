@@ -360,6 +360,8 @@ def test_server(package):
         page, kind = http.get("/", raw=True)
         check("server serves the page", b"<canvas" in page and kind.startswith("text/html"))
         state = http.get("/api/state")
+        # Red on purpose since 2026-12-22: the native server has no timeline, no centres in its object list and no tier in
+        # its answers yet. The page hides the timeline and the README calls the viewport experimental until it does.
         check("server state lists objects with bounds, camera and timeline", state["ok"] and len(state["objects"]) == 16
               and state["objects"][2]["id"] == BALL and state["objects"][2]["center"] == [0.0, 0.0, 0.6]
               and state["camera"]["pos"] == [0.0, -6.0, 2.0] and state["timeline"] == {"frames": 4, "fps": 24,

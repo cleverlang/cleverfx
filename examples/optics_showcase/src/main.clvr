@@ -1,7 +1,7 @@
 import std.*
 import cleverfx.*
 
-fun Scene.slab(&mut this, mat: Mat, x: F32, y: F32, z: F32, hx: F32, hy: F32, hz: F32): Obj {
+fun Scene.plate(&mut this, mat: Mat, x: F32, y: F32, z: F32, hx: F32, hy: F32, hz: F32): Obj {
   box(Box(c = v3(x, y, z), half = v3(hx, hy, hz), mat = mat))
 }
 
@@ -45,24 +45,24 @@ fun main(io: Io): U8 {
     val headland = clay(Clay(col = rgb(0.12f32, 0.19f32, 0.21f32), sss = 0.0f32, bump = 0.0f32))
 
     // The courtyard deck frames the submerged tiles without intersecting the water.
-    slab(concrete, 2.3f32, -0.9f32, -0.35f32, 4.05f32, 7.2f32, 0.35f32)
-    slab(concrete, -6.7f32, -0.9f32, -0.35f32, 1.5f32, 7.2f32, 0.35f32)
-    slab(concrete, -3.46f32, -6.2f32, -0.35f32, 1.74f32, 1.9f32, 0.35f32)
-    slab(concrete, -3.46f32, 4.62f32, -0.35f32, 1.74f32, 1.68f32, 0.35f32)
-    slab(tile, -3.47f32, -0.68f32, -0.66f32, 1.73f32, 3.61f32, 0.15f32)
-    slab(tile, -5.15f32, -0.68f32, -0.30f32, 0.06f32, 3.62f32, 0.256f32)
-    slab(tile, -1.78f32, -0.68f32, -0.30f32, 0.06f32, 3.62f32, 0.256f32)
-    slab(tile, -3.47f32, 2.89f32, -0.30f32, 1.72f32, 0.06f32, 0.256f32)
-    slab(pool, -3.47f32, -0.675f32, -0.302f32, 1.62f32, 3.50f32, 0.21f32)
-    slab(coping, -5.24f32, -0.68f32, 0.035f32, 0.14f32, 3.67f32, 0.065f32)
-    slab(coping, -1.70f32, -0.68f32, 0.035f32, 0.14f32, 3.67f32, 0.065f32)
-    slab(coping, -3.47f32, 3.00f32, 0.035f32, 1.84f32, 0.14f32, 0.065f32)
+    plate(concrete, 2.3f32, -0.9f32, -0.35f32, 4.05f32, 7.2f32, 0.35f32)
+    plate(concrete, -6.7f32, -0.9f32, -0.35f32, 1.5f32, 7.2f32, 0.35f32)
+    plate(concrete, -3.46f32, -6.2f32, -0.35f32, 1.74f32, 1.9f32, 0.35f32)
+    plate(concrete, -3.46f32, 4.62f32, -0.35f32, 1.74f32, 1.68f32, 0.35f32)
+    plate(tile, -3.47f32, -0.68f32, -0.66f32, 1.73f32, 3.61f32, 0.15f32)
+    plate(tile, -5.15f32, -0.68f32, -0.30f32, 0.06f32, 3.62f32, 0.256f32)
+    plate(tile, -1.78f32, -0.68f32, -0.30f32, 0.06f32, 3.62f32, 0.256f32)
+    plate(tile, -3.47f32, 2.89f32, -0.30f32, 1.72f32, 0.06f32, 0.256f32)
+    plate(pool, -3.47f32, -0.675f32, -0.302f32, 1.62f32, 3.50f32, 0.21f32)
+    plate(coping, -5.24f32, -0.68f32, 0.035f32, 0.14f32, 3.67f32, 0.065f32)
+    plate(coping, -1.70f32, -0.68f32, 0.035f32, 0.14f32, 3.67f32, 0.065f32)
+    plate(coping, -3.47f32, 3.00f32, 0.035f32, 1.84f32, 0.14f32, 0.065f32)
     // Two dry tile steps remain visible above the waterline.
-    slab(tile, -4.43f32, 2.48f32, 0.015f32, 0.54f32, 0.42f32, 0.13f32)
-    slab(tile, -4.43f32, 2.00f32, -0.07f32, 0.54f32, 0.31f32, 0.13f32)
+    plate(tile, -4.43f32, 2.48f32, 0.015f32, 0.54f32, 0.42f32, 0.13f32)
+    plate(tile, -4.43f32, 2.00f32, -0.07f32, 0.54f32, 0.31f32, 0.13f32)
 
-    slab(band, 2.78f32, 1.06f32, 0.145f32, 2.20f32, 0.80f32, 0.145f32)
-    slab(walnut, 2.78f32, 1.06f32, 0.32f32, 2.23f32, 0.83f32, 0.04f32)
+    plate(band, 2.78f32, 1.06f32, 0.145f32, 2.20f32, 0.80f32, 0.145f32)
+    plate(walnut, 2.78f32, 1.06f32, 0.32f32, 2.23f32, 0.83f32, 0.04f32)
     sphere(Sphere(c = v3(2.49f32, 1.04f32, 1.15f32), r = 0.79f32, mat = silver))
     sphere(Sphere(c = v3(4.09f32, 1.08f32, 0.95f32), r = 0.59f32, mat = blue))
 
@@ -80,7 +80,7 @@ fun main(io: Io): U8 {
     sphere(Sphere(c = v3(-48.0f32, 74.0f32, -7.4f32), r = 13.4f32, mat = headland))
     sphere(Sphere(c = v3(-77.0f32, 137.0f32, -12.0f32), r = 23.5f32, mat = headland))
     sphere(Sphere(c = v3(50.0f32, 100.0f32, -8.7f32), r = 13.2f32, mat = headland))
-    slab(ocean, 0.0f32, 124.0f32, -1.84f32, 175.0f32, 155.0f32, 0.52f32)
+    plate(ocean, 0.0f32, 124.0f32, -1.84f32, 175.0f32, 155.0f32, 0.52f32)
 
     var spray = Buf<Obj>()
     for (i in 0u32 until 22u32) {

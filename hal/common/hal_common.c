@@ -413,9 +413,10 @@ static VideoBase *ffmpeg_open(const char *path, uint32_t w, uint32_t h, uint32_t
   const char *codec = flags & CFX_VIDEO_HEVC ? "libx265 -crf 18 -tag:v hvc1" : "libx264 -crf 16";
 #endif
   char cmd[2048];
-  snprintf(cmd, sizeof cmd,
-           "'%s' -loglevel error -y -f rawvideo -pix_fmt rgba -s %ux%u -r %u -i - -c:v %s "
-           "-pix_fmt yuv420p '%s'", ff, w, h, fps, codec, path);
+  if (snprintf(cmd, sizeof cmd,
+               "'%s' -loglevel error -y -f rawvideo -pix_fmt rgba -s %ux%u -r %u -i - -c:v %s "
+               "-pix_fmt yuv420p '%s'", ff, w, h, fps, codec, path) >= (int)sizeof cmd)
+    return cfx_fail("video path is too long"), NULL;
   FILE *pipe = popen(cmd, "w");
   if (!pipe) return cfx_fail("cannot start %s", ff), NULL;
   VideoBase *v = cfx_new(sizeof *v, K_VIDEO);
@@ -429,21 +430,36 @@ cfx_video cfx_hal_video_open(cfx_dev dev, const uint8_t *path, uint64_t len, uin
   if (!d || !len || len >= sizeof file || !w || !h || w % 2 || h % 2 || !fps)
     return cfx_fail("video needs a path, an even size and a frame rate"), 0;
   memcpy(file, path, len), file[len] = 0;
-  VideoBase *v = flags & CFX_VIDEO_FFMPEG ? NULL : cfx_be_video_open(d, file, w, h, fps, flags);
-  return H(v ? v : ffmpeg_open(file, w, h, fps, flags));
+  FilmFile film; /* the encoders never see the target, only a fresh name beside it */
+  const char *why = film_open(&film, file);
+  if (why) return cfx_fail("cannot write %s: %s", file, why), 0;
+  VideoBase *v = flags & CFX_VIDEO_FFMPEG ? NULL : cfx_be_video_open(d, film.file, w, h, fps, flags);
+  if (!v) v = ffmpeg_open(film.file, w, h, fps, flags);
+  if (!v) return film_close(&film, false), 0;
+  v->film = film;
+  return H(v);
 }
 bool cfx_hal_video_write_frame(cfx_video video, cfx_buf rgba8) {
   VideoBase *v = cfx_obj(video, K_VIDEO);
   BufBase *b = v ? cfx_obj(rgba8, K_BUF) : NULL;
   size_t n = v ? (size_t)v->w * v->h * 4 : 0;
   if (!b || b->bytes < n) return b ? cfx_fail("frame buffer is smaller than w*h*4") : false;
-  if (!v->pipe) return cfx_be_video_write(v, b->map);
-  return fwrite(b->map, 1, n, v->pipe) == n ? true : cfx_fail("ffmpeg pipe closed");
+  bool ok = !v->pipe ? cfx_be_video_write(v, b->map) : fwrite(b->map, 1, n, v->pipe) == n ? true : cfx_fail("ffmpeg pipe closed");
+  if (!ok) v->broken = true;
+  return ok;
 }
 bool cfx_hal_video_close(cfx_video video) {
   VideoBase *v = cfx_obj(video, K_VIDEO);
-  if (!v || !v->pipe) return v ? cfx_be_video_close(v) : false;
-  int rc = pclose(v->pipe);
-  cfx_delete(v);
-  return rc == 0 ? true : cfx_fail("ffmpeg exited with status %d", rc);
+  if (!v) return false;
+  FilmFile film = v->film;
+  bool broken = v->broken, ok;
+  if (v->pipe) {
+    int rc = pclose(v->pipe);
+    cfx_delete(v);
+    ok = rc == 0 ? true : cfx_fail("ffmpeg exited with status %d", rc);
+  } else
+    ok = cfx_be_video_close(v);
+  if (ok && broken) ok = cfx_fail("the film is missing a frame");
+  const char *why = film_close(&film, ok);
+  return why ? cfx_fail("cannot write %s: %s", film.target, why) : ok;
 }

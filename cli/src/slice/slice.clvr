@@ -1,0 +1,685 @@
+package cleverfx_cli
+import std.*
+import self.util.*
+import self.session.*
+
+// `slice PKG OUT`: a copy of a scene package and of the packages it needs, in which the files of the
+// CleverFX library contain only the declarations the scene can reach. The compiler reads and checks a
+// whole program for every build; a scene reaches about a fifth of the library.
+//
+// What is left out is blank lines, so every declaration keeps its line. Reaching is judged by name and
+// errs towards keeping: a name counts wherever it is written, a member of any type under its name. If
+// a needed declaration is missing all the same, the copy does not compile and the caller builds the
+// original. The scene's own packages are copied whole, so that all of their errors show.
+
+private const S_KEEP: U8 = 0u8      // kept as it is
+private const S_FREE: U8 = 1u8      // kept when one of its names is used
+private const S_MEMBER: U8 = 2u8    // a function of a type: kept when its name is used on a type that is kept
+private const S_TYPE: U8 = 3u8      // kept with its type: operators, implementations of traits
+private const S_DROP: U8 = 4u8      // laws and tests
+private const S_IMPORT: U8 = 5u8
+private const S_GROUP: U8 = 6u8     // `impl T { .. }`, kept when a member is
+
+// numbers to numbers, open addressing; 0 is no key
+internal data IntMap(val keys: Buf<U64>, val vals: Buf<U32>, val used: U64)
+internal fun intMap(size: U64): IntMap = IntMap(Buf<U64>.zeros(size), Buf<U32>.zeros(size), 0)
+
+partial fun IntMap.find(&this, key: U64): U64 {
+  val mask = this.keys.len - 1u64
+  var k = ((key ^ (key >> 29u64)) *% 0x9E3779B97F4A7C15u64) >> 20u64
+  k = k & mask
+  while (this.keys[k] != 0u64 && this.keys[k] != key) { k = (k + 1u64) & mask }
+  k
+}
+partial fun IntMap.at(&this, key: U64): U32 = this.vals[this.find(key)]
+// the value that was there before
+partial fun IntMap.put(&mut this, key: U64, v: U32): U32 {
+  if ((this.used + 1u64) * 2u64 > this.keys.len) {
+    val old = this.keys.share()
+    val ov = this.vals.share()
+    this.keys = Buf<U64>.zeros(old.len * 2u64)
+    this.vals = Buf<U32>.zeros(old.len * 2u64)
+    for (i in 0u64 until old.len) {
+      if (old[i] != 0u64) {
+        val k = this.find(old[i])
+        this.keys[k] = old[i]
+        this.vals[k] = ov[i]
+      }
+    }
+  }
+  val k = this.find(key)
+  val before = this.vals[k]
+  if (this.keys[k] == 0u64) {
+    this.keys[k] = key
+    this.used = this.used + 1u64
+  }
+  this.vals[k] = v
+  before
+}
+
+private data Item(val kind: U8, val file: U32, val from: U64, val to: U64, val recv: U32, val names: Buf<U32>,
+  val group: U64, val kept: Bool)
+private data SFile(val rel: String, val pkg: U32, val scope: U32, val own: Bool, val text: Bytes, val toks: Toks,
+  val first: U64, val last: U64, val sees: Buf<U32>)
+private data SImport(val file: U32, val pub: Bool, val item: U64, val scope: U32, val names: Buf<U32>, val all: Bool)
+private data SPkg(val dir: String, val name: U32, val toml: Bytes, val own: Bool, val deps: Buf<String>, val more: Buf<String>, val base: String,
+  // of its files and of the packages it needs
+  val hash: U64)
+
+private data Slicer(val lex: Lexicon, val files: Buf<SFile>, val items: Buf<Item>, val imports: Buf<SImport>,
+  val pkgs: Buf<SPkg>, val scopes: Buf<U32>, val table: IntMap, 
+  // by name number: 1 when used as a member, 1 when a type of this name is declared, 1 when it is kept
+  val member: Bytes, val declared: Bytes, val types: Bytes, val work: Buf<U64>, val next: Buf<U32>)
+
+private partial fun flag(b: &mut Buf<U8>, id: U32): Bool {
+  while (b.len <= id.toU64()) { b.push(0u8) }
+  if (b[id.toU64()] != 0u8) { return false }
+  b[id.toU64()] = 1u8
+  true
+}
+private fun has(b: &Bytes, id: U32): Bool = id.toU64() < b.len && b[id.toU64()] != 0u8
+private fun kindOf(t: &Toks, i: U64): U8 = if (i < t.k.len) t.k[i] else T_EOF
+
+// ---- packages -----------------------------------------------------------------------------
+
+// The path dependencies of a `clever.toml`; an error for every form this reader does not know.
+private data Toml(val name: String, val deps: Buf<String>, val more: Buf<String>)
+private partial fun tomlDeps(text: &Bytes): Result<Toml, String> {
+  var name = ""
+  var out = Buf<String>()
+  var rest = Buf<String>()
+  var section = ""
+  var bins = false
+  val lines = splitLines(text)
+  for (i in 0u64 until lines.len) {
+    val line = lines[i].trim()
+    if (line == "" || line.startsWith("#")) { continue_() }
+    else if (line.startsWith("[")) {
+      section = line.share()
+      if (bins && line != "[[bin]]") { return Err("clever.toml has ${line} after [[bin]]") }
+      if (line == "[[bin]]") { bins = true }
+      if (line != "[package]" && line != "[deps]" && line != "[[bin]]") { return Err("clever.toml has ${line}") }
+    } else if (section == "[deps]") {
+      // NAME = { path = "DIR" } or NAME = { path = "DIR", caps = [..] }: what follows the path is kept
+      val eq = line.split("=")
+      val q = line.split("\"")
+      if (q.size() < 3u64 || !line.endsWith("}") || line.contains("#") || (eq.at(1u64).trim() != "{ path" && eq.at(1u64).trim() != "{path")) { return Err("a dependency that is not a path") }
+      val more = strRange(line.utf8, q.at(0u64).utf8.len + q.at(1u64).utf8.len + 2u64, line.utf8.len)
+      if (more.trim() != "}" && !more.trim().startsWith(", caps = [")) { return Err("a dependency that is not a path") }
+      out.push(q.at(1u64))
+      rest.push(more)
+    } else if (section == "[package]") {
+      val q = line.split("\"")
+      if (line.startsWith("name") && q.size() == 3u64) { name = q.at(1u64) }
+      else if (!line.startsWith("version") && !line.startsWith("description")) { return Err("clever.toml has ${line}") }
+    } else if (section == "") { return Err("clever.toml starts with ${line}") }
+  }
+  if (name == "") { return Err("clever.toml names no package") }
+  Ok(Toml(name, out, rest))
+}
+private fun continue_() {}
+
+// Adds the package in `dir` and those it needs. `lib`: the directory whose packages are cut down.
+partial fun Slicer.addPackage(&mut this, fs: &mut Fs, p: &Paths, dir: &String, lib: &String): Result<String, String> {
+  for (i in 0u64 until this.pkgs.len) {
+    if (this.pkgs[i].dir == dir) { return Ok(this.lex.names.str(this.pkgs[i].name)) }
+  }
+  if (this.pkgs.len > 40u64) { return Err("too many packages") }
+  val toml = readFile(fs, p, pathJoin(dir, "clever.toml"))?
+  val read = tomlDeps(toml)?
+  val name = read.name.share()
+  val deps = read.deps.share()
+  val own = !isWithinDir(lib, dir) || !(dir == lib || isWithinDir(pathJoin(lib, "src"), dir) || isWithinDir(pathJoin(lib, "vendor"), dir))
+  val id = this.lex.names.of(name)
+  for (i in 0u64 until this.pkgs.len) {
+    if (this.pkgs[i].name == id) { return Err("two packages are called ${name}") }
+  }
+  val src = pathJoin(dir, "src")
+  val base = if (isDir(fs, p, src)) src.share() else dir.share()
+  var paths = Buf<String>()
+  for (i in 0u64 until deps.len) { paths.push(absFrom(dir, deps[i])) }
+  val index = this.pkgs.len.truncU32()
+  this.pkgs.push(SPkg(dir.share(), id, toml.share(), own, paths.share(), read.more.share(), base.share(), fnv64(toml)))
+  this.addDir(fs, p, index, base, "")?
+  for (i in 0u64 until paths.len) {
+    val real = this.addPackage(fs, p, paths[i], lib)?
+    if (bytesFind(toml, "${real} = ".utf8, 0u64) == null) { return Err("a dependency under another name") }
+  }
+  var hash = this.pkgs[index.toU64()].hash
+  for (f in 0u64 until this.files.len) {
+    if (this.files[f].pkg == index) {
+      hash = fnv64("${hex64(hash)}${this.files[f].rel}${hex64(fnv64(this.files[f].text))}".utf8)
+    }
+  }
+  for (i in 0u64 until paths.len) {
+    for (j in 0u64 until this.pkgs.len) {
+      if (this.pkgs[j].dir == paths[i]) { hash = fnv64("${hex64(hash)}${hex64(this.pkgs[j].hash)}".utf8) }
+    }
+  }
+  this.pkgs[index.toU64()].hash = hash
+  Ok(name)
+}
+
+partial fun Slicer.addDir(&mut this, fs: &mut Fs, p: &Paths, pkg: U32, base: &String, rel: &String): Result<Bool, String> {
+  val dir = if (rel == "") base.share() else pathJoin(base, rel)
+  if (rel != "" && isFile(fs, p, pathJoin(dir, "clever.toml"))) { return Ok(true) }
+  val module = this.lex.names.str(this.pkgs[pkg.toU64()].name)
+  val scope = this.lex.names.of(if (rel == "") module.share() else "${module}/${rel}")
+  val entries = listDir(fs, p, dir)
+  for (i in 0u64 until entries.len) {
+    val name = entries[i].share()
+    val path = pathJoin(dir, name)
+    val inner = if (rel == "") name.share() else "${rel}/${name}"
+    if (name.startsWith(".")) { continue_() }
+    else if (name.endsWith(".clvr")) {
+      val text = readFile(fs, p, path)?
+      this.addFile(inner, pkg, scope, text)?
+    } else if (isDir(fs, p, path)) { this.addDir(fs, p, pkg, base, inner)? }
+  }
+  Ok(true)
+}
+
+// ---- declarations -------------------------------------------------------------------------
+
+private data Words(val import_: U32, val package_: U32, val public_: U32, val impl_: U32, val trait_: U32, val type_: U32,
+  val value_: U32, val cap_: U32, val actor_: U32, val locked_: U32, val operator_: U32, val test_: U32, val starts: Bytes, val mods: Bytes)
+private partial fun words(n: &mut Names): Words {
+  var starts = Bytes()
+  val s = "fun const data export extern law enum module instance trait impl actor locked value partial inline pure comptime operator macro suspend unsafe test type private internal cap public transparent import package".split(" ")
+  for (i in 0u64 until s.size()) { flag(starts, n.of(s.at(i))) }
+  var mods = Bytes()
+  val m = "private internal public transparent inline partial export extern pure comptime suspend unsafe macro".split(" ")
+  for (i in 0u64 until m.size()) { flag(mods, n.of(m.at(i))) }
+  Words(n.of("import"), n.of("package"), n.of("public"), n.of("impl"), n.of("trait"), n.of("type"), n.of("value"), n.of("cap"),
+    n.of("actor"), n.of("locked"), n.of("operator"), n.of("test"), starts, mods)
+}
+
+partial fun Slicer.addFile(&mut this, rel: &String, pkg: U32, scope: U32, text: Bytes): Result<Bool, String> {
+  val x = lexFile(text, 0u64, text.len, this.lex)
+  if (x.bad) { return Err("${rel} does not read") }
+  val file = this.files.len.truncU32()
+  val first = this.items.len
+  val own = this.pkgs[pkg.toU64()].own
+  if (this.scopes.len == 0u64 || this.scopes[this.scopes.len - 1u64] != scope) { this.scopes.push(scope) }
+  val w = words(this.lex.names)
+  this.split(w, x.toks, file, 0u64, x.toks.k.len - 1u64, 0u32, 0u64)?
+  this.files.push(SFile(rel.share(), pkg, scope, own, text, x.toks.share(), first, this.items.len, Buf<U32>()))
+  Ok(true)
+}
+
+private fun isWord(t: &Toks, i: U64): Bool = kindOf(t, i) == T_ID || (kindOf(t, i) >= K_FUN && kindOf(t, i) <= K_MUT)
+
+partial fun Slicer.split(&mut this, w: &Words, t: &Toks, file: U32, from: U64, to: U64, recv: U32, group: U64): Result<Bool, String> {
+  var i = from
+  var start = to
+  var depth = 0u32
+  var fresh = true
+  // whether the declaration so far is only attributes
+  var bare = true
+  while (i < to) {
+    val k = t.k[i]
+    if (k == T_NL) {
+      fresh = true
+    } else {
+      if (fresh && depth == 0u32 && (k == T_ATTR || (isWord(t, i) && has(w.starts, t.v[i])))) {
+        if (start == to || !bare) {
+          if (start != to) { this.item(w, t, file, start, i, recv, group)? }
+          start = i
+          bare = true
+        }
+      }
+      fresh = false
+      if (start == to) { return Err("text before the first declaration") }
+      if (k == O_RP || k == O_RB || k == O_RS) {
+        if (depth == 0u32) { return Err("unbalanced brackets") }
+        depth = depth - 1u32
+      } else if (depth == 0u32 && k != T_ATTR && k != O_LP) { bare = false }
+      if (k == O_LP || k == O_LB || k == O_LS) { depth = depth + 1u32 }
+    }
+    i = i + 1u64
+  }
+  if (depth != 0u32) { return Err("unbalanced brackets") }
+  if (start != to) { this.item(w, t, file, start, to, recv, group)? }
+  Ok(true)
+}
+
+private fun angles(t: &Toks, from: U64, to: U64): U64 {
+  var d = 0i32
+  for (i in from until to) {
+    val k = t.k[i]
+    if (k == O_LT) { d = d + 1i32 }
+    if (k == O_GT) { d = d - 1i32 }
+    if (k == O_SHR) { d = d - 2i32 }
+    if (d <= 0i32) { return i + 1u64 }
+  }
+  to
+}
+
+// One declaration, tokens `from` to `end` (line breaks at the end belong to the space after it).
+partial fun Slicer.item(&mut this, w: &Words, t: &Toks, file: U32, from: U64, end: U64, recv: U32, group: U64): Result<Bool, String> {
+  var to = end
+  while (to > from && t.k[to - 1u64] == T_NL) { to = to - 1u64 }
+  var i = from
+  var op = false
+  var public_ = false
+  while (i < to) {
+    val k = t.k[i]
+    if (k == T_ATTR) {
+      i = i + 1u64
+      if (kindOf(t, i) == O_LP) {
+        while (i < to && t.k[i] != O_RP) { i = i + 1u64 }
+        i = i + 1u64
+      }
+    } else if (k == T_NL) { i = i + 1u64 }
+    else if (isWord(t, i) && has(w.mods, t.v[i])) {
+      if (t.v[i] == w.public_) { public_ = true }
+      i = i + 1u64
+    } else if (k == T_ID && t.v[i] == w.operator_) {
+      op = true
+      i = i + 1u64
+    } else if (k == K_CONST && kindOf(t, i + 1u64) == K_FUN) { i = i + 1u64 }
+    else { break }
+  }
+  var names = Buf<U32>()
+  var kind = S_KEEP
+  var owner = recv
+  val k = kindOf(t, i)
+  val v = if (i < to) t.v[i] else 0u32
+  if (k == K_FUN) {
+    i = i + 1u64
+    if (kindOf(t, i) == O_LT) { i = angles(t, i, to) }
+    var name = if (i < to) t.v[i] else 0u32
+    i = i + 1u64
+    if (kindOf(t, i) == O_LT) { i = angles(t, i, to) }
+    if (kindOf(t, i) == O_DOT) {
+      owner = name
+      name = if (i + 1u64 < to) t.v[i + 1u64] else 0u32
+    }
+    names.push(name)
+    kind = if (owner == 0u32) S_FREE else if (op) S_TYPE else S_MEMBER
+    if (name == 0u32) { kind = S_KEEP }
+  } else if (k == K_CONST || k == K_DATA || (k == T_ID && (v == w.trait_ || v == w.type_))) {
+    names.push(if (i + 1u64 < to) t.v[i + 1u64] else 0u32)
+    kind = if (names[0u64] == 0u32) S_KEEP else S_FREE
+  } else if (k == T_ID && (v == w.value_ || v == w.cap_ || v == w.actor_ || v == w.locked_)) {
+    names.push(if (i + 2u64 < to) t.v[i + 2u64] else 0u32)
+    kind = if (names[0u64] == 0u32) S_KEEP else S_FREE
+  } else if (k == K_ENUM) {
+    // the variants can be named without the type
+    names.push(if (i + 1u64 < to) t.v[i + 1u64] else 0u32)
+    kind = if (names[0u64] == 0u32) S_KEEP else S_FREE
+    var d = 0u32
+    for (q in i + 2u64 until to) {
+      val x = t.k[q]
+      if (d == 1u32 && x == T_ID) { names.push(t.v[q]) }
+      if (x == O_LP || x == O_LB || x == O_LS) { d = d + 1u32 }
+      if ((x == O_RP || x == O_RB || x == O_RS) && d > 0u32) { d = d - 1u32 }
+    }
+  } else if (k == T_ID && v == w.impl_) {
+    i = i + 1u64
+    if (kindOf(t, i) == O_LT) { i = angles(t, i, to) }
+    val head = if (i < to) t.v[i] else 0u32
+    var q = i
+    while (q < to && t.k[q] != O_LB && t.k[q] != K_FOR) { q = q + 1u64 }
+    if (kindOf(t, q) == K_FOR) {
+      owner = if (q + 1u64 < to) t.v[q + 1u64] else 0u32
+      kind = S_TYPE
+    } else if (q < to && t.k[to - 1u64] == O_RB) {
+      val at = this.items.len
+      this.items.push(Item(S_GROUP, file, from, to, head, names, 0u64, false))
+      return this.split(w, t, file, q + 1u64, to - 1u64, head, at + 1u64)
+    }
+  } else if (k == K_LAW || (k == T_ID && v == w.test_)) { kind = S_DROP }
+  else if (k == T_ID && v == w.import_) {
+    kind = S_IMPORT
+    this.addImport(t, file, public_, i + 1u64, to)?
+  }
+  this.items.push(Item(kind, file, from, to, owner, names, group, false))
+  Ok(true)
+}
+
+partial fun Slicer.addImport(&mut this, t: &Toks, file: U32, public_: Bool, from: U64, to: U64): Result<Bool, String> {
+  var path = ""
+  var last = 0u32
+  var names = Buf<U32>()
+  var all = false
+  var inside = false
+  for (i in from until to) {
+    val k = t.k[i]
+    if (k == O_STAR) { all = true }
+    else if (k == O_LB) { inside = true }
+    else if (isWord(t, i)) {
+      if (inside) { names.push(t.v[i]) } else {
+        if (last != 0u32) { path = if (path == "") this.lex.names.str(last) else "${path}/${this.lex.names.str(last)}" }
+        last = t.v[i]
+      }
+    } else if (k != O_DOT && k != O_COMMA && k != O_RB && k != T_NL) { return Err("an import that does not read") }
+  }
+  if (all || inside) { path = if (path == "") this.lex.names.str(last) else "${path}/${this.lex.names.str(last)}" }
+  else { names.push(last) }
+  val where = this.lex.names.of(path)
+  this.imports.push(SImport(file, public_, this.items.len, where, names, all))
+  Ok(true)
+}
+
+// ---- what is reached ----------------------------------------------------------------------
+
+private fun freeKey(scope: U32, name: U32): U64 = (scope.toU64() << 32u64) | name.toU64()
+
+// the module an import names: `self/..` is of the file's own package
+partial fun Slicer.target(&mut this, m: &SImport): U32 {
+  val path = this.lex.names.str(m.scope)
+  val own = this.lex.names.str(this.pkgs[this.files[m.file.toU64()].pkg.toU64()].name)
+  if (path == "self") { return this.lex.names.of(own) }
+  if (path.startsWith("self/")) { return this.lex.names.of("${own}/${strRange(path.utf8, 5u64, path.utf8.len)}") }
+  m.scope
+}
+
+fun Slicer.known(&this, scope: U32): Bool {
+  for (i in 0u64 until this.scopes.len) { if (this.scopes[i] == scope) { return true } }
+  false
+}
+
+partial fun Slicer.link(&mut this) {
+  // `next` chains declarations that share a module and a name
+  this.next = Buf<U32>.zeros(this.items.len + 1u64)
+  for (i in 0u64 until this.items.len) {
+    if (this.items[i].kind == S_FREE) {
+      val scope = this.files[this.items[i].file.toU64()].scope
+      for (n in 0u64 until this.items[i].names.len) {
+        val id = this.items[i].names[n]
+        flag(this.declared, id)
+        // an item with several names (an enum) is found through copies in `extra` slots
+        val slot = if (n == 0u64) (i + 1u64).truncU32() else {
+          this.items.push(Item(S_DROP, this.items[i].file, i, 0u64, 0u32, Buf<U32>(), 0u64, true))
+          while (this.next.len <= this.items.len) { this.next.push(0u32) }
+          this.items.len.truncU32()
+        }
+        val before = this.table.put(freeKey(scope, id), slot)
+        this.next[slot.toU64()] = before
+      }
+    }
+  }
+  // the modules each file sees: its own and its imports, with what those import publicly
+  var targets = Buf<U32>()
+  for (i in 0u64 until this.imports.len) {
+    val m = this.imports[i].share()
+    targets.push(this.target(m))
+  }
+  for (f in 0u64 until this.files.len) {
+    var sees = Buf<U32>()
+    sees.push(this.files[f].scope)
+    for (i in 0u64 until this.imports.len) {
+      if (this.imports[i].file.toU64() == f) { addOnce(sees, targets[i]) }
+    }
+    var q = 0u64
+    while (q < sees.len) {
+      for (i in 0u64 until this.imports.len) {
+        if (this.imports[i].pub && this.files[this.imports[i].file.toU64()].scope == sees[q]) { addOnce(sees, targets[i]) }
+      }
+      q = q + 1u64
+    }
+    this.files[f].sees = sees
+  }
+}
+private fun addOnce(l: &mut Buf<U32>, v: U32) {
+  for (i in 0u64 until l.len) { if (l[i] == v) { return } }
+  l.push(v)
+}
+
+partial fun Slicer.keep(&mut this, slot: U64) {
+  var i = slot
+  if (this.items[i].kind == S_DROP) { i = this.items[i].from }
+  if (this.items[i].kept) { return }
+  this.items[i].kept = true
+  this.work.push(i)
+  if (this.items[i].group != 0u64) { this.items[this.items[i].group - 1u64].kept = true }
+  if (this.items[i].kind == S_FREE) {
+    for (n in 0u64 until this.items[i].names.len) { flag(this.types, this.items[i].names[n]) }
+  }
+}
+
+partial fun Slicer.useName(&mut this, file: U64, id: U32) {
+  for (s in 0u64 until this.files[file].sees.len) {
+    var slot = this.table.at(freeKey(this.files[file].sees[s], id))
+    while (slot != 0u32) {
+      this.keep(slot.toU64() - 1u64)
+      slot = this.next[slot.toU64()]
+    }
+  }
+}
+
+// everything the tokens `from` to `to` of a file mention
+partial fun Slicer.uses(&mut this, file: U64, from: U64, to: U64) {
+  val t = this.files[file].toks.share()
+  // names bound here: they hide declarations unless they are called or build a record
+  var bound = Bytes()
+  var used = Buf<U32>()
+  for (i in from until to) {
+    val k = t.k[i]
+    if (k == T_ID) {
+      val id = t.v[i]
+      val pv = if (i > from) t.k[i - 1u64] else T_NL
+      val nx = kindOf(t, i + 1u64)
+      if (pv == K_VAL || pv == K_VAR || (nx == O_COLON && (pv == O_LP || pv == O_COMMA || pv == T_NL))) { flag(bound, id) }
+      else {
+        flag(this.member, id)
+        if (pv != O_DOT && pv != O_QDOT) {
+          if (nx == O_LP || nx == O_LB || nx == O_LT || nx == O_DOT) { this.useName(file, id) }
+          else if (nx != O_ASSIGN || (pv != O_LP && pv != O_COMMA && pv != T_NL)) { used.push(id) }
+        }
+      }
+    } else if (k == T_STR || k == T_BAD || k == T_ATTR) {
+      // every word in a text with templates
+      val text = this.files[file].text.share()
+      var a = t.at[i].toU64()
+      val e = t.end[i].toU64()
+      var code = k != T_STR
+      for (q in a until e) { if (text[q] == 36u8) { code = true } }
+      while (a < e) {
+        var b = a
+        while (b < e && ((text[b] >= 97u8 && text[b] <= 122u8) || (text[b] >= 65u8 && text[b] <= 90u8) || text[b] == 95u8 || (b > a && text[b] >= 48u8 && text[b] <= 57u8))) { b = b + 1u64 }
+        if (b > a) {
+          val id = this.lex.names.intern(text, a, b)
+          flag(this.member, id)
+          if (code) { this.useName(file, id) }
+          a = b
+        } else { a = a + 1u64 }
+      }
+    }
+  }
+  for (i in 0u64 until used.len) {
+    if (!has(bound, used[i])) { this.useName(file, used[i]) }
+  }
+}
+
+partial fun Slicer.reach(&mut this) {
+  for (f in 0u64 until this.files.len) {
+    for (i in this.files[f].first until this.files[f].last) {
+      val k = this.items[i].kind
+      if (this.files[f].own || k == S_KEEP) { this.keep(i) }
+    }
+  }
+  while (true) {
+    while (this.work.len > 0u64) {
+      val i = this.work.pop() ?: break
+      if (this.items[i].kind != S_GROUP && this.items[i].kind != S_IMPORT) {
+        this.uses(this.items[i].file.toU64(), this.items[i].from, this.items[i].to)
+      }
+    }
+    for (i in 0u64 until this.items.len) {
+      val k = this.items[i].kind
+      if ((k == S_MEMBER || k == S_TYPE) && !this.items[i].kept) {
+        val r = this.items[i].recv
+        if ((!has(this.declared, r) || has(this.types, r)) && (k == S_TYPE || has(this.member, this.items[i].names[0u64]))) { this.keep(i) }
+      }
+    }
+    if (this.work.len == 0u64) { break }
+  }
+}
+
+// ---- the copy -----------------------------------------------------------------------------
+
+private fun breaks(out: &mut Buf<U8>, text: &Bytes, from: U64, to: U64) {
+  for (i in from until to) { if (text[i] == 10u8) { out.push(10u8) } }
+}
+private fun copyRange(out: &mut Buf<U8>, text: &Bytes, from: U64, to: U64) {
+  for (i in from until to) { out.push(text[i]) }
+}
+
+partial fun Slicer.cut(&mut this, f: U64): Bytes {
+  val text = this.files[f].text.share()
+  val t = this.files[f].toks.share()
+  var out = Bytes()
+  var pos = 0u64
+  var group = 0u64
+  for (i in this.files[f].first until this.files[f].last) {
+    val x = this.items[i].share()
+    val a = t.at[x.from].toU64()
+    val b = t.end[x.to - 1u64].toU64()
+    // inside a kept group the space between members holds the closing braces
+    if (group != 0u64 && x.group != group) {
+      copyRange(out, text, pos, t.end[this.items[group - 1u64].to - 1u64].toU64())
+      pos = t.end[this.items[group - 1u64].to - 1u64].toU64()
+      group = 0u64
+    }
+    if (x.kind == S_GROUP) {
+      breaks(out, text, pos, a)
+      if (x.kept) {
+        // up to and with the opening brace
+        var q = x.from
+        while (t.k[q] != O_LB) { q = q + 1u64 }
+        copyRange(out, text, a, t.end[q].toU64())
+        pos = t.end[q].toU64()
+        group = i + 1u64
+      } else {
+        breaks(out, text, a, b)
+        pos = b
+      }
+    } else if (x.group == 0u64 || group != 0u64) {
+      breaks(out, text, pos, a)
+      if (x.kind == S_IMPORT) { this.cutImport(out, i, text, a, b) }
+      else if (x.kept) { copyRange(out, text, a, b) }
+      else { breaks(out, text, a, b) }
+      pos = b
+    }
+  }
+  if (group != 0u64) { copyRange(out, text, pos, t.end[this.items[group - 1u64].to - 1u64].toU64()) }
+  out.push(10u8)
+  out
+}
+
+// An import of single names keeps those that are still there.
+partial fun Slicer.cutImport(&mut this, out: &mut Buf<U8>, item: U64, text: &Bytes, a: U64, b: U64) {
+  for (m in 0u64 until this.imports.len) {
+    if (this.imports[m].item == item) {
+      val im = this.imports[m].share()
+      val scope = this.target(im)
+      if (im.all || !this.known(scope)) {
+        copyRange(out, text, a, b)
+        return
+      }
+      var left = Buf<U32>()
+      for (n in 0u64 until im.names.len) {
+        var slot = this.table.at(freeKey(scope, im.names[n]))
+        var there = false
+        while (slot != 0u32) {
+          val i = slot.toU64() - 1u64
+          if (this.items[i].kind == S_DROP) { if (this.items[this.items[i].from].kept) { there = true } }
+          else if (this.items[i].kept) { there = true }
+          slot = this.next[slot.toU64()]
+        }
+        if (there) { left.push(im.names[n]) }
+      }
+      if (left.len > 0u64) {
+        if (im.pub) { out.append(b"public ") }
+        val path = this.lex.names.str(im.scope).replace("/", ".")
+        out.append(b"import ")
+        out.append(path.utf8)
+        out.append(b".{")
+        for (n in 0u64 until left.len) {
+          if (n > 0u64) { out.append(b", ") }
+          out.append(this.lex.names.str(left[n]).utf8)
+        }
+        out.append(b"}")
+      }
+      breaks(out, text, a, b)
+      return
+    }
+  }
+}
+
+// Writes the copy of the packages under `out`; the scene's own is `out/scene`. Gives a line with name and
+// hash for each package that was cut down: an error in what was left out goes unseen, so the caller takes
+// the copy only when it knows that these packages compile.
+partial fun sliceScene(fs: &mut Fs, p: &Paths, pkg: &String, out: &String, lib: &String): Result<String, String> {
+  var s = Slicer(newLexicon(), Buf<SFile>(), Buf<Item>(), Buf<SImport>(), Buf<SPkg>(), Buf<U32>(), intMap(16384u64),
+    Bytes(), Bytes(), Bytes(), Buf<U64>(), Buf<U32>())
+  s.addPackage(fs, p, pkg, lib)?
+  s.link()
+  s.reach()
+  var lines = ""
+  for (i in 0u64 until s.pkgs.len) {
+    if (!s.pkgs[i].own) { lines = "${lines}${s.lex.names.str(s.pkgs[i].name)} ${hex64(s.pkgs[i].hash)}\n" }
+    val dir = pathJoin(out, if (i == 0u64) "scene" else s.lex.names.str(s.pkgs[i].name))
+    var toml = "[package]\nname = \"${s.lex.names.str(s.pkgs[i].name)}\"\n\n[deps]\n"
+    for (d in 0u64 until s.pkgs[i].deps.len) {
+      for (j in 0u64 until s.pkgs.len) {
+        if (s.pkgs[j].dir == s.pkgs[i].deps[d]) {
+          val n = s.lex.names.str(s.pkgs[j].name)
+          toml = "${toml}${n} = { path = \"${pathJoin(out, n)}\"${s.pkgs[i].more[d]}\n"
+        }
+      }
+    }
+    // programs of its own: the scene's stay, a library's are not wanted
+    val bins = bytesFind(s.pkgs[i].toml, b"[[bin]]", 0u64)
+    if (s.pkgs[i].own && bins != null) { toml = "${toml}\n${strRange(s.pkgs[i].toml, bins, s.pkgs[i].toml.len)}" }
+    writeIfChanged(fs, p, pathJoin(dir, "clever.toml"), toml.utf8)?
+  }
+  for (f in 0u64 until s.files.len) {
+    val pk = s.files[f].pkg.toU64()
+    val dir = pathJoin(out, if (pk == 0u64) "scene/src" else "${s.lex.names.str(s.pkgs[pk].name)}/src")
+    val text = if (s.files[f].own) s.files[f].text.share() else s.cut(f)
+    writeIfChanged(fs, p, pathJoin(dir, s.files[f].rel), text)?
+  }
+  // files of an earlier copy that are no longer there
+  for (i in 0u64 until s.pkgs.len) {
+    val dir = pathJoin(out, if (i == 0u64) "scene/src" else "${s.lex.names.str(s.pkgs[i].name)}/src")
+    s.stale(fs, p, i.truncU32(), dir, "")?
+  }
+  Ok(lines)
+}
+
+partial fun Slicer.stale(&this, fs: &mut Fs, p: &Paths, pkg: U32, base: &String, rel: &String): Result<Bool, String> {
+  val dir = if (rel == "") base.share() else pathJoin(base, rel)
+  val entries = listDir(fs, p, dir)
+  for (i in 0u64 until entries.len) {
+    val inner = if (rel == "") entries[i].share() else "${rel}/${entries[i]}"
+    if (entries[i].endsWith(".clvr")) {
+      var there = false
+      for (f in 0u64 until this.files.len) {
+        if (this.files[f].pkg == pkg && this.files[f].rel == inner) { there = true }
+      }
+      if (!there) { return Err("the copy holds a file the scene no longer has") }
+    } else if (isDir(fs, p, pathJoin(dir, entries[i]))) { this.stale(fs, p, pkg, base, inner)? }
+  }
+  Ok(true)
+}
+
+partial fun sliceMain(out: &mut Out, eout: &mut Out, fs: &mut Fs, p: &Paths, rest: &Buf<String>): U8 {
+  if (rest.len != 2u64) {
+    puts(eout, "usage: cleverfx-cli slice PACKAGE OUT")
+    return 2u8
+  }
+  val r = sliceScene(fs, p, p.abs(rest[0u64]), p.abs(rest[1u64]), p.pkgRoot)
+  when (r) {
+    is Ok -> {
+      out.write(r.value.utf8)
+      0u8
+    }
+    is Err -> {
+      puts(eout, "slice: ${r.error}")
+      1u8
+    }
+  }
+}

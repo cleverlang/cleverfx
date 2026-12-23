@@ -8,6 +8,7 @@ a tolerance (both sides round, so a last-digit rounding flip is allowed for).
   python3 tests/host/test_ask.py FIXTURE_DIR [--only NAME | --only glb] [--all]
 """
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -20,6 +21,14 @@ HUGE = 8 << 20  # fixtures past this are answered by the CLI alone unless --all 
 SMOKE = [{"op": "objects"}, {"op": "bounds", "object": "all"}, {"op": "screen", "object": "all"},
          {"op": "auto_frame", "object": "all"}, {"op": "ray", "origin": "0 0 50", "dir": "0 0 -1"}, {"op": "contact", "a": 0, "b": 1}]
 TOL = 2e-4  # values are rounded to 4..6 places; iterative queries (contact, auto_frame) differ in the last ulps
+
+
+def same(python, cli):
+    """The differences that count: the CLI adds a hint in words, and names a missing file without its settings."""
+    cli = {k: v for k, v in cli.items() if k != "hint"}
+    if isinstance(python.get("error"), str) and "No such file" in python["error"]:
+        python = {**python, "error": re.sub(r"\?[^']*'$", "'", python["error"])}
+    return diff(python, cli, tol=TOL)
 
 
 def queries_for(scene, limit=6):
@@ -90,7 +99,7 @@ mesh path "rig.glb" mat m pos 3 -4 0 # name: tube
            {"op": "ray", "origin": [6, -14, 6], "dir": [-4, 14, -4]}]
     want = json.loads(json.dumps(ask.ask(scene, qs)))
     got = json.loads(run_cli("ask", scene, "--batch", "-", stdin=json.dumps(qs)).stdout)
-    bad = [f"{json.dumps(w['query'])}: " + "; ".join(d[:3]) for w, g in zip(want, got) if (d := diff(w, g, tol=TOL))]
+    bad = [f"{json.dumps(w['query'])}: " + "; ".join(d[:3]) for w, g in zip(want, got) if (d := same(w, g))]
     print(f"{'ok  ' if not bad and len(want) == len(got) else 'FAIL'} ask GLB meshes: node hierarchy, #part selectors, rigged tube "
           f"({len(want)} answers, {sum(a['ok'] for a in want)} ok)")
     for line in bad[:6]:
@@ -108,7 +117,7 @@ def main():
             continue
         if not only and not everything and Path(item["fixture"]).stat().st_size > HUGE:
             # the Python oracle needs tens of minutes on these; the CLI alone is checked below
-            done, ms = timed(lambda: run_cli("ask", item["fixture"], "--batch", "-", "--asset-dir", item["asset_dir"],
+            done, ms = timed(lambda: run_cli("ask", item["fixture"], "--batch", "-", "--asset-dir", item["asset_dir"], "--no-sandbox",
                                              stdin=json.dumps(SMOKE), timeout=1200))
             try:
                 answers = json.loads(done.stdout)
@@ -143,8 +152,8 @@ def main():
         batch = json.dumps(qs)
 
         def cli():
-            a = run_cli("ask", item["fixture"], "--batch", "-", "--asset-dir", item["asset_dir"], stdin=batch)
-            b = run_cli("ask", item["fixture"], "--batch", "-", "--asset-dir", item["asset_dir"], "--view",
+            a = run_cli("ask", item["fixture"], "--batch", "-", "--asset-dir", item["asset_dir"], "--no-sandbox", stdin=batch)
+            b = run_cli("ask", item["fixture"], "--batch", "-", "--asset-dir", item["asset_dir"], "--no-sandbox", "--view",
                         json.dumps(view), "--w", 1280, "--h", 720, stdin=batch)
             return a, b
 
@@ -158,7 +167,7 @@ def main():
             bad = [f"{len(want)} python answers, {len(got)} cli answers: {got[:1]}"]
         else:
             for i, (x, y) in enumerate(zip(want, got)):
-                d = diff(x, y, tol=TOL)
+                d = same(x, y)
                 if d:
                     bad.append(f"query {json.dumps(x['query'])}: " + "; ".join(d[:4]))
         total += len(want)
@@ -188,7 +197,7 @@ def main():
         if want_err:
             ok = done.returncode == 2 == status and done.stderr.decode().strip() == want_err
         else:
-            ok = done.returncode == status and not diff(want, json.loads(done.stdout), tol=TOL)
+            ok = done.returncode == status and not any(same(x, y) for x, y in zip(*[v if isinstance(v, list) else [v] for v in (want, json.loads(done.stdout))], strict=True))
         total += 1
         failures += not ok
         print(f"{'ok  ' if ok else 'FAIL'} ask cli {words!r} -> exit {done.returncode}"

@@ -4,6 +4,14 @@ import cleverfx_cli.util.*
 import cleverfx.hal.*
 import cleverfx.host.loaders.*
 
+// The three corners of every triangle, without its surface.
+private fun corners(out: &mut Bytes, tris: &Bytes) {
+  par for (n, part in out.chunks(786432)) {
+    for (k in 0u64 until part.len / 12) {
+      for (j in 0u64 until 3u64) { u(part, k * 3 + j, word(tris, (n * 65536 + k) * 4 + j)) }
+    }
+  }
+}
 fun resident(
   c: &mut Cache,
   d: &mut Device,
@@ -11,17 +19,16 @@ fun resident(
   e: &mut GpuEncoder
 ): Result<Bool, String> {
   if (c.heap.len != c.textures) {
-    if (!upload(d, h, R_TEXELS, c.heap)) { return Err(failure(h)) }
+    if (!upload(d, h, e, R_TEXELS, c.heap)) { return Err(failure(h)) }
     c.textures = c.heap.len
   }
-  if (c.ready == c.parts.len) { return Ok(true) }
-  if (!upload(d, h, R_VERTS, c.geo.v) || !upload(d, h, R_TRIS, c.geo.t)) { return Err(failure(h)) }
+  if (c.ready == c.parts.len && !c.moved) { return Ok(true) }
+  if (!upload(d, h, e, R_VERTS, c.geo.v) || !upload(d, h, e, R_TRIS, c.geo.t)) { return Err(failure(h)) }
+  c.moved = false
   for (i in c.ready until c.parts.len) {
     val p = c.parts[i]
     var ix = Bytes.zeros(p.tris * 12)
-    for (k in 0u64 until p.tris) {
-      for (j in 0u64 until 3u64) { u(ix, k * 3 + j, word(c.geo.t, (p.tri + k) * 4 + j)) }
-    }
+    corners(ix, c.geo.t.sub(p.tri * 16, p.tris * 16))
     var moves = false
     for (k in 0u64 until c.shapes.len) {
       val s = c.shapes[k]
@@ -47,6 +54,166 @@ fun resident(
     d.builds = d.builds + 1
   }
   Ok(true)
+}
+// The cache makes the next load fast when it shares files with the open scene, as an edited scene does. What
+// the open scene does not use may stay up to SPARE bytes; without a bound a session that opens scene after
+// scene would keep all of them, in memory and on the card. While a scene opens, the one before it stays, in
+// case the files are at fault, unless the meshes of both together would pass ROOM.
+const SPARE: U64 = 536870912u64
+const ROOM: U64 = 2147483648u64
+fun partBytes(p: Part): U64 = p.count * 48 + p.tris * 16
+// Which parts `s` uses, a byte for each.
+fun usedParts(c: &Cache, s: &Scene): Bytes {
+  var used = Bytes.zeros(c.parts.len)
+  for (i in 0u64 until s.objects.len) {
+    val shape = s.objects[i].shape
+    for (k in shape.first until shape.first + shape.count) { used[k] = 1u8 }
+  }
+  used
+}
+// Bytes of meshes and films that `s` does not use.
+fun leftover(c: &Cache, s: &Scene): U64 {
+  val used = usedParts(c, s)
+  var sum = 0u64
+  for (i in 0u64 until c.shapes.len) {
+    val shape = c.shapes[i]
+    if (shape.count > 0 && used[shape.first] == 0u8) {
+      for (k in shape.first until shape.first + shape.count) { sum = sum + partBytes(c.parts[k]) }
+      if (shape.motion > 0) { sum = sum + c.motions[shape.motion - 1].film.len }
+    }
+  }
+  sum
+}
+// Drops the meshes that `s` does not use and moves the others together. The acceleration structures of these
+// stay. `s` must be a scene that was not drawn yet, because its objects get new part numbers.
+fun compact(d: &mut Device, h: &mut GpuDevice, c: &mut Cache, s: &mut Scene) {
+  val used = usedParts(c, s)
+  var place = Buf<U64>.zeros(c.parts.len)
+  var parts = Buf<Part>()
+  var v = 0u64
+  var t = 0u64
+  var ready = 0u64
+  for (k in 0u64 until c.parts.len) {
+    val p = c.parts[k]
+    if (used[k] != 0u8) {
+      place[k] = parts.len
+      parts.push(p.copy(first = v / 48, tri = t / 16))
+      moveDown(c.geo.v, v, p.first * 48, p.count * 48)
+      moveDown(c.geo.t, t, p.tri * 16, p.tris * 16)
+      v = v + p.count * 48
+      t = t + p.tris * 16
+      if (k < c.ready) { ready = ready + 1 }
+    } else if (k < c.ready) { h.release(p.blas); h.release(p.vertex); h.release(p.index) }
+  }
+  c.geo.v.truncate(v); c.geo.t.truncate(t)
+  var keys = Buf<String>()
+  var marks = Buf<U64>()
+  var shapes = Buf<Shape>()
+  for (i in 0u64 until c.shapes.len) {
+    val shape = c.shapes[i]
+    if (shape.count > 0 && used[shape.first] != 0u8) {
+      keys.push(c.keys[i].share()); marks.push(c.marks[i]); shapes.push(shape.copy(first = place[shape.first]))
+    } else if (shape.motion > 0) { c.motions[shape.motion - 1].film = Bytes(); c.motions[shape.motion - 1].rig = null }
+  }
+  for (i in 0u64 until s.objects.len) {
+    val shape = s.objects[i].shape
+    if (shape.count > 0) { s.objects[i].shape = shape.copy(first = place[shape.first]) }
+  }
+  c.parts = parts; c.keys = keys; c.marks = marks; c.shapes = shapes
+  c.ready = ready
+  c.moved = true
+  c.textures = 0
+  resetSceneBuffers(d, h)
+}
+private fun moveDown(b: &mut Bytes, to: U64, from: U64, n: U64) {
+  if (to == from) { return }
+  for (i in 0u64 until n / 8) { b.storeLe64(to + i * 8, b.loadLe64(from + i * 8)) }
+}
+// About how many bytes of new meshes a scene file brings in, from the sizes of the files it names.
+fun incoming(c: &Cache, fs: &mut Fs, paths: &Paths, file: &String, dir: &String, jail: &AssetRoots): U64 {
+  val text = readFile(fs, paths, file)
+  val b = when (text) { is Ok -> text.value.share(); is Err -> return 0 }
+  val lines = splitLines(b)
+  var seen = Buf<U64>()
+  var sum = 0u64
+  for (i in 0u64 until lines.len) {
+    val name = if (lines[i].startsWith("mesh ")) meshFile(lines[i]) else ""
+    val path = if (name != "") assetPath(dir, name, jail) else Err("")
+    val abs = when (path) { is Ok -> path.value.share(); is Err -> "" }
+    val head = if (abs != "") readHead(fs, paths, abs, 32) else null
+    if (head != null) {
+      val mark = fileMark(head.bytes, head.size)
+      var known = false
+      for (k in 0u64 until c.marks.len) { known = known || c.marks[k] == mark }
+      for (k in 0u64 until seen.len) { known = known || seen[k] == mark }
+      if (!known) {
+        seen.push(mark)
+        sum = sum + head.size * (if (hasMagic(head.bytes, 0, strandMagic())) 15u64 else if (abs.endsWith(".obj")) 5u64 else 2u64)
+      }
+    }
+  }
+  sum
+}
+private fun meshFile(line: &String): String {
+  val t = shlexSplit(line, true)
+  when (t) {
+    is Ok -> {
+      val spec = splitAtChar(arg(t.value, "path"), 63)
+      val file = splitAtChar(spec[0], 35)
+      file[0].share()
+    }
+    is Err -> ""
+  }
+}
+// Brings the cache of the scene just loaded onto the card. If the card cannot hold it, everything is let go,
+// so that the next load starts clean.
+private fun settle(d: &mut Device, h: &mut GpuDevice, e: &mut GpuEncoder, c: &mut Cache, s: &mut Scene): Result<Bool, String> {
+  if (leftover(c, s) > SPARE) { compact(d, h, c, s) }
+  val ready = resident(c, d, h, e)
+  when (ready) {
+    is Err -> { disposeCache(c, h); c = cache(); s = blank(); Err(ready.error.share()) }
+    is Ok -> Ok(true)
+  }
+}
+// Opens a scene file in place of `s`. If the files are at fault, `s` stays open, unless it had to go first to
+// make room.
+fun openScene(d: &mut Device, h: &mut GpuDevice, e: &mut GpuEncoder, c: &mut Cache, fs: &mut Fs, paths: &Paths, s: &mut Scene,
+  file: &String, dir: &String, jail: &AssetRoots): Result<Bool, String> {
+  val held = c.geo.v.len + c.geo.t.len
+  val more = if (held > SPARE) incoming(c, fs, paths, file, dir, jail) else 0u64
+  val room = more > SPARE && held + more > ROOM
+  if (room) {
+    disposeCache(c, h); resetSceneBuffers(d, h)
+    c = cache(); s = blank()
+  } else if (c.heap.len > c.widest + SPARE) { // textures stay where they are, so they need a new cache
+    var fresh = cache()
+    val loaded = load(d, h, e, fresh, fs, paths, file, dir, jail)?
+    disposeCache(c, h); resetSceneBuffers(d, h)
+    c = fresh; s = loaded
+    c.widest = c.heap.len
+    return settle(d, h, e, c, s)
+  }
+  val heap = c.heap.len
+  val loaded = loadOnto(d, h, e, c, fs, paths, s, file, dir, jail)
+  if (room && loaded is Err) { return Err("${loaded.error}. The scene before it was closed to make room") }
+  s = loaded?
+  c.widest = larger(c.widest, c.heap.len - heap)
+  settle(d, h, e, c, s)
+}
+// Loads a scene into the cache beside the open one, `s`. A failed load leaves at most SPARE bytes behind.
+private fun loadOnto(d: &mut Device, h: &mut GpuDevice, e: &mut GpuEncoder, c: &mut Cache, fs: &mut Fs, paths: &Paths, s: &Scene,
+  file: &String, dir: &String, jail: &AssetRoots): Result<Scene, String> {
+  val v = c.geo.v.len
+  val t = c.geo.t.len
+  val parts = c.parts.len
+  val shapes = c.shapes.len
+  val motions = c.motions.len
+  val result = load(d, h, e, c, fs, paths, file, dir, jail)
+  if (result is Err && leftover(c, s) > SPARE) {
+    c.geo.v.truncate(v); c.geo.t.truncate(t); c.parts.truncate(parts); c.motions.truncate(motions)
+    c.keys.truncate(shapes); c.marks.truncate(shapes); c.shapes.truncate(shapes)
+  }
+  result
 }
 fun clothPose(g: &mut Geo, p: Part, m: &Motion, t: F64) {
   val frames = word(m.film, 6)

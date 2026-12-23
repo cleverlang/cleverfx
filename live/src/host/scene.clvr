@@ -103,7 +103,7 @@ fun material(sc: &Buf<F32>, i: U64, name: &String, t: &Buf<String>, top: Surface
     20,
     number(t, "filmvar", 0.0f64)
   ); f(g, 32, number(t, "texscale", 1.0f64)); f(g, 34, 1.0f64); f(g, 38, 1.0f64)
-  u(x, 0, number(t, "pattern", 0.0f64).truncU64())
+  u(x, 0, whole(number(t, "pattern", 0.0f64)))
   if (arg(t, "anisomode") == "circular") { u(x, 1, 1) }
   if (field(t, "patcol2") < t.len) { u(x, 2, 1); vec(x, 4, triple(t, "patcol2", vzero())) }
   f(x, 7, number(t, "patscale", 1.0f64)); f(x, 8, number(t, "wetness", 0.0f64))
@@ -169,13 +169,14 @@ fun objectAt(sc: &Buf<F32>, i: U64, line: U64, t: &Buf<String>, c: &mut Cache, f
   } else solid(c, kind, size, radius, flags % 2 != 0)
   val reach = number(t, "reach", -1.0f64)
   Ok(Object3(kind, line, shape, sc[i + 1].truncU64(), flags, origin, local, pose, pose, light,
-    kind != 8 || sc[i + 14] != 0.0f32, top, 0, 0, if (reach < 0.0f64) 0 else reach.truncU64() + 1,
+    kind != 8 || sc[i + 14] != 0.0f32, top, 0, 0, if (reach < 0.0f64) 0 else smaller(whole(reach), 4294967294) + 1,
     number(t, "smooth", 0.0f64), number(t, "rib", 0.0f64)))
 }
 fun environment(
   s: &mut Scene,
   d: &mut Device,
   h: &mut GpuDevice,
+  e: &mut GpuEncoder,
   b: &Bytes,
   strength: F64
 ): Result<Bool, String> {
@@ -220,7 +221,7 @@ fun environment(
     img.h,
     GPU_FMT_RGBA32F,
     rgba
-  ) || !upload(d, h, R_HDRICDF, cdf)) { return Err(failure(h)) }
+  ) || !upload(d, h, e, R_HDRICDF, cdf)) { return Err(failure(h)) }
   u(s.sky, 0, word(s.sky, 0) | 2); u(s.sky, 1, w); u(s.sky, 2, height); f(s.sky, 15, strength)
   vec(s.sky, 32, vmul(avg, strength / weight))
   Ok(true)
@@ -232,6 +233,7 @@ fun objectName(k: U64): String {
 fun load(
   d: &mut Device,
   h: &mut GpuDevice,
+  e: &mut GpuEncoder,
   c: &mut Cache,
   fs: &mut Fs,
   paths: &Paths,
@@ -239,6 +241,7 @@ fun load(
   dir: &String,
   jail: &AssetRoots
 ): Result<Scene, String> {
+  c.most = c.heap.len + d.most
   val b = readFile(fs, paths, path)?
   val pen = parsePen(b, 1920, 1080, true)
   if (pen.err.len > 0) { return Err(str(pen.err)) }
@@ -250,7 +253,7 @@ fun load(
     V3(cam.target.x.toF64(), cam.target.y.toF64(), cam.target.z.toF64()), cam.lensMm.toF64(),
     sc[20].toF64(), sc[21].toF64(), sc[57].toF64(), sc[58].toF64(), sc[59].toF64(), cam.roll.toF64())
   val fields = [33u64, 35u64, 1u64, 0u64, 30u64, 31u64, 32u64, 56u64]
-  for (i in 0u64 until 8u64) { u(s.frame, 8 + i, sc[fields[i]].truncU64()) }
+  for (i in 0u64 until 8u64) { u(s.frame, 8 + i, whole(sc[fields[i]].toF64())) }
   f(s.frame, 55, sc[34].toF64()); f(s.frame, 57, 0.0001f64); f(s.frame, 58, 1.0f64)
   vec(
     s.sky,
@@ -328,7 +331,7 @@ fun load(
       }
       if (k == "hdri" && number(t, "strength", 1.0f64) > 0.0f64) {
         val hdr = readFile(fs, paths, assetPath(dir, arg(t, "path"), jail)?)?
-        environment(s, d, h, hdr, number(t, "strength", 1.0f64))?
+        environment(s, d, h, e, hdr, number(t, "strength", 1.0f64))?
         f(s.sky, 14, number(t, "rot", 0.0f64))
       }
       if (k == "take" || k == "volume") {

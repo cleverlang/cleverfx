@@ -164,9 +164,12 @@ fun initMain(out: &mut Out, eout: &mut Out, fs: &mut Fs, paths: &Paths, rest: &B
   }
   val absDir = paths.abs(dir)
   val tomlPath = pathJoin(absDir, "clever.toml")
-  if (isFile(fs, paths, tomlPath)) {
-    puts(eout, "cleverfx init: ${absDir} already contains clever.toml")
-    return 1u8
+  val sources = "clever.toml src/main.clvr".split(" ")
+  for (i in 0u64 until sources.size()) {
+    if (isFile(fs, paths, pathJoin(absDir, sources.at(i)))) {
+      puts(eout, "cleverfx init: ${absDir} already contains ${sources.at(i)}")
+      return 1u8
+    }
   }
   val baseName = if (pkgOverride != "") pkgOverride else (pathFileName(absDir) ?: "shot")
   val pkg = sanitizePkgName(baseName)

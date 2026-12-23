@@ -173,7 +173,7 @@ fun indexTri(out: &mut Buf<U8>, a: U64, b: U64, c: U64, flip: Bool) {
 }
 
 // Corner vertices keep hard normals and UV seams. One asset per used material slot.
-fun glbAsset(g: &Geometry, p: &Buf<Vec3>, slot: U64, flip: Bool): Bytes {
+fun glbAsset(g: &Geometry, p: &Buf<Vec3>, slot: U64, flip: Bool, metallic: F32 = 0.0f32): Bytes {
   val normals = smoothNormals(g, p)
   var bin = Bytes()
   var indices = Bytes()
@@ -200,7 +200,7 @@ fun glbAsset(g: &Geometry, p: &Buf<Vec3>, slot: U64, flip: Bool): Bytes {
   val n = offset / 32u64
   bin.append(indices)
   val json =
-    "{\"asset\":{\"version\":\"2.0\"},\"scene\":0,\"scenes\":[{\"nodes\":[0]}],\"nodes\":[{\"mesh\":0}],\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0,\"NORMAL\":1,\"TEXCOORD_0\":2},\"indices\":3,\"material\":0}]}],\"materials\":[{\"pbrMetallicRoughness\":{\"metallicFactor\":0}}],\"buffers\":[{\"byteLength\":${bin.len}}],\"bufferViews\":[{\"buffer\":0,\"byteLength\":$offset,\"byteStride\":32},{\"buffer\":0,\"byteOffset\":$offset,\"byteLength\":${indices.len}}],\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":$n,\"type\":\"VEC3\",\"min\":${jsonVec(low)},\"max\":${jsonVec(high)}},{\"bufferView\":0,\"byteOffset\":12,\"componentType\":5126,\"count\":$n,\"type\":\"VEC3\"},{\"bufferView\":0,\"byteOffset\":24,\"componentType\":5126,\"count\":$n,\"type\":\"VEC2\"},{\"bufferView\":1,\"componentType\":5125,\"count\":${indices.len/4u64},\"type\":\"SCALAR\"}]}"
+    "{\"asset\":{\"version\":\"2.0\"},\"scene\":0,\"scenes\":[{\"nodes\":[0]}],\"nodes\":[{\"mesh\":0}],\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0,\"NORMAL\":1,\"TEXCOORD_0\":2},\"indices\":3,\"material\":0}]}],\"materials\":[{\"pbrMetallicRoughness\":{\"metallicFactor\":${metallic.toFixed(4u32)}}}],\"buffers\":[{\"byteLength\":${bin.len}}],\"bufferViews\":[{\"buffer\":0,\"byteLength\":$offset,\"byteStride\":32},{\"buffer\":0,\"byteOffset\":$offset,\"byteLength\":${indices.len}}],\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":$n,\"type\":\"VEC3\",\"min\":${jsonVec(low)},\"max\":${jsonVec(high)}},{\"bufferView\":0,\"byteOffset\":12,\"componentType\":5126,\"count\":$n,\"type\":\"VEC3\"},{\"bufferView\":0,\"byteOffset\":24,\"componentType\":5126,\"count\":$n,\"type\":\"VEC2\"},{\"bufferView\":1,\"componentType\":5125,\"count\":${indices.len/4u64},\"type\":\"SCALAR\"}]}"
   wrapGlb(json, bin)
 }
 

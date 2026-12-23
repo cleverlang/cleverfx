@@ -358,7 +358,7 @@ fun materialMotion(
   )) { project.play.add("      playMaterial($name, ${name}Surface, t)\n") }
   val col = v3(rows[0u64], rows[1u64], rows[2u64])
   val glow = v3(rows[4u64], rows[5u64], rows[6u64])
-  Surface(s.kind.share(), s.node, col, rows[3u64], glow, s.extra.share(), s.flip)
+  Surface(s.kind.share(), s.node, col, rows[3u64], glow, s.extra.share(), s.flip, s.metallic)
 }
 
 fun cleanText(text: &String): String {
@@ -435,13 +435,15 @@ fun meshSource(
     val ext = if (deform) "cfxdeform" else "glb"
     val query = if (deform) "?deform=1&loop=0" else ""
     val flip = if (s.flip) "back" else ""
+    val metal = if (s.metallic > 0.0f32) "metal${(s.metallic * 1000.0f32).truncU64()}" else ""
+    if (deform && s.metallic > 0.0f32) { project.loss("The metal under a coat on a mesh that bends") }
     val assetId = if (bends) o.p else mesh.p
-    val path = "assets/mesh${assetId}_$slot$flip.$ext"
+    val path = "assets/mesh${assetId}_$slot$flip$metal.$ext"
     var exists = false
     for (k in 0u64 until project.assets.len) { if (project.assets[k].path == path) { exists = true; break } }
     if (!exists) {
       val bytes =
-        if (deform) deformAsset(d, o, g, film, slot, s.flip)? else glbAsset(g, points, slot, s.flip)
+        if (deform) deformAsset(d, o, g, film, slot, s.flip)? else glbAsset(g, points, slot, s.flip, s.metallic)
       project.asset(path.share(), bytes)
       project.count(1u64)
     }

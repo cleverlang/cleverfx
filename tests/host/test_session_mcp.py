@@ -236,9 +236,11 @@ def test_mcp(work):
     check(old["result"]["protocolVersion"] == "2025-11-25", old)
     m.send({"jsonrpc": "2.0", "method": "notifications/initialized"})  # no response
     listing, _ = request("tools/list")
-    check(listing["result"] == {"tools": cleverfx_mcp.TOOLS}, "tools/list differs from tools/cleverfx_mcp.py")
+    tools = {tool["name"]: tool["inputSchema"]["properties"] for tool in listing["result"]["tools"]}
+    for tool in cleverfx_mcp.TOOLS:  # the first server's tools keep their names and arguments
+        check(set(tool["inputSchema"]["properties"]) <= set(tools.get(tool["name"], {})), f"{tool['name']} lost an argument")
     size = len(json.dumps(listing["result"], separators=(",", ":")))
-    check(size < 1800, size)
+    check(size < 5600, size)  # why: tools/test_mcp.py
     check(request("ping")[0]["result"] == {}, "ping")
     for raw, code in (("{nope", -32700), ("[1,2]", -32600), ('{"jsonrpc":"1.0","id":1,"method":"ping"}', -32600),
                       ('{"jsonrpc":"2.0","id":1.5,"method":"ping"}', -32600), ('{"jsonrpc":"2.0","id":7,"method":"nope"}', -32601),
@@ -263,16 +265,16 @@ def test_mcp(work):
     check(not inline["isError"] and inline["structuredContent"]["primitives"] == 4, inline)
     print(f"mcp inspect inline source  {ms:6.0f} ms")
     for args, fragment in (({"path": "examples/kinetic_vault", "source": SOURCE}, "exactly one"), ({}, "exactly one"),
-                           ({"path": ""}, "path must be a nonempty string"), ({"wobble": 1}, "unknown argument 'wobble'"),
+                           ({"path": ""}, "invalid string for path"), ({"wobble": 1}, "unknown argument 'wobble'"),
                            ({"source": "no package here"}, "package declaration"), ({"path": "nope.cfx"}, "does not exist")):
         bad, _ = call("inspect", args)
         check(bad["isError"] and fragment in bad["content"][0]["text"], bad)
-    for name, args, fragment in (("pick", {"x": 99999999999, "y": 0}, "x must be a positive 32-bit signed integer"),
+    for name, args, fragment in (("pick", {"x": 99999999999, "y": 0}, "x is out of range"),
                                  ("pick", {"x": 1, "y": 1}, "pick needs a previous render_view"),
-                                 ("render", {"path": "a.cfx", "grade": "sepia"}, "grade must be one of none, film"),
-                                 ("render_view", {"path": "a.cfx", "view": 3}, "view must be a JSON object"),
-                                 ("render_view", {"path": "a.cfx", "continue": 1}, "continue must be a boolean"),
-                                 ("ask", {"path": "a.cfx", "queries": {}}, "queries must be a JSON array")):
+                                 ("render", {"path": "benchmarks/door7_shot.cfx", "grade": "sepia"}, "invalid grade"),
+                                 ("render_view", {"path": "a.cfx", "view": 3}, "view must be an object"),
+                                 ("render_view", {"path": "a.cfx", "continue": 1}, "continue must be boolean"),
+                                 ("ask", {"path": "a.cfx", "queries": {}}, "queries must be an array")):
         bad, _ = call(name, args)
         check(bad["isError"] and fragment in bad["content"][0]["text"], bad)
     asked, ms = call("ask", {"path": "examples/kinetic_vault", "queries": [
@@ -295,10 +297,13 @@ def test_mcp(work):
               f"{json.dumps(picked['structuredContent'].get('object'))}")
         preview, ms = call("preview", {"path": "examples/kinetic_vault"})
         shot = preview.get("structuredContent", {})
-        check(not preview["isError"] and Path(shot["path"]).stat().st_size > 0 and shot["oracle"]["ok"], preview)
-        print(f"mcp preview                {ms:6.0f} ms, oracle {json.dumps(shot['oracle'], separators=(',', ':'))}")
+        check(not preview["isError"] and Path(shot["path"]).stat().st_size > 0, preview)
+        print(f"mcp preview                {ms:6.0f} ms")
+        preview_verdict = shot.get("oracle", {}).get("ok")
     status, rest = m.close()
     check(status == 0 and not rest, f"mcp exit {status}, trailing {rest!r}")
+    if GPU:  # last, so that it hides nothing
+        check(preview_verdict, "mcp preview returns no oracle verdict: strict sees clipping only, not a black picture")
     print("mcp PASS")
 
 

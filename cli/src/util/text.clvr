@@ -173,11 +173,45 @@ fun bytesAt(h: &Bytes, i: U64, n: &Bytes): Bool {
 // the first occurrence of `n` in `h` at or after `from`
 fun bytesFind(h: &Bytes, n: &Bytes, from: U64): U64? {
   if (n.len == 0u64) { return from }
-  if (n.len > h.len) { return null }
+  if (n.len > h.len || from > h.len - n.len) { return null }
+  val end = h.len - n.len + 1u64 // one past the last place where it can start
+  val tail = n.len - 1u64
+  val first = Vec<U8, 64>.splat(n[0u64])
+  val last = Vec<U8, 64>.splat(n[tail])
   var i = from
-  while (i + n.len <= h.len) decreases (h.len - i) {
+  // 64 places at a time: those with the right first and last byte are looked at
+  while (end - i >= 64u64) decreases (end - i) {
+    var hits = maskBits(Vec<U8, 64>.loadLe(h, i).eq(first)) & maskBits(Vec<U8, 64>.loadLe(h, i + tail).eq(last))
+    while (hits != 0u64) decreases (hits) {
+      val at = i + ctz(hits).toU64()
+      if (bytesAt(h, at, n)) { return at }
+      hits = hits & (hits - 1u64)
+    }
+    i = i + 64u64
+  }
+  while (i < end) decreases (end - i) {
     if (h[i] == n[0u64] && bytesAt(h, i, n)) { return i }
     i = i + 1u64
   }
   null
+}
+// Against a search place by place, in texts of two letters: every length to 200, from three starts.
+law bytesFindAll(): {
+  var same = true
+  for (len in 0u64 until 200u64) {
+    var h = Bytes()
+    for (k in 0u64 until len) { h.push(if ((k *% k *% 2654435761u64 +% len) >> 9u64 & 7u64 == 0u64) 98u8 else 97u8) }
+    for (size in 1u64 until 6u64) {
+      var n = Bytes()
+      for (k in 0u64 until size) { n.push(if (k == len % size) 98u8 else 97u8) }
+      for (s in 0u64 until 3u64) {
+        val from = s * 33u64
+        var want = 0xffffffffu64
+        for (i in from until len) { if (want == 0xffffffffu64 && bytesAt(h, i, n)) { want = i } }
+        val got = bytesFind(h, n, from) ?: 0xffffffffu64
+        same = same && got == want
+      }
+    }
+  }
+  same
 }

@@ -1,0 +1,565 @@
+package cleverfx_cli
+import std.*
+import self.util.*
+
+// Names and tokens of CleverLang source, for `slice.clvr`. The rules are those of the compiler's lexer.
+// What it does not read as a value becomes one `T_BAD` token, so the text around it still splits.
+
+// token kinds
+internal const T_EOF: U8 = 0u8
+internal const T_NL: U8 = 1u8
+internal const T_ID: U8 = 2u8
+internal const T_INT: U8 = 3u8
+internal const T_FLT: U8 = 4u8
+internal const T_STR: U8 = 5u8
+internal const T_BYTES: U8 = 6u8
+internal const T_ATTR: U8 = 7u8
+internal const T_BAD: U8 = 8u8
+// keywords are 10 + their index in `KEYWORDS`
+internal const K_FUN: U8 = 10u8
+internal const K_VAL: U8 = 11u8
+internal const K_VAR: U8 = 12u8
+internal const K_IF: U8 = 13u8
+internal const K_ELSE: U8 = 14u8
+internal const K_FOR: U8 = 15u8
+internal const K_WHILE: U8 = 16u8
+internal const K_RETURN: U8 = 17u8
+internal const K_WHEN: U8 = 18u8
+internal const K_IS: U8 = 19u8
+internal const K_IN: U8 = 20u8
+internal const K_UNTIL: U8 = 21u8
+internal const K_TRUE: U8 = 22u8
+internal const K_FALSE: U8 = 23u8
+internal const K_NULL: U8 = 24u8
+internal const K_CONST: U8 = 25u8
+internal const K_DATA: U8 = 26u8
+internal const K_ENUM: U8 = 27u8
+internal const K_LAW: U8 = 28u8
+internal const K_EXPORT: U8 = 29u8
+internal const K_EXTERN: U8 = 30u8
+internal const K_BREAK: U8 = 31u8
+internal const K_MUT: U8 = 32u8
+private const KEYWORDS: String = "fun val var if else for while return when is in until true false null const data enum law export extern break mut"
+// operators
+internal const O_PLUSWEQ: U8 = 40u8
+internal const O_MINUSWEQ: U8 = 41u8
+internal const O_STARWEQ: U8 = 42u8
+internal const O_SHLEQ: U8 = 43u8
+internal const O_SHREQ: U8 = 44u8
+internal const O_PLUSW: U8 = 45u8
+internal const O_MINUSW: U8 = 46u8
+internal const O_STARW: U8 = 47u8
+internal const O_PLUSEQ: U8 = 48u8
+internal const O_CARETEQ: U8 = 55u8
+internal const O_SHL: U8 = 56u8
+internal const O_SHR: U8 = 57u8
+internal const O_LE: U8 = 58u8
+internal const O_GE: U8 = 59u8
+internal const O_EQ: U8 = 60u8
+internal const O_NE: U8 = 61u8
+internal const O_AND: U8 = 62u8
+internal const O_OR: U8 = 63u8
+internal const O_ARROW: U8 = 64u8
+internal const O_QDOT: U8 = 65u8
+internal const O_ELVIS: U8 = 66u8
+internal const O_QUEST: U8 = 67u8
+internal const O_PLUS: U8 = 68u8
+internal const O_MINUS: U8 = 69u8
+internal const O_STAR: U8 = 70u8
+internal const O_SLASH: U8 = 71u8
+internal const O_PERCENT: U8 = 72u8
+internal const O_AMP: U8 = 73u8
+internal const O_PIPE: U8 = 74u8
+internal const O_CARET: U8 = 75u8
+internal const O_TILDE: U8 = 76u8
+internal const O_LT: U8 = 77u8
+internal const O_GT: U8 = 78u8
+internal const O_ASSIGN: U8 = 79u8
+internal const O_BANG: U8 = 80u8
+internal const O_LP: U8 = 81u8
+internal const O_RP: U8 = 82u8
+internal const O_LB: U8 = 83u8
+internal const O_RB: U8 = 84u8
+internal const O_LS: U8 = 85u8
+internal const O_RS: U8 = 86u8
+internal const O_COMMA: U8 = 87u8
+internal const O_COLON: U8 = 88u8
+internal const O_SEMI: U8 = 89u8
+internal const O_DOT: U8 = 90u8
+
+// Interned names: number 1 .. n; 1 .. 23 are the keywords, in order.
+internal data Names(val text: Bytes, val at: Buf<U32>, val table: Buf<U32>)
+
+internal partial fun newNames(): Names {
+  var n = Names(Bytes(), Buf<U32>(), Buf<U32>.zeros(65536u64))
+  n.at.push(0u32)
+  n.at.push(0u32)
+  val kw = KEYWORDS.utf8
+  var a = 0u64
+  for (i in 0u64 until kw.len + 1u64) {
+    if (i == kw.len || kw[i] == 32u8) {
+      n.intern(kw, a, i)
+      a = i + 1u64
+    }
+  }
+  n
+}
+
+fun Names.count(&this): U32 = (this.at.len - 1u64).truncU32()
+
+partial fun Names.intern(&mut this, src: &Bytes, a: U64, b: U64): U32 {
+  var h = 2166136261u32
+  for (i in a until b) { h = (h ^ src[i].toU32()) *% 16777619u32 }
+  val mask = this.table.len - 1u64
+  var k = (h ^ (h >> 15u32)).toU64() & mask
+  while (true) {
+    val id = this.table[k]
+    if (id == 0u32) { break }
+    val s = this.at[id.toU64()].toU64()
+    val e = this.at[id.toU64() + 1u64].toU64()
+    if (e - s == b - a) {
+      var same = true
+      for (i in 0u64 until b - a) {
+        if (this.text[s + i] != src[a + i]) {
+          same = false
+          break
+        }
+      }
+      if (same) { return id }
+    }
+    k = (k + 1u64) & mask
+  }
+  val id = (this.at.len - 1u64).truncU32()
+  this.table[k] = id
+  for (i in a until b) { this.text.push(src[i]) }
+  this.at.push(this.text.len.truncU32())
+  if (this.at.len * 2u64 > this.table.len) { this.grow() }
+  id
+}
+
+partial fun Names.grow(&mut this) {
+  val n = this.table.len * 2u64
+  this.table = Buf<U32>.zeros(n)
+  for (id in 1u64 until this.at.len - 1u64) {
+    var h = 2166136261u32
+    for (i in this.at[id].toU64() until this.at[id + 1u64].toU64()) { h = (h ^ this.text[i].toU32()) *% 16777619u32 }
+    var k = (h ^ (h >> 15u32)).toU64() & (n - 1u64)
+    while (this.table[k] != 0u32) { k = (k + 1u64) & (n - 1u64) }
+    this.table[k] = id.truncU32()
+  }
+}
+
+partial fun Names.of(&mut this, s: &String): U32 = this.intern(s.utf8, 0u64, s.utf8.len)
+
+fun Names.str(&this, id: U32): String {
+  if (id == 0u32 || id.toU64() + 1u64 >= this.at.len) { return "?" }
+  strRange(this.text, this.at[id.toU64()].toU64(), this.at[id.toU64() + 1u64].toU64())
+}
+
+// The tokens of one file. `v` is the name of an identifier or attribute, the index of a literal
+// in `Lits`, or 0; `at` the byte where the token starts, `end` where it ends.
+internal data Toks(val k: Bytes, val v: Buf<U32>, val at: Buf<U32>, val end: Buf<U32>)
+
+internal data Lits(
+  // integers: value, suffix type (0: none, else the type number of `types.clvr`)
+  val int: Buf<U64>, val intTy: Bytes,
+  // decimals: digits, exponent of ten, bits (0: no suffix)
+  val mant: Buf<U64>, val exp: Buf<I32>, val bits: Bytes,
+  // text: pieces of `bytes`; a string is a list of pieces and names in `parts`
+  val bytes: Bytes, val parts: Buf<U32>
+)
+
+// what the tokens of all files share
+internal data Lexicon(val names: Names, val lits: Lits)
+internal partial fun newLexicon(): Lexicon = Lexicon(newNames(), newLits())
+
+internal fun newLits(): Lits = Lits(Buf<U64>(), Bytes(), Buf<U64>(), Buf<I32>(), Bytes(), Bytes(), Buf<U32>())
+
+private fun idStart(c: U8): Bool = (c >= 97u8 && c <= 122u8) || (c >= 65u8 && c <= 90u8) || c == 95u8
+private fun digit(c: U8): Bool = c >= 48u8 && c <= 57u8
+private fun idChar(c: U8): Bool = idStart(c) || digit(c)
+private fun hexVal(c: U8): U64 =
+  if (digit(c)) (c - 48u8).toU64() else if (c >= 97u8 && c <= 102u8) (c - 87u8).toU64() else if (c >= 65u8 && c <= 70u8) (c - 55u8).toU64() else 99u64
+
+internal data Lexer(val toks: Toks, val bad: Bool)
+
+fun Lexer.put(&mut this, k: U8, v: U32, a: U64, b: U64) {
+  this.toks.k.push(k)
+  this.toks.v.push(v)
+  this.toks.at.push(a.truncU32())
+  this.toks.end.push(b.truncU32())
+}
+
+private fun at(b: &Bytes, i: U64): U8 = if (i < b.len) b[i] else 0u8
+
+// the operator that starts at `i`: its token kind and length (0: none)
+private fun operatorAt(b: &Bytes, i: U64): U32 {
+  val c = b[i]
+  val d = at(b, i + 1u64)
+  val e = at(b, i + 2u64)
+  // + - * with % and =
+  val base = if (c == 43u8) 0u32 else if (c == 45u8) 1u32 else if (c == 42u8) 2u32 else 9u32
+  if (base < 3u32) {
+    if (d == 37u8) { return if (e == 61u8) (40u32 + base) * 4u32 + 3u32 else (45u32 + base) * 4u32 + 2u32 }
+    if (d == 61u8) { return (48u32 + base) * 4u32 + 2u32 }
+    if (c == 45u8 && d == 62u8) { return 64u32 * 4u32 + 2u32 }
+    return (68u32 + base) * 4u32 + 1u32
+  }
+  if (c == 60u8) {
+    if (d == 60u8) { return if (e == 61u8) 43u32 * 4u32 + 3u32 else 56u32 * 4u32 + 2u32 }
+    return if (d == 61u8) 58u32 * 4u32 + 2u32 else 77u32 * 4u32 + 1u32
+  }
+  if (c == 62u8) {
+    if (d == 62u8) { return if (e == 61u8) 44u32 * 4u32 + 3u32 else 57u32 * 4u32 + 2u32 }
+    return if (d == 61u8) 59u32 * 4u32 + 2u32 else 78u32 * 4u32 + 1u32
+  }
+  if (c == 61u8) { return if (d == 61u8) 60u32 * 4u32 + 2u32 else 79u32 * 4u32 + 1u32 }
+  if (c == 33u8) { return if (d == 61u8) 61u32 * 4u32 + 2u32 else 80u32 * 4u32 + 1u32 }
+  if (c == 47u8) { return if (d == 61u8) 51u32 * 4u32 + 2u32 else 71u32 * 4u32 + 1u32 }
+  if (c == 37u8) { return if (d == 61u8) 52u32 * 4u32 + 2u32 else 72u32 * 4u32 + 1u32 }
+  if (c == 38u8) { return if (d == 61u8) 53u32 * 4u32 + 2u32 else if (d == 38u8) 62u32 * 4u32 + 2u32 else 73u32 * 4u32 + 1u32 }
+  if (c == 124u8) { return if (d == 61u8) 54u32 * 4u32 + 2u32 else if (d == 124u8) 63u32 * 4u32 + 2u32 else 74u32 * 4u32 + 1u32 }
+  if (c == 94u8) { return if (d == 61u8) 55u32 * 4u32 + 2u32 else 75u32 * 4u32 + 1u32 }
+  if (c == 63u8) { return if (d == 46u8) 65u32 * 4u32 + 2u32 else if (d == 58u8) 66u32 * 4u32 + 2u32 else 67u32 * 4u32 + 1u32 }
+  val one = when (c) {
+    126u8 -> 76u32
+    40u8 -> 81u32
+    41u8 -> 82u32
+    123u8 -> 83u32
+    125u8 -> 84u32
+    91u8 -> 85u32
+    93u8 -> 86u32
+    44u8 -> 87u32
+    58u8 -> 88u32
+    59u8 -> 89u32
+    46u8 -> 90u32
+    else -> 0u32
+  }
+  if (one == 0u32) 0u32 else one * 4u32 + 1u32
+}
+
+// one escape after a backslash at `i`: the byte, or 256 when it is not one; `\x` takes 4 bytes
+private fun escapeAt(b: &Bytes, i: U64, text: Bool): U32 {
+  val c = at(b, i + 1u64)
+  if (c == 110u8) { return 10u32 }
+  if (c == 116u8) { return 9u32 }
+  if (c == 114u8) { return 13u32 }
+  if (c == 48u8) { return 0u32 }
+  if (c == 92u8 || c == 34u8) { return c.toU32() }
+  if (c == 36u8 && text) { return 36u32 }
+  if (c == 120u8) {
+    val h = hexVal(at(b, i + 2u64))
+    val l = hexVal(at(b, i + 3u64))
+    if (h > 15u64 || l > 15u64) { return 256u32 }
+    val v = (h * 16u64 + l).truncU32()
+    return if (text && v >= 128u32) 256u32 else v
+  }
+  256u32
+}
+
+// The tokens of `b[from, to)`. `bad` when the text has something this lexer does not know.
+internal partial fun lexFile(b: &Bytes, from: U64, to: U64, l: &mut Lexicon): Lexer {
+  var x = Lexer(Toks(Bytes(), Buf<U32>(), Buf<U32>(), Buf<U32>()), false)
+  var i = from
+  while (i < to) {
+    val c = b[i]
+    if (c == 10u8) {
+      val n = x.toks.k.len
+      if (n == 0u64 || x.toks.k[n - 1u64] != T_NL) { x.put(T_NL, 0u32, i, i + 1u64) }
+      i = i + 1u64
+    } else if (c == 32u8 || c == 9u8 || c == 13u8) {
+      i = i + 1u64
+    } else if (c == 47u8 && at(b, i + 1u64) == 47u8) {
+      while (i < to && b[i] != 10u8) { i = i + 1u64 }
+    } else if (c == 47u8 && at(b, i + 1u64) == 42u8) {
+      val a = i
+      var depth = 1u32
+      var nl = false
+      i = i + 2u64
+      while (i < to && depth > 0u32) {
+        if (b[i] == 42u8 && at(b, i + 1u64) == 47u8) {
+          depth = depth - 1u32
+          i = i + 2u64
+        } else if (b[i] == 47u8 && at(b, i + 1u64) == 42u8) {
+          depth = depth + 1u32
+          i = i + 2u64
+        } else {
+          if (b[i] == 10u8) { nl = true }
+          i = i + 1u64
+        }
+      }
+      if (depth > 0u32) { x.bad = true }
+      val n = x.toks.k.len
+      if (nl && (n == 0u64 || x.toks.k[n - 1u64] != T_NL)) { x.put(T_NL, 0u32, a, i) }
+    } else if (digit(c)) {
+      i = x.number(b, i, to, l.lits)
+    } else if (c == 34u8 && at(b, i + 1u64) == 34u8 && at(b, i + 2u64) == 34u8) {
+      i = x.odd(b, i, to)
+    } else if (c == 34u8) {
+      i = x.string(b, i, to, l)
+    } else if (c == 98u8 && at(b, i + 1u64) == 34u8) {
+      i = x.byteString(b, i, to, l.lits)
+    } else if (c == 120u8 && at(b, i + 1u64) == 34u8) {
+      i = x.odd(b, i, to)
+    } else if (idStart(c)) {
+      val a = i
+      while (i < to && idChar(b[i])) { i = i + 1u64 }
+      val id = l.names.intern(b, a, i)
+      if (id <= 23u32) { x.put((9u32 + id).truncU8(), id, a, i) } else { x.put(T_ID, id, a, i) }
+    } else if (c == 64u8) {
+      val a = i
+      i = i + 1u64
+      while (i < to && idChar(b[i])) { i = i + 1u64 }
+      x.put(T_ATTR, l.names.intern(b, a + 1u64, i), a, i)
+    } else {
+      val op = operatorAt(b, i)
+      if (op == 0u32) {
+        // not a character of the language, or one this lexer does not read
+        x.bad = true
+        return x
+      }
+      val n = (op & 3u32).toU64()
+      x.put((op >> 2u32).truncU8(), 0u32, i, i + n)
+      i = i + n
+    }
+  }
+  x.put(T_EOF, 0u32, to, to)
+  x
+}
+
+// A number or text that is part of the language but that the evaluator does not read: one token.
+partial fun Lexer.unknown(&mut this, b: &Bytes, start: U64, to: U64): U64 {
+  var i = start
+  while (i < to && (idChar(b[i]) || (b[i] == 46u8 && digit(at(b, i + 1u64))))) { i = i + 1u64 }
+  this.put(T_BAD, 0u32, start, i)
+  i
+}
+
+partial fun Lexer.odd(&mut this, b: &Bytes, start: U64, to: U64): U64 {
+  var i = start
+  if (b[i] != 34u8) { i = i + 1u64 }
+  if (at(b, i + 1u64) == 34u8 && at(b, i + 2u64) == 34u8) {
+    i = i + 3u64
+    while (i < to && !(b[i] == 34u8 && at(b, i + 1u64) == 34u8 && at(b, i + 2u64) == 34u8)) { i = i + 1u64 }
+    i = i + 3u64
+    while (i < to && b[i] == 34u8) { i = i + 1u64 }
+  } else {
+    // braces of `${..}`: a quote inside opens a string of its own
+    var depth = 0u32
+    i = i + 1u64
+    while (i < to && (depth > 0u32 || b[i] != 34u8)) {
+      if (b[i] == 92u8) { i = i + 1u64 }
+      else if (b[i] == 36u8 && at(b, i + 1u64) == 123u8) {
+        depth = depth + 1u32
+        i = i + 1u64
+      } else if (depth > 0u32 && b[i] == 123u8) { depth = depth + 1u32 }
+      else if (depth > 0u32 && b[i] == 125u8) { depth = depth - 1u32 }
+      else if (depth > 0u32 && b[i] == 34u8) {
+        i = i + 1u64
+        while (i < to && b[i] != 34u8) { i = i + (if (b[i] == 92u8) 2u64 else 1u64) }
+      }
+      i = i + 1u64
+    }
+    i = i + 1u64
+  }
+  if (i > to) {
+    this.bad = true
+    return to
+  }
+  this.put(T_BAD, 0u32, start, i)
+  i
+}
+
+partial fun Lexer.number(&mut this, b: &Bytes, start: U64, to: U64, lits: &mut Lits): U64 {
+  var i = start
+  val afterDot = this.toks.k.len > 0u64 && this.toks.k[this.toks.k.len - 1u64] == O_DOT
+  if (afterDot) {
+    return this.unknown(b, start, to)
+  }
+  val c1 = at(b, i + 1u64)
+  if (b[i] == 48u8 && (c1 == 120u8 || c1 == 88u8 || c1 == 98u8 || c1 == 66u8)) {
+    val base = if (c1 == 120u8 || c1 == 88u8) 16u64 else 2u64
+    i = i + 2u64
+    var v = 0u64
+    var n = 0u64
+    while (i < to && (b[i] == 95u8 || hexVal(b[i]) < base)) {
+      if (b[i] != 95u8) {
+        if (v >> 60u64 != 0u64) { return this.unknown(b, start, to) }
+        v = (v << (if (base == 16u64) 4u64 else 1u64)) | hexVal(b[i])
+        n = n + 1u64
+      }
+      i = i + 1u64
+    }
+    if (n == 0u64) { return this.unknown(b, start, to) }
+    return this.integer(b, start, i, to, v, lits)
+  }
+  var v = 0u64
+  while (i < to && (digit(b[i]) || b[i] == 95u8)) {
+    if (b[i] != 95u8) {
+      if (v > 1000000000000000000u64) {
+        return this.unknown(b, start, to)
+      }
+      v = v * 10u64 + (b[i] - 48u8).toU64()
+    }
+    i = i + 1u64
+  }
+  var isFloat = false
+  var exp = 0i32
+  if (at(b, i) == 46u8 && digit(at(b, i + 1u64))) {
+    isFloat = true
+    i = i + 1u64
+    while (i < to && (digit(b[i]) || b[i] == 95u8)) {
+      if (b[i] != 95u8) {
+        if (v > 1000000000000000000u64) {
+          return this.unknown(b, start, to)
+        }
+        v = v * 10u64 + (b[i] - 48u8).toU64()
+        exp = exp - 1i32
+      }
+      i = i + 1u64
+    }
+  }
+  if (at(b, i) == 101u8 || at(b, i) == 69u8) {
+    val sign = at(b, i + 1u64)
+    val j = if (sign == 45u8 || sign == 43u8) i + 2u64 else i + 1u64
+    if (digit(at(b, j))) {
+      isFloat = true
+      i = j
+      var e = 0i32
+      while (i < to && digit(b[i])) {
+        if (e > 100000i32) {
+          return this.unknown(b, start, to)
+        }
+        e = e * 10i32 + (b[i] - 48u8).toI32()
+        i = i + 1u64
+      }
+      exp = if (sign == 45u8) exp - e else exp + e
+    }
+  }
+  var j = i
+  while (j < to && idChar(b[j])) { j = j + 1u64 }
+  val f32 = j - i == 3u64 && b[i] == 102u8 && b[i + 1u64] == 51u8 && b[i + 2u64] == 50u8
+  val f64 = j - i == 3u64 && b[i] == 102u8 && b[i + 1u64] == 54u8 && b[i + 2u64] == 52u8
+  if (!isFloat && !f32 && !f64) { return this.integer(b, start, i, to, v, lits) }
+  if (j != i && !f32 && !f64) {
+    return this.unknown(b, start, to)
+  }
+  this.put(T_FLT, lits.mant.len.truncU32(), start, j)
+  lits.mant.push(v)
+  lits.exp.push(exp)
+  lits.bits.push(if (f32) 32u8 else if (f64) 64u8 else 0u8)
+  j
+}
+
+// the end of an integer literal: its suffix
+partial fun Lexer.integer(&mut this, b: &Bytes, start: U64, i: U64, to: U64, v: U64, lits: &mut Lits): U64 {
+  var j = i
+  while (j < to && idChar(b[j])) { j = j + 1u64 }
+  var ty = 0u8
+  if (j != i) {
+    // type numbers: U8 3, U16 4, U32 5, U64 6, I8 7, I16 8, I32 9, I64 10
+    val signed = b[i] == 105u8
+    val w = if (j - i == 2u64 && b[i + 1u64] == 56u8) 0u8
+      else if (j - i == 3u64 && b[i + 1u64] == 49u8 && b[i + 2u64] == 54u8) 1u8
+      else if (j - i == 3u64 && b[i + 1u64] == 51u8 && b[i + 2u64] == 50u8) 2u8
+      else if (j - i == 3u64 && b[i + 1u64] == 54u8 && b[i + 2u64] == 52u8) 3u8
+      else 9u8
+    if (w == 9u8 || (!signed && b[i] != 117u8)) {
+      return this.unknown(b, start, to)
+    }
+    ty = w + (if (signed) 7u8 else 3u8)
+  }
+  this.put(T_INT, lits.int.len.truncU32(), start, j)
+  lits.int.push(v)
+  lits.intTy.push(ty)
+  j
+}
+
+partial fun Lexer.byteString(&mut this, b: &Bytes, start: U64, to: U64, lits: &mut Lits): U64 {
+  var i = start + 2u64
+  val a = lits.bytes.len
+  while (true) {
+    if (i >= to || b[i] == 10u8) {
+      return this.odd(b, start, to)
+    }
+    if (b[i] == 34u8) { break }
+    if (b[i] == 92u8) {
+      val v = escapeAt(b, i, false)
+      if (v > 255u32) {
+        return this.odd(b, start, to)
+      }
+      lits.bytes.push(v.truncU8())
+      i = i + (if (b[i + 1u64] == 120u8) 4u64 else 2u64)
+    } else {
+      lits.bytes.push(b[i])
+      i = i + 1u64
+    }
+  }
+  this.put(T_BYTES, lits.parts.len.truncU32(), start, i + 1u64)
+  lits.parts.push(a.truncU32())
+  lits.parts.push((lits.bytes.len - a).truncU32())
+  i + 1u64
+}
+
+// A string: `parts` holds the number of pieces n, then n + 1 texts (start, length) and between
+// them the source range of each `${..}`: n, t0, len0, code0, end0, t1, len1, code1, ..
+partial fun Lexer.string(&mut this, b: &Bytes, start: U64, to: U64, l: &mut Lexicon): U64 {
+  var i = start + 1u64
+  var a = l.lits.bytes.len
+  var parts = Buf<U32>()
+  var n = 0u32
+  while (true) {
+    if (i >= to || b[i] == 10u8) {
+      return this.odd(b, start, to)
+    }
+    val c = b[i]
+    if (c == 34u8) { break }
+    if (c == 92u8) {
+      val v = escapeAt(b, i, true)
+      if (v > 255u32) {
+        return this.odd(b, start, to)
+      }
+      l.lits.bytes.push(v.truncU8())
+      i = i + (if (b[i + 1u64] == 120u8) 4u64 else 2u64)
+    } else if (c == 36u8) {
+      var s = i + 1u64
+      var e = s
+      if (at(b, s) == 123u8) {
+        s = s + 1u64
+        e = s
+        var depth = 1u32
+        while (depth > 0u32) {
+          if (e >= to || b[e] == 10u8 || b[e] == 34u8) {
+            return this.odd(b, start, to)
+          }
+          if (b[e] == 123u8) { depth = depth + 1u32 }
+          if (b[e] == 125u8) { depth = depth - 1u32 }
+          e = e + 1u64
+        }
+        i = e
+        e = e - 1u64
+      } else {
+        while (e < to && idChar(b[e])) { e = e + 1u64 }
+        if (e == s || digit(b[s])) {
+          return this.odd(b, start, to)
+        }
+        i = e
+      }
+      parts.push(a.truncU32())
+      parts.push((l.lits.bytes.len - a).truncU32())
+      parts.push(s.truncU32())
+      parts.push(e.truncU32())
+      n = n + 1u32
+      a = l.lits.bytes.len
+    } else {
+      l.lits.bytes.push(c)
+      i = i + 1u64
+    }
+  }
+  parts.push(a.truncU32())
+  parts.push((l.lits.bytes.len - a).truncU32())
+  this.put(T_STR, l.lits.parts.len.truncU32(), start, i + 1u64)
+  l.lits.parts.push(n)
+  l.lits.parts.append(parts)
+  i + 1u64
+}

@@ -317,6 +317,11 @@ private fun evalBytes(raw: &Bytes, eout: &mut Out): (Bool, String) {
     }
   }
 
+  verdict(count, FrameMetrics(totLuma, totP05, totP95, totBlack, totClip, totEdge, 0.0f64), issues)
+}
+
+// The answer for `count` frames, from the sums of their numbers.
+private fun verdict(count: U64, sum: &FrameMetrics, issues: &mut Buf<String>): (Bool, String) {
   if (count == 0u64) { addIssue(issues, "non_empty") }
   sortStrings(issues)
   val ok = issues.len == 0u64
@@ -325,12 +330,12 @@ private fun evalBytes(raw: &Bytes, eout: &mut Out): (Bool, String) {
   j.kBool("ok", ok)
   if (count > 0u64) {
     val cf = count.toF64()
-    j.kRnd("luma", totLuma / cf, 3u32)
-    j.kRnd("p05", totP05 / cf, 3u32)
-    j.kRnd("p95", totP95 / cf, 3u32)
-    j.kRnd("black_pct", totBlack / cf, 3u32)
-    j.kRnd("clip_pct", totClip / cf, 3u32)
-    j.kRnd("edge", totEdge / cf, 3u32)
+    j.kRnd("luma", sum.luma / cf, 3u32)
+    j.kRnd("p05", sum.p05 / cf, 3u32)
+    j.kRnd("p95", sum.p95 / cf, 3u32)
+    j.kRnd("black_pct", sum.blackPct / cf, 3u32)
+    j.kRnd("clip_pct", sum.clipPct / cf, 3u32)
+    j.kRnd("edge", sum.edge / cf, 3u32)
   } else {
     j.key("luma"); j.nil()
     j.key("p05"); j.nil()
@@ -345,6 +350,41 @@ private fun evalBytes(raw: &Bytes, eout: &mut Out): (Bool, String) {
   j.endArr()
   j.endObj()
   (ok, j.text())
+}
+
+// A finished picture for an agent: the nine-point verdict, and what is wrong beyond doubt. A dark picture is a matter of
+// taste, a black one is not: here a single pixel of 10/255 counts, where the verdict looks at 160 x 90 of them. Of the
+// film's scenes, four are 99.7 % black on purpose and have 147 such pixels of 57600; an unlit one has none.
+data Look(val verdict: String, val fault: String)
+fun lookAt(png: &Bytes, nothingVisible: Bool): Look {
+  var issues = Buf<String>()
+  val decoded = pngDecode(png)
+  when (decoded) {
+    is Err -> {
+      addIssue(issues, "no_nan_inf")
+      val (_, text) = verdict(0u64, FrameMetrics(0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64), issues)
+      Look(text, "cannot be read: ${decoded.error}")
+    }
+    is Ok -> {
+      val img = decoded.value.share()
+      val channels = img.channels.toU64()
+      val (w, h, small) = downsampleRgb(img.w.toU64(), img.h.toU64(), img.px, channels)
+      val m = evalRgbFrame(w, h, small)
+      var hasPrev = false; var prev = 0.0f64
+      recordFrame(m, issues, hasPrev, prev)
+      var lit = false
+      val green = if (channels < 3u64) 0u64 else 1u64
+      val blue = if (channels < 3u64) 0u64 else 2u64
+      for (i in 0u64 until img.w.toU64() * img.h.toU64()) {
+        val k = i * channels
+        if (2126u64 * img.px[k].toU64() + 7152u64 * img.px[k + green].toU64() + 722u64 * img.px[k + blue].toU64() >= 100000u64) { lit = true; break }
+      }
+      val (_, text) = verdict(1u64, m, issues)
+      val fault = if (!lit) "is black: no pixel reaches 10 of 255"
+        else if (nothingVisible && m.p95 - m.p05 < 0.01f64) "is empty: no object is in view" else ""
+      Look(text, fault)
+    }
+  }
 }
 
 partial fun oracleMain(out: &mut Out, eout: &mut Out, inp: &mut In, fs: &mut Fs, paths: &Paths, rest: &Buf<String>): U8 {

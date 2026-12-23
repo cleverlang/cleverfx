@@ -315,12 +315,71 @@ data PngRaw(
   val hasKey: Bool, val key0: U32, val key1: U32, val key2: U32
 )
 
-private fun pngPaeth(a: I64, b: I64, c: I64): I64 {
-  val p = a + b - c
-  val pa = if (p > a) p - a else a - p
-  val pb = if (p > b) p - b else b - p
-  val pc = if (p > c) p - c else c - p
-  if (pa <= pb && pa <= pc) a else if (pb <= pc) b else c
+private inline fun pngPaeth(a: U32, b: U32, c: U32): U32 {
+  val pa = if (b > c) b - c else c - b
+  val pb = if (a > c) a - c else c - a
+  val both = a + b
+  val pc = if (both > c + c) both - (c + c) else (c + c) - both
+  val bc = if (pb <= pc) b else c
+  if (pa <= pb && pa <= pc) a else bc
+}
+
+// One filtered row `x` into `row`; `up` is the row above it. The three have the same length.
+private fun pngRow(row: &mut Bytes, x: &Bytes, up: &Bytes, bpp: U64, filter: U8) {
+  val n = row.len
+  if (x.len != n || up.len != n || bpp > n) { return }
+  if (filter == 0u8) {
+    row.copyFrom(x)
+  } else if (filter == 1u8) {
+    for (i in 0u64 until bpp) { row[i] = x[i] }
+    for (i in bpp until n) { row[i] = x[i] +% row[i - bpp] }
+  } else if (filter == 2u8) {
+    var i = 0u64
+    while (n - i >= 16u64) decreases (n - i) {
+      (Vec<U8, 16>.loadLe(x, i) +% Vec<U8, 16>.loadLe(up, i)).storeLe(row, i)
+      i = i + 16u64
+    }
+    while (i < n) decreases (n - i) {
+      row[i] = x[i] +% up[i]
+      i = i + 1u64
+    }
+  } else if (filter == 3u8) {
+    for (i in 0u64 until bpp) { row[i] = x[i] +% (up[i] >> 1u8) }
+    for (i in bpp until n) {
+      row[i] = x[i] +% ((row[i - bpp].toU32() + up[i].toU32()) >> 1u32).truncU8()
+    }
+  } else {
+    for (i in 0u64 until bpp) { row[i] = x[i] +% up[i] }
+    var i = bpp
+    if (bpp == 3u64) {
+      // the pixel to the left and the one above it stay in registers
+      var a0 = row[0].toU32()
+      var a1 = row[1].toU32()
+      var a2 = row[2].toU32()
+      var c0 = up[0].toU32()
+      var c1 = up[1].toU32()
+      var c2 = up[2].toU32()
+      while (n - i >= 3u64) decreases (n - i) {
+        val b0 = up[i].toU32()
+        val b1 = up[i + 1u64].toU32()
+        val b2 = up[i + 2u64].toU32()
+        a0 = (x[i].toU32() + pngPaeth(a0, b0, c0)) & 255u32
+        a1 = (x[i + 1u64].toU32() + pngPaeth(a1, b1, c1)) & 255u32
+        a2 = (x[i + 2u64].toU32() + pngPaeth(a2, b2, c2)) & 255u32
+        row[i] = a0.truncU8()
+        row[i + 1u64] = a1.truncU8()
+        row[i + 2u64] = a2.truncU8()
+        c0 = b0
+        c1 = b1
+        c2 = b2
+        i = i + 3u64
+      }
+    }
+    while (i < n) decreases (n - i) {
+      row[i] = x[i] +% pngPaeth(row[i - bpp].toU32(), up[i].toU32(), up[i - bpp].toU32()).truncU8()
+      i = i + 1u64
+    }
+  }
 }
 
 // Parse the chunks, inflate and unfilter.
@@ -424,24 +483,13 @@ fun pngRead(b: &Bytes): Result<PngRaw, String> {
   var bpp = samples * depth / 8u64
   if (bpp == 0u64) { bpp = 1u64 }
   var px = Bytes.zeros(h * stride)
+  var above = Bytes.zeros(stride) // the row before, unfiltered
   for (y in 0u64 until h) {
     val src = y * (stride + 1u64)
     val filter = raw[src]
     if (filter > 4u8) { return Err("row $y uses an unknown filter") }
-    val dst = y * stride
-    for (i in 0u64 until stride) {
-      val x = raw[src + 1u64 + i].toI64()
-      val a = if (i >= bpp) px[dst + i - bpp].toI64() else 0i64
-      val up = if (y > 0u64) px[dst - stride + i].toI64() else 0i64
-      val c = if (y > 0u64 && i >= bpp) px[dst - stride + i - bpp].toI64() else 0i64
-      val v =
-        if (filter == 0u8) x
-        else if (filter == 1u8) x + a
-        else if (filter == 2u8) x + up
-        else if (filter == 3u8) x + (a + up) / 2i64
-        else x + pngPaeth(a, up, c)
-      px[dst + i] = (v & 255i64).truncU64().truncU8()
-    }
+    pngRow(px.sub(y * stride, stride), raw.sub(src + 1u64, stride), above, bpp, filter)
+    above.copyFrom(px.sub(y * stride, stride))
   }
   while (paletteAlpha.len < palette.len / 3u64) decreases (palette.len / 3u64 - paletteAlpha.len) {
     paletteAlpha.push(255u8)
@@ -564,25 +612,36 @@ private fun pngChunk(out: &mut Buf<U8>, table: &Buf<U32>, kind: &Bytes, payload:
 // `img` as an 8-bit PNG appended to `out`: how many bytes. One, two, three or four channels
 // are grey, grey+alpha, RGB and RGBA. `compress` false stores the rows uncompressed.
 fun pngEncodeWith(out: &mut Buf<U8>, img: &Image8, compress: Bool): Result<U64, String> {
-  var raw = Bytes()
-  var z = Bytes()
-  var work = DeflateWork(Buf<U32>(), Buf<U32>())
-  pngPixels(out, raw, z, work, img.px, img.w.toU64(), img.h.toU64(), img.channels.toU64(), false, compress)
-}
-
-// Opaque display frames are already RGBA. Drop alpha during Sub filtering
-// and let the caller keep both work buffers for the next frame.
-fun pngEncodeDisplay(out: &mut Buf<U8>, raw: &mut Buf<U8>, z: &mut Buf<U8>, work: &mut DeflateWork,
-    rgba: &Bytes, w: U64, h: U64): Result<U64, String> = pngPixels(out, raw, z, work, rgba, w, h, 3, true, true)
-
-private fun pngPixels(out: &mut Buf<U8>, raw: &mut Buf<U8>, z: &mut Buf<U8>, work: &mut DeflateWork, pixels: &Bytes,
-    w: U64, h: U64, ch: U64, dropAlpha: Bool, compress: Bool): Result<U64, String> {
-  if (w == 0u64 || h == 0u64 || ch == 0u64 || ch > 4u64) { return Err("image needs a size and 1 to 4 channels") }
-  if (w > IMG_MAX_PIXELS / h) { return Err("image is over the 268 megapixel limit") }
-  val step = if (dropAlpha) 4u64 else ch
-  if (pixels.len != w * h * step) { return Err("pixel data does not match the image size") }
+  val w = img.w.toU64()
+  val h = img.h.toU64()
+  val ch = img.channels.toU64()
   val start = out.len
   val table = crcTable()
+  pngHead(out, table, w, h, ch, img.px.len, ch)?
+  // Sub filter: each byte minus the same channel of the pixel to its left
+  val stride = w * ch
+  var raw = Bytes.zeros(h * (stride + 1u64))
+  for (y in 0u64 until h) {
+    val at = y * (stride + 1u64)
+    raw[at] = 1u8
+    for (i in 0u64 until stride) {
+      val left = if (i >= ch) img.px[y * stride + i - ch] else 0u8
+      raw[at + 1 + i] = img.px[y * stride + i] -% left
+    }
+  }
+  var z = Bytes.withCapacity(raw.len / 4u64 + 64u64)
+  if (compress) { zlibDeflate(z, raw, 0u64, raw.len) } else { zlibStore(z, raw, 0u64, raw.len) }
+  if (z.len > 0x7fffffffu64) { return Err("compressed image is over 2 GiB") }
+  pngChunk(out, table, b"IDAT", z)
+  pngChunk(out, table, b"IEND", b"")
+  Ok(out.len - start)
+}
+
+// The signature and header of an 8-bit PNG, after a look at its size. A pixel in memory has `step` bytes.
+private fun pngHead(out: &mut Buf<U8>, table: &Buf<U32>, w: U64, h: U64, ch: U64, bytes: U64, step: U64): Result<Bool, String> {
+  if (w == 0u64 || h == 0u64 || ch == 0u64 || ch > 4u64) { return Err("image needs a size and 1 to 4 channels") }
+  if (w > IMG_MAX_PIXELS / h) { return Err("image is over the 268 megapixel limit") }
+  if (bytes != w * h * step) { return Err("pixel data does not match the image size") }
   out.append(x"89504e470d0a1a0a")
   var head = Bytes()
   putBeU32(head, w.truncU32())
@@ -591,42 +650,93 @@ private fun pngPixels(out: &mut Buf<U8>, raw: &mut Buf<U8>, z: &mut Buf<U8>, wor
   head.push(if (ch == 1u64) 0u8 else if (ch == 2u64) 4u8 else if (ch == 3u64) 2u8 else 6u8)
   putZeros(head, 3u64)
   pngChunk(out, table, b"IHDR", head)
-  // Sub filter: each byte minus the same channel of the pixel to its left
-  val stride = w * ch
-  if (raw.len != h * (stride + 1u64)) { raw = Bytes.zeros(h * (stride + 1u64)) }
-  for (y in 0u64 until h) {
-    val at = y * (stride + 1u64)
-    raw[at] = 1u8
-    val row = y * w * step
-    if (dropAlpha) {
-      var r = 0u8
-      var g = 0u8
-      var b = 0u8
-      for (x in 0u64 until w) {
-        val i = row + x * 4
-        val dst = at + 1 + x * 3
-        raw[dst] = pixels[i] -% r
-        raw[dst + 1] = pixels[i + 1] -% g
-        raw[dst + 2] = pixels[i + 2] -% b
-        r = pixels[i]
-        g = pixels[i + 1]
-        b = pixels[i + 2]
-      }
-    } else {
-      for (i in 0u64 until stride) {
-        val left = if (i >= ch) pixels[row + i - ch] else 0u8
-        raw[at + 1 + i] = pixels[row + i] -% left
-      }
-    }
+  Ok(true)
+}
+
+// An opaque RGBA frame as an RGB PNG. Strips of rows are filtered and compressed on all cores, and their
+// blocks and checksums joined into one zlib stream in one IDAT chunk. The strips depend on the size of the
+// picture only, so the file does not depend on the machine. The caller keeps `raw` and `z` for the next frame.
+const PNG_STRIP: U64 = 262144u64
+fun pngEncodeDisplay(out: &mut Buf<U8>, raw: &mut Buf<U8>, z: &mut Buf<U8>, rgba: &Bytes, w: U64, h: U64): Result<U64, String> {
+  val start = out.len
+  val table = crcTable()
+  pngHead(out, table, w, h, 3, rgba.len, 4)?
+  val row = w * 3 + 1
+  val rows = if (row < PNG_STRIP) PNG_STRIP / row else 1u64
+  val strip = rows * row
+  val room = strip + strip / 4 + 1056
+  val count = (h + rows - 1) / rows
+  if (raw.len != h * row) { raw = Bytes.zeros(h * row) }
+  if (z.len != count * room) { z = Bytes.zeros(count * room) }
+  val codes = deflTables()
+  par for (i, r in raw.chunks(strip), c in z.chunks(room)) {
+    pngStrip(r, c, rgba.sub(i * rows * w * 4, r.len / row * w * 4), w, table, codes, i + 1 == count)
   }
-  if (z.len == 0) { z = Bytes.withCapacity(raw.len / 4u64 + 64u64) } else { z.clear() }
-  if (dropAlpha) { zlibFrame(z, raw, work) }
-  else if (compress) { zlibDeflate(z, raw, 0u64, raw.len) }
-  else { zlibStore(z, raw, 0u64, raw.len) }
-  if (z.len > 0x7fffffffu64) { return Err("compressed image is over 2 GiB") }
-  pngChunk(out, table, b"IDAT", z)
+  var size = 6u64 // the zlib header and checksum
+  for (i in 0u64 until count) { size = size + z.loadLe32(i * room).toU64() }
+  if (size > 0x7fffffffu64) { return Err("compressed image is over 2 GiB") }
+  putBeU32(out, size.truncU32())
+  val chunk = out.len
+  out.append(b"IDAT")
+  out.append(x"7801")
+  var crc = crcUpdate(table, 0u32, out, chunk, out.len)
+  var adler = 1u32
+  for (i in 0u64 until count) {
+    val at = i * room
+    val n = z.loadLe32(at).toU64()
+    out.append(z.sub(at + 16, n))
+    crc = crcJoin(crc, z.loadLe32(at + 8), n)
+    adler = adlerJoin(adler, z.loadLe32(at + 4), if (i + 1 < count) strip else raw.len - i * strip)
+  }
+  putBeU32(out, adler)
+  crc = crcUpdate(table, crc, out, out.len - 4, out.len)
+  putBeU32(out, crc)
   pngChunk(out, table, b"IEND", b"")
   Ok(out.len - start)
+}
+// One strip: its rows, Sub filtered, into `raw`; its block into `z` at 16, after the block's size, the
+// Adler-32 of the rows and the CRC-32 of the block.
+private fun pngStrip(raw: &mut Bytes, z: &mut Bytes, rgba: &Bytes, w: U64, table: &Buf<U32>, codes: &Buf<U32>, last: Bool) {
+  val row = w * 3 + 1
+  val rgbOnly = Vec<U8, 16>(0u8, 1u8, 2u8, 4u8, 5u8, 6u8, 8u8, 9u8, 10u8, 12u8, 13u8, 14u8, 255u8, 255u8, 255u8, 255u8)
+  for (y in 0u64 until raw.len / row) {
+    raw[y * row] = 1u8
+    var r = 0u8
+    var g = 0u8
+    var b = 0u8
+    // the first pixel, then four at a time while a whole vector fits in the row, then the rest
+    var done = 0u64
+    if (w > 6) {
+      raw[y * row + 1] = rgba[y * w * 4]
+      raw[y * row + 2] = rgba[y * w * 4 + 1]
+      raw[y * row + 3] = rgba[y * w * 4 + 2]
+      done = 1
+      while (w - done >= 6) decreases (w - done) {
+        val i = (y * w + done) * 4
+        val d = Vec<U8, 16>.loadLe(rgba, i) -% Vec<U8, 16>.loadLe(rgba, i - 4)
+        lookup16(d, rgbOnly).storeLe(raw, y * row + 1 + done * 3)
+        done = done + 4
+      }
+      val i = (y * w + done) * 4 - 4
+      r = rgba[i]
+      g = rgba[i + 1]
+      b = rgba[i + 2]
+    }
+    for (x in done until w) {
+      val i = (y * w + x) * 4
+      val dst = y * row + 1 + x * 3
+      raw[dst] = rgba[i] -% r
+      raw[dst + 1] = rgba[i + 1] -% g
+      raw[dst + 2] = rgba[i + 2] -% b
+      r = rgba[i]
+      g = rgba[i + 1]
+      b = rgba[i + 2]
+    }
+  }
+  val end = deflateRuns(z, 16, raw, codes, last)
+  z.storeLe32(0, (end - 16).truncU32())
+  z.storeLe32(4, zlibAdler(1u32, raw, 0, raw.len))
+  z.storeLe32(8, crcUpdate(table, 0u32, z, 16, end))
 }
 
 fun pngEncode(out: &mut Buf<U8>, img: &Image8): Result<U64, String> = pngEncodeWith(out, img, true)

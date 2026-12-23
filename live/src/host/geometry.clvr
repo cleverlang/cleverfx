@@ -5,11 +5,11 @@ import cleverfx.hal.*
 import cleverfx.host.loaders.*
 
 // The GPU ABI is expressed in 32-bit words. No native struct packing is involved.
-fun u(b: &mut Buf<U8>, i: U64, x: U64) { b.storeLe32(i * 4, x.truncU32()) }
-fun f(b: &mut Buf<U8>, i: U64, x: F64) { b.storeLe32(i * 4, x.toF32().toBits()) }
+fun u(b: &mut Bytes, i: U64, x: U64) { b.storeLe32(i * 4, x.truncU32()) }
+fun f(b: &mut Bytes, i: U64, x: F64) { b.storeLe32(i * 4, x.toF32().toBits()) }
 fun word(b: &Bytes, i: U64): U64 = b.loadLe32(i * 4).toU64()
 fun real(b: &Bytes, i: U64): F64 = F32.fromBits(b.loadLe32(i * 4)).toF64()
-fun vec(b: &mut Buf<U8>, i: U64, x: V3) { f(b, i, x.x); f(b, i + 1, x.y); f(b, i + 2, x.z) }
+fun vec(b: &mut Bytes, i: U64, x: V3) { f(b, i, x.x); f(b, i + 1, x.y); f(b, i + 2, x.z) }
 fun vector(b: &Bytes, i: U64): V3 = V3(real(b, i), real(b, i + 1), real(b, i + 2))
 fun pushVec(
   b: &mut Buf<U8>,
@@ -131,33 +131,28 @@ fun primitive(kind: U64, size: V3, radius: F64, flip: Bool): Geo {
   g
 }
 fun meshGeo(m: &HostMesh, start: U64, count: U64, first: U64, tris: U64): Geo {
-  var g = geometry()
-  for (i in start until start + count) {
-    vertex(
-      g,
-      fromFloats(m.pos, i * 3),
-      fromFloats(m.nrm, i * 3),
-      m.uv[i * 2].toF64(),
-      m.uv[i * 2 + 1].toF64()
-    )
+  var verts = Bytes.zeros(count * 48)
+  var faces = Bytes.zeros(tris * 16)
+  for (k in 0u64 until count) {
+    val i = start + k
+    val at = k * 48
+    for (c in 0u64 until 3u64) {
+      verts.storeLe32(at + c * 4, m.pos[i * 3 + c].toBits())
+      verts.storeLe32(at + 12 + c * 4, m.nrm[i * 3 + c].toBits())
+    }
+    verts.storeLe32(at + 24, m.uv[i * 2].toBits())
+    verts.storeLe32(at + 28, m.uv[i * 2 + 1].toBits())
     if (i * 4 + 3 < m.tan.len) {
-      vec(g.v, (i - start) * 12 + 8, fromFloats(m.tan, i * 4))
-      f(g.v, (i - start) * 12 + 11, -m.tan[i * 4 + 3].toF64())
+      for (c in 0u64 until 3u64) { verts.storeLe32(at + 32 + c * 4, m.tan[i * 4 + c].toBits()) }
+      verts.storeLe32(at + 44, (-m.tan[i * 4 + 3]).toBits())
     }
   }
-  for (i in first until first + tris) {
-    val k = i * 3
-    val surface = if (i < m.triKey.len) m.triKey[i] << 16u32 else 0u32
-    triangle(
-      g,
-      m.idx[k].toU64() - start,
-      m.idx[k + 1].toU64() - start,
-      m.idx[k + 2].toU64() - start,
-      false,
-      surface
-    )
+  for (k in 0u64 until tris) {
+    val i = first + k
+    for (c in 0u64 until 3u64) { faces.storeLe32(k * 16 + c * 4, (m.idx[i * 3 + c].toU64() - start).truncU32()) }
+    faces.storeLe32(k * 16 + 12, if (i < m.triKey.len) m.triKey[i] << 16u32 else 0u32)
   }
-  g
+  Geo(verts, faces)
 }
 law boxLayout(): {
   val g = primitive(1, vone(), 0.0f64, false)

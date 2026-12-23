@@ -13,25 +13,32 @@ fun channel(img: &Image8, i: U64, c: U64): U8 {
   img.px[i * n + (if (n < 3) 0u64 else c)]
 }
 data MapKey(val hash: U64, val len: U64, val kind: U64, val offset: U64)
-fun decodePicture(b: &Bytes): Result<Image8, String> =
-  if (hasMagic(b, 0, x"ffd8")) jpegDecode(b) else pngDecode(b)
+// `most` pixels: a PNG that says it has more is refused before a gigabyte is unpacked for it.
+fun decodePicture(b: &Bytes, most: U64): Result<Image8, String> {
+  if (hasMagic(b, 0, x"ffd8")) { return jpegDecode(b) }
+  if (b.len >= 24 && beU32(b, 16).toU64() * beU32(b, 20).toU64() > most) { return Err("picture has more than ${most} pixels") }
+  pngDecode(b)
+}
 fun addMap(c: &mut Cache, b: &Bytes, kind: U64): Result<U64, String> {
-  var hash = 0u64
-  for (i in 0u64 until b.len) { hash = (hash ^ b[i].toU64()) *% 1099511628211u64 }
+  val hash = contentHash(b, 0)
   for (i in 0u64 until c.maps.len) {
     val m = c.maps[i]
     if (m.hash == hash && m.len == b.len && m.kind == kind) { return Ok(m.offset) }
   }
-  val offset = packMap(c.heap, b, kind)?
+  val offset = packMap(c.heap, b, kind, c.most)?
   c.maps.push(MapKey(hash, b.len, kind, offset))
   Ok(offset)
 }
 // A reference points to a 16-word header. Mip offsets are relative to that header.
-fun packMap(heap: &mut Buf<U8>, b: &Bytes, kind: U64): Result<U64, String> {
-  val img = decodePicture(b)?
+fun packMap(heap: &mut Buf<U8>, b: &Bytes, kind: U64, most: U64): Result<U64, String> {
+  val img = decodePicture(b, 8192 * 8192)?
   var w = img.w.toU64()
   var h = img.h.toU64()
   if (w > 8192 || h > 8192) { return Err("texture exceeds 8192 pixels per side") }
+  // four bytes for each pixel, and a third more for the smaller levels
+  if (heap.len + w * h * 16 / 3 > most) {
+    return Err("the scene's textures need more than ${most / 1048576} MB: use smaller ones, or set CFXR_TEXTURE_MB")
+  }
   val at = heap.len / 4
   putZeros(heap, 64)
   u(heap, at, w + h * 65536)
@@ -42,14 +49,23 @@ fun packMap(heap: &mut Buf<U8>, b: &Bytes, kind: U64): Result<U64, String> {
     lut[i] =
       (if (kind != 0) x else if (x <= 0.04045f64) x / 12.92f64 else ((x + 0.055f64) / 1.055f64).pow(2.4f64)).toF32()
   }
+  // where in a pixel each of the three values comes from; an opaque picture has no alpha
+  val step = img.channels.toU64()
+  val opaque = kind % 256 == 3 && step % 2 == 1
+  var from = [0u64; 3]
+  for (c in 0u64 until 3u64) {
+    from[c] = if (kind % 256 == 3) step - 1 else if (kind == 2 || step < 3) 0u64 else c
+  }
   for (i in 0u64 until w * h) {
     for (c in 0u64 until 3u64) {
-      val v = channel(img, i, if (kind % 256 == 3) 3 else if (kind == 2) 0 else c).toU64()
+      val v = if (opaque) 255u64 else img.px[i * step + from[c]].toU64()
       pixels[3 * i + c] = if (kind < 256) lut[v] else if (v >= kind / 256) 1.0f32 else 0.0f32
     }
   }
   for (level in 0u64 until 14u64) {
     u(heap, at + 1, level + 1); u(heap, at + 2 + level, heap.len / 4 - at)
+    val texels = heap.len
+    heap.resize(texels + w * h * 4, 0u8)
     for (i in 0u64 until w * h) {
       var packed = 0u32
       for (c in 0u64 until 3u64) {
@@ -57,25 +73,40 @@ fun packMap(heap: &mut Buf<U8>, b: &Bytes, kind: U64): Result<U64, String> {
         val y = if (kind == 0) x.sqrt() else x
         packed = packed | ((y * 1023.0f32 + 0.5f32).truncU32() << (c * 10).truncU32())
       }
-      putU32(heap, packed)
+      heap.storeLe32(texels + i * 4, packed)
     }
     if (w == 1 && h == 1) { break }
     val nw = larger(w / 2, 1)
     val nh = larger(h / 2, 1)
-    for (j in 0u64 until nh) {
-      for (i in 0u64 until nw) {
-        var sum = vzero()
-        var n = 0.0f64
-        for (y in j * h / nh until (j + 1) * h / nh) {
-          for (x in i * w / nw until (i + 1) * w / nw) { sum = vadd(
-            sum,
-            fromFloats(pixels, (y * w + x) * 3)
-          ); n = n + 1.0f64 }
+    if (w == nw * 2 && h == nh * 2) {
+      // every pixel is the mean of four, summed in the order of the general case
+      for (j in 0u64 until nh) {
+        for (i in 0u64 until nw) {
+          val a = (j * 2 * w + i * 2) * 3
+          val b = a + w * 3
+          val to = (j * nw + i) * 3
+          for (c in 0u64 until 3u64) {
+            val sum = pixels[a + c].toF64() + pixels[a + 3 + c].toF64() + pixels[b + c].toF64() + pixels[b + 3 + c].toF64()
+            pixels[to + c] = (sum * 0.25f64).toF32()
+          }
         }
-        for (c in 0u64 until 3u64) { pixels[(j * nw + i) * 3 + c] = (vget(
-          sum,
-          c.truncU32()
-        ) / n).toF32() }
+      }
+    } else {
+      for (j in 0u64 until nh) {
+        for (i in 0u64 until nw) {
+          var sum = vzero()
+          var n = 0.0f64
+          for (y in j * h / nh until (j + 1) * h / nh) {
+            for (x in i * w / nw until (i + 1) * w / nw) { sum = vadd(
+              sum,
+              fromFloats(pixels, (y * w + x) * 3)
+            ); n = n + 1.0f64 }
+          }
+          for (c in 0u64 until 3u64) { pixels[(j * nw + i) * 3 + c] = (vget(
+            sum,
+            c.truncU32()
+          ) / n).toF32() }
+        }
       }
     }
     w = nw; h = nh
@@ -128,7 +159,7 @@ fun glbSurface(cache: &mut Cache, b: &Bytes, doc: &GlbDoc, id: U32): Result<Surf
           b,
           doc,
           color,
-          3 + 256 * (255.0f64 * cutoff / opacity).ceil().truncU64()
+          3 + 256 * whole((255.0f64 * cutoff / opacity).ceil())
         )? }
         opacity = 1.0f64
       }

@@ -5,7 +5,7 @@ import self.math.*
 // ============================================================================
 // cleverfx :: font :: ttf
 // A TrueType reader with just enough of the format for text: cmap format 4, loca + glyf
-// (simple and composite glyphs, quadratic curves flattened to polylines), hmtx advances,
+// (simple and composite glyphs, kept as lines and quadratic curves), hmtx advances,
 // hhea metrics and GPOS pair kerning (PairPos formats 1 and 2, through Extension lookups).
 // Only printable ASCII (32..126) is read. Everything is in font units.
 // ============================================================================
@@ -15,7 +15,18 @@ const TTF_LAST: U32 = 126u32
 const TTF_COUNT: U32 = 95u32
 const TTF_NONE: U32 = 0xffffffffu32
 
-// Flattened outline of one glyph: contour k covers points [ends[k-1], ends[k]).
+// Outline of one glyph as lines and quadratic curves. Piece i leaves node (xs[i], ys[i]) for the
+// contour's next node, bent by the control point (cx[i], cy[i]) where quad[i] is 1. sharp[i] is 1
+// where the outline turns a corner at node i. Contour k covers nodes [ends[k-1], ends[k]).
+data TtfCurves(
+  val advance: F32,
+  val xs: Buf<F32>, val ys: Buf<F32>,
+  val cx: Buf<F32>, val cy: Buf<F32>,
+  val quad: Buf<U8>, val sharp: Buf<U8>,
+  val ends: Buf<U32>
+)
+
+// The same as a polyline: contour k covers points [ends[k-1], ends[k]).
 // corner[i] is 1 where the outline turns sharply at point i (a real corner, not a curve sample).
 data TtfGlyph(
   val advance: F32,
@@ -31,13 +42,15 @@ data TtfFont(
   val capHeight: F32,
   val ascender: F32,
   val descender: F32,
-  val glyphs: Buf<TtfGlyph>,   // index c - 32
+  val glyphs: Buf<TtfCurves>,  // index c - 32
   val kernL: Buf<U8>,          // nonzero pair adjustments, sorted by (left, right)
   val kernR: Buf<U8>,
   val kernV: Buf<F32>
 )
 
 fun emptyTtfGlyph(advance: F32): TtfGlyph = TtfGlyph(advance, Buf<F32>(), Buf<F32>(), Buf<U8>(), Buf<U32>())
+fun emptyTtfCurves(advance: F32): TtfCurves =
+  TtfCurves(advance, Buf<F32>(), Buf<F32>(), Buf<F32>(), Buf<F32>(), Buf<U8>(), Buf<U8>(), Buf<U32>())
 
 // ── Byte access (big-endian, bounds-safe) ───────────────────────────────────
 
@@ -140,8 +153,8 @@ private fun isCorner(ax: F32, ay: F32, bx: F32, by: F32): Bool {
   dot <= 0.0f32 || cross.abs() > 0.1411f32
 }
 
-// Append one flattened contour. px/py/on are the contour's raw points.
-private fun flattenContour(px: &Buf<F32>, py: &Buf<F32>, on: &Buf<U8>, tol: F32, out: &mut TtfGlyph) {
+// Append one contour. px/py/on are its raw points.
+private fun readContour(px: &Buf<F32>, py: &Buf<F32>, on: &Buf<U8>, out: &mut TtfCurves) {
   val n = px.len
   if (n < 2u64) { return }
   // Expand to an explicit on/off sequence with implied on-curve midpoints.
@@ -159,85 +172,73 @@ private fun flattenContour(px: &Buf<F32>, py: &Buf<F32>, on: &Buf<U8>, tol: F32,
   var first = m
   for (i in 0u64 until m) { if (first == m && eo[i] == 1u8) { first = i } }
   if (first == m) { return }
-  // Segments, starting at an on-curve point: a line (on -> on) or a quad (on -> off -> on).
-  var sx = Buf<F32>()   // segment start points
-  var sy = Buf<F32>()
-  var cx = Buf<F32>()   // control point (equal to start for lines)
-  var cy = Buf<F32>()
-  var quad = Buf<U8>()
+  // Pieces from an on-curve point: a line (on -> on) or a curve (on -> off -> on).
   var k = 0u64
   for (step in 0u64 until m) {
     if (k < m) {
       val a = (first + k) % m
       val b = (first + k + 1u64) % m
+      val c = (first + k + 2u64) % m
       if (eo[b] == 1u8) {
-        sx.push(ex[a]); sy.push(ey[a]); cx.push(ex[a]); cy.push(ey[a]); quad.push(0u8)
+        if (ex[a] != ex[b] || ey[a] != ey[b]) { pushCurve(out, ex[a], ey[a], ex[a], ey[a], 0u8) }
         k += 1u64
       } else {
-        sx.push(ex[a]); sy.push(ey[a]); cx.push(ex[b]); cy.push(ey[b]); quad.push(1u8)
+        if (ex[a] != ex[c] || ey[a] != ey[c]) { pushCurve(out, ex[a], ey[a], ex[b], ey[b], 1u8) }
         k += 2u64
       }
     }
   }
-  val segs = sx.len
-  if (segs == 0u64) { return }
-  val startLen = out.xs.len
-  for (s in 0u64 until segs) {
-    val e = (s + 1u64) % segs
-    val x0 = sx[s]
-    val y0 = sy[s]
-    val x2 = sx[e]
-    val y2 = sy[e]
-    // Corner test at the segment's start point: incoming tangent of the previous segment.
-    val p = (s + segs - 1u64) % segs
-    val inX = if (quad[p] == 1u8) { x0 - cx[p] } else { x0 - sx[p] }
-    val inY = if (quad[p] == 1u8) { y0 - cy[p] } else { y0 - sy[p] }
-    val outX = if (quad[s] == 1u8) { cx[s] - x0 } else { x2 - x0 }
-    val outY = if (quad[s] == 1u8) { cy[s] - y0 } else { y2 - y0 }
-    val sharp = if (isCorner(inX, inY, outX, outY)) { 1u8 } else { 0u8 }
-    pushPoint(out, x0, y0, sharp)
-    if (quad[s] == 1u8) {
-      val ddx = x0 - 2.0f32 * cx[s] + x2
-      val ddy = y0 - 2.0f32 * cy[s] + y2
-      val dd = (ddx * ddx + ddy * ddy).sqrt()
-      var pieces = (dd / (8.0f32 * tol)).sqrt().ceil().truncU32()
-      if (pieces < 1u32) { pieces = 1u32 }
-      if (pieces > 24u32) { pieces = 24u32 }
-      for (q in 1u32 until pieces) {
-        val t = q.toF32() / pieces.toF32()
-        val u = 1.0f32 - t
-        pushPoint(out, u * u * x0 + 2.0f32 * u * t * cx[s] + t * t * x2,
-          u * u * y0 + 2.0f32 * u * t * cy[s] + t * t * y2, 0u8)
+  if (out.ends.len == 0u64 || out.ends[out.ends.len - 1u64].toU64() < out.xs.len) { out.ends.push(out.xs.len.truncU32()) }
+}
+
+private fun pushCurve(out: &mut TtfCurves, x: F32, y: F32, cx: F32, cy: F32, quad: U8) {
+  out.xs.push(x); out.ys.push(y); out.cx.push(cx); out.cy.push(cy); out.quad.push(quad); out.sharp.push(0u8)
+}
+
+// How many straight pieces keep a curve within `tol` of itself, each turning by at most `turn` radians.
+internal fun curvePieces(x0: F32, y0: F32, cx: F32, cy: F32, x1: F32, y1: F32, tol: F32, turn: F32, most: U32): U32 {
+  val ddx = x0 - 2.0f32 * cx + x1
+  val ddy = y0 - 2.0f32 * cy + y1
+  var n = ((ddx * ddx + ddy * ddy).sqrt() / (8.0f32 * tol)).sqrt()
+  if (turn > 0.0f32) {
+    val ax = cx - x0
+    val ay = cy - y0
+    val bx = x1 - cx
+    val by = y1 - cy
+    val angle = (ax * by - ay * bx).abs().atan2(ax * bx + ay * by)
+    if (angle / turn > n) { n = angle / turn }
+  }
+  val pieces = n.ceil().truncU32()
+  if (pieces < 1u32) { 1u32 } else if (pieces > most) { most } else { pieces }
+}
+
+// The outline as a polyline, within `tol` of the curves.
+fun flattenCurves(g: &TtfCurves, tol: F32): TtfGlyph {
+  var out = emptyTtfGlyph(g.advance)
+  var start = 0u64
+  for (k in 0u64 until g.ends.len) {
+    val end = g.ends[k].toU64()
+    for (i in start until end) {
+      val j = if (i + 1u64 < end) { i + 1u64 } else { start }
+      out.xs.push(g.xs[i]); out.ys.push(g.ys[i]); out.corner.push(g.sharp[i])
+      if (g.quad[i] == 1u8) {
+        val pieces = curvePieces(g.xs[i], g.ys[i], g.cx[i], g.cy[i], g.xs[j], g.ys[j], tol, 0.0f32, 24u32)
+        for (q in 1u32 until pieces) {
+          val t = q.toF32() / pieces.toF32()
+          val u = 1.0f32 - t
+          out.xs.push(u * u * g.xs[i] + 2.0f32 * u * t * g.cx[i] + t * t * g.xs[j])
+          out.ys.push(u * u * g.ys[i] + 2.0f32 * u * t * g.cy[i] + t * t * g.ys[j])
+          out.corner.push(0u8)
+        }
       }
     }
+    if (out.xs.len > (if (k == 0u64) { 0u64 } else { out.ends[k - 1u64].toU64() })) { out.ends.push(out.xs.len.truncU32()) }
+    start = end
   }
-  // Drop a closing point that repeats the first.
-  if (out.xs.len > startLen + 1u64) {
-    val last = out.xs.len - 1u64
-    if (out.xs[last] == out.xs[startLen] && out.ys[last] == out.ys[startLen]) {
-      out.xs.pop(); out.ys.pop(); out.corner.pop()
-    }
-  }
-  if (out.xs.len >= startLen + 3u64) {
-    out.ends.push(out.xs.len.truncU32())
-  } else {
-    val extra = out.xs.len - startLen
-    for (z in 0u64 until extra) { out.xs.pop(); out.ys.pop(); out.corner.pop() }
-  }
+  out
 }
 
-private fun pushPoint(out: &mut TtfGlyph, x: F32, y: F32, sharp: U8) {
-  val n = out.xs.len
-  if (n > 0u64 && (out.ends.len == 0u64 || out.ends[out.ends.len - 1u64].toU64() < n)) {
-    if (out.xs[n - 1u64] == x && out.ys[n - 1u64] == y) {
-      if (sharp == 1u8) { out.corner[n - 1u64] = 1u8 }
-      return
-    }
-  }
-  out.xs.push(x); out.ys.push(y); out.corner.push(sharp)
-}
-
-private fun simpleGlyph(d: &Bytes, at: U64, contours: U64, tol: F32, out: &mut TtfGlyph) {
+private fun simpleGlyph(d: &Bytes, at: U64, contours: U64, out: &mut TtfCurves) {
   var ends = Buf<U64>()
   for (k in 0u64 until contours) { ends.push(tu16(d, at + 10u64 + 2u64 * k).toU64()) }
   if (contours == 0u64) { return }
@@ -293,7 +294,7 @@ private fun simpleGlyph(d: &Bytes, at: U64, contours: U64, tol: F32, out: &mut T
       var py = Buf<F32>()
       var on = Buf<U8>()
       for (i in start until end) { px.push(xs[i]); py.push(ys[i]); on.push(flags[i] & 1u8) }
-      flattenContour(px, py, on, tol, out)
+      readContour(px, py, on, out)
     }
     start = end
   }
@@ -301,15 +302,15 @@ private fun simpleGlyph(d: &Bytes, at: U64, contours: U64, tol: F32, out: &mut T
 
 // Outline of glyph g appended to `out` after the affine map (a, b, c, d, e, f):
 // x' = a x + c y + e, y' = b x + d y + f.
-partial fun ttfOutline(d: &Bytes, t: &TtfTables, g: U32, tol: F32, depth: U32,
-    a: F32, b: F32, c: F32, dd: F32, e: F32, f: F32, out: &mut TtfGlyph) {
+partial fun ttfOutline(d: &Bytes, t: &TtfTables, g: U32, depth: U32,
+    a: F32, b: F32, c: F32, dd: F32, e: F32, f: F32, out: &mut TtfCurves) {
   if (depth > 6u32) { return }
   val (start, end) = glyphRange(d, t, g)
   if (end <= start + 10u64) { return }
   val contours = ti16(d, start)
   if (contours >= 0.0f32) {
-    var local = emptyTtfGlyph(0.0f32)
-    simpleGlyph(d, start, contours.truncU32().toU64(), tol, local)
+    var local = emptyTtfCurves(0.0f32)
+    simpleGlyph(d, start, contours.truncU32().toU64(), local)
     var prev = 0u64
     val base = out.xs.len
     for (k in 0u64 until local.ends.len) {
@@ -317,7 +318,9 @@ partial fun ttfOutline(d: &Bytes, t: &TtfTables, g: U32, tol: F32, depth: U32,
       for (i in prev until stop) {
         val x = local.xs[i]
         val y = local.ys[i]
-        out.xs.push(a * x + c * y + e); out.ys.push(b * x + dd * y + f); out.corner.push(local.corner[i])
+        val u = local.cx[i]
+        val v = local.cy[i]
+        pushCurve(out, a * x + c * y + e, b * x + dd * y + f, a * u + c * v + e, b * u + dd * v + f, local.quad[i])
       }
       out.ends.push((base + stop).truncU32())
       prev = stop
@@ -349,7 +352,7 @@ partial fun ttfOutline(d: &Bytes, t: &TtfTables, g: U32, tol: F32, depth: U32,
         ma = tf2dot14(d, o); mb = tf2dot14(d, o + 2u64); mc = tf2dot14(d, o + 4u64); md = tf2dot14(d, o + 6u64); o += 8u64
       }
       // Compose: outer (a b c dd e f) after component (ma mb mc md dx dy).
-      ttfOutline(d, t, part, tol, depth + 1u32,
+      ttfOutline(d, t, part, depth + 1u32,
         a * ma + c * mb, b * ma + dd * mb,
         a * mc + c * md, b * mc + dd * md,
         a * dx + c * dy + e, b * dx + dd * dy + f, out)
@@ -479,7 +482,7 @@ private fun kernSubtables(d: &Bytes, gpos: U64): (Buf<U64>, Buf<U32>) {
 // ── Font ────────────────────────────────────────────────────────────────────
 
 partial fun parseTtf(d: &Bytes): TtfFont {
-  var glyphs = Buf<TtfGlyph>()
+  var glyphs = Buf<TtfCurves>()
   var kl = Buf<U8>()
   var kr = Buf<U8>()
   var kv = Buf<F32>()
@@ -502,8 +505,8 @@ partial fun parseTtf(d: &Bytes): TtfFont {
   for (c in TTF_FIRST until TTF_LAST + 1u32) {
     val g = glyphIndex(d, sub, c)
     ids.push(g)
-    var glyph = emptyTtfGlyph(advanceOf(d, t, g))
-    if (g != 0u32) { ttfOutline(d, t, g, tol, 0u32, 1.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, glyph) }
+    var glyph = emptyTtfCurves(advanceOf(d, t, g))
+    if (g != 0u32) { ttfOutline(d, t, g, 0u32, 1.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, glyph) }
     glyphs.push(removeOverlaps(glyph, tol))
   }
   // Cap height: top of 'H'.
@@ -541,69 +544,104 @@ partial fun parseTtf(d: &Bytes): TtfFont {
 // ── Overlap removal ─────────────────────────────────────────────────────────
 // Variable-font instances and many static fonts draw letters from overlapping or
 // self-intersecting contours. This rebuilds the outline as the boundary of the filled
-// (nonzero) region: segments are split at every crossing and T-junction, pieces with fill on
-// exactly one side are kept with the fill on their left, and the pieces are chained back into
-// loops (solids counter-clockwise, counters clockwise).
+// (nonzero) region: the curves are cut into short segments, those are split at every crossing and
+// T-junction, pieces with fill on exactly one side are kept with the fill on their left, and the
+// pieces are chained back into loops (solids counter-clockwise, counters clockwise). Neighbours
+// that came from one curve are then that curve again, or the part of it that is left.
+// An outline that cannot be closed comes back empty with the advance -1.
 
-private fun ovWinding(g: &TtfGlyph, px: F32, py: F32): F32 {
-  var w = 0.0f32
-  var start = 0u64
-  for (k in 0u64 until g.ends.len) {
-    val end = g.ends[k].toU64()
-    for (i in start until end) {
-      val j = if (i + 1u64 < end) { i + 1u64 } else { start }
-      val ax = g.xs[i]
-      val ay = g.ys[i]
-      val bx = g.xs[j]
-      val by = g.ys[j]
-      val side = (bx - ax) * (py - ay) - (px - ax) * (by - ay)
-      if (ay <= py) { if (by > py && side > 0.0f32) { w += 1.0f32 } }
-      else if (by <= py && side < 0.0f32) { w -= 1.0f32 }
+// Directed segments, each a stretch (t0, t1) of curve `src`.
+private data OvSegments(
+  val ax: Buf<F32>, val ay: Buf<F32>, val bx: Buf<F32>, val by: Buf<F32>,
+  val src: Buf<U64>, val t0: Buf<F32>, val t1: Buf<F32>)
+
+private fun ovEmpty(): OvSegments =
+  OvSegments(Buf<F32>(), Buf<F32>(), Buf<F32>(), Buf<F32>(), Buf<U64>(), Buf<F32>(), Buf<F32>())
+private fun ovPush(s: &mut OvSegments, ax: F32, ay: F32, bx: F32, by: F32, src: U64, t0: F32, t1: F32) {
+  s.ax.push(ax); s.ay.push(ay); s.bx.push(bx); s.by.push(by); s.src.push(src); s.t0.push(t0); s.t1.push(t1)
+}
+
+private fun ovWinding(s: &OvSegments, px: F64, py: F64): I32 {
+  var w = 0i32
+  for (i in 0u64 until s.ax.len) {
+    val ay = s.ay[i].toF64()
+    val by = s.by[i].toF64()
+    if ((ay <= py) != (by <= py)) {
+      val ax = s.ax[i].toF64()
+      val side = (s.bx[i].toF64() - ax) * (py - ay) - (px - ax) * (by - ay)
+      if (ay <= py) { if (side > 0.0f64) { w += 1i32 } } else if (side < 0.0f64) { w -= 1i32 }
     }
-    start = end
   }
   w
+}
+
+// Whether (px, py) lies on segment i, to within `snap`.
+private fun ovOn(s: &OvSegments, i: U64, px: F32, py: F32, snap: F32): Bool {
+  val dx = s.bx[i] - s.ax[i]
+  val dy = s.by[i] - s.ay[i]
+  val l = dx * dx + dy * dy
+  if (l <= 0.0f32) { return false }
+  val r = ((px - s.ax[i]) * dx + (py - s.ay[i]) * dy) / l
+  val t = if (r < 0.0f32) { 0.0f32 } else if (r > 1.0f32) { 1.0f32 } else { r }
+  val qx = s.ax[i] + dx * t - px
+  val qy = s.ay[i] + dy * t - py
+  qx * qx + qy * qy < snap * snap
 }
 
 // Split parameter list of one segment: t values with their exact points.
 private data OvSplits(val t: Buf<F32>, val x: Buf<F32>, val y: Buf<F32>)
 
-partial fun removeOverlaps(g: &TtfGlyph, tolerance: F32): TtfGlyph {
-  // Segments: a = point i, b = next point of the same contour.
-  var ax = Buf<F32>()
-  var ay = Buf<F32>()
-  var bx = Buf<F32>()
-  var by = Buf<F32>()
-  var sharpA = Buf<U8>()
+partial fun removeOverlaps(g: &TtfCurves, tolerance: F32): TtfCurves {
+  var endX = Buf<F32>()   // where each curve arrives
+  var endY = Buf<F32>()
+  var s = ovEmpty()
   var start = 0u64
   for (k in 0u64 until g.ends.len) {
     val end = g.ends[k].toU64()
     for (i in start until end) {
       val j = if (i + 1u64 < end) { i + 1u64 } else { start }
-      ax.push(g.xs[i]); ay.push(g.ys[i]); bx.push(g.xs[j]); by.push(g.ys[j]); sharpA.push(g.corner[i])
+      endX.push(g.xs[j]); endY.push(g.ys[j])
+      val pieces = if (g.quad[i] == 1u8) {
+        curvePieces(g.xs[i], g.ys[i], g.cx[i], g.cy[i], g.xs[j], g.ys[j], tolerance * 0.06f32, 0.0f32, 64u32)
+      } else { 1u32 }
+      var x = g.xs[i]
+      var y = g.ys[i]
+      var from = 0.0f32
+      for (q in 1u32 until pieces + 1u32) {
+        val last = q == pieces
+        val t = if (last) { 1.0f32 } else { q.toF32() / pieces.toF32() }
+        val u = 1.0f32 - t
+        val nx = if (last) { g.xs[j] } else { u * u * g.xs[i] + 2.0f32 * u * t * g.cx[i] + t * t * g.xs[j] }
+        val ny = if (last) { g.ys[j] } else { u * u * g.ys[i] + 2.0f32 * u * t * g.cy[i] + t * t * g.ys[j] }
+        ovPush(s, x, y, nx, ny, i, from, t)
+        x = nx
+        y = ny
+        from = t
+      }
     }
     start = end
   }
-  val n = ax.len
+  val n = s.ax.len
   var splits = Buf<OvSplits>()
   for (i in 0u64 until n) { splits.push(OvSplits(Buf<F32>(), Buf<F32>(), Buf<F32>())) }
   val eps = 1.0e-5f32
   val snap = tolerance * 0.02f32
-  var crossings = 0u32
   for (i in 0u64 until n) {
-    val dxi = bx[i] - ax[i]
-    val dyi = by[i] - ay[i]
+    val axi = s.ax[i]
+    val ayi = s.ay[i]
+    val dxi = s.bx[i] - axi
+    val dyi = s.by[i] - ayi
     val li = dxi * dxi + dyi * dyi
     for (j in 0u64 until n) {
       if (j != i && li > 0.0f32) {
         // T-junction: an endpoint of j strictly inside segment i (collinear overlaps too).
         for (e in 0u32 until 2u32) {
-          val px = if (e == 0u32) { ax[j] } else { bx[j] }
-          val py = if (e == 0u32) { ay[j] } else { by[j] }
-          val t = ((px - ax[i]) * dxi + (py - ay[i]) * dyi) / li
+          val px = if (e == 0u32) { s.ax[j] } else { s.bx[j] }
+          val py = if (e == 0u32) { s.ay[j] } else { s.by[j] }
+          val t = ((px - axi) * dxi + (py - ayi) * dyi) / li
           if (t > eps && t < 1.0f32 - eps) {
-            val qx = ax[i] + dxi * t - px
-            val qy = ay[i] + dyi * t - py
+            val qx = axi + dxi * t - px
+            val qy = ayi + dyi * t - py
             if (qx * qx + qy * qy < snap * snap) {
               splits[i].t.push(t); splits[i].x.push(px); splits[i].y.push(py)
             }
@@ -611,125 +649,185 @@ partial fun removeOverlaps(g: &TtfGlyph, tolerance: F32): TtfGlyph {
         }
         // Proper crossing, computed once (for j > i) and recorded on both segments.
         if (j > i) {
-          val dxj = bx[j] - ax[j]
-          val dyj = by[j] - ay[j]
+          val dxj = s.bx[j] - s.ax[j]
+          val dyj = s.by[j] - s.ay[j]
           val den = dxi * dyj - dyi * dxj
-          if (den.abs() > 1.0e-9f32 * (li + dxj * dxj + dyj * dyj)) {
-            val ox = ax[j] - ax[i]
-            val oy = ay[j] - ay[i]
+          // An end that already lies on the other segment is their meeting point: a second one a hair
+          // away would leave a gap in the outline.
+          val met = ovOn(s, i, s.ax[j], s.ay[j], snap) || ovOn(s, i, s.bx[j], s.by[j], snap) ||
+            ovOn(s, j, axi, ayi, snap) || ovOn(s, j, s.bx[i], s.by[i], snap)
+          if (!met && den.abs() > 1.0e-9f32 * (li + dxj * dxj + dyj * dyj)) {
+            val ox = s.ax[j] - axi
+            val oy = s.ay[j] - ayi
             val t = (ox * dyj - oy * dxj) / den
             val u = (ox * dyi - oy * dxi) / den
             if (t > eps && t < 1.0f32 - eps && u > eps && u < 1.0f32 - eps) {
-              val px = ax[i] + dxi * t
-              val py = ay[i] + dyi * t
+              val px = axi + dxi * t
+              val py = ayi + dyi * t
               splits[i].t.push(t); splits[i].x.push(px); splits[i].y.push(py)
               splits[j].t.push(u); splits[j].x.push(px); splits[j].y.push(py)
-              crossings += 1u32
             }
           }
         }
       }
     }
   }
-  // Pieces between consecutive split points, kept where the fill changes across them.
-  var px0 = Buf<F32>()
-  var py0 = Buf<F32>()
-  var px1 = Buf<F32>()
-  var py1 = Buf<F32>()
-  var pSharp = Buf<U8>()
-  var tJunctions = 0u32
+  // Pieces between consecutive split points.
+  var all = ovEmpty()
   for (i in 0u64 until n) {
     // Sort this segment's splits by t (few per segment: insertion sort).
-    val s = splits[i].share()
+    val c = splits[i].share()
     var order = Buf<U64>()
-    for (k in 0u64 until s.t.len) {
+    for (k in 0u64 until c.t.len) {
       var at = order.len
-      for (m in 0u64 until order.len) { if (at == order.len && s.t[k] < s.t[order[m]]) { at = m } }
+      for (m in 0u64 until order.len) { if (at == order.len && c.t[k] < c.t[order[m]]) { at = m } }
       order.push(k)
       var m = order.len - 1u64
       for (z in 0u64 until order.len) { if (m > at) { order[m] = order[m - 1u64]; m -= 1u64 } }
       order[at] = k
     }
-    var cx = ax[i]
-    var cy = ay[i]
-    var sharp = sharpA[i]
+    var x = s.ax[i]
+    var y = s.ay[i]
+    var from = s.t0[i]
     for (m in 0u64 until order.len + 1u64) {
-      val nx = if (m < order.len) { s.x[order[m]] } else { bx[i] }
-      val ny = if (m < order.len) { s.y[order[m]] } else { by[i] }
-      val ex = nx - cx
-      val ey = ny - cy
-      val len = (ex * ex + ey * ey).sqrt()
-      if (len > 0.0f32) {
-        val ox = -ey / len * tolerance * 0.05f32
-        val oy = ex / len * tolerance * 0.05f32
-        val mx = (cx + nx) * 0.5f32
-        val my = (cy + ny) * 0.5f32
-        val left = ovWinding(g, mx + ox, my + oy) != 0.0f32
-        val right = ovWinding(g, mx - ox, my - oy) != 0.0f32
-        if (left != right) {
-          if (left) { px0.push(cx); py0.push(cy); px1.push(nx); py1.push(ny) }
-          else { px0.push(nx); py0.push(ny); px1.push(cx); py1.push(cy) }
-          pSharp.push(sharp)
-        }
-        cx = nx
-        cy = ny
-        sharp = 2u8   // a split point: decided by angle when chained
-        if (m < order.len) { tJunctions += 1u32 }
+      val cut = m < order.len
+      val nx = if (cut) { c.x[order[m]] } else { s.bx[i] }
+      val ny = if (cut) { c.y[order[m]] } else { s.by[i] }
+      val to = if (cut) { s.t0[i] + (s.t1[i] - s.t0[i]) * c.t[order[m]] } else { s.t1[i] }
+      if (nx != x || ny != y) {
+        ovPush(all, x, y, nx, ny, s.src[i], from, to)
+        x = nx
+        y = ny
+        from = to
       }
     }
   }
+  // Those with fill on one side only are the outline, kept with the fill on their left. The pieces
+  // themselves say what is filled, so what they say agrees where they meet.
+  var p = ovEmpty()
+  val step = tolerance.toF64() * 0.0005f64
+  for (i in 0u64 until all.ax.len) {
+    val ax = all.ax[i].toF64()
+    val ay = all.ay[i].toF64()
+    val ex = all.bx[i].toF64() - ax
+    val ey = all.by[i].toF64() - ay
+    val len = (ex * ex + ey * ey).sqrt()
+    val ox = -ey / len * step
+    val oy = ex / len * step
+    val mx = ax + ex * 0.5f64
+    val my = ay + ey * 0.5f64
+    val left = ovWinding(all, mx + ox, my + oy) != 0i32
+    val right = ovWinding(all, mx - ox, my - oy) != 0i32
+    if (left && !right) { ovPush(p, all.ax[i], all.ay[i], all.bx[i], all.by[i], all.src[i], all.t0[i], all.t1[i]) }
+    if (right && !left) { ovPush(p, all.bx[i], all.by[i], all.ax[i], all.ay[i], all.src[i], all.t1[i], all.t0[i]) }
+  }
   // Drop exact duplicates (coincident edges of overlapping solids).
-  val pieces = px0.len
+  val pieces = p.ax.len
   var used = Buf<U8>()
   for (k in 0u64 until pieces) { used.push(0u8) }
   for (k in 0u64 until pieces) {
     for (m in k + 1u64 until pieces) {
-      if (used[m] == 0u8 && px0[k] == px0[m] && py0[k] == py0[m] && px1[k] == px1[m] && py1[k] == py1[m]) { used[m] = 1u8 }
+      if (used[m] == 0u8 && p.ax[k] == p.ax[m] && p.ay[k] == p.ay[m] && p.bx[k] == p.bx[m] && p.by[k] == p.by[m]) { used[m] = 1u8 }
     }
   }
-  // Chain pieces into loops by shared endpoints.
-  var out = emptyTtfGlyph(g.advance)
+  // Chain pieces into loops by shared endpoints. Where loops touch, the sharpest turn to the left
+  // stays on the same piece of fill, so each comes out simple.
+  var out = emptyTtfCurves(g.advance)
   for (k in 0u64 until pieces) {
     if (used[k] == 0u8) {
-      val loopStart = out.xs.len
-      var cur = k
-      var guard = 0u64
+      var loop = Buf<U64>()
       var closed = false
-      for (step in 0u64 until pieces + 1u64) {
-        if (!closed) {
-          used[cur] = 1u8
-          out.xs.push(px0[cur]); out.ys.push(py0[cur]); out.corner.push(pSharp[cur])
-          var next = pieces
-          for (m in 0u64 until pieces) {
-            if (next == pieces && used[m] == 0u8 && px0[m] == px1[cur] && py0[m] == py1[cur]) { next = m }
+      var cur = k
+      while (cur < pieces) {
+        used[cur] = 1u8
+        loop.push(cur)
+        val dx = p.bx[cur] - p.ax[cur]
+        val dy = p.by[cur] - p.ay[cur]
+        var next = pieces
+        var best = -10.0f32
+        for (m in 0u64 until pieces) {
+          if (used[m] == 0u8 && p.ax[m] == p.bx[cur] && p.ay[m] == p.by[cur]) {
+            val ex = p.bx[m] - p.ax[m]
+            val ey = p.by[m] - p.ay[m]
+            val turn = (dx * ey - dy * ex).atan2(dx * ex + dy * ey)
+            if (turn > best) { best = turn; next = m }
           }
-          if (next == pieces) { closed = true } else { cur = next }
-          guard += 1u64
+        }
+        if (p.bx[cur] == p.ax[k] && p.by[cur] == p.ay[k]) { next = pieces; closed = true }
+        cur = next
+      }
+      if (!closed) { return emptyTtfCurves(-1.0f32) }
+      pushLoop(g, endX, endY, p, loop, tolerance, out)
+    }
+  }
+  markCorners(out)
+  out
+}
+
+// Append a loop of pieces, each run that follows one curve as a single piece of it.
+private fun pushLoop(g: &TtfCurves, endX: &Buf<F32>, endY: &Buf<F32>, p: &OvSegments, loop: &Buf<U64>,
+    tolerance: F32, out: &mut TtfCurves) {
+  val n = loop.len
+  // Rounding can leave slivers between coincident edges; they enclose nothing.
+  var twice = 0.0f32
+  val ox = p.ax[loop[0u64]]
+  val oy = p.ay[loop[0u64]]
+  for (i in 0u64 until n) {
+    val k = loop[i]
+    twice += (p.ax[k] - ox) * (p.by[k] - oy) - (p.bx[k] - ox) * (p.ay[k] - oy)
+  }
+  if (twice.abs() < 4.0f32 * tolerance * tolerance) { return }
+  var first = n
+  for (i in 0u64 until n) {
+    val a = loop[(i + n - 1u64) % n]
+    val b = loop[i]
+    if (first == n && !(p.src[a] == p.src[b] && p.t1[a] == p.t0[b])) { first = i }
+  }
+  if (first == n) { return }
+  val before = out.xs.len
+  var i = 0u64
+  for (step in 0u64 until n) {
+    if (i < n) {
+      val a = loop[(first + i) % n]
+      var b = a
+      i += 1u64
+      for (more in 0u64 until n) {
+        if (i < n) {
+          val c = loop[(first + i) % n]
+          if (p.src[c] == p.src[b] && p.t0[c] == p.t1[b]) { b = c; i += 1u64 } else { break }
         }
       }
-      if (out.xs.len >= loopStart + 3u64) {
-        out.ends.push(out.xs.len.truncU32())
-      } else {
-        val extra = out.xs.len - loopStart
-        for (z in 0u64 until extra) { out.xs.pop(); out.ys.pop(); out.corner.pop() }
-      }
+      val src = p.src[a]
+      if (g.quad[src] == 1u8) {
+        val s = p.t0[a]
+        val t = p.t1[b]
+        val w0 = (1.0f32 - s) * (1.0f32 - t)
+        val w1 = (1.0f32 - s) * t + s * (1.0f32 - t)
+        val w2 = s * t
+        pushCurve(out, p.ax[a], p.ay[a], w0 * g.xs[src] + w1 * g.cx[src] + w2 * endX[src],
+          w0 * g.ys[src] + w1 * g.cy[src] + w2 * endY[src], 1u8)
+      } else { pushCurve(out, p.ax[a], p.ay[a], p.ax[a], p.ay[a], 0u8) }
     }
   }
-  // Split points become corners where the outline actually turns there.
-  var first = 0u64
-  for (k in 0u64 until out.ends.len) {
-    val end = out.ends[k].toU64()
-    val cnt = end - first
-    for (i in first until end) {
-      if (out.corner[i] == 2u8) {
-        val p = if (i > first) { i - 1u64 } else { end - 1u64 }
-        val q = if (i + 1u64 < end) { i + 1u64 } else { first }
-        val turn = isCorner(out.xs[i] - out.xs[p], out.ys[i] - out.ys[p], out.xs[q] - out.xs[i], out.ys[q] - out.ys[i])
-        out.corner[i] = if (turn) { 1u8 } else { 0u8 }
-      }
+  if (out.xs.len > before) { out.ends.push(out.xs.len.truncU32()) }
+}
+
+// A node is a corner where the outline turns there.
+private fun markCorners(g: &mut TtfCurves) {
+  var start = 0u64
+  for (k in 0u64 until g.ends.len) {
+    val end = g.ends[k].toU64()
+    for (i in start until end) {
+      val h = if (i > start) { i - 1u64 } else { end - 1u64 }
+      val j = if (i + 1u64 < end) { i + 1u64 } else { start }
+      val bent = g.quad[i] == 1u8 && (g.cx[i] != g.xs[i] || g.cy[i] != g.ys[i])
+      val arc = g.quad[h] == 1u8 && (g.cx[h] != g.xs[i] || g.cy[h] != g.ys[i])
+      val inX = g.xs[i] - (if (arc) { g.cx[h] } else { g.xs[h] })
+      val inY = g.ys[i] - (if (arc) { g.cy[h] } else { g.ys[h] })
+      val outX = (if (bent) { g.cx[i] } else { g.xs[j] }) - g.xs[i]
+      val outY = (if (bent) { g.cy[i] } else { g.ys[j] }) - g.ys[i]
+      g.sharp[i] = if (isCorner(inX, inY, outX, outY)) { 1u8 } else { 0u8 }
     }
-    if (cnt == 0u64) { first = end }
-    first = end
+    start = end
   }
-  out
 }

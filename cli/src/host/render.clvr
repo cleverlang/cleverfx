@@ -68,7 +68,7 @@ partial fun renderMain(out: &mut Out, err: &mut Out, inp: &mut In, fs: &mut Fs, 
   }
   if (engine != "live" && engine != "classic" && engine != "auto") { return Err("--engine must be live, auto or classic") }
   if (scene == "") { return Err("missing scene") }
-  paths.checkOutput(output)?
+  checkTarget(fs,paths,output)?
   val dir = pathParent(output) ?: paths.cwd.share()
   makeDirs(fs,paths,dir)
   val film = endsWithNoCase(output,".mp4")

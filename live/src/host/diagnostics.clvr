@@ -67,7 +67,7 @@ fun describe(
 fun dump(s: &Scene, c: &Cache, fs: &mut Fs, paths: &Paths, out: &String): Result<Bool, String> {
   var b = s.frame.share()
   u(b, 0, 1600); u(b, 1, 900)
-  camera(b, Shot(1600, 900, 1, false, false, false, 1.0f64, 0, s.view, 0.0f64, 0))
+  camera(b, Shot(1600, 900, 1, false, false, false, 1.0f64, 0, s.view, 0.0f64, 0, 1))
   var j = jsonWriter()
   j.beginObj()
   j.kUint("max_depth", word(b, 8)); j.kUint("diffuse", word(b, 12)); j.kUint("glossy", word(b, 13))

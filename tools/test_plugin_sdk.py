@@ -6,6 +6,7 @@ No GPU and no built renderer needed: python3 tools/test_plugin_sdk.py [name ...]
 """
 
 import hashlib
+import http.server
 import json
 import os
 from pathlib import Path
@@ -14,6 +15,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -67,6 +69,16 @@ FIXTURES = {
 
 def run(cmd, timeout=LONG, **kwargs):
     return subprocess.run([str(part) for part in cmd], capture_output=True, text=True, timeout=timeout, **kwargs)
+
+
+def served(path):
+    """The address of this file's folder behind a web server that lives as long as the test."""
+    class Quiet(http.server.SimpleHTTPRequestHandler):
+        def __init__(self, *a): super().__init__(*a, directory=str(path.parent))
+        def log_message(self, *a): pass
+    web = http.server.HTTPServer(("127.0.0.1", 0), Quiet)
+    threading.Thread(target=web.serve_forever, daemon=True).start()
+    return f"http://127.0.0.1:{web.server_port}/{path.name}"
 
 
 def cli(*args, **kwargs):
@@ -124,7 +136,7 @@ def test_manifest_rules(work):
                  "api: required", "kind: unknown kind warp", "gpu: unknown capability rtx",
                  "caps: unknown capability Gpu", "unknown key foo",
                  "assets[0].path: expected a relative path inside the package",
-                 "assets[0].url: expected https://, http:// or file://",
+                 "assets[0].url: expected https:// or http://",
                  "assets[0].sha256: expected 64 lowercase hex digits",
                  "ask[0].query: expected a name without spaces", "ask: only an oracle plugin declares queries"):
         assert want in errors, (want, errors)
@@ -220,14 +232,14 @@ def test_asset_pins(work):
     loaded = pd.load_plugin(plugin)
     assert loaded["assets"][0]["status"] == "missing" and loaded["errors"] == [] and loaded["warnings"], loaded
 
-    # fetch from a file:// mirror: the pin decides what lands in the package
+    # fetch from a mirror: the pin decides what lands in the package
     mirror = Path(work) / "mirror.bin"
     mirror.write_bytes(original)
     toml = plugin / "clever.toml"
     text = toml.read_text(encoding="utf-8")
     url = "https://example.invalid/cfx-example-wave/ripple_profile.bin"
     assert url in text
-    toml.write_text(text.replace(url, mirror.as_uri()), encoding="utf-8")
+    toml.write_text(text.replace(url, served(mirror)), encoding="utf-8")
     done = cli("plugin", "fetch", plugin)
     assert done.returncode == 0 and "fetched" in done.stdout, done.stdout + done.stderr
     assert asset.read_bytes() == original and pd.load_plugin(plugin)["assets"][0]["status"] == "verified"
@@ -484,9 +496,8 @@ def test_mcp_discovery(work):
                                           "clientInfo": {"name": "plugin-sdk-test", "version": "1"}})
             listing = client.request("tools/list")
             size = len(json.dumps(listing, separators=(",", ":")).encode())
-            assert size < 2400, f"tool schema exceeds the byte-level token bound: {size}"
-            assert [tool["name"] for tool in listing["tools"]] == [
-                "spec", "inspect", "preview", "render", "render_view", "pick", "ask", "live"]
+            assert size < 5600, f"tool schema is over its budget (see tools/test_mcp.py): {size}"
+            assert {"spec", "inspect", "ask"} <= {tool["name"] for tool in listing["tools"]}  # all of them: tools/test_mcp.py
             base = (ROOT / "SPEC.md").read_text(encoding="utf-8")
             assert client.call("spec")["content"][0]["text"] == base
             with_plugins = client.call("spec", {"path": scene})

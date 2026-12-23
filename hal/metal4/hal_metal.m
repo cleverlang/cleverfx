@@ -500,7 +500,6 @@ VideoBase *cfx_be_video_open(DevBase *dev, const char *file, uint32_t w, uint32_
   (void)dev;
   @autoreleasepool {
     NSURL *url = [NSURL fileURLWithPath:@(file)];
-    [[NSFileManager defaultManager] removeItemAtURL:url error:nil];
     NSError *err = nil;
     AVAssetWriter *wr = [AVAssetWriter assetWriterWithURL:url fileType:AVFileTypeMPEG4 error:&err];
     if (!wr) return ns_fail("AVAssetWriter", err), NULL;
@@ -547,7 +546,8 @@ bool cfx_be_video_close(VideoBase *base) {
       [v->writer finishWritingWithCompletionHandler:^{ dispatch_semaphore_signal(done); }];
       dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
       ok = v->writer.status == AVAssetWriterStatusCompleted ? true : ns_fail("finishWriting", v->writer.error);
-    }
+    } else
+      ok = ns_fail("AVAssetWriter", v->writer.error); /* it failed after the last frame it took */
     v->writer = nil, v->input = nil, v->adaptor = nil;
     cfx_delete(v);
     return ok;
