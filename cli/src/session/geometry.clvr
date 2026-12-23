@@ -12,7 +12,7 @@ data Coverage(val count: U64, val left: U64, val top: U64, val right: U64, val b
 
 private fun channel(c: F64): U8 = (255.0f64 * fclamp(c,0.0f64,1.0f64).sqrt()).truncU64().truncU8()
 
-private fun palette(raw: &Bytes, sc: &AskScene): Buf<V3> {
+private fun palette(raw: &Buf<U8>, sc: &AskScene): Buf<V3> {
   var colors = Buf<V3>()
   for (i in 0u64 until sc.objects.len) { colors.push(V3(0.48f64,0.55f64,0.62f64)) }
   val lines = splitLines(splitStream(raw).ir)

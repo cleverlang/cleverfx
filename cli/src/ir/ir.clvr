@@ -265,13 +265,11 @@ data SplitIr(val ir: Bytes, val assets: IrAssets)
 
 // Ordinary scene IR and the embedded OBJ texts by asset id (`split_assets`). Line numbers of
 // the returned IR count only the lines outside asset blocks, as in the Python tools.
-fun splitAssets(ir: &Bytes): Result<SplitIr, String> {
+fun splitAssets(ir: &Buf<U8>): Result<SplitIr, String> {
   val header = b"#@cleverfx-obj "
   val endMark = b"#@cleverfx-end"
   if (bytesFind(ir, header, 0u64) == null) {
-    var copy = Bytes()
-    copy.append(ir)
-    return Ok(SplitIr(copy, IrAssets(Buf<String>(), Buf<Bytes>())))
+    return Ok(SplitIr(ir.share(), IrAssets(Buf<String>(), Buf<Bytes>())))
   }
   var scene = Bytes()
   var ids = Buf<String>()
@@ -282,8 +280,7 @@ fun splitAssets(ir: &Bytes): Result<SplitIr, String> {
   var start = 0u64
   while (start < ir.len) decreases (ir.len - start) {
     // one line with its line break
-    var end = start
-    while (end < ir.len && ir[end] != 10u8) decreases (ir.len - end) { end = end + 1u64 }
+    val end = ir.findByte(10u8, start)
     val next = if (end < ir.len) end + 1u64 else end
     // content without \n and \r
     var stop = end
@@ -329,13 +326,13 @@ fun inlineAssetId(path: &String): String? {
 // A scene file's text split at the stream marker: the IR and the embedded NDJSON stream.
 data SceneText(val ir: Bytes, val stream: Bytes)
 
-fun splitStream(raw: &Bytes): SceneText {
+fun splitStream(raw: &Buf<U8>): SceneText {
   val marker = streamMarker()
   val at = bytesFind(raw, marker, 0u64)
   var ir = Bytes()
   var stream = Bytes()
   if (at == null) {
-    ir.append(raw)
+    ir = raw.share()
   } else {
     ir.append(raw.sub(0u64, at))
     val from = at + marker.len
